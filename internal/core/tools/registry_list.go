@@ -392,12 +392,13 @@ Lifecycle asymmetry: promote_to_global is one-way / additive. The local memory r
 		Name: "mpm_skills",
 		Description: `Reusable procedural knowledge stored as markdown with YAML frontmatter.
 Use when: you develop a workflow that works well and want to固化 it as a persistent skill that can be listed, read by name, and reused across sessions without re-inventing the procedure. The save action requires content (the skill markdown body) and name. Skills are versioned and can be shared globally or kept local to this workstation.
+Package read surface (read-only): files lists a package's file metadata (paths, hashes, sizes, roles and the per-scanner status); read_file reads ONE file of the package by its PACKAGE-RELATIVE path, optionally bounded with offset/limit/max_bytes/raw; verify re-hashes every stored file and reports the package's integrity under stable check names. The path parameter is a package-relative name, NEVER a filesystem path. Import and export are not on this surface: no agent-facing action accepts a filesystem path and no action can create a package. A package is named by skill_id, or by name AND version — a name alone does not identify one package and is refused.
 Lifecycle asymmetry: delete is soft (the row stays with deleted_at stamped; save with force=true resurrects the tombstoned row). This is deliberately different from mpm_memory.shred, which is permanent and irrecoverable.
 Lifecycle asymmetry: promote_to_global is one-way / additive. The local row is preserved (Phase 3 of shared-epistemology design); there is no demote operation. To retire a globally-promoted skill, shred the local copy if you want it gone from the workstation, or rely on the shared substrate's own lifecycle.`,
 		Schema: json.RawMessage(`{
 			"type": "object",
 			"properties": {
-				"action": {"type": "string", "enum": ["save","read","list","delete","promote_to_global","workshop"]},
+				"action": {"type": "string", "enum": ["save","read","list","delete","promote_to_global","workshop","files","read_file","verify"]},
 				"params": {
 					"type": "object",
 					"properties": {
@@ -408,6 +409,11 @@ Lifecycle asymmetry: promote_to_global is one-way / additive. The local row is p
 						"force":  {"type": "boolean"},
 						"scope":  {"type": "string", "enum": ["all","local","shared"]},
 						"skill_id": {"type": "string"},
+						"path":     {"type": "string", "description": "read_file: a PACKAGE-RELATIVE canonical path (for example references/templates.md). It is never a host filesystem path."},
+						"offset":   {"type": "number", "description": "read_file: zero-based LINE index to start at."},
+						"limit":    {"type": "number", "description": "read_file: maximum number of LINES to return. Zero means no line-count bound."},
+						"max_bytes": {"type": "number", "description": "read_file: maximum CONTENT bytes to return. Default 64 KiB; hard cap 1 MiB."},
+						"raw":      {"type": "boolean", "description": "read_file: return the exact bytes as base64 instead of a text rendering."},
 						"confirm":   {"type": "boolean"},
 						"mode":             {"type": "string", "enum": ["form","refine"]},
 						"intent":           {"type": "string"},

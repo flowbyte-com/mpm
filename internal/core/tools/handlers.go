@@ -7236,9 +7236,294 @@ func handleMpmSkills(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, payloa
 		return handlePromoteSkillToGlobal(dm, ac, params)
 	case "workshop":
 		return handleWorkshopSkill(dm, ac, params)
+	case "files":
+		return handleSkillPackageFiles(dm, params)
+	case "read_file":
+		return handleSkillPackageReadFile(dm, params)
+	case "verify":
+		return handleSkillPackageVerify(dm, params)
 	default:
-		return nil, fmt.Errorf("unknown action %q for mpm_skills. Valid actions include save, read, list, delete, promote_to_global, workshop", action)
+		return nil, fmt.Errorf("unknown action %q for mpm_skills. Valid actions include save, read, list, delete, promote_to_global, workshop, files, read_file, verify", action)
 	}
+}
+
+// ─── Stage P8: the read-only package surface on mpm_skills ─────────────────
+//
+// Design of record: PR #222 §8.3 (the read-only agent-facing surface), §8.5
+// (the wire shapes) and §13 T39.
+//
+// The three actions below are READ-ONLY. They can neither create a package
+// nor name a host filesystem path: `read_file`'s `path` is a canonical
+// PACKAGE-RELATIVE name, validated by the reader before any row is looked
+// up. There is deliberately no `import` or `export` action here — those are
+// operator-driven, and the tool surface carries no path-confinement helper
+// that would make an agent-facing one safe (R4 / O14).
+
+// handleSkillPackageFiles implements mpm_skills action=files.
+//
+// The response carries METADATA ONLY — the §8.5 shape — so the progressive
+// retrieval pattern holds: a caller sees what the package carries and then
+// asks for exactly the one file it needs.
+func handleSkillPackageFiles(dm mpminternal.CoreDB, p map[string]interface{}) (interface{}, error) {
+	sel, err := packageSelectorFromParams(p)
+	if err != nil {
+		return packageReadResult(err)
+	}
+	listing, err := dm.PackageFiles(context.Background(), sel)
+	if err != nil {
+		return packageReadResult(err)
+	}
+
+	files := listing.Files
+	if files == nil {
+		// A package with no files is not a normal shape, but a nil slice
+		// encodes as `null` and `null` is not an array. An empty array
+		// says the same thing and parses.
+		files = []mpminternal.PackageManifestFile{}
+	}
+	return map[string]interface{}{
+		"success":      true,
+		"skill_id":     listing.SkillID,
+		"name":         listing.Name,
+		"version":      listing.Version,
+		"package_hash": listing.PackageHash,
+		"count":        listing.FileCount,
+		"files":        files,
+	}, nil
+}
+
+// handleSkillPackageReadFile implements mpm_skills action=read_file.
+//
+// The response is §8.5's `read_file` shape, plus the `encoding` field the
+// reader requires: a binary payload's JSON representation is named rather
+// than left to `encoding/json`'s default. `next_offset` is null when the
+// read is complete, and the terminal `line_too_large` response carries its
+// reason code so a caller never has to infer it.
+func handleSkillPackageReadFile(dm mpminternal.CoreDB, p map[string]interface{}) (interface{}, error) {
+	sel, err := packageSelectorFromParams(p)
+	if err != nil {
+		return packageReadResult(err)
+	}
+
+	rawPath, ok := p["path"].(string)
+	if !ok || strings.TrimSpace(rawPath) == "" {
+		return packageReadResult(packageReadRefusalError(
+			mpminternal.PackageReadReasonInvalidPath,
+			"path is required and must be a package-relative path string"))
+	}
+
+	bounds, err := packageBoundsFromParams(p)
+	if err != nil {
+		return packageReadResult(err)
+	}
+
+	content, err := dm.PackageReadFile(context.Background(), sel, rawPath, bounds)
+	if err != nil {
+		return packageReadResult(err)
+	}
+	encoded, err := content.EncodedContent()
+	if err != nil {
+		return packageReadResult(err)
+	}
+
+	response := map[string]interface{}{
+		"success":     true,
+		"path":        content.Path,
+		"sha256":      content.SHA256,
+		"size_bytes":  content.SizeBytes,
+		"content":     encoded,
+		"encoding":    content.Encoding,
+		"truncated":   content.Truncated,
+		"offset":      content.Offset,
+		"next_offset": nil,
+		"source":      content.Source,
+		"scanned":     content.Scanned,
+		"lines":       content.Lines,
+	}
+	if content.NextOffset != nil {
+		response["next_offset"] = *content.NextOffset
+	}
+	if content.Terminal {
+		// §8.6: the ONE response that forbids resuming is marked as
+		// terminal and carries its reason code. It is never produced
+		// without both.
+		response["terminal"] = true
+		response["reason"] = string(content.Reason)
+	}
+	return response, nil
+}
+
+// handleSkillPackageVerify implements mpm_skills action=verify.
+//
+// Damage is a RESULT, not an error: `verified` is false and `failures` names
+// each failed check. Only "there is no such package", an unusable selector
+// and a substrate failure are reported as refusals.
+func handleSkillPackageVerify(dm mpminternal.CoreDB, p map[string]interface{}) (interface{}, error) {
+	sel, err := packageSelectorFromParams(p)
+	if err != nil {
+		return packageReadResult(err)
+	}
+	result, err := dm.PackageVerify(context.Background(), sel)
+	if err != nil {
+		return packageReadResult(err)
+	}
+
+	checks := result.Checks
+	if checks == nil {
+		checks = []string{}
+	}
+	failures := make([]map[string]interface{}, 0, len(result.Failures))
+	for _, failure := range result.Failures {
+		failures = append(failures, map[string]interface{}{
+			"check":  failure.Check,
+			"path":   failure.Path,
+			"detail": failure.Detail,
+		})
+	}
+	return map[string]interface{}{
+		"success":      true,
+		"skill_id":     result.SkillID,
+		"name":         result.Name,
+		"version":      result.Version,
+		"package_hash": result.PackageHash,
+		"file_count":   result.FileCount,
+		"verified":     result.Verified,
+		"checks":       checks,
+		"failures":     failures,
+	}, nil
+}
+
+// packageSelectorFromParams builds the reader's selector from the MCP
+// params.
+//
+// The selector's OWN rules decide whether the combination identifies a
+// package: a skill id, or a name AND a version. A name alone is refused by
+// the reader rather than resolved to a version here, because silently
+// picking a version is exactly the class of mistake the package identity
+// rules exist to prevent.
+func packageSelectorFromParams(p map[string]interface{}) (mpminternal.PackageSelector, error) {
+	var sel mpminternal.PackageSelector
+
+	if v, ok := p["skill_id"]; ok && v != nil {
+		s, ok := v.(string)
+		if !ok {
+			return sel, packageReadRefusalError(mpminternal.PackageReadReasonSelectorInvalid,
+				fmt.Sprintf("skill_id must be a string, got %T", v))
+		}
+		sel.SkillID = strings.TrimSpace(s)
+	}
+	if v, ok := p["name"]; ok && v != nil {
+		s, ok := v.(string)
+		if !ok {
+			return sel, packageReadRefusalError(mpminternal.PackageReadReasonSelectorInvalid,
+				fmt.Sprintf("name must be a string, got %T", v))
+		}
+		sel.Name = strings.TrimSpace(s)
+	}
+	if v, ok := p["version"]; ok && v != nil {
+		s, ok := v.(string)
+		if !ok {
+			return sel, packageReadRefusalError(mpminternal.PackageReadReasonSelectorInvalid,
+				fmt.Sprintf("version must be a string, got %T", v))
+		}
+		sel.Version = strings.TrimSpace(s)
+	}
+	return sel, nil
+}
+
+// packageBoundsFromParams parses the bounded-read request (§8.6).
+//
+// The three parameters use DIFFERENT units and are never converted into one
+// another: offset and limit count LINES, max_bytes counts BYTES. A
+// non-integer value is refused rather than truncated, because a silently
+// different range is not the range the caller asked for.
+func packageBoundsFromParams(p map[string]interface{}) (mpminternal.PackageReadBounds, error) {
+	var bounds mpminternal.PackageReadBounds
+
+	if n, present, err := packageIntParam(p, "offset"); err != nil {
+		return bounds, packageReadRefusalError(mpminternal.PackageReadReasonInvalidBounds, err.Error())
+	} else if present {
+		bounds.Offset = n
+	}
+	if n, present, err := packageIntParam(p, "limit"); err != nil {
+		return bounds, packageReadRefusalError(mpminternal.PackageReadReasonInvalidBounds, err.Error())
+	} else if present {
+		bounds.Limit = n
+	}
+	if n, present, err := packageIntParam(p, "max_bytes"); err != nil {
+		return bounds, packageReadRefusalError(mpminternal.PackageReadReasonInvalidBounds, err.Error())
+	} else if present {
+		bounds.MaxBytes = n
+	}
+	if v, ok := p["raw"]; ok && v != nil {
+		b, ok := v.(bool)
+		if !ok {
+			return bounds, packageReadRefusalError(mpminternal.PackageReadReasonInvalidBounds,
+				fmt.Sprintf("raw must be a boolean, got %T", v))
+		}
+		bounds.Raw = b
+	}
+	return bounds, nil
+}
+
+// packageIntParam reads one integer parameter from a JSON-shaped map.
+//
+// It distinguishes "absent" from "present and invalid", so a caller can
+// tell an omitted bound (the default) from a malformed one (a refusal).
+func packageIntParam(p map[string]interface{}, name string) (int, bool, error) {
+	v, ok := p[name]
+	if !ok || v == nil {
+		return 0, false, nil
+	}
+	var f float64
+	switch x := v.(type) {
+	case float64:
+		f = x
+	case float32:
+		f = float64(x)
+	case int:
+		f = float64(x)
+	case int64:
+		f = float64(x)
+	default:
+		return 0, true, fmt.Errorf("%s must be an integer, got %T", name, v)
+	}
+	i := int64(f)
+	if float64(i) != f {
+		return 0, true, fmt.Errorf("%s must be an integer, got %v", name, f)
+	}
+	return int(i), true, nil
+}
+
+// packageReadRefusalError builds the reader's typed refusal.
+//
+// The type's fields are exported, so the tool layer can classify a request
+// it refuses before the reader is reached (an unusable selector, a missing
+// path, a malformed bound) with the same closed vocabulary the reader uses.
+func packageReadRefusalError(reason mpminternal.PackageReadReason, detail string) error {
+	return &mpminternal.PackageReadError{Reason: reason, Detail: detail}
+}
+
+// packageReadResult turns a reader error into an MCP response.
+//
+// A typed refusal becomes `success:false` with the stable reason code, so a
+// caller can branch on the vocabulary rather than parse prose. Anything
+// else — a substrate failure — stays a Go error and therefore reaches the
+// transport's existing failure envelope.
+func packageReadResult(err error) (interface{}, error) {
+	var refusal *mpminternal.PackageReadError
+	if errors.As(err, &refusal) {
+		response := map[string]interface{}{
+			"success": false,
+			"reason":  string(refusal.Reason),
+			"error":   refusal.Error(),
+		}
+		if refusal.Path != "" {
+			response["path"] = refusal.Path
+		}
+		return response, nil
+	}
+	return nil, err
 }
 
 func handleMpmContext(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, payload map[string]interface{}) (interface{}, error) {

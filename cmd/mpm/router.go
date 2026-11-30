@@ -114,7 +114,7 @@ func NewRouter() *CommandRouter {
 		"decision": {Name: "decision", Description: "Decision CRUD"},
 		"why":      {Name: "why", Description: "Show artifact provenance (evidence + confidence + retrieval)"},
 		"theory":   {Name: "theory", Description: "Theory CRUD"},
-		"skill":    {Name: "skill", Description: "Skill CRUD + workshop (form | refine)"},
+		"skill":    {Name: "skill", Description: "Skill CRUD, workshop, package import/export and the read-only package surface"},
 
 		// Tour (cognitive-interface RFC Wave 4) — onboarding walkthrough.
 		"tour": {Name: "tour", Description: "Walk through cognitive verbs (--demo auto-runs each step; --step N jumps)"},
@@ -958,7 +958,7 @@ var commandsWithSubcommandDispatch = map[string]bool{
 	"engineering": true, // publish
 	"handoff":     true, // write|read|list|shred
 	"lesson":      true, // add|show|list|search|shred
-	"skill":       true, // add|list|show|search|workshop
+	"skill":       true, // add|list|show|search|workshop|import|export|files|read-file|verify
 	"ops":         true, // doctor|gc|synthesize|...
 	"call":        true, // <tool> --payload
 	"kb":          true, // memory|lesson|skill|topic|...
@@ -1043,7 +1043,15 @@ var subcommandHelpOwners = map[string]bool{
 	// Found by running the canonical suite, not by reading this map —
 	// which is why TestSubcommandHelpOwnersCoverEveryShortCircuit now
 	// cross-checks the map against every handler that short-circuits.
+	//
+	// P8's package read commands are read-only and each short-circuits on
+	// a help token before opening a database. Their pages document the
+	// bounded-read units and the package-relative path contract, which the
+	// family page does not.
 	"skill add": true, "skill save": true, "skill workshop": true,
+	"skill import": true, "skill export": true,
+	"skill files": true, "skill read-file": true, "skill read_file": true,
+	"skill verify": true,
 
 	// config — profile/component/capability print their own sub-pages;
 	// detect-embedding is the RETIRED probe, which must keep exiting

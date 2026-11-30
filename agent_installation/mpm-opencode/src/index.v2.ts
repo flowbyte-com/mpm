@@ -558,7 +558,10 @@ To record a URL for later WITHOUT fetching it, use mpm_evidence action=add with 
   list — List skills. Optional: params.scope ("local"|"shared"|"all").
   delete — Soft-delete a skill. Required params.skill_id.
   promote_to_global — Share a skill globally. Required params.skill_id, params.confirm (true).
-  workshop — Run the skill-improvement workshop over a skill. Optional: params.skill_id, params.mode, params.intent, params.change_type, params.proposal, params.task_context, params.workflow_description, params.failure_recovery, params.recent_actions, params.evidence, params.workshop_key.`,
+  workshop — Run the skill-improvement workshop over a skill. Optional: params.skill_id, params.mode, params.intent, params.change_type, params.proposal, params.task_context, params.workflow_description, params.failure_recovery, params.recent_actions, params.evidence, params.workshop_key.
+  files — List a skill package's files (metadata only). Required params.skill_id, or params.name AND params.version.
+  read_file — Read one package file. Required params.skill_id, or params.name AND params.version, plus params.path (package-relative, never a filesystem path). Optional: params.offset, params.limit, params.max_bytes, params.raw.
+  verify — Verify a package's integrity. Required params.skill_id, or params.name AND params.version.`,
     },
     {
         name: "mpm_wakes",
