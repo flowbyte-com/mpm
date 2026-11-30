@@ -9,6 +9,7 @@ import (
 	"github.com/flowbyte-com/mpm-core/usererror"
 
 	mpminternal "github.com/flowbyte-com/mpm-core"
+	"github.com/flowbyte-com/mpm-core/pigeonhole"
 )
 
 func handleSession(args []string) int {
@@ -207,12 +208,14 @@ func handleWake(args []string) int {
 		return 1
 	}
 
-	// Parse --strict / --compact flags
+	// Parse --strict / --compact and the optional, explicitly scoped
+	// pigeonhole hint flags.
 	strictMode := false
 	compactMode := false
+	hintProject, hintAddress := "", ""
 	cleanArgs := make([]string, 0, len(args))
-	for _, a := range args {
-		switch a {
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
 		case "--strict":
 			strictMode = true
 		case "--compact":
@@ -221,12 +224,51 @@ func handleWake(args []string) int {
 			// the local wakeResult rendering entirely and prints JSON
 			// directly.
 			compactMode = true
+		case "--pigeonhole-project", "--pigeonhole-address":
+			if i+1 >= len(args) {
+				usererror.Error("%s requires a value", args[i])
+				return 1
+			}
+			if args[i] == "--pigeonhole-project" {
+				hintProject = args[i+1]
+			} else {
+				hintAddress = args[i+1]
+			}
+			i++
 		default:
-			cleanArgs = append(cleanArgs, a)
+			cleanArgs = append(cleanArgs, args[i])
 		}
 	}
+	if (hintProject == "") != (hintAddress == "") {
+		usererror.Error("the pigeonhole hint requires both --pigeonhole-project and --pigeonhole-address")
+		return 1
+	}
 	if compactMode {
+		if hintProject != "" {
+			usererror.Error("the pigeonhole hint requires the full wake projection")
+			return 1
+		}
 		return handleWakeCompact(dm)
+	}
+
+	hint := mpminternal.WakeContextPigeonholes{Messages: []mpminternal.WakeContextPigeonhole{}}
+	if hintProject != "" {
+		built, herr := pigeonhole.NewStore(dm).Hint(hintProject, hintAddress)
+		if herr != nil {
+			usererror.Error("pigeonhole hint: %v", herr)
+			return 1
+		}
+		hint = mpminternal.WakeContextPigeonholes{
+			Checked: true, ProjectID: built.ProjectID, Address: built.Address,
+			Unacknowledged: built.Unacknowledged, Truncated: built.Truncated,
+			Messages: make([]mpminternal.WakeContextPigeonhole, 0, len(built.Messages)),
+		}
+		for _, e := range built.Messages {
+			hint.Messages = append(hint.Messages, mpminternal.WakeContextPigeonhole{
+				ID: e.ID, Sender: e.Sender, Subject: e.Subject,
+				CreatedAt: e.CreatedAt, ReplyTo: e.ReplyTo,
+			})
+		}
 	}
 
 	var sessionID string
@@ -361,13 +403,14 @@ func handleWake(args []string) int {
 		CreatedAt string `json:"created_at"`
 	}
 	type wakeResult struct {
-		SessionID      string               `json:"session_id"`
-		ActiveMode     string               `json:"active_mode"`
-		ActivePersona  string               `json:"active_persona"`
-		RecentTopics   []string             `json:"recent_topics"`
-		RecentMemories []memoryRef          `json:"recent_memories"`
-		CompletedWorks []workRef            `json:"completed_works"`
-		LastHandoff    *mpminternal.Handoff `json:"last_handoff,omitempty"`
+		SessionID      string                             `json:"session_id"`
+		ActiveMode     string                             `json:"active_mode"`
+		ActivePersona  string                             `json:"active_persona"`
+		RecentTopics   []string                           `json:"recent_topics"`
+		RecentMemories []memoryRef                        `json:"recent_memories"`
+		CompletedWorks []workRef                          `json:"completed_works"`
+		LastHandoff    *mpminternal.Handoff               `json:"last_handoff,omitempty"`
+		Pigeonholes    mpminternal.WakeContextPigeonholes `json:"pigeonholes"`
 	}
 
 	// Collect memory references; topics are pulled from the topics table
@@ -416,6 +459,7 @@ func handleWake(args []string) int {
 		RecentMemories: memRefs,
 		LastHandoff:    handoff,
 		CompletedWorks: completedRefs,
+		Pigeonholes:    hint,
 	}
 
 	if jsonOutput {
@@ -426,8 +470,14 @@ func handleWake(args []string) int {
 
 	// No context at all — human-readable empty state. Completed works
 	// counts toward context so a fresh session that has just shipped
-	// something does not see "No previous session found".
+	// something does not see "No previous session found". A checked
+	// pigeonhole hint is context too: report it even when the rest is
+	// empty.
 	if len(memRefs) == 0 && len(completedRefs) == 0 && activeMode == "" && activePersona == "" {
+		if hint.Checked {
+			renderWakePigeonholes(hint)
+			return 0
+		}
 		fmt.Println("No previous session found.")
 		return 0
 	}
@@ -506,7 +556,27 @@ func handleWake(args []string) int {
 		}
 	}
 	fmt.Println("╰─────────────────────────────────────────────────────────────╯")
+	if hint.Checked {
+		renderWakePigeonholes(hint)
+	}
 	return 0
+}
+
+// renderWakePigeonholes prints the bounded, non-consuming correspondence
+// hint. It never prints a body or a reference: the hint is orientation
+// only, and read/ack remain explicit operations.
+func renderWakePigeonholes(hint mpminternal.WakeContextPigeonholes) {
+	fmt.Printf("Pigeonholes (%s, %s): %d outstanding\n", hint.ProjectID, hint.Address, hint.Unacknowledged)
+	if len(hint.Messages) == 0 {
+		fmt.Println("  none outstanding")
+		return
+	}
+	for _, m := range hint.Messages {
+		fmt.Printf("  %s  %-16s  %s\n", m.ID, m.Sender, m.Subject)
+	}
+	if hint.Truncated {
+		fmt.Println("  (more than three; run mpm pigeonhole check)")
+	}
 }
 
 // handleWakeCompact (alpha-4 W-001) emits the compact id+summary

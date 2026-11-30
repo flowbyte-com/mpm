@@ -190,6 +190,10 @@ type WakeContextData struct {
 	// returns). Items count equals selected-input count for a
 	// successful projection (1 selected == 1 output).
 	ContextualFocus *ContextualFocus `json:"contextual_focus,omitempty"`
+	// Pigeonholes is the optional addressed-correspondence orientation
+	// hint (Pigeonholes 001). Always present; checked=false when the
+	// caller supplied no explicit project/address pair.
+	Pigeonholes WakeContextPigeonholes `json:"pigeonholes"`
 }
 
 // EpistemicPressureData is the structured payload of the substrate's
@@ -271,6 +275,30 @@ type WakeContextActivity struct {
 	Summary            string `json:"summary"`
 }
 
+// WakeContextPigeonhole is one bounded correspondence envelope in the
+// optional wake-context hint. It carries NO body and NO reference: the
+// hint is orientation only, and read/ack remain explicit operations.
+type WakeContextPigeonhole struct {
+	ID        string  `json:"id"`
+	Sender    string  `json:"sender"`
+	Subject   string  `json:"subject"`
+	CreatedAt int64   `json:"created_at"`
+	ReplyTo   *string `json:"reply_to"`
+}
+
+// WakeContextPigeonholes is the optional, explicitly scoped correspondence
+// hint. It is ALWAYS present in the delivered payload: checked=false means
+// the caller supplied no project/address, checked=true with an empty array
+// means "checked, none found". A message list is never null.
+type WakeContextPigeonholes struct {
+	Checked        bool                    `json:"checked"`
+	ProjectID      string                  `json:"project_id,omitempty"`
+	Address        string                  `json:"address,omitempty"`
+	Unacknowledged int                     `json:"unacknowledged"`
+	Messages       []WakeContextPigeonhole `json:"messages"`
+	Truncated      bool                    `json:"truncated"`
+}
+
 // OverdueWake is a single row in the wake-context overdue-wakes
 // surface. Derived from scheduled_wakes where fired=0 AND
 // target_time <= now. Slim payload: id, when it was due, what kind
@@ -320,6 +348,15 @@ func EnforceSizeLimit(data *WakeContextData) ([]byte, error) {
 	// absence was a cap-induced drop and not "checked, none found".
 	for _, tier := range wakeContextTruncatedFieldNames { //nolint:gocritic // range is fine, switch is the actual control flow
 		switch tier {
+		case "pigeonholes":
+			if len(data.Pigeonholes.Messages) > 0 {
+				data.Pigeonholes.Messages = make([]WakeContextPigeonhole, 0)
+				data.Pigeonholes.Truncated = true
+				b, _ = json.Marshal(data)
+				if len(b) <= MaxWakeContextBytes {
+					return b, nil
+				}
+			}
 		case "available_skills":
 			if len(data.AvailableSkills) > 0 {
 				data.AvailableSkills = make([]SkillSummary, 0)
@@ -441,6 +478,7 @@ const MaxWakeContextBytes = 32 * 1024
 // already at 10 entries and is the heaviest single addition to the
 // payload under the Stage 2 cross-surface activity summary.
 var wakeContextTruncatedFieldNames = []string{
+	"pigeonholes",
 	"available_skills",
 	"recent_activity",
 	"recent_topics",
@@ -927,7 +965,7 @@ func (dm *DatabaseManager) gatherOverdueWakes() []OverdueWake {
 	}
 	rows, err := dm.db.Query(`
 		SELECT id, target_time, reason,
-		       `+WakeKindExpr+` AS kind,
+		       ` + WakeKindExpr + ` AS kind,
 		       CAST(strftime('%s','now') AS INTEGER) - target_time AS overdue_secs
 		FROM scheduled_wakes
 		WHERE fired = 0

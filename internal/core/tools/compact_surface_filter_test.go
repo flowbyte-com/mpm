@@ -66,8 +66,8 @@ func TestCompactSurface_DefaultCoreHasThreeTools(t *testing.T) {
 // added or removed.
 func TestCompactSurface_FullRegistryPreserved(t *testing.T) {
 	// Registry entries (mpm_help is registered via closure, not Registry).
-	// 22 as of Continuity 001 PR 2, which added mpm_assignment.
-	const want = 22
+	// 23 as of Pigeonholes 001, which added mpm_pigeonhole.
+	const want = 23
 	if len(Registry) != want {
 		t.Errorf("tools.Registry has %d entries; expected %d (the full internal surface)",
 			len(Registry), want)

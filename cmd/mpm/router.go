@@ -93,6 +93,7 @@ func NewRouter() *CommandRouter {
 		"lesson":     {Name: "lesson", Description: "Manage lessons", MinArgs: 1},
 		"memory":     {Name: "memory", Description: "Manage memories", MinArgs: 1},
 		"assignment": {Name: "assignment", Description: "Manage assignments (inbox|show|history|deliver|claim|delegate|record-review|handoff|create-project|create-root|record-approval)", MinArgs: 1, Help: printAssignmentHelp},
+		"pigeonhole": {Name: "pigeonhole", Description: "Durable project-scoped addressed correspondence (send|check|read|ack|reply|address)", MinArgs: 1, Help: printPigeonholeHelp},
 
 		// Ingest / cascade / migrate
 		"ingest":  {Name: "ingest", Description: "Import from external SQLite"},
@@ -479,6 +480,8 @@ func (r *CommandRouter) Execute(args []string) int {
 		return handleHandoff(args[1:])
 	case "assignment":
 		return handleAssignment(args[1:])
+	case "pigeonhole":
+		return handlePigeonhole(args[1:])
 	case "lesson":
 		return handleLesson(args[1:])
 	case "hint":
@@ -700,6 +703,8 @@ func (r *CommandRouter) handleHelp(args []string) int {
 		helpFunc = handleMemoryHelp
 	case "assignment":
 		helpFunc = printAssignmentHelp
+	case "pigeonhole":
+		helpFunc = printPigeonholeHelp
 	case "gateway":
 		helpFunc = printGatewayHelp
 	case "challenge":
@@ -848,6 +853,8 @@ func (r *CommandRouter) handleCommandHelp(name string, cmd *Command) int {
 		helpFunc = handleMemoryHelp
 	case "assignment":
 		helpFunc = printAssignmentHelp
+	case "pigeonhole":
+		helpFunc = printPigeonholeHelp
 	case "gateway":
 		helpFunc = printGatewayHelp
 	case "challenge":
@@ -955,6 +962,7 @@ var commandsWithSubcommandDispatch = map[string]bool{
 	"work":        true, // status|show|clear|promote|item
 	"session":     true, // add|search|show|shred|list
 	"assignment":  true, // inbox|show|history|deliver|claim|delegate|handoff
+	"pigeonhole":  true, // send|check|read|ack|reply|address
 	"engineering": true, // publish
 	"handoff":     true, // write|read|list|shred
 	"lesson":      true, // add|show|list|search|shred
@@ -1052,6 +1060,10 @@ var subcommandHelpOwners = map[string]bool{
 	"skill import": true, "skill export": true,
 	"skill files": true, "skill read-file": true, "skill read_file": true,
 	"skill verify": true,
+	// Pigeonholes 001: each verb short-circuits on a help token before
+	// opening a database.
+	"pigeonhole send": true, "pigeonhole check": true, "pigeonhole read": true,
+	"pigeonhole ack": true, "pigeonhole reply": true, "pigeonhole address": true,
 
 	// config — profile/component/capability print their own sub-pages;
 	// detect-embedding is the RETIRED probe, which must keep exiting
@@ -1453,6 +1465,7 @@ var opsSubcommandDescs = []struct {
 	{"lesson", "Lesson operations"},
 	{"session", "Session operations"},
 	{"assignment", "Assignment operations — inbox, deliver, claim, delegate, review, operator gate"},
+	{"pigeonhole", "Durable project-scoped addressed correspondence — send, check, read, ack, reply, address"},
 	{"memory", "Memory operations"},
 	{"reference", "Reference library"},
 	{"wake", "Show last session context"},

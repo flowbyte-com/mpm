@@ -212,15 +212,15 @@ func TestDoctor_Usage_Acceptance(t *testing.T) {
 
 	// MCP tool registry surface.
 	//
-	// 22 as of Continuity 001 PR 2, which added mpm_assignment.
-	if got := report.Usage.RegisteredTools; got != 22 {
-		t.Errorf("RegisteredTools = %d, want 22", got)
+	// 23 as of Pigeonholes 001, which added mpm_pigeonhole.
+	if got := report.Usage.RegisteredTools; got != 23 {
+		t.Errorf("RegisteredTools = %d, want 23", got)
 	}
 	if got := report.Usage.ExposedTools; got != 3 {
 		t.Errorf("ExposedTools = %d, want 3", got)
 	}
-	if got := report.Usage.ExposedToolsUnfiltered; got != 22 {
-		t.Errorf("ExposedToolsUnfiltered = %d, want 22", got)
+	if got := report.Usage.ExposedToolsUnfiltered; got != 23 {
+		t.Errorf("ExposedToolsUnfiltered = %d, want 23", got)
 	}
 }
 

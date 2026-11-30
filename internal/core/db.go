@@ -3285,6 +3285,18 @@ func (dm *DatabaseManager) initUnifiedSchema() error {
 		return fmt.Errorf("continuity project model migration failed: %w", err)
 	}
 
+	// Pigeonholes 001: durable, project-scoped addressed correspondence.
+	//
+	// Same reasoning as the Continuity migrations above: local-only
+	// (never in BaseTables, so attachShared never broadcasts it), with a
+	// project foreign key. Idempotent via the pigeonholes_v1 sentinel,
+	// written last inside this same transaction, so an injected failure
+	// leaves no partial mailbox schema.
+	if err := MigratePigeonholes(tx); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("pigeonholes migration failed: %w", err)
+	}
+
 	// Continuity 001, PR 1: the durable assignment storage.
 	//
 	// Same reasoning as the Continuity migration above: the tables are NOT

@@ -1091,6 +1091,36 @@ Authority boundary: creating a project, creating a root and recording an operato
 		}`),
 		Handler: handleMpmAssignment,
 	},
+	{
+		Name: "mpm_pigeonhole",
+		Description: `Durable, project-scoped addressed correspondence (Pigeonholes 001).
+Use when: you need to leave an addressed message for another stable agent address in the same project, or to check your own inbox at session start. A message is correspondence, not authority: no action creates an assignment, claims a lease, creates an attempt, approves a merge, launches a runtime or triggers execution. There is no broadcast, multi-recipient send, delete, import/export or host-file action. Call check at session start rather than polling; check is pure and does not mark messages read. read records first-read attribution; ack explicitly confirms receipt and is not assignment acceptance. The stable address is (project_id, address) and is independent of session, process, framework, model and provider. Addresses are caller-supplied labels in a single-operator trust domain, not authenticated identities.`,
+		Schema: json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"action": {"type": "string", "enum": ["send","check","read","ack","reply","address"]},
+				"params": {
+					"type": "object",
+					"properties": {
+						"project_id":     {"type": "string", "description": "Exact cpj- project id. Required by send, check and address."},
+						"sender":         {"type": "string", "description": "The caller-supplied sender label. Required by send and reply."},
+						"recipient":      {"type": "string", "description": "The caller-supplied recipient label. Required by send."},
+						"subject":        {"type": "string", "description": "1..200 UTF-8 bytes and not whitespace-only. Required by send; optional for reply (defaults to Re: <original subject>)."},
+						"body":           {"type": "string", "description": "Message body, at most 65536 bytes. A body or a reference is required."},
+						"reference":      {"type": "string", "description": "An opaque pointer (issue URL, mpm:// URI, file/log path). MPM never fetches or resolves it. A body or a reference is required."},
+						"idempotency_key":{"type": "string", "description": "1..128 bytes and not whitespace-only. Required by send and reply; identical retries return the same durable receipt, conflicts are refused."},
+						"message_id":     {"type": "string", "description": "A msg- message id. Required by read, ack and reply."},
+						"address":        {"type": "string", "description": "The caller-supplied mailbox label. Required by check, read, ack and address."},
+						"limit":          {"type": "number", "description": "check: page size. Default 20, maximum 100 (larger values clamp); negative is invalid."},
+						"cursor":         {"type": "string", "description": "check: an opaque next_cursor from the previous page."}
+					},
+					"additionalProperties": false
+				}
+			},
+			"required": ["action"]
+		}`),
+		Handler: handleMpmPigeonhole,
+	},
 }
 
 // ByName returns the tool with the given name, or false.
@@ -1124,4 +1154,5 @@ func Names() []string {
 		out = append(out, t.Name)
 	}
 	return out
+
 }

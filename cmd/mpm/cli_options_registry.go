@@ -96,7 +96,7 @@ func init() {
 		// because the JSON surface is the one this change extends.
 		"status": {"json", "j"},
 		"info":   {"user", "value"},
-		"wake":   {"compact", "strict"},
+		"wake":   {"compact", "strict", "json", "j", "pigeonhole-project", "pigeonhole-address"},
 		// The engineering queue's read-only door and the operator's
 		// publication door. `engineering` dispatches its leaves below
 		// the router, so its entry names the LEAF's vocabulary.
@@ -160,6 +160,11 @@ func init() {
 		"decisions": cognitiveVerbOptions,
 		"gc":        {"json", "j", "dry-run", "aggressive", "review", "purge", "shred-negative", "max-age"},
 		"handoff":   {"json", "j", "session-id", "summary", "tag", "unread"},
+		// Pigeonholes 001. The vocabulary is the flag set parsed in
+		// cmd/mpm/pigeonhole_cmds.go; an unregistered option would be
+		// refused by the router before the verb ran.
+		"pigeonhole": {"json", "j", "project", "from", "to", "subject", "body",
+			"body-file", "reference", "idempotency-key", "address", "id", "limit", "cursor"},
 		// Continuity 001 PR 2. The vocabulary is the flag registrations
 		// in cmd/mpm/assignment_cmds.go; the drift test derives it
 		// from that source, so the two cannot disagree.
@@ -412,6 +417,7 @@ var cliOptionSubcommandFamilies = map[string]bool{
 	// The families of the router's own dispatch table.
 	"work": true, "session": true, "handoff": true, "lesson": true,
 	"assignment": true,
+	"pigeonhole": true,
 	"skill":      true, "ops": true, "call": true, "kb": true, "topic": true,
 	"reference": true, "memory": true, "mode": true, "persona": true,
 	"integration": true, "self-heal": true, "why": true, "config": true,
