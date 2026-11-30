@@ -250,6 +250,25 @@ func handleSkill(args []string) int {
 		return handleSkillSearch(rest)
 	case "workshop":
 		return handleSkillWorkshop(rest)
+	case "files":
+		// P8: the read-only package surface. `files` lists a package's
+		// file metadata and never its content.
+		return handleSkillFiles(rest)
+	case "read-file", "read_file":
+		// P8: one file, optionally bounded. `--path` is a package-relative
+		// path, never a host filesystem path.
+		return handleSkillReadFile(rest)
+	case "verify":
+		// P8: re-hash every stored file and report integrity.
+		return handleSkillVerify(rest)
+	case "import":
+		// P8: the operator-driven import. Import is CLI-only; there is no
+		// agent-facing import action or filesystem-path parameter.
+		return handleSkillImport(rest)
+	case "export":
+		// P8: the operator-driven single-package export. It writes to the
+		// filesystem, so it is CLI-only too.
+		return handleSkillExport(rest)
 	case "delete":
 		// Final release-pass: skill lifecycle completeness. Soft
 		// delete — recoverable via `mpm skill add --force` (which
@@ -264,7 +283,7 @@ func handleSkill(args []string) int {
 		printSkillHelp()
 		return 0
 	default:
-		usererror.Error("mpm skill: unknown subcommand %q\n  available subcommands: add, list, show, search, workshop", sub)
+		usererror.Error("mpm skill: unknown subcommand %q\n  available subcommands: add, list, show, search, workshop, import, export, files, read-file, verify", sub)
 		return 1
 	}
 }
@@ -473,13 +492,26 @@ Subcommands:
   delete    Soft-delete a skill (recoverable via add --force)
   shred     Permanently delete a skill (not recoverable)
 
+Package subcommands (import and export are operator-only; the rest are read-only):
+  import     Import a package from a directory, .skill archive or SKILL.md
+             (operator-driven; there is no agent-facing import action)
+  export     Export one package as a deterministic .skill archive
+  files      List a package's files — metadata only
+  read-file  Read one file by its package-relative path, optionally bounded
+  verify     Re-hash every stored file and report the package's integrity
+
 Examples:
   mpm skill add --file path/to/SKILL.md
   mpm skill list
   mpm skill show agentshell
   mpm skill delete skill:agentshell-v1.0.0
   mpm skill shred skill:agentshell-v1.0.0
-  mpm skill workshop --file request.json`)
+  mpm skill workshop --file request.json
+  mpm skill import ./agentshell/
+  mpm skill export skill:agentshell-v1.0.0 --output agentshell.skill
+  mpm skill files skill:agentshell-v1.0.0
+  mpm skill read-file skill:agentshell-v1.0.0 --path references/notes.md
+  mpm skill verify skill:agentshell-v1.0.0 --json`)
 }
 
 // printRememberHelp prints the mpm remember help block.

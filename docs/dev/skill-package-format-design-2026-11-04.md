@@ -1,7 +1,8 @@
 # MPM Skill Packages — a multi-file skill format
 
-> **Status: IMPLEMENTED — stages P1–P7 have shipped. Reconciled
-> against the implementation on 2026-11-17.**
+> **Status: IMPLEMENTED — stages P1–P8 have shipped. Reconciled
+> against the implementation on 2026-11-17; P8's CLI/MCP surface was added
+> afterwards.**
 >
 > This document began as a design proposal. It is now the **decision record**
 > for the shipped skill-package contract: the decisions, their evidence, the
@@ -14,10 +15,10 @@
 > implementation** — what shipped, what did not, and where this document's own
 > premises turned out to be wrong.
 >
-> **What shipped:** P1–P7. **What has not:** P8 (the CLI and MCP surfaces)
-> and P9 (package promotion, the collector's package reference check, and this
-> document's promotion out of `docs/dev/`). §10's table and §17.3 state each
-> difference, and §12.2's open decisions are resolved against what shipped.
+> **What shipped:** P1–P8. **What has not:** P9 (package promotion, the
+> collector's package reference check, and this document's promotion out of
+> `docs/dev/`). §10's table and §17.3 state each difference, and §12.2's open
+> decisions are resolved against what shipped.
 >
 > **Base commit of the design:** `f8d4b95aefe60a0880409a8905ce2c4d92d22c00`
 > (`main`). **Scope:** the skill collection only.
@@ -2013,7 +2014,7 @@ its own.
 | **P5** — the ZIP (`.skill`) import | #242 | `c58212c7` | **SHIPPED** |
 | **P6** — the read API | #243, then #246 | `69bc212e`, `1da6777c` | **SHIPPED** |
 | **P7** — the deterministic export writer | #245 | `1e53a9e1` | **SHIPPED** |
-| **P8** — the CLI and MCP surfaces | — | — | **NOT SHIPPED** |
+| **P8** — the CLI and MCP surfaces | this change | — | **SHIPPED** |
 | **P9** — package promotion, the collector's package check, this document's promotion | — | — | **NOT SHIPPED** |
 
 The stage table below is the **original plan**, kept as the plan of record.
@@ -2246,7 +2247,7 @@ record.
 | **O6** | Are the size caps right? | **Adopted as proposed, as constants**: 512 files, 32 MiB total, 4 MiB per file, 256 KiB entrypoint. | `DefaultPackageMaxFiles`, `DefaultPackageMaxTotalBytes`, `DefaultPackageMaxFileBytes`, `DefaultPackageMaxEntrypointBytes` |
 | **O9** | Package layouts: one root directory, or files at the archive's top level? | **Both accepted** — the flat layout and the wrapped one. The root is derived from the **entrypoint's parent directory**, so a flat package may carry any number of content directories; only **competing package roots** are refused, with `ambiguous_package_root`. | the archive importer's root derivation; `ambiguous_package_root` |
 | **O10** | Should a package import require `when_to_use`? | **Warn, do not block.** The import succeeds with the `missing_when_to_use` warning — exactly the recommendation, and exactly the reference package's fate. | the importer's warning list |
-| **O14** | Should a later stage add an agent-facing import? | **Deferred, as recommended.** No agent-facing action accepts a filesystem path; the package read API is internal. | `docs/SPEC.md` §6.12: "there is no CLI command, no MCP action and no agent-facing import or export surface" |
+| **O14** | Should a later stage add an agent-facing import? | **Deferred, as recommended.** No agent-facing action accepts a filesystem path. P8 exposes only the read-only `files` / `read_file` / `verify` actions on the MCP surface; import remains CLI-only. | The SPEC's §6.12 documents the read-only surface and states that import and export have no MCP action. |
 | **O15** | Where does the full skills export put its per-package archives? | **One `.skill` archive per package, named `<name>-<version>.skill`** — the recommendation. | `PackageExportArchive.FileName` |
 | **O16** | Should the `ListSkills` read path be refactored? | **Still out of scope**, as recommended. The 256 KiB entrypoint cap stands as the mitigation. | — |
 | **O17** | The prune exemption's form: blanket or package-aware? | **Blanket**, as recommended: `collection = 'skills'` is excluded from `PruneOlderThan` in one clause, mirroring the existing directive exemption. **The cost stated in §6.4 was accepted with it**: `mpm prune --older-than` can no longer remove *any* skill, packaged or not. | `SkillsExclusionClause`; the prune-exemption tests |
@@ -2603,18 +2604,19 @@ that was not in `main`. §17.4 records that gap and its closure.
 | **P5** | The `.skill` ZIP import: the entrypoint-anchored root derivation, the entry-type rejection, the path rejection, the byte and ratio caps, and CRC verification by full read. |
 | **P6** | The read API: `PackageFiles`, `PackageReadFile` and `PackageVerify`, plus the `SkillPackageProvenance` accessor the skill `read` action uses. **Internal only** — see **D1**. |
 | **P7** | The deterministic export writer: byte-identical archives for one package, the round trip, a legacy single-document skill exported as a one-file package, and the full skills export that emits one `.skill` archive per package. |
+| **P8** | The operator-driven import/export commands (`mpm skill import`, `mpm skill export`) and the read-only CLI/MCP surface over P6's reader: `mpm skill files`, `mpm skill read-file` and `mpm skill verify`, and the `mpm_skills` actions `files`, `read_file` and `verify`. The CLI resolves a name to its latest version above the reader; the MCP actions require a skill id or a name **and** version. The `CoreDB` interface gained the three reader methods so the tool layer reaches them; import and export stay off the agent-facing surface. |
 
 ### 17.3 The differences between this design and the implementation
 
 | | this document says | the implementation does | why it matters |
 |---|---|---|---|
-| **D1** | **P8** exposes the read API on the CLI and the MCP surface — `mpm skill files`, `mpm skill read-file`, `mpm skill verify`, and the `mpm_skills` action extension `files` / `read_file` / `verify`. | **P8 did not ship.** `PackageFiles`, `PackageReadFile` and `PackageVerify` are implemented and **internal**: nothing outside their own tests calls them. | **The SPEC is accurate and the design's stage plan is not.** `docs/SPEC.md` §6.12 says the three operations are internal and that "the agent-facing read surface lands in **P8**". So this is a gap between the plan and the shipped surface, not a contradiction between the contract and the code. It is a **read** surface: nothing about the package's integrity depends on it. It is not the ONLY unimplemented part of the plan — **P9** did not ship either (§17.3 **D2**, **D3**, **D4**). |
+| **D1** | **P8** exposes the read API on the CLI and the MCP surface — `mpm skill files`, `mpm skill read-file`, `mpm skill verify`, and the `mpm_skills` action extension `files` / `read_file` / `verify`. | **Shipped.** The three read commands and the three actions call `PackageFiles`, `PackageReadFile` and `PackageVerify`; the `CoreDB` interface was widened so the tool layer reaches them. The CLI also ships the operator-only `mpm skill import` and `mpm skill export` (§8.4); neither is an MCP action. The `--name` and `--entrypoint` overrides §8.4 lists are not accepted, because the shipped importer derives both from the package and has no override — the commands refuse them rather than ignore them. | The gap this row recorded is closed for the read surface and the operator commands. The SPEC's §6.12 now specifies the surface, and the T39 pin asserts that no agent-facing package action accepts a filesystem path. |
 | **D2** | **P9** promotes a package: `is_global` flips on both the skill row and the package row. | **Not implemented.** `PromoteSkillToGlobal` flips `memories.is_global` only; `skill_packages.is_global` is never updated by anything. | A promoted skill's package row still reads `is_global = 0`. Nothing reads that column today, so there is **no wrong behaviour** — but the column does not mean what this document says it means. |
 | **D3** | **P9** gives the blob collector a package **reference check**. | **Satisfied by construction, not by a check.** The package bytes live in `skill_package_blobs`, a table of their own. The blobstore hard rule (§3.2, §4.4) means **no package byte ever enters the blobstore**, so `mpm blob gc` cannot reach one. | The outcome this document wants holds. The mechanism is different — and the stronger one this document also specifies makes the check unnecessary. The design's "the collector never deletes a referenced blob" is true by a route it did not predict. |
 | **D4** | **P9** promotes this document out of `docs/dev/`. | **Not done, and deliberately not done.** The shipped code cites this document **by path**; moving it would break eleven source files' citations. | The document stays at the path the code names. This is the one item of **P9** that is *deferred by constraint* rather than *omitted*. |
 | **D5** | **P3**'s acceptance requires the operator's confirmation of the prune exemption's form (**O17**), and §6.4 states the cost. | The **blanket** form shipped, and the cost was accepted with it. | `mpm prune --older-than` can no longer remove **any** skill. That is a behaviour change for every existing skill, and it is silent — exactly as §6.4 warns. The SPEC publishes the blast radius. |
 | **D6** | §5.8.1's **R1** premise: the force path is "the **only** in-place content writer for a skills row in the whole tree". | **The premise was false.** `MemoryStore.UpdateMemory` and `DatabaseManager.UpdateMemory` are also in-place content writers, and neither carried the guard; the legacy metadata patch path could also rewrite the package's `version` and `content_hash`. | **The most consequential finding of this reconciliation.** The guard was correct as written and incomplete as scoped. It is now complete — see §17.5. |
-| **D7** | §8.5 pins the wire shapes of `files`, `read_file` and `verify`. | **Not implemented** — they are internal operations whose response types carry no JSON tags, deliberately, so that the transport encoding of a binary payload is explicit rather than decided by `encoding/json`'s default. | The design's wire shapes are a **P8** concern, and P8 did not ship. The internal types are transport-agnostic by construction, which is the property §8.5 requires. |
+| **D7** | §8.5 pins the wire shapes of `files`, `read_file` and `verify`. | **Implemented at the CLI and MCP boundary.** The internal response types still carry no JSON tags, deliberately, so the transport encoding of a binary payload stays explicit; the CLI and tool mappers build §8.5's shapes from the reader's values and honour the reader's `Encoding` field. | The design's wire shapes are now a shipped surface, and the deliberate separation is retained: the reader stays transport-agnostic, and the mappers that name the encoding live at the edge. |
 
 ### 17.4 The gap this reconciliation found: the design of record was not in `main`
 
@@ -2732,9 +2734,9 @@ The decisions, the evidence and the threat model in §5–§8 and §11 are the
 **not** implemented, and are recorded here so that they are not mistaken for
 shipped behaviour:
 
-* the agent-facing read surface (**D1**, **P8**);
+* ~~the agent-facing read surface (**D1**, **P8**)~~ — **shipped in P8**;
 * package promotion flipping the package row's `is_global` (**D2**, **P9**);
-* the `files` / `read_file` / `verify` wire shapes (**D7**, **P8**);
+* ~~the `files` / `read_file` / `verify` wire shapes (**D7**, **P8**)~~ — **shipped in P8**;
 * an agent-facing import (**O14**) — deferred by decision, not by omission.
 
 ### 17.7 The independent review of this reconciliation, and what it found

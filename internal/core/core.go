@@ -569,6 +569,32 @@ type CoreDB interface {
 	// "absent, not an error" contract SkillPackageProvenance has.
 	ReadSkillWithPackageProvenance(ctx context.Context, nameOrID, version string) (*Skill, *SkillPackageProvenance, error)
 
+	// PackageFiles lists a package's stored files — METADATA ONLY, never
+	// content (PR #222 §8.5 `files`).
+	//
+	// The package is named by its canonical skill id, or by a name AND a
+	// version; a name alone does not identify one package and is refused
+	// with `selector_invalid`.
+	PackageFiles(ctx context.Context, sel PackageSelector) (*PackageFileListing, error)
+
+	// PackageReadFile reads ONE file of a package by its canonical
+	// package-relative path, optionally bounded (PR #222 §8.5
+	// `read_file`, §8.6).
+	//
+	// The bytes are re-hashed on the way out, so a stored file whose
+	// bytes were mutated is refused with `content_hash_mismatch` rather
+	// than returned.
+	PackageReadFile(ctx context.Context, sel PackageSelector, path string, bounds PackageReadBounds) (*PackageFileContent, error)
+
+	// PackageVerify re-hashes every stored file and reports the package's
+	// integrity (PR #222 §8.5 `verify`).
+	//
+	// Damage is a RESULT, not an error: the caller asked whether the
+	// package is sound, and the answer is a structured list of what is
+	// not. Only "there is no such package", an unusable selector and a
+	// substrate failure are errors.
+	PackageVerify(ctx context.Context, sel PackageSelector) (*PackageVerificationResult, error)
+
 	// ─── Retrieval metadata (Observability Layer, 2026-07-26) ─────
 	// Fire-and-forget telemetry for adaptive retrieval. Called from
 	// MCP read handlers and wake_context after a successful retrieval.

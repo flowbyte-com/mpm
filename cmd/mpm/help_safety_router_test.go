@@ -46,6 +46,16 @@ var helpSafetyMatrix = []helpSafetyCase{
 	{Command: []string{"theory", "list", "--help"}, WantNoMutation: true},
 	{Command: []string{"work", "list", "--help"}, WantNoMutation: true},
 	{Command: []string{"skill", "list", "--help"}, WantNoMutation: true},
+	// P8: the package commands short-circuit on a help token before any
+	// database is opened, and none writes. Import and export are included
+	// because they are the two that COULD write if help fell through.
+	{Command: []string{"skill", "import", "--help"}, WantNoMutation: true},
+	{Command: []string{"skill", "import", "-h"}, WantNoMutation: true},
+	{Command: []string{"skill", "export", "--help"}, WantNoMutation: true},
+	{Command: []string{"skill", "export", "-h"}, WantNoMutation: true},
+	{Command: []string{"skill", "files", "--help"}, WantNoMutation: true},
+	{Command: []string{"skill", "read-file", "--help"}, WantNoMutation: true},
+	{Command: []string{"skill", "verify", "--help"}, WantNoMutation: true},
 	{Command: []string{"topic", "list", "--help"}, WantNoMutation: true},
 	{Command: []string{"reference", "list", "--help"}, WantNoMutation: true},
 	{Command: []string{"task", "list", "--help"}, WantNoMutation: true},

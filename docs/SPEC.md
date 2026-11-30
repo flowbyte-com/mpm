@@ -283,7 +283,7 @@ Reusable knowledge that survives across tasks — best practices, warnings, patt
 
 Procedural memory: "how to act." A skill is a markdown document with YAML frontmatter (name, version, when_to_use, domain, constraints, steps) describing a procedure the agent can run. Skills live in `collection='skills'`, are scanned by the secret/poison scanner on every write, and are surfaced via three discovery tiers (list, read, mpm_context action=proactive_recall_hint). New and revised procedures can be evaluated through the **Skills Workshop** before publication; see §9 for the full authoring and discovery surface.
 
-**Multi-file skill packages.** The storage for a multi-file package — an entrypoint plus references, scripts and assets — is specified in [§6.8](#68-skill-package-storage-p1--storage-only). The **directory importer** and the export loss marker are specified in [§6.10](#610-skill-package-import-p4--directory-import-and-the-export-loss-marker). The **archive importer** is specified in [§6.11](#611-skill-package-archive-import-p5--the-skill-zip-adapter). A package can now be imported from a directory and stored atomically; the **internal** read API is specified in [§6.12](#612-skill-package-retrieval-p6--the-read-only-retrieval-and-verification-api); the **deterministic `.skill` export** and the **complete skills export** are specified in [§6.13](#613-skill-package-export-p7--the-deterministic-skill-writer-and-the-complete-skills-export), so a package's bytes can now leave the substrate as a deterministic archive and re-enter as the same package. The **agent-facing read surface** and the **package CLI/MCP surfaces** are still later stages, and a skill saved the ordinary way is unaffected.
+**Multi-file skill packages.** The storage for a multi-file package — an entrypoint plus references, scripts and assets — is specified in [§6.8](#68-skill-package-storage-p1--storage-only). The **directory importer** and the export loss marker are specified in [§6.10](#610-skill-package-import-p4--directory-import-and-the-export-loss-marker). The **archive importer** is specified in [§6.11](#611-skill-package-archive-import-p5--the-skill-zip-adapter). A package can now be imported from a directory and stored atomically; the read API and its CLI/MCP surface are specified in [§6.12](#612-skill-package-retrieval-p6--the-read-only-retrieval-and-verification-api); the **deterministic `.skill` export** and the **complete skills export** are specified in [§6.13](#613-skill-package-export-p7--the-deterministic-skill-writer-and-the-complete-skills-export), so a package's bytes can now leave the substrate as a deterministic archive and re-enter as the same package. The read-only **agent-facing package surface** (`files`, `read_file`, `verify`) and the CLI commands over it are specified in §6.12 (stage P8); import remains operator-only, and a skill saved the ordinary way is unaffected.
 
 #### Evidence
 
@@ -1940,11 +1940,11 @@ The primary key of `skill_packages` **is** the skill id: there is no second iden
 
 **No reader, writer, importer or exporter exists for these tables.** They are created empty and stay empty. There is no CLI command, no MCP action and no agent-facing surface for packages. A skill saved the ordinary way is still a single `memories` row in `collection='skills'` and behaves exactly as before.
 
-> **Stage P4 has since added the writer.** This subsection describes **stage P1**, which is storage only. The **directory importer** — the first functional multi-file import — and the export loss marker are specified in [§6.10](#610-skill-package-import-p4--directory-import-and-the-export-loss-marker). The import is **internal**: no CLI command, no MCP action and no agent-facing import surface exists for it either, and the agent-facing read surface, the full package export and the package CLI/MCP surfaces are still later stages.
+> **Stage P4 has since added the writer.** This subsection describes **stage P1**, which is storage only. The **directory importer** — the first functional multi-file import — and the export loss marker are specified in [§6.10](#610-skill-package-import-p4--directory-import-and-the-export-loss-marker). The import is **internal**: no CLI command, no MCP action and no agent-facing import surface exists for it either; the read API and its read-only CLI/MCP surface are specified in [§6.12](#612-skill-package-retrieval-p6--the-read-only-retrieval-and-verification-api), and the full package export in [§6.13](#613-skill-package-export-p7--the-deterministic-skill-writer-and-the-complete-skills-export).
 
 The later stages — canonicalisation, the importer, the read API, the export writer, the CLI and MCP surfaces — are described in §10 of the design document and are **not** part of this change. Several operator decisions in that design (the accepted archive layouts, the binary-asset default, cross-workspace sharing) are **open**, and this stage does not decide any of them.
 
-**One of them is no longer open.** The prune exemption's *form* was decided after P1: the operator approved the **blanket** exclusion of `collection = 'skills'` from the age-based `PruneOlderThan` (operator decision **O17**), and P3 implemented it. The age-based prune therefore no longer removes ordinary skills exactly as it did before — it no longer removes **any** skill. The compatibility impact and the reasoning are in [Skills (Procedural Memory)](#skills-procedural-memory); the implementation is `SkillsExclusionClause` in `internal/core/skill_db.go`. P3 also added the package-immutability guard on the legacy write path and the transaction-aware skill writer the importer will use. The importer has since landed (P4 and P5), and the **internal** read API with it (P6 — [§6.12](#612-skill-package-retrieval-p6--the-read-only-retrieval-and-verification-api)); the export writer and the package CLI/MCP surfaces are still later stages.
+**One of them is no longer open.** The prune exemption's *form* was decided after P1: the operator approved the **blanket** exclusion of `collection = 'skills'` from the age-based `PruneOlderThan` (operator decision **O17**), and P3 implemented it. The age-based prune therefore no longer removes ordinary skills exactly as it did before — it no longer removes **any** skill. The compatibility impact and the reasoning are in [Skills (Procedural Memory)](#skills-procedural-memory); the implementation is `SkillsExclusionClause` in `internal/core/skill_db.go`. P3 also added the package-immutability guard on the legacy write path and the transaction-aware skill writer the importer will use. The importer has since landed (P4 and P5), and the **read API** with it (P6 — [§6.12](#612-skill-package-retrieval-p6--the-read-only-retrieval-and-verification-api)); P8 exposes that API on the CLI and the MCP surface, and the export writer has landed as P7 ([§6.13](#613-skill-package-export-p7--the-deterministic-skill-writer-and-the-complete-skills-export)).
 
 #### The tables are local-only
 
@@ -1984,7 +1984,7 @@ The registration also has a second, deliberate consequence, described next.
 
 **The operator procedure is therefore mandatory, not advisory:**
 
-1. **Before any binary rollback**, export every package to a `.skill` archive: `mpm skill export <name> --output <file>.skill` for each package. *(The export writer is a later stage; until it ships, no package can exist and the export step is a no-op — see "What P1 does not add" above.)*
+1. **Before any binary rollback**, export every package to a `.skill` archive: `mpm skill export <name> --output <file>.skill` for each package. The P7 export writer and the P8 `mpm skill export` command are shipped.
 2. Verify the exports exist and are non-empty.
 3. Only then roll the binary back.
 4. The old binary's `restore-db` will still refuse a new-binary dump. Restore with the **old** binary from a backup taken **before** packages existed, or restore with the new binary.
@@ -2051,7 +2051,7 @@ The format and the stage plan are specified in the **Skill Packages design** (PR
 
 An **internal** importer — `DatabaseManager.ImportSkillPackageFromDir` — that takes an operator-selected directory containing `SKILL.md`, or a standalone `SKILL.md` as a one-file package, and stores the whole package **atomically**.
 
-It is **internal**: there is no CLI command, no MCP action and no agent-facing import surface. P4 is the storage milestone; the operator-facing command lands in a later stage.
+It is **internal**: there is no MCP action and no agent-facing import surface. The operator-facing `mpm skill import` command is specified in §6.12 (stage P8).
 
 Five properties are load-bearing and are pinned by tests:
 
@@ -2199,7 +2199,7 @@ The format and the stage plan are specified in the **Skill Packages design** (PR
 
 An **internal** importer — `DatabaseManager.ImportSkillPackageFromArchive` — that takes an operator-selected `.skill` ZIP archive and stores the whole package **atomically**, through the **same** plan, the **same** transaction and the **same** post-commit verification the directory path uses.
 
-It is **internal**, exactly as the P4 importer is: there is no CLI command, no MCP action and no agent-facing import surface. The operator-facing command lands in a later stage (P8).
+It is **internal**, exactly as the P4 importer is: there is no MCP action and no agent-facing import surface. The operator-facing `mpm skill import` command is specified in §6.12 (stage P8).
 
 The P5 property that everything else serves is **equivalence**: the same logical package produces the **same** canonical identity, the **same** file rows, the **same** per-file hashes, the **same** `package_hash` and the **same** stored content, whether it arrived as a directory or as a ZIP. The two layouts of the archive — flat and wrapped — produce **byte-identical** packages except for the display-only `raw_path`.
 
@@ -2400,11 +2400,11 @@ This is the one place where the implementation is **narrower** than the design's
 
 The storage for a multi-file package is specified in [§6.8](#68-skill-package-storage-p1--storage-only). The **directory importer** is specified in [§6.10](#610-skill-package-import-p4--directory-import-and-the-export-loss-marker). The **archive importer** is specified in [§6.11](#611-skill-package-archive-import-p5--the-skill-zip-adapter). **Stage P6** adds the **reader** — the read-only retrieval and integrity-verification API over the packages those two stages stored.
 
-The format, the retrieval contract and the stage plan are specified in the **Skill Packages design** (PR #222, *"MPM Skill Packages — a multi-file skill format"*), §5.4, §5.5, §8.1–§8.7, §10, §13. **This section describes stage P6.**
+The format, the retrieval contract and the stage plan are specified in the **Skill Packages design** (PR #222, *"MPM Skill Packages — a multi-file skill format"*), §5.4, §5.5, §8.1–§8.7, §10, §13. **This section describes stage P6, and the read-only CLI/MCP surface stage P8 adds over it.**
 
 #### What P6 adds
 
-Three **internal**, read-only operations, plus one accessor that the existing skill `read` action uses to attach the package provenance:
+Three **read-only operations**, plus one accessor that the existing skill `read` action uses to attach the package provenance:
 
 | operation | what it returns |
 |---|---|
@@ -2413,7 +2413,7 @@ Three **internal**, read-only operations, plus one accessor that the existing sk
 | `DatabaseManager.PackageVerify` | the package's **integrity report** (§8.5 `verify`) |
 | `DatabaseManager.SkillPackageProvenance` | the §8.2.1 provenance object, or nothing at all for an ordinary skill |
 
-They are **internal**, exactly as P4's and P5's importers are: there is no CLI command, no MCP action and no agent-facing import or export surface. The agent-facing read surface lands in **P8**.
+P8 exposes the three operations on the **CLI** (`mpm skill files`, `mpm skill read-file`, `mpm skill verify`) and on the agent-facing **MCP** surface (`mpm_skills` actions `files`, `read_file`, `verify`), and widens the `CoreDB` interface so the tool layer reaches them; see [The CLI and MCP surface (P8)](#the-cli-and-mcp-surface-p8). Import and export stay operator-only: there is no agent-facing import or export action.
 
 #### The reader is a reader, not a writer
 
@@ -2645,7 +2645,7 @@ Corruption is **never** reported as a missing file, and there is no fallback to 
 
 #### The deviations
 
-**The selector requires a version.** A package is named by its canonical skill id, **or** by a name **and** a version. A name alone does not identify one package, and the reader never picks a version silently — the design's parameter table says `name` + `version` as well. P8's CLI (`mpm skill files <name|id> [--version V]`) may resolve a latest version itself, above this API.
+**The selector requires a version.** A package is named by its canonical skill id, **or** by a name **and** a version. A name alone does not identify one package, and the reader never picks a version silently — the design's parameter table says `name` + `version` as well. P8's CLI (`mpm skill files <name|id> [--version V]`) resolves a latest version itself, above this API.
 
 **`truncated` means "the file was not fully returned".** When `limit` — rather than the byte cap — ends the read, the response is still `truncated: true` and still carries `next_offset`, because unread lines remain. A response is `truncated: false` only when the reader reached the end of the file.
 
@@ -2663,13 +2663,13 @@ Because the row's `version` and `version_source` columns are `NOT NULL` (§6.8),
 
 **The provenance accessor is tolerant where the rest of the reader is strict.** `read` must keep returning the entrypoint's projection even when the package's manifest is broken — that is what `verify` is for. The tolerance has a boundary, and the boundary is the package's **identity**: a manifest that does not parse and a manifest that does not validate are both tolerated, but a manifest that validates and carries a contradictory identity is refused with `integrity_failure`, because a package whose identity cannot be established is not a package the reader can describe. What the accessor never does is claim a scan that was not recorded: a missing entrypoint file row reports **no** scan.
 
-**The wire shape is P8's.** The internal response types carry no JSON tags, deliberately. The design pins the `files` and `read_file` wire shapes (§8.5), but it also requires that a binary payload's JSON encoding be **explicit and lossless** — and `encoding/json`'s default handling of a `[]byte` is base64, which would silently decide that question for every file, text ones included. The reader therefore stays transport-agnostic and names the encoding explicitly in its `Encoding` field; P8 writes the mapper against §8.5 and honours that field. The one exception is the file record itself, which is P2's `PackageManifestFile` — already carrying §5.5's own tags, so P8's mapper for it is empty.
+**The wire shape is P8's.** The internal response types carry no JSON tags, deliberately. The design pins the `files` and `read_file` wire shapes (§8.5), but it also requires that a binary payload's JSON encoding be **explicit and lossless** — and `encoding/json`'s default handling of a `[]byte` is base64, which would silently decide that question for every file, text ones included. The reader therefore stays transport-agnostic and names the encoding explicitly in its `Encoding` field; **P8's mappers** (the tool layer and the CLI) write the shape against §8.5 and honour that field. The one exception is the file record itself, which is P2's `PackageManifestFile` — already carrying §5.5's own tags, so the mapper for it is empty.
 
 **`max_bytes` bounds CONTENT bytes, not wire bytes.** A response carried as base64 is about four thirds of the cap in size, because the cap applies to the bytes the reader returned, not to their encoding. A caller that budgets the wire size must budget accordingly; the cap is a bound on the file content, which is what §8.6 specifies.
 
 **`scanned` is a summary; `scan_status` is the detail.** `scanned` is true only when every scanner that applies to the entrypoint ran and passed. For an entrypoint the two always apply — `SKILL.md` is text, and a binary asset's disclosed poison skip can therefore never arise for it — so `scanned` is `scan_status.secret && scan_status.poison` and the two agree. The disclosed-skip case is visible in the `files` listing, where the per-scanner status is reported for every file.
 
-**The read operations are not on the `CoreDB` interface.** Only the provenance accessor is, because the MCP `read` action needs it and the tool layer holds a `CoreDB`. `PackageFiles`, `PackageReadFile` and `PackageVerify` are methods on the concrete `*DatabaseManager`, which is where P8 will reach them — with the interface widening as part of P8's surface, not P6's.
+**The read operations are on the `CoreDB` interface as of P8.** P6 left them on the concrete `*DatabaseManager`; P8 widened the interface so the tool layer, which holds a `CoreDB`, can reach them without a type assertion. The reader's implementations and its read-only guard are unchanged.
 
 **The read snapshot's read-only nature rests on discipline, and the discipline is pinned.** The transaction is opened with `sql.TxOptions{ReadOnly: true}`, but the SQLite driver ignores that option and issues a plain (deferred) `BEGIN`. The snapshot therefore takes a shared lock and no write lock, and it is read-only because the reader issues no write.
 
@@ -2722,11 +2722,42 @@ That is **twenty-two routes**. The **seventeen controls** — the legitimate rea
 
 **The residual over-strictness, stated as a rule.** A `WITH` statement is refused if **any top-level word is a write keyword** — except a word that names a **function**, which is never a statement keyword — even when SQLite would accept it. The identifier that trips it may be the CTE's own name (`WITH replace AS (SELECT 1) SELECT * FROM replace`), a column reference in the main statement (`… ORDER BY release`), or anything else at the top level; the same word inside the **column list** (`WITH x (release) AS …`) is not affected, because it sits inside parentheses. The guard cannot tell a write keyword in the main statement from one used as an identifier without SQLite's parser. **The reader's own statements contain no `WITH`**, so nothing it owns is affected, and the refusal fails **closed**.
 
+#### The CLI and MCP surface (P8)
+
+P8 exposes the P6 reader on the CLI and the MCP surface, and adds the operator-driven import/export commands. The **MCP** surface is read-only and deliberately narrow; importing and exporting are CLI-only.
+
+| surface | command / action |
+|---|---|
+| CLI | `mpm skill import <path> [--version V] [--allow-binary] [--json]` — **operator-only** |
+| CLI | `mpm skill export <name\|id> [--version V] [--output FILE] [--json]` — **operator-only** |
+| CLI | `mpm skill files <name\|id> [--version V] [--json]` |
+| CLI | `mpm skill read-file <name\|id> --path P [--offset N] [--limit N] [--max-bytes N] [--raw] [--version V] [--json]` |
+| CLI | `mpm skill verify <name\|id> [--version V] [--json]` |
+| MCP | `mpm_skills` action `files` — params `skill_id`, or `name` + `version` |
+| MCP | `mpm_skills` action `read_file` — the same selector, plus `path` (required), `offset`, `limit`, `max_bytes`, `raw` |
+| MCP | `mpm_skills` action `verify` — the same selector |
+
+**Import and export are CLI-only.** `mpm skill import` accepts a directory, a `.skill` ZIP archive or a standalone `SKILL.md`; it keeps the arbitrary path because the CLI *is* the operator, and the importer still applies every path-confinement, size, entry-type and scanner rule it applied before. `mpm skill export` writes a deterministic `.skill` archive and verifies it before writing: a packaged skill exports its package, and a skill that is not a package exports as a one-file package. Neither is an MCP action: an agent cannot create a package and cannot cause a byte to be read from disk.
+
+**Import reports the importer's own status vocabulary.** The `--json` response carries `imported`, `already_installed` or `resurrected` — the values the shipped importer produces — rather than inventing a second vocabulary at the CLI boundary.
+
+**No command or action accepts a filesystem path on the agent-facing surface.** `read_file`'s `path` is a canonical **package-relative** name (for example `references/templates.md`), validated by the reader's own path rules before any row is looked up. A host path — absolute, traversing, or carrying a drive letter — is refused with `invalid_path` (R4, T39). The `path` of `import` is not exposed to agents at all.
+
+**The shipped importer has no `--name` or `--entrypoint` override.** The package's frontmatter names the skill and the entrypoint is the `SKILL.md` at the package root. The commands accept neither flag merely to ignore it: they refuse it with an explanation.
+
+**A name alone does not identify a package.** The MCP actions require `skill_id`, or `name` **and** `version`; a name without a version is refused with `selector_invalid`, because the reader never picks a version silently. The **CLI** may resolve a name to that name's latest version, because the CLI is the operator's own surface: it resolves the version **above** the reader (through the ordinary skill lookup) and still hands the reader one unambiguous package.
+
+**The wire shapes are §8.5's.** `files` returns the package hash, the count and each file's metadata; a file record is P2's `PackageManifestFile`, whose own JSON tags already carry the shape. `read_file` returns one file's hash, size, content, `encoding`, `truncated`, `offset`, `next_offset`, `source` and per-scanner `scanned` status; `next_offset` is `null` when the read is complete, and the terminal response carries `terminal: true` and `reason: "line_too_large"`. `verify` returns `verified`, the names of the checks that ran, and the failures as `{check, path, detail}`. MCP refusals are `success:false` documents carrying the stable reason code, so a caller can branch on the vocabulary rather than on prose.
+
+**The content's encoding is explicit.** A text read has `encoding: "utf-8"` and carries the text. A `raw` read has `encoding: "base64"` and carries the exact bytes, losslessly — the response names the form, and a caller MUST use it. A binary asset read without `raw` is refused with `binary_requires_raw`, so binary content never passes through a text field by accident.
+
+**The CLI is honest about damage.** `mpm skill verify` prints the report and exits `0` when the package verified, `1` when it did not, so a script can act on the result. Damage remains a **result** on the MCP surface (`success: true`, `verified: false`), exactly as the P6 reader defines it.
+
 #### What P6 does **not** add
 
 **No P7 export writer.** The `.skill` archive is the transport; the writer that produces one is P7.
 
-**No P8 CLI or MCP surface.** The reader is internal. No `mpm skill files`, `read-file` or `verify` command and no new MCP action registration lands here.
+**No P8 CLI or MCP surface** — *superseded by stage P8, specified above*: `mpm skill import`, `mpm skill export`, `mpm skill files`, `mpm skill read-file` and `mpm skill verify`, and the `mpm_skills` actions `files`, `read_file` and `verify`, are the surface P8 adds. The reader itself adds none of them.
 
 **No agent-facing import.**
 
@@ -2892,7 +2923,7 @@ Archives and export metadata are written through **private staging paths**:
 
 #### What P7 does **not** add
 
-**No `mpm skill export` command and no new `mpm_skills` MCP actions.** Those belong to **P8**. P7 extends the existing `mpm export` command, because complete skills export is explicitly part of the P7 contract, and it exposes an **internal export interface** — `ExportSkillPackage` (one package), `ExportSkillPackages` (a set, for the batch export) and `ExportSkillDocument` (an ordinary skill, as a one-file archive) — that P8's CLI and MCP surfaces call directly. None of the three is reachable from a command yet: `mpm export` uses the first two, and the third is P8's.
+**No `mpm skill export` command and no new `mpm_skills` MCP actions** — *superseded by stage P8*. P7 extends the existing `mpm export` command, because complete skills export is explicitly part of the P7 contract, and it exposes an **internal export interface** — `ExportSkillPackage` (one package), `ExportSkillPackages` (a set, for the batch export) and `ExportSkillDocument` (an ordinary skill, as a one-file archive) — that P8's CLI calls directly. P8 adds `mpm skill export <name|id>`, which uses `ExportSkillPackage` for a package and `ExportSkillDocument` for an ordinary skill; the MCP surface stays read-only and does not gain an export action.
 
 **No new multi-package ZIP format.** One archive carries one package. The batch export's archives are separate files beside the document, named by the document's index.
 
@@ -3430,7 +3461,7 @@ mpm decide              # Record a decision
 mpm theorize            # Propose a theory
 mpm decision add|resolve|help   # Decision ledger subcommands
 mpm theory add|resolve|help     # Theory subcommands
-mpm skill add|list|show|search|workshop|help  # Skill management subcommands
+mpm skill add|list|show|search|workshop|import|export|files|read-file|verify|help  # Skill management subcommands
 
 # Session & context
 mpm continue            # Session-resumption dashboard (working context, wake, stats)

@@ -309,9 +309,16 @@ var onboardOptionNames = []string{
 }
 
 // skillOptionNames is the vocabulary of the skill commands
-// (handlers_skill.go).
+// (handlers_skill.go and skill_package_read_cli.go).
+//
+// P8 adds the read-only package surface, whose flags follow the design's
+// command line: --path, --offset, --limit, --max-bytes, --raw and --json.
+// The family accepts the union of these, and each leaf rejects what it does
+// not support.
 var skillOptionNames = []string{
 	"f", "file", "force", "name", "version",
+	"path", "offset", "limit", "max-bytes", "raw", "json",
+	"allow-binary", "entrypoint", "output",
 }
 
 // familyLeafOptionNames is the vocabulary of the family LEAVES that
