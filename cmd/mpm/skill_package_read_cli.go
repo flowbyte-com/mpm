@@ -69,8 +69,7 @@ func handleSkillFiles(args []string) int {
 
 	flags, err := parsePackageCLISelector(args)
 	if err != nil {
-		printError("%v", err)
-		return 1
+		return cliPackageReadFailure(err, packageCLIJSONRequested(args))
 	}
 
 	dm := getDB()
@@ -117,8 +116,7 @@ func handleSkillReadFile(args []string) int {
 
 	selectorFlags, path, bounds, err := parsePackageCLIReadFile(args)
 	if err != nil {
-		printError("%v", err)
-		return 1
+		return cliPackageReadFailure(err, packageCLIJSONRequested(args))
 	}
 
 	dm := getDB()
@@ -178,8 +176,7 @@ func handleSkillVerify(args []string) int {
 
 	flags, err := parsePackageCLISelector(args)
 	if err != nil {
-		printError("%v", err)
-		return 1
+		return cliPackageReadFailure(err, packageCLIJSONRequested(args))
 	}
 
 	dm := getDB()
@@ -228,8 +225,9 @@ func handleSkillVerify(args []string) int {
 // `--version` is also accepted as a bare `version` token because the
 // router's global flag pass rewrites `-v`/`--version` into that literal
 // before the handler sees it. Accepting both spellings keeps the documented
-// command line working and leaves a hypothetical skill literally named
-// "version" usable as the FIRST positional.
+// command line working and keeps the version flag distinct from a positional
+// token (a skill whose NAME is exactly "version" is still addressed by its
+// canonical id, because the bare token is consumed as the flag's value).
 func parsePackageCLISelector(args []string) (packageCLISelectorFlags, error) {
 	var flags packageCLISelectorFlags
 	positionals := make([]string, 0, 1)
@@ -385,15 +383,22 @@ func resolvePackageCLISelector(dm mpminternal.CoreDB, flags packageCLISelectorFl
 // reason code, so a script can branch on the vocabulary. Without it the
 // operator gets the reader's own message on standard error.
 func cliPackageReadFailure(err error, jsonOut bool) int {
-	var refusal *mpminternal.PackageReadError
-	if jsonOut && errors.As(err, &refusal) {
+	if jsonOut {
+		// Every failure in JSON mode is a JSON document, including the
+		// ones that happen before the reader is reached (flag parsing,
+		// selector resolution, encoding). The typed reader refusal adds
+		// its stable reason code; a generic error still gets a
+		// machine-readable success:false envelope.
 		response := map[string]interface{}{
 			"success": false,
-			"reason":  string(refusal.Reason),
-			"error":   refusal.Error(),
+			"error":   err.Error(),
 		}
-		if refusal.Path != "" {
-			response["path"] = refusal.Path
+		var refusal *mpminternal.PackageReadError
+		if errors.As(err, &refusal) {
+			response["reason"] = string(refusal.Reason)
+			if refusal.Path != "" {
+				response["path"] = refusal.Path
+			}
 		}
 		if code := printPackageJSON(response); code != 0 {
 			return code
@@ -402,6 +407,19 @@ func cliPackageReadFailure(err error, jsonOut bool) int {
 	}
 	printError("%v", err)
 	return 1
+}
+
+// packageCLIJSONRequested reports whether the argument list asks for the
+// machine-readable response. It is used for failures raised BEFORE the
+// flag parser returns its own JSON flag, so a parse error still honours
+// the requested output mode.
+func packageCLIJSONRequested(args []string) bool {
+	for _, arg := range args {
+		if arg == "--json" {
+			return true
+		}
+	}
+	return false
 }
 
 // printPackageJSON writes one indented JSON document and a newline.
@@ -510,8 +528,8 @@ When a name is given without --version, the latest version of that name is
 resolved before the package is read.
 
 Options:
-  --version V   The package's version (required with a name, unless the id
-                is supplied)
+  --version V   The package's version (optional with a name: the latest
+                version is resolved when it is omitted)
   --json        Emit the machine-readable response shape
 
 Examples:
@@ -543,8 +561,8 @@ Options:
   --limit N      Maximum number of lines (0 = no line-count bound)
   --max-bytes N  Maximum content bytes (default 65536; hard cap 1048576)
   --raw          Return the exact bytes rather than a text rendering
-  --version V    The package's version (required with a name, unless the id
-                 is supplied)
+  --version V    The package's version (optional with a name: the latest
+                 version is resolved when it is omitted)
   --json         Emit the machine-readable response shape
 
 Examples:
@@ -568,8 +586,8 @@ names the failed checks. The command exits 0 when the package verified and
 1 when it did not, so a script can act on the result.
 
 Options:
-  --version V   The package's version (required with a name, unless the id
-                is supplied)
+  --version V   The package's version (optional with a name: the latest
+                version is resolved when it is omitted)
   --json        Emit the machine-readable response shape
 
 Examples:

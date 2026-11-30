@@ -381,3 +381,49 @@ func TestP8CLIHelpPagesAreInert(t *testing.T) {
 		})
 	}
 }
+
+// TestP8CLIJSONFailuresAreDocuments pins that --json always produces a
+// machine-readable envelope, including failures raised before the reader
+// is reached (flag parsing and selector resolution).
+func TestP8CLIJSONFailuresAreDocuments(t *testing.T) {
+	cases := []struct {
+		name string
+		run  func([]string) int
+		args []string
+	}{
+		{"missing positional", handleSkillFiles, []string{"--json"}},
+		{"unknown skill", handleSkillFiles, []string{"p8-no-such-skill", "--json"}},
+		{"malformed bound", handleSkillReadFile, []string{"skill:p8-none-v1.0.0", "--path", "SKILL.md", "--offset", "nope", "--json"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var code int
+			out := p8CLICaptureStdout(t, func() { code = tc.run(tc.args) })
+			if code != 1 {
+				t.Fatalf("exit code = %d, want 1", code)
+			}
+			doc := p8CLIDecodeJSON(t, out)
+			if doc["success"] != false {
+				t.Fatalf("success = %v, want false: %s", doc["success"], out)
+			}
+			if msg, ok := doc["error"].(string); !ok || msg == "" {
+				t.Fatalf("error = %v, want a diagnostic string: %s", doc["error"], out)
+			}
+		})
+	}
+}
+
+// TestP8CLIHelpDocumentsLatestVersionResolution pins the corrected help
+// text: a name without --version resolves to that name's latest version,
+// so the flag is optional rather than required.
+func TestP8CLIHelpDocumentsLatestVersionResolution(t *testing.T) {
+	for _, print := range []func(){printSkillFilesHelp, printSkillReadFileHelp, printSkillVerifyHelp, printSkillExportHelp} {
+		out := p8CLICaptureStdout(t, print)
+		if strings.Contains(out, "required with a name") {
+			t.Errorf("help still calls --version required:\n%s", out)
+		}
+		if !strings.Contains(out, "latest") {
+			t.Errorf("help does not document latest-version resolution:\n%s", out)
+		}
+	}
+}

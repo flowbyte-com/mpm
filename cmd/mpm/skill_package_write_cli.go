@@ -154,21 +154,24 @@ func importPackageCLI(dm *mpminternal.DatabaseManager, path, version string, all
 // cliPackageImportFailure renders an importer refusal.
 func cliPackageImportFailure(err error, jsonOut bool) int {
 	if jsonOut {
+		// The importer's typed refusal carries its stable reason code;
+		// every other failure (a path that does not exist, for example)
+		// still gets a machine-readable success:false envelope.
+		response := map[string]interface{}{
+			"success": false,
+			"error":   err.Error(),
+		}
 		var refusal *mpminternal.PackageImportError
 		if ok := asPackageImportError(err, &refusal); ok {
-			response := map[string]interface{}{
-				"success": false,
-				"reason":  string(refusal.Reason),
-				"error":   refusal.Error(),
-			}
+			response["reason"] = string(refusal.Reason)
 			if refusal.Path != "" {
 				response["path"] = refusal.Path
 			}
-			if code := printPackageJSON(response); code != 0 {
-				return code
-			}
-			return 1
 		}
+		if code := printPackageJSON(response); code != 0 {
+			return code
+		}
+		return 1
 	}
 	printError("%v", err)
 	return 1
@@ -467,8 +470,8 @@ Export is operator-driven: it writes to the filesystem, so it is not on the
 agent-facing MCP surface.
 
 Options:
-  --version V    The package's version (required with a name, unless the id is
-                 supplied)
+  --version V    The package's version (optional with a name: the latest
+                 version is resolved when it is omitted)
   --output FILE  Where to write the archive (default: <name>-<version>.skill
                  in the current directory; the default refuses to overwrite an
                  existing file, so pass --output to replace one)
