@@ -19,8 +19,11 @@
 package tools
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -220,7 +223,7 @@ func TestP8MCPReadFileNamesTheEncodingForRawBytes(t *testing.T) {
 	dm := p3ToolsDM(t)
 	binary := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0x00}
 	tree := map[string][]byte{
-		"SKILL.md": []byte("---\nname: p8-binary\nversion: 1.0.0\ndescription: binary\nwhen_to_use: test\n---\nbody\n"),
+		"SKILL.md":        []byte("---\nname: p8-binary\nversion: 1.0.0\ndescription: binary\nwhen_to_use: test\n---\nbody\n"),
 		"assets/logo.png": binary,
 	}
 	imported, err := dm.ImportSkillPackageFromDir(mpminternal.PackageImportOptions{
@@ -284,7 +287,10 @@ func TestP8MCPReadFileNamesTheEncodingForRawBytes(t *testing.T) {
 // TestP8MCPVerifyReportsAnIntactPackage pins the integrity report.
 func TestP8MCPVerifyReportsAnIntactPackage(t *testing.T) {
 	dm := p3ToolsDM(t)
-	imported := p6ToolsImportPackage(t, dm, "p8-verify", "1.0.0", nil)
+	// The name deliberately avoids "-v": skill names containing it are
+	// rejected because they collide with the id format's "-v<version>"
+	// separator (internal/core/skill.go).
+	imported := p6ToolsImportPackage(t, dm, "p8-check", "1.0.0", nil)
 
 	raw, err := handleMpmSkills(dm, mpminternal.ActiveContext{}, map[string]interface{}{
 		"action": "verify",
@@ -462,5 +468,168 @@ func TestP8MCPPackageActionsAcceptNoFilesystemPath(t *testing.T) {
 		if strings.Contains(string(found.Schema), `"`+forbidden+`"`) {
 			t.Errorf("mpm_skills declares a filesystem-shaped parameter %q", forbidden)
 		}
+	}
+}
+
+// TestP8T32DiscoveryNeverCarriesPackageBytes pins design acceptance T32:
+// even with 200 packaged skills, the agent-facing discovery surfaces
+// (`mpm_skills list` and the wake context) carry NO package byte, and the
+// wake catalogue stays bounded.
+//
+// The sentinel is deliberately distinctive and large: it lives only inside
+// a stored package file, so its appearance anywhere in either response
+// would mean the discovery surface had started inlining package content.
+func TestP8T32DiscoveryNeverCarriesPackageBytes(t *testing.T) {
+	dm := p3ToolsDM(t)
+	sentinel := "T32-PACKAGE-BYTE-SENTINEL-4938201"
+	block := strings.Repeat("Z", 2048)
+	for i := 0; i < 200; i++ {
+		name := fmt.Sprintf("t32-packaged-%03d", i)
+		p6ToolsImportPackage(t, dm, name, "1.0.0", map[string][]byte{
+			"references/big.md": []byte(sentinel + "\n" + block + "\n"),
+		})
+	}
+
+	rawList, err := handleMpmSkills(dm, mpminternal.ActiveContext{}, map[string]interface{}{
+		"action": "list",
+		"params": map[string]interface{}{},
+	})
+	if err != nil {
+		t.Fatalf("mpm_skills list: %v", err)
+	}
+	list := mustMarshalJSON(rawList)
+	if strings.Contains(list, sentinel) || strings.Contains(list, block) {
+		t.Fatal("the skill list carried package bytes (T32)")
+	}
+	if count, ok := rawList.(map[string]interface{})["count"].(int); !ok || count != 200 {
+		t.Fatalf("list count = %v, want 200 packaged skills", rawList.(map[string]interface{})["count"])
+	}
+
+	rawWake, err := handleMpmContext(dm, mpminternal.ActiveContext{}, map[string]interface{}{
+		"action": "read_wake_context",
+		"params": map[string]interface{}{},
+	})
+	if err != nil {
+		t.Fatalf("read_wake_context: %v", err)
+	}
+	wake := mustMarshalJSON(rawWake)
+	if strings.Contains(wake, sentinel) || strings.Contains(wake, block) {
+		t.Fatal("the wake context carried package bytes (T32)")
+	}
+	envelope, ok := rawWake.(map[string]interface{})
+	if !ok {
+		t.Fatalf("wake returned %T, want a map", rawWake)
+	}
+	if skills, ok := envelope["available_skills"].([]mpminternal.SkillSummary); ok && len(skills) > 20 {
+		t.Fatalf("available_skills has %d entries, want the 20-entry cap (T32)", len(skills))
+	}
+}
+
+// TestP8MCPIntegrityRefusalCarriesTheReasonCode pins the P8 mapping of an
+// integrity failure onto the read-only MCP surface: a corrupted stored blob
+// is refused with the reader's stable reason code and NO content, and
+// `verify` reports the failed check as a result rather than an error.
+func TestP8MCPIntegrityRefusalCarriesTheReasonCode(t *testing.T) {
+	dm := p3ToolsDM(t)
+	reference := "the original reference bytes\n"
+	imported := p6ToolsImportPackage(t, dm, "p8-integrity", "1.0.0", map[string][]byte{
+		"references/templates.md": []byte(reference),
+	})
+	sum := sha256.Sum256([]byte(reference))
+	blobSHA := hex.EncodeToString(sum[:])
+	if _, err := dm.SQLDB().Exec(
+		`UPDATE skill_package_blobs SET content = ? WHERE sha256 = ?`,
+		[]byte("the tampered bytes\n"), blobSHA); err != nil {
+		t.Fatalf("mutate the blob: %v", err)
+	}
+
+	rawRead, err := handleMpmSkills(dm, mpminternal.ActiveContext{}, map[string]interface{}{
+		"action": "read_file",
+		"params": map[string]interface{}{
+			"skill_id": imported.SkillID,
+			"path":     "references/templates.md",
+		},
+	})
+	if err != nil {
+		t.Fatalf("mpm_skills read_file on a corrupted blob: %v", err)
+	}
+	read, ok := rawRead.(map[string]interface{})
+	if !ok {
+		t.Fatalf("read_file returned %T, want a map", rawRead)
+	}
+	if read["success"] != false || read["reason"] != "content_hash_mismatch" {
+		t.Fatalf("the corrupted read is %#v, want success:false/content_hash_mismatch", read)
+	}
+	if _, carried := read["content"]; carried {
+		t.Fatal("the corrupted read returned content")
+	}
+
+	rawVerify, err := handleMpmSkills(dm, mpminternal.ActiveContext{}, map[string]interface{}{
+		"action": "verify",
+		"params": map[string]interface{}{"skill_id": imported.SkillID},
+	})
+	if err != nil {
+		t.Fatalf("mpm_skills verify on a corrupted blob: %v", err)
+	}
+	verify, ok := rawVerify.(map[string]interface{})
+	if !ok {
+		t.Fatalf("verify returned %T, want a map", rawVerify)
+	}
+	if verify["verified"] != false {
+		t.Fatalf("a corrupted package verified: %#v", verify)
+	}
+	failures, ok := verify["failures"].([]map[string]interface{})
+	if !ok {
+		t.Fatalf("failures = %T, want a list of maps", verify["failures"])
+	}
+	found := false
+	for _, failure := range failures {
+		if failure["check"] == "blob_content_hash" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("the verify report does not name blob_content_hash: %#v", failures)
+	}
+}
+
+// TestP8MCPReadFileTerminalLineTooLargeIsPinned pins the one bounded-read
+// result a caller MUST NOT resume: the reader's terminal
+// `line_too_large` outcome reaches the MCP surface marked terminal, with
+// its reason code, a next_offset that cannot advance, and no content.
+func TestP8MCPReadFileTerminalLineTooLargeIsPinned(t *testing.T) {
+	dm := p3ToolsDM(t)
+	long := strings.Repeat("x", 4096)
+	imported := p6ToolsImportPackage(t, dm, "p8-terminal", "1.0.0", map[string][]byte{
+		"references/long.md": []byte(long + "\nshort\n"),
+	})
+
+	raw, err := handleMpmSkills(dm, mpminternal.ActiveContext{}, map[string]interface{}{
+		"action": "read_file",
+		"params": map[string]interface{}{
+			"skill_id":  imported.SkillID,
+			"path":      "references/long.md",
+			"max_bytes": 64,
+		},
+	})
+	if err != nil {
+		t.Fatalf("mpm_skills read_file: %v", err)
+	}
+	read, ok := raw.(map[string]interface{})
+	if !ok {
+		t.Fatalf("read_file returned %T, want a map", raw)
+	}
+	if read["terminal"] != true || read["reason"] != "line_too_large" {
+		t.Fatalf("the terminal response is %#v, want terminal/line_too_large", read)
+	}
+	if read["truncated"] != true {
+		t.Fatalf("truncated = %v, want true", read["truncated"])
+	}
+	if read["content"] != "" {
+		t.Fatalf("the terminal response carried content: %v", read["content"])
+	}
+	if read["next_offset"] != read["offset"] {
+		t.Fatalf("next_offset = %v, offset = %v; resuming must not advance",
+			read["next_offset"], read["offset"])
 	}
 }

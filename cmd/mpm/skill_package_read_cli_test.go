@@ -227,7 +227,9 @@ func TestP8CLIReadFileRefusesAFilesystemPath(t *testing.T) {
 
 // TestP8CLIVerifyJSON pins the integrity report and its exit code.
 func TestP8CLIVerifyJSON(t *testing.T) {
-	imported := p8CLIImportPackage(t, "p8cli-verify")
+	// "-v" in a skill name collides with the id format's version
+	// separator and is rejected by the validator (internal/core/skill.go).
+	imported := p8CLIImportPackage(t, "p8cli-check")
 
 	var code int
 	out := p8CLICaptureStdout(t, func() {

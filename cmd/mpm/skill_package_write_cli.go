@@ -459,7 +459,7 @@ Usage:
 The archive is the deterministic transport: the same package exports to the
 same bytes on every run. A packaged skill exports its PACKAGE — the original
 entrypoint plus every supporting file. A skill that is not a package exports
-as a one-file package, so the same `.skill` transport moves either kind. The
+as a one-file package, so the same .skill transport moves either kind. The
 package is verified before it is serialised, and a damaged package is refused
 — the export never writes an archive that misrepresents the stored bytes.
 
