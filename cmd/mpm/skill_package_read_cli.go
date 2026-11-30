@@ -42,6 +42,7 @@ import (
 	"strings"
 
 	mpminternal "github.com/flowbyte-com/mpm-core"
+	"github.com/flowbyte-com/mpm-core/usererror"
 )
 
 // packageCLISelectorFlags is the selector state the read commands and the
@@ -153,12 +154,10 @@ func handleSkillReadFile(args []string) int {
 
 	if content.Truncated {
 		if content.Terminal {
-			fmt.Fprintf(os.Stderr,
-				"\n[terminal: %s — this file cannot be served at this byte cap; raise --max-bytes]\n",
+			usererror.Warn("[terminal: %s — this file cannot be served at this byte cap; raise --max-bytes]",
 				content.Reason)
 		} else if content.NextOffset != nil {
-			fmt.Fprintf(os.Stderr,
-				"\n[truncated before line %d; resume with --offset %d]\n",
+			usererror.Warn("[truncated before line %d; resume with --offset %d]",
 				*content.NextOffset, *content.NextOffset)
 		}
 	}
