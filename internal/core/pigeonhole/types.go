@@ -1,5 +1,5 @@
 // Package pigeonhole is the durable, project-scoped addressed-correspondence
-// service for Pigeonholes 001 (issue #258).
+// service for Pigeonholes 001 and 002 (issue #258).
 //
 // A message is correspondence, not authority. Nothing in this package
 // imports or writes assignments, claims leases, creates attempts, approves

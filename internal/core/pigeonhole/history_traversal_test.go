@@ -512,6 +512,13 @@ func TestHistoryQueryPlans(t *testing.T) {
 	if !strings.Contains(convPlan, "idx_pigeonhole_reply") {
 		t.Fatalf("conversation child plan does not use idx_pigeonhole_reply: %s", convPlan)
 	}
+	// The reply index must terminate the scan, not merely feed a sort.
+	// A TEMP B-TREE here means SQLite read the parent's entire fan-out
+	// before applying the remaining-budget LIMIT, so enumeration work
+	// grows with fan-out even though the returned row count does not.
+	if strings.Contains(strings.ToUpper(convPlan), "TEMP B-TREE") {
+		t.Fatalf("conversation child enumeration sorts the whole fan-out before LIMIT: %s", convPlan)
+	}
 
 	checkPlan := plan(`SELECT id, sender, subject, created_at, reply_to, read_at
 		FROM pigeonhole_messages
@@ -539,3 +546,139 @@ func TestConversationRejectsReversedDirection(t *testing.T) {
 }
 
 var _ = strconv.Itoa
+
+// TestConversationExactBudgetBoundary pins the inclusive edge of the
+// 10,000-node budget: 10,000 nodes traverse, 10,001 refuse.
+func TestConversationExactBudgetBoundary(t *testing.T) {
+	s, dm, _ := histStore(t)
+	testProject(t, dm, projHist)
+
+	insertWide := func(rootID string, n, base int) {
+		tx, err := dm.SQLDB().Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stmt, err := tx.Prepare(`INSERT INTO pigeonhole_messages
+			(id, project_id, sender, recipient, subject, body, reply_to, idempotency_key, created_at)
+			VALUES (?, ?, 'charlie', 'alpha', 'child', 'body', ?, ?, 20)`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < n; i++ {
+			id := msgID(base + i)
+			if _, err := stmt.Exec(id, projHist, rootID, id); err != nil {
+				t.Fatal(err)
+			}
+		}
+		stmt.Close()
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Exactly 10,000 nodes: one root plus 9,999 children.
+	exact := msgID(800_000)
+	insertRow(t, dm.SQLDB(), exact, projHist, "alpha", "charlie", "exact", 10, nil)
+	insertWide(exact, MaxConversationNodes-1, 900_000)
+	page, err := s.Conversation(ConversationParams{MessageID: exact, Address: "alpha", Limit: 100})
+	if err != nil {
+		t.Fatalf("exactly %d nodes were refused: %v", MaxConversationNodes, err)
+	}
+	if page.Count != 100 || !page.Truncated {
+		t.Fatalf("exact-budget page = %+v", page)
+	}
+
+	// One node over: refused, and no page is returned.
+	over := msgID(801_000)
+	insertRow(t, dm.SQLDB(), over, projHist, "alpha", "charlie", "over", 10, nil)
+	insertWide(over, MaxConversationNodes, 920_000)
+	page, err = s.Conversation(ConversationParams{MessageID: over, Address: "alpha", Limit: 100})
+	if !IsCode(err, CodeHistoryTooLarge) {
+		t.Fatalf("err = %v, want history_too_large", err)
+	}
+	if page != nil {
+		t.Fatalf("a refused conversation returned a partial page: %+v", page)
+	}
+}
+
+// TestConversationBudgetAcrossBranches proves the budget is global to the
+// traversal, not per branch.
+func TestConversationBudgetAcrossBranches(t *testing.T) {
+	s, dm, _ := histStore(t)
+	testProject(t, dm, projHist)
+	root := msgID(810_000)
+	insertRow(t, dm.SQLDB(), root, projHist, "alpha", "charlie", "root", 10, nil)
+
+	tx, err := dm.SQLDB().Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	childStmt, err := tx.Prepare(`INSERT INTO pigeonhole_messages
+		(id, project_id, sender, recipient, subject, body, reply_to, idempotency_key, created_at)
+		VALUES (?, ?, 'charlie', 'alpha', 'branch', 'body', ?, ?, 20)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafStmt, err := tx.Prepare(`INSERT INTO pigeonhole_messages
+		(id, project_id, sender, recipient, subject, body, reply_to, idempotency_key, created_at)
+		VALUES (?, ?, 'alpha', 'charlie', 'leaf', 'body', ?, ?, 30)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var branches []string
+	for b := 0; b < 3; b++ {
+		id := msgID(811_000 + b)
+		if _, err := childStmt.Exec(id, projHist, root, id); err != nil {
+			t.Fatal(err)
+		}
+		branches = append(branches, id)
+	}
+	for b, branch := range branches {
+		for i := 0; i < 4000; i++ {
+			id := msgID(820_000 + b*10_000 + i)
+			if _, err := leafStmt.Exec(id, projHist, branch, id); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	childStmt.Close()
+	leafStmt.Close()
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	page, err := s.Conversation(ConversationParams{MessageID: root, Address: "alpha", Limit: 100})
+	if !IsCode(err, CodeHistoryTooLarge) {
+		t.Fatalf("err = %v, want history_too_large across branches", err)
+	}
+	if page != nil {
+		t.Fatalf("a refused conversation returned a partial page: %+v", page)
+	}
+}
+
+// TestConversationMalformedOutsideFirstPage proves a page is validated as
+// a whole: a malformed descendant that would fall on a later page still
+// refuses page one.
+func TestConversationMalformedOutsideFirstPage(t *testing.T) {
+	s, dm, _ := histStore(t)
+	testProject(t, dm, projHist)
+	ids := buildChain(t, dm.SQLDB(), projHist, 60, 5000)
+	// The last node breaks the reversal contract (same pair, same
+	// direction as its parent).
+	if _, err := dm.SQLDB().Exec(`UPDATE pigeonhole_messages
+		SET sender = 'alpha', recipient = 'charlie'
+		WHERE id = ?`, ids[len(ids)-1]); err != nil {
+		t.Fatal(err)
+	}
+	// Even with a page of 10, the malformed row (depth 59) is validated
+	// and page one is refused rather than partially exposed.
+	page, err := s.Conversation(ConversationParams{
+		MessageID: ids[0], Address: "alpha", Limit: 10,
+	})
+	if !IsCode(err, CodeMalformedHistory) {
+		t.Fatalf("err = %v, want malformed_history", err)
+	}
+	if page != nil {
+		t.Fatalf("a malformed thread returned a partial page: %+v", page)
+	}
+}

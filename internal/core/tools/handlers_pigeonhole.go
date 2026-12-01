@@ -19,8 +19,8 @@ import (
 	"github.com/flowbyte-com/mpm-core/pigeonhole"
 )
 
-// handleMpmPigeonhole dispatches the six read/write correspondence
-// actions.
+// handleMpmPigeonhole dispatches the ten correspondence actions: the six
+// lifecycle verbs and the four query-only history views.
 func handleMpmPigeonhole(dm mpminternal.CoreDB, _ mpminternal.ActiveContext, payload map[string]interface{}) (interface{}, error) {
 	params, err := extractParamsOrFail("mpm_pigeonhole", payload)
 	if err != nil {

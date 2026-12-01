@@ -111,6 +111,14 @@ Root discovery, graph validation and page construction run inside one
 read-only snapshot (a deferred transaction that only SELECTs and is always
 rolled back).
 
+Child enumeration carries **no per-parent ORDER BY**. The reply index
+returns children in index order and stops at the remaining-budget `LIMIT`;
+the complete validated node set is sorted chronologically once, in
+`Conversation`. A per-parent `ORDER BY` was removed in the B1 remediation
+because SQLite built a temporary B-tree over the parent's entire fan-out
+before applying the limit, so enumeration work grew with fan-out even
+though the returned row count did not (see §11).
+
 ## 5. Resource bounds and ordering
 
 Three independent bounds, deliberately not conflated:
@@ -230,3 +238,44 @@ the four new actions (it does not know them), which is expected.
   cursor from another thread slices at that keyset position.
 - No deletion, TTL, archive, search or body retrieval through the new views.
 - The deferred MCP fixture flake (`d01c8fbb8a6ee8e1`) is untouched.
+- N1 (deferred): once `pigeonholes_history_v1` has been applied, an index
+  that later goes missing is not repaired, because the sentinel gates the
+  whole delta. This is the existing migration policy, not a Pigeonholes 002
+  behaviour, and it is deliberately unchanged.
+- The four operations and their cursor helpers live in
+  `internal/core/pigeonhole/history.go`; `store.go` (the Pigeonholes 001
+  lifecycle service) is unchanged except for nothing at all. The published
+  proposal's "expected file scope" named `store.go`; this is the layout that
+  was actually implemented.
+
+## 11. B1 remediation — bounded child enumeration
+
+The rejected head (`537d8725`) selected children with
+`WHERE reply_to = ? ORDER BY created_at ASC, id ASC LIMIT ?`. The
+`idx_pigeonhole_reply` index satisfied the predicate but not the ordering,
+so SQLite examined the parent's **entire** fan-out into a temporary B-tree
+before applying `LIMIT`. The 10,000-node budget bounded returned rows, not
+enumeration work.
+
+Measured with `set_progress_handler` on the exact shipped SQL (disposable
+database, `LIMIT=1`): 1,000 children = 9,000 VM steps; 5,000 = 45,000;
+20,000 = 180,000; 50,000 = 450,000. At the production `LIMIT=10001`,
+50,000 children cost 858,000 steps.
+
+The correction removes the redundant `ORDER BY`; the final `sort.Slice` in
+`Conversation` already orders the validated node set by
+`(created_at, id)`. The index now terminates the scan at the limit:
+
+| children | LIMIT | rejected steps | corrected steps |
+|---|---|---|---|
+| 1,000 | 1 | 9,000 | 0 (<1,000) |
+| 5,000 | 1 | 45,000 | 0 (<1,000) |
+| 20,000 | 1 | 180,000 | 0 (<1,000) |
+| 50,000 | 1 | 450,000 | 0 (<1,000) |
+| 50,000 | 10,001 | 858,000 | 160,000 (limit-bound) |
+
+No index, migration, schema or response-ordering change was required.
+`TestHistoryQueryPlans` now fails if the child plan reintroduces a temporary
+B-tree, and the acceptance suite pins the exact 10,000/10,001 budget
+boundary, cross-branch exhaustion, and a malformed descendant outside the
+first page.

@@ -314,14 +314,21 @@ func (s *Store) Show(messageID, address string) (*Message, error) {
 
 // ── conversation ──────────────────────────────────────────────────────────
 
-// conversationChildSelect enumerates one node's children. LIMIT is always
-// supplied: the traversal never materialises an unbounded fan-out just to
-// discover that it is over budget.
+// conversationChildSelect enumerates one node's children.
+//
+// There is deliberately NO ORDER BY here. The reply index returns children
+// in index order and stops as soon as LIMIT rows have been produced; an
+// ORDER BY would make SQLite build a temporary B-tree over the parent's
+// ENTIRE fan-out before limiting, so enumeration work would grow with
+// fan-out even though the returned row count does not. The whole thread is
+// sorted chronologically once, after validation, in Conversation.
+//
+// LIMIT is always supplied: the traversal never materialises an unbounded
+// fan-out just to discover that it is over budget.
 const conversationChildSelect = `SELECT id, project_id, sender, recipient, subject, created_at,
 		reply_to, read_at, read_by, acknowledged_at, acknowledged_by
 	FROM pigeonhole_messages
 	WHERE reply_to = ?
-	ORDER BY created_at ASC, id ASC
 	LIMIT ?`
 
 // conversationNode is one traversed row plus its depth from the root.
