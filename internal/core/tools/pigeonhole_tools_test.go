@@ -252,11 +252,22 @@ func TestPigeonholeToolHistorySurface(t *testing.T) {
 	if !ok || len(nodes) != 2 {
 		t.Fatalf("conversation nodes = %+v", conv["messages"])
 	}
-	if nodes[1].(map[string]interface{})["depth"] != float64(1) {
-		t.Fatalf("conversation depth = %+v", nodes[1])
+	// The thread is chronological, and equal-second timestamps fall back to
+	// the id tie-breaker, so the reply is not promised to be nodes[1].
+	byID := map[string]map[string]interface{}{}
+	for _, n := range nodes {
+		node := n.(map[string]interface{})
+		byID[node["id"].(string)] = node
+		if _, leaked := node["body"]; leaked {
+			t.Fatal("conversation leaked a body")
+		}
 	}
-	if _, ok := nodes[0].(map[string]interface{})["body"]; ok {
-		t.Fatal("conversation leaked a body")
+	if byID[reqID]["depth"] != float64(0) || byID[replyID]["depth"] != float64(1) {
+		t.Fatalf("conversation depths = %+v", nodes)
+	}
+	replyTo, _ := byID[replyID]["reply_to"].(*string)
+	if replyTo == nil || *replyTo != reqID {
+		t.Fatalf("conversation edge = %+v", byID[replyID])
 	}
 
 	// Operation-scoped cursors: a sent cursor must not be accepted by
