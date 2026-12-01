@@ -3297,6 +3297,17 @@ func (dm *DatabaseManager) initUnifiedSchema() error {
 		return fmt.Errorf("pigeonholes migration failed: %w", err)
 	}
 
+	// Pigeonholes 002: the index-only history delta.
+	//
+	// Same transaction, immediately after the table it indexes. No table
+	// and no column: sent/acknowledged/conversation are projections of
+	// the existing rows, and the sentinel is written last so the delta is
+	// recorded only once its indexes exist.
+	if err := MigratePigeonholesHistory(tx); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("pigeonholes history migration failed: %w", err)
+	}
+
 	// Continuity 001, PR 1: the durable assignment storage.
 	//
 	// Same reasoning as the Continuity migration above: the tables are NOT

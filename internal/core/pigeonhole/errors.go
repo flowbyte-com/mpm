@@ -15,6 +15,15 @@ const (
 	CodeNotFound  Code = "pigeonhole_not_found"
 	CodeConflict  Code = "pigeonhole_conflict"
 	CodeWithdrawn Code = "pigeonhole_withdrawn"
+
+	// Pigeonholes 002 traversal refusals. They are distinct on purpose:
+	// a page cut by a limit, a thread cut by the depth bound, a thread
+	// refused by the total traversal budget, and a malformed reply graph
+	// are four different answers, and a caller must be able to tell them
+	// apart.
+	CodeMalformedHistory Code = "pigeonhole_malformed_history"
+	CodeHistoryTooDeep   Code = "pigeonhole_history_too_deep"
+	CodeHistoryTooLarge  Code = "pigeonhole_history_too_large"
 )
 
 // Error is a typed refusal. It is never used for a durable success.
@@ -54,4 +63,16 @@ func conflict(detail string) error {
 
 func withdrawn(detail string) error {
 	return &Error{Code: CodeWithdrawn, Detail: detail}
+}
+
+func malformed(detail string) error {
+	return &Error{Code: CodeMalformedHistory, Detail: detail}
+}
+
+func tooDeep(detail string) error {
+	return &Error{Code: CodeHistoryTooDeep, Detail: detail}
+}
+
+func tooLarge(detail string) error {
+	return &Error{Code: CodeHistoryTooLarge, Detail: detail}
 }

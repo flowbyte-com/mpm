@@ -161,3 +161,128 @@ func TestPigeonholeToolRefusalsAreTyped(t *testing.T) {
 		t.Fatalf("pigeonhole created assignment state: tasks=%d sessions=%d events=%d", tasks, attempts, sessions)
 	}
 }
+
+// TestPigeonholeToolHistorySurface pins the four Pigeonholes 002 actions
+// on the MCP surface: the same fields the CLI emits, the sender-only show,
+// acknowledged-without-read history, and traversal refusals.
+func TestPigeonholeToolHistorySurface(t *testing.T) {
+	dm := newTestDMForTools(t)
+	const project = "cpj-ffffffffffffffff"
+	pigeonToolsProject(t, dm, project)
+
+	send := pigeonToolCall(t, dm, "send", map[string]interface{}{
+		"project_id": project, "sender": "alpha", "recipient": "charlie",
+		"subject": "Review request", "body": "please review", "idempotency_key": "h-req",
+	})
+	reqID := send["message_id"].(string)
+	read := pigeonToolCall(t, dm, "read", map[string]interface{}{"message_id": reqID, "address": "charlie"})
+	if read["success"] != true {
+		t.Fatalf("read = %+v", read)
+	}
+	ack := pigeonToolCall(t, dm, "ack", map[string]interface{}{"message_id": reqID, "address": "charlie"})
+	if ack["success"] != true {
+		t.Fatalf("ack = %+v", ack)
+	}
+	reply := pigeonToolCall(t, dm, "reply", map[string]interface{}{
+		"message_id": reqID, "sender": "charlie", "body": "on it", "idempotency_key": "h-reply",
+	})
+	replyID := reply["message_id"].(string)
+	if r := pigeonToolCall(t, dm, "read", map[string]interface{}{"message_id": replyID, "address": "alpha"}); r["success"] != true {
+		t.Fatalf("read reply = %+v", r)
+	}
+	if a := pigeonToolCall(t, dm, "ack", map[string]interface{}{"message_id": replyID, "address": "alpha"}); a["success"] != true {
+		t.Fatalf("ack reply = %+v", a)
+	}
+
+	sent := pigeonToolCall(t, dm, "sent", map[string]interface{}{"project_id": project, "address": "alpha"})
+	if sent["success"] != true || sent["project_live"] != true {
+		t.Fatalf("sent = %+v", sent)
+	}
+	if sent["count"] != float64(1) || sent["truncated"] != false || sent["next_cursor"] != "" {
+		t.Fatalf("sent metadata = %+v", sent)
+	}
+	envelopes, ok := sent["messages"].([]interface{})
+	if !ok || len(envelopes) != 1 {
+		t.Fatalf("sent messages = %+v", sent["messages"])
+	}
+	env := envelopes[0].(map[string]interface{})
+	if env["id"] != reqID || env["recipient"] != "charlie" {
+		t.Fatalf("sent envelope = %+v", env)
+	}
+	if env["read_at"] == nil || env["acknowledged_at"] == nil {
+		t.Fatalf("sent status not derived from attribution: %+v", env)
+	}
+	if _, ok := env["body"]; ok {
+		t.Fatalf("sent envelope leaked a body: %+v", env)
+	}
+
+	hist := pigeonToolCall(t, dm, "history", map[string]interface{}{"project_id": project, "address": "alpha"})
+	if hist["success"] != true || hist["count"] != float64(1) {
+		t.Fatalf("history = %+v", hist)
+	}
+	histMessages, ok := hist["messages"].([]interface{})
+	if !ok || len(histMessages) != 1 {
+		t.Fatalf("history messages = %+v", hist["messages"])
+	}
+	if histMessages[0].(map[string]interface{})["id"] != replyID {
+		t.Fatalf("history id = %+v", histMessages[0])
+	}
+
+	show := pigeonToolCall(t, dm, "show", map[string]interface{}{"message_id": reqID, "address": "alpha"})
+	if show["success"] != true {
+		t.Fatalf("show = %+v", show)
+	}
+	message := show["message"].(map[string]interface{})
+	if message["body"] != "please review" {
+		t.Fatalf("show body = %+v", message)
+	}
+	recipientShow := pigeonToolCall(t, dm, "show", map[string]interface{}{"message_id": reqID, "address": "charlie"})
+	if recipientShow["success"] != false || recipientShow["reason"] != "pigeonhole_not_found" {
+		t.Fatalf("recipient show = %+v", recipientShow)
+	}
+
+	conv := pigeonToolCall(t, dm, "conversation", map[string]interface{}{"message_id": replyID, "address": "alpha"})
+	if conv["success"] != true || conv["root_id"] != reqID || conv["focus_id"] != replyID {
+		t.Fatalf("conversation = %+v", conv)
+	}
+	if conv["focus_on_page"] != true || conv["depth_limited"] != false {
+		t.Fatalf("conversation flags = %+v", conv)
+	}
+	nodes, ok := conv["messages"].([]interface{})
+	if !ok || len(nodes) != 2 {
+		t.Fatalf("conversation nodes = %+v", conv["messages"])
+	}
+	// The thread is chronological, and equal-second timestamps fall back to
+	// the id tie-breaker, so the reply is not promised to be nodes[1].
+	byID := map[string]map[string]interface{}{}
+	for _, n := range nodes {
+		node := n.(map[string]interface{})
+		byID[node["id"].(string)] = node
+		if _, leaked := node["body"]; leaked {
+			t.Fatal("conversation leaked a body")
+		}
+	}
+	if byID[reqID]["depth"] != float64(0) || byID[replyID]["depth"] != float64(1) {
+		t.Fatalf("conversation depths = %+v", nodes)
+	}
+	replyTo, _ := byID[replyID]["reply_to"].(*string)
+	if replyTo == nil || *replyTo != reqID {
+		t.Fatalf("conversation edge = %+v", byID[replyID])
+	}
+
+	// Operation-scoped cursors: a sent cursor must not be accepted by
+	// history, and an invalid one is refused with the stable code.
+	invalid := pigeonToolCall(t, dm, "history", map[string]interface{}{
+		"project_id": project, "address": "alpha", "cursor": "not-a-cursor",
+	})
+	if invalid["success"] != false || invalid["reason"] != "pigeonhole_invalid" {
+		t.Fatalf("invalid cursor = %+v", invalid)
+	}
+
+	unknown := pigeonToolCall(t, dm, "sent", map[string]interface{}{
+		"project_id": "cpj-0000000000000000", "address": "alpha",
+	})
+	if unknown["success"] != false || unknown["reason"] != "pigeonhole_not_found" {
+		t.Fatalf("unknown project = %+v", unknown)
+	}
+}

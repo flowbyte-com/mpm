@@ -1,5 +1,5 @@
 // Package pigeonhole is the durable, project-scoped addressed-correspondence
-// service for Pigeonholes 001 (issue #258).
+// service for Pigeonholes 001 and 002 (issue #258).
 //
 // A message is correspondence, not authority. Nothing in this package
 // imports or writes assignments, claims leases, creates attempts, approves
@@ -26,6 +26,25 @@ const (
 	DefaultCheckLimit = 20
 	MaxCheckLimit     = 100
 	MaxHintMessages   = 3
+
+	// Pigeonholes 002 bounds. The list limits reuse check's 20/100
+	// envelope; conversation starts at 50 because a page is a thread, not
+	// a mailbox.
+	DefaultListLimit         = 20
+	MaxListLimit             = 100
+	DefaultConversationLimit = 50
+	MaxConversationLimit     = 100
+
+	// MaxConversationDepth bounds ancestor and descendant walking. It is
+	// a depth bound only: width is bounded separately by
+	// MaxConversationNodes, because 128 levels of fan-out is still
+	// unbounded work.
+	MaxConversationDepth = 128
+
+	// MaxConversationNodes bounds the total number of rows a conversation
+	// traversal will enumerate, including the root. Exceeding it is a
+	// refusal, never a truncated "complete-looking" thread.
+	MaxConversationNodes = 10000
 )
 
 // DB is the narrow substrate surface the Store needs. Both the
@@ -175,4 +194,125 @@ type Hint struct {
 	Unacknowledged int        `json:"unacknowledged"`
 	Messages       []Envelope `json:"messages"`
 	Truncated      bool       `json:"truncated"`
+}
+
+// ── Pigeonholes 002: query-only history and traversal ────────────────────
+
+// SentEnvelope is the sender-side view of one message. It carries the
+// recipient's read and acknowledgement attribution verbatim; the status is
+// derived from those fields, never stored twice.
+type SentEnvelope struct {
+	ID             string  `json:"id"`
+	Recipient      string  `json:"recipient"`
+	Subject        string  `json:"subject"`
+	CreatedAt      int64   `json:"created_at"`
+	ReplyTo        *string `json:"reply_to"`
+	ReadAt         *int64  `json:"read_at"`
+	ReadBy         *string `json:"read_by"`
+	AcknowledgedAt *int64  `json:"acknowledged_at"`
+	AcknowledgedBy *string `json:"acknowledged_by"`
+}
+
+// HistoryEnvelope is one acknowledged incoming message. acknowledged
+// without read is a valid state and shows read_at: null; history never
+// fabricates a read.
+type HistoryEnvelope struct {
+	ID             string  `json:"id"`
+	Sender         string  `json:"sender"`
+	Recipient      string  `json:"recipient"`
+	Subject        string  `json:"subject"`
+	CreatedAt      int64   `json:"created_at"`
+	ReplyTo        *string `json:"reply_to"`
+	ReadAt         *int64  `json:"read_at"`
+	ReadBy         *string `json:"read_by"`
+	AcknowledgedAt *int64  `json:"acknowledged_at"`
+	AcknowledgedBy *string `json:"acknowledged_by"`
+}
+
+// ConversationEnvelope is one message in a flat, chronologically ordered
+// thread page. Depth is 0 at the root; branches are represented by
+// reply_to, not by nesting.
+type ConversationEnvelope struct {
+	ID             string  `json:"id"`
+	ReplyTo        *string `json:"reply_to"`
+	Depth          int     `json:"depth"`
+	Sender         string  `json:"sender"`
+	Recipient      string  `json:"recipient"`
+	Subject        string  `json:"subject"`
+	CreatedAt      int64   `json:"created_at"`
+	ReadAt         *int64  `json:"read_at"`
+	ReadBy         *string `json:"read_by"`
+	AcknowledgedAt *int64  `json:"acknowledged_at"`
+	AcknowledgedBy *string `json:"acknowledged_by"`
+}
+
+// SentParams is one bounded sent list read.
+type SentParams struct {
+	ProjectID string
+	Address   string
+	Limit     int
+	Cursor    string
+}
+
+// HistoryParams is one bounded acknowledged-incoming read.
+type HistoryParams struct {
+	ProjectID string
+	Address   string
+	Limit     int
+	Cursor    string
+}
+
+// SentPage is the bounded, newest-first sent listing. Messages is never
+// nil.
+type SentPage struct {
+	Success     bool           `json:"success"`
+	ProjectID   string         `json:"project_id"`
+	Address     string         `json:"address"`
+	ProjectLive bool           `json:"project_live"`
+	Messages    []SentEnvelope `json:"messages"`
+	Count       int            `json:"count"`
+	NextCursor  string         `json:"next_cursor"`
+	Truncated   bool           `json:"truncated"`
+}
+
+// HistoryPage is the bounded, newest-first acknowledged-incoming listing.
+// Messages is never nil.
+type HistoryPage struct {
+	Success     bool              `json:"success"`
+	ProjectID   string            `json:"project_id"`
+	Address     string            `json:"address"`
+	ProjectLive bool              `json:"project_live"`
+	Messages    []HistoryEnvelope `json:"messages"`
+	Count       int               `json:"count"`
+	NextCursor  string            `json:"next_cursor"`
+	Truncated   bool              `json:"truncated"`
+}
+
+// ConversationParams is one bounded thread page request.
+type ConversationParams struct {
+	MessageID string
+	Address   string
+	Limit     int
+	Cursor    string
+}
+
+// ConversationPage is one bounded, chronologically ordered page of the
+// thread rooted at RootID. It carries envelopes only: no body and no
+// reference. FocusOnPage reports whether the requested focus is on this
+// page; it may be on a later one. DepthLimited means the traversal stopped
+// at MaxConversationDepth and the thread may be deeper. Truncated means only
+// that the page was cut by Limit.
+type ConversationPage struct {
+	Success      bool                   `json:"success"`
+	ProjectID    string                 `json:"project_id"`
+	Address      string                 `json:"address"`
+	ProjectLive  bool                   `json:"project_live"`
+	RootID       string                 `json:"root_id"`
+	FocusID      string                 `json:"focus_id"`
+	FocusOnPage  bool                   `json:"focus_on_page"`
+	Messages     []ConversationEnvelope `json:"messages"`
+	Count        int                    `json:"count"`
+	NextCursor   string                 `json:"next_cursor"`
+	Truncated    bool                   `json:"truncated"`
+	DepthLimited bool                   `json:"depth_limited"`
 }
