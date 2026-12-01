@@ -206,6 +206,10 @@ var CanonicalMPMSchema = []string{
 	// legitimate.
 	"memory_reviews",
 	"memory_settling_baselines",
+	// pigeonhole_messages — Pigeonholes 001 (issue #258), created by the
+	// migration in internal/core/migration_pigeonholes.go. Local-only,
+	// project-scoped correspondence; a dump declaring it is legitimate.
+	"pigeonhole_messages",
 	"project_names",
 	"projects",
 	"raw_memories",

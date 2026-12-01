@@ -40,7 +40,7 @@ Default initial surface (MPM_EXPOSE_ALL_TOOLS unset):
   cl100k_base tokens (est):     ~567
 
 Full surface (MPM_EXPOSE_ALL_TOOLS=1) — compatibility mode:
-  22 tools (21 Registry + 1 mpm_help closure)
+  23 tools (22 Registry + 1 mpm_help closure)
   desc+schema bytes (raw):     ~43,127
   JSON wire payload:           ~66,359 bytes
   cl100k_base tokens (est):     ~16,600
@@ -82,7 +82,7 @@ hatch contract.
 
 The launch-block target required an architecture that:
 
-1. Keeps the **full internal Registry** unchanged (22 tools) so the
+1. Keeps the **full internal Registry** unchanged (23 tools) so the
    CLI `mpm call <tool>` and the substrate remain complete.
 2. Exposes a **compact initial surface** at `tools/list` time so the
    model sees a small, decision-relevant subset.
@@ -94,7 +94,7 @@ The launch-block target required an architecture that:
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
-│ Layer 1 — Internal Registry (canonical, 22 tools)            │
+│ Layer 1 — Internal Registry (canonical, 23 tools)            │
 │   tools.Registry []Tool — full schemas, full descriptions   │
 │   Used by: `mpm call` CLI, substrate, full-handler tests.    │
 │   No entry is removed; this is the substrate surface.        │
@@ -358,7 +358,7 @@ operator's real `~/.mpm`.
 ```bash
 MPM_EXPOSE_ALL_TOOLS=1 mpm-mcp &
 # … in another shell, run an MCP client that does tools/list — should
-# see all 22 tools.
+# see all 23 tools.
 ```
 
 ---

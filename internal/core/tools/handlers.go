@@ -16,6 +16,7 @@ import (
 	mpminternal "github.com/flowbyte-com/mpm-core"
 	"github.com/flowbyte-com/mpm-core/config"
 	"github.com/flowbyte-com/mpm-core/orchestration"
+	"github.com/flowbyte-com/mpm-core/pigeonhole"
 	"github.com/flowbyte-com/mpm-core/renderers"
 	"path/filepath"
 )
@@ -2029,12 +2030,12 @@ func handleProposeLesson(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, p 
 		// a lesson: it is untrusted until an operator accepts it. A
 		// caller that reads "success" and assumes "trusted knowledge"
 		// is the exact mistake this surface exists to prevent.
-		"status":           proposal.Status,
-		"trusted":          false,
+		"status":            proposal.Status,
+		"trusted":           false,
 		"promotion_pending": true,
-		"operator_command": "mpm lesson promote " + proposal.ID,
-		"review_command":   "mpm lesson proposals",
-		"cited_sources":    len(proposal.SourceIDs),
+		"operator_command":  "mpm lesson promote " + proposal.ID,
+		"review_command":    "mpm lesson proposals",
+		"cited_sources":     len(proposal.SourceIDs),
 		"note": "The proposal is pending operator review. It is NOT in the trusted " +
 			"lesson surface yet and will not appear in lesson search or the wake " +
 			"context until an operator promotes it.",
@@ -2712,6 +2713,17 @@ func handleReadWakeContext(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, 
 	//   "compact"           → compact projection (preserved)
 	//   any other string    → ERROR (was silent fall-through)
 	//   non-string          → ERROR
+	hintProject, hintAddress, hintErr := pigeonholeHintParams(params)
+	if hintErr != nil {
+		return nil, hintErr
+	}
+	if hintProject != "" {
+		if projection, _ := params["projection"].(string); projection == "compact" {
+			return nil, mpminternal.NewPayloadShapeError(mpminternal.PayloadShapeEnum, "projection",
+				"the pigeonhole hint requires the full wake-context projection")
+		}
+	}
+
 	if rawProjection, present := params["projection"]; present && rawProjection != nil {
 		projection, ok := rawProjection.(string)
 		if !ok {
@@ -2791,6 +2803,31 @@ func handleReadWakeContext(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, 
 	// cap-induced emptiness from "checked, none found". The 32 KB
 	// guardrail is invariant 4 on WakeContextData — see the type
 	// documentation for the shedding order.
+	// The optional pigeonhole hint is attached BEFORE the size cap so its
+	// message list participates in shedding. The field itself is always
+	// present; checked=false is the honest "not asked" state.
+	data.Pigeonholes = mpminternal.WakeContextPigeonholes{Messages: []mpminternal.WakeContextPigeonhole{}}
+	if hintProject != "" {
+		hint, herr := pigeonhole.NewStore(dm).Hint(hintProject, hintAddress)
+		if herr != nil {
+			return nil, fmt.Errorf("pigeonhole hint: %w", herr)
+		}
+		data.Pigeonholes = mpminternal.WakeContextPigeonholes{
+			Checked:        true,
+			ProjectID:      hint.ProjectID,
+			Address:        hint.Address,
+			Unacknowledged: hint.Unacknowledged,
+			Messages:       make([]mpminternal.WakeContextPigeonhole, 0, len(hint.Messages)),
+			Truncated:      hint.Truncated,
+		}
+		for _, e := range hint.Messages {
+			data.Pigeonholes.Messages = append(data.Pigeonholes.Messages, mpminternal.WakeContextPigeonhole{
+				ID: e.ID, Sender: e.Sender, Subject: e.Subject,
+				CreatedAt: e.CreatedAt, ReplyTo: e.ReplyTo,
+			})
+		}
+	}
+
 	if _, err := mpminternal.EnforceSizeLimit(&data); err != nil {
 		return nil, fmt.Errorf("wake_context size cap: %w", err)
 	}
@@ -2932,6 +2969,8 @@ func handleReadWakeContext(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, 
 		"global_rules":               globalRuleRefs,
 		"available_skills":           skillRefs,
 		"available_skills_truncated": data.AvailableSkillsTruncated,
+		// Pigeonholes 001: always present; no body, no reference.
+		"pigeonholes": data.Pigeonholes,
 		// System health.
 		"audit_summary":      data.AuditSummary,
 		"epistemic_pressure": data.EpistemicPressure,
@@ -8663,4 +8702,26 @@ func parseBlobOffset(v interface{}) (int64, error) {
 			fmt.Sprintf("offset must be non-negative, got %v", f))
 	}
 	return int64(f), nil
+}
+
+// pigeonholeHintParams parses the optional, explicitly scoped wake-context
+// correspondence hint. Both params are required together; supplying one is
+// a usage error.
+func pigeonholeHintParams(params map[string]interface{}) (projectID, address string, err error) {
+	rawProject, hasProject := params["pigeonhole_project_id"]
+	rawAddress, hasAddress := params["pigeonhole_address"]
+	if !hasProject && !hasAddress {
+		return "", "", nil
+	}
+	if !hasProject || !hasAddress {
+		return "", "", mpminternal.NewPayloadShapeError(mpminternal.PayloadShapeType,
+			"pigeonhole_project_id", "the pigeonhole hint requires both pigeonhole_project_id and pigeonhole_address")
+	}
+	projectID, _ = rawProject.(string)
+	address, _ = rawAddress.(string)
+	if projectID == "" || address == "" {
+		return "", "", mpminternal.NewPayloadShapeError(mpminternal.PayloadShapeType,
+			"pigeonhole_project_id", "the pigeonhole hint requires non-empty project and address")
+	}
+	return projectID, address, nil
 }
