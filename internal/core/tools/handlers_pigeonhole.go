@@ -153,8 +153,133 @@ func handleMpmPigeonhole(dm mpminternal.CoreDB, _ mpminternal.ActiveContext, pay
 			"outstanding":  float64(status.Outstanding),
 		}, nil
 
+	case "sent":
+		p := pigeonhole.SentParams{
+			ProjectID: pigeonholeString(params, "project_id"),
+			Address:   pigeonholeString(params, "address"),
+			Cursor:    pigeonholeString(params, "cursor"),
+		}
+		if n, present, err := pigeonholeInt(params, "limit"); err != nil {
+			return pigeonholeRefusal(err)
+		} else if present {
+			p.Limit = n
+		}
+		page, err := store.Sent(p)
+		if err != nil {
+			return pigeonholeRefusal(err)
+		}
+		messages := make([]interface{}, 0, len(page.Messages))
+		for _, e := range page.Messages {
+			messages = append(messages, map[string]interface{}{
+				"id": e.ID, "recipient": e.Recipient, "subject": e.Subject,
+				"created_at": float64(e.CreatedAt), "reply_to": e.ReplyTo,
+				"read_at": e.ReadAt, "read_by": e.ReadBy,
+				"acknowledged_at": e.AcknowledgedAt, "acknowledged_by": e.AcknowledgedBy,
+			})
+		}
+		return map[string]interface{}{
+			"success":      true,
+			"project_id":   page.ProjectID,
+			"address":      page.Address,
+			"project_live": page.ProjectLive,
+			"messages":     messages,
+			"count":        float64(page.Count),
+			"next_cursor":  page.NextCursor,
+			"truncated":    page.Truncated,
+		}, nil
+
+	case "history":
+		p := pigeonhole.HistoryParams{
+			ProjectID: pigeonholeString(params, "project_id"),
+			Address:   pigeonholeString(params, "address"),
+			Cursor:    pigeonholeString(params, "cursor"),
+		}
+		if n, present, err := pigeonholeInt(params, "limit"); err != nil {
+			return pigeonholeRefusal(err)
+		} else if present {
+			p.Limit = n
+		}
+		page, err := store.History(p)
+		if err != nil {
+			return pigeonholeRefusal(err)
+		}
+		messages := make([]interface{}, 0, len(page.Messages))
+		for _, e := range page.Messages {
+			messages = append(messages, map[string]interface{}{
+				"id": e.ID, "sender": e.Sender, "recipient": e.Recipient,
+				"subject": e.Subject, "created_at": float64(e.CreatedAt),
+				"reply_to": e.ReplyTo, "read_at": e.ReadAt, "read_by": e.ReadBy,
+				"acknowledged_at": e.AcknowledgedAt, "acknowledged_by": e.AcknowledgedBy,
+			})
+		}
+		return map[string]interface{}{
+			"success":      true,
+			"project_id":   page.ProjectID,
+			"address":      page.Address,
+			"project_live": page.ProjectLive,
+			"messages":     messages,
+			"count":        float64(page.Count),
+			"next_cursor":  page.NextCursor,
+			"truncated":    page.Truncated,
+		}, nil
+
+	case "show":
+		m, err := store.Show(pigeonholeString(params, "message_id"), pigeonholeString(params, "address"))
+		if err != nil {
+			return pigeonholeRefusal(err)
+		}
+		return map[string]interface{}{
+			"success": true,
+			"message": map[string]interface{}{
+				"id": m.ID, "project_id": m.ProjectID, "sender": m.Sender,
+				"recipient": m.Recipient, "subject": m.Subject, "body": m.Body,
+				"reference": m.Reference, "reply_to": m.ReplyTo,
+				"created_at": float64(m.CreatedAt), "read_at": m.ReadAt, "read_by": m.ReadBy,
+				"acknowledged_at": m.AcknowledgedAt, "acknowledged_by": m.AcknowledgedBy,
+			},
+		}, nil
+
+	case "conversation":
+		p := pigeonhole.ConversationParams{
+			MessageID: pigeonholeString(params, "message_id"),
+			Address:   pigeonholeString(params, "address"),
+			Cursor:    pigeonholeString(params, "cursor"),
+		}
+		if n, present, err := pigeonholeInt(params, "limit"); err != nil {
+			return pigeonholeRefusal(err)
+		} else if present {
+			p.Limit = n
+		}
+		page, err := store.Conversation(p)
+		if err != nil {
+			return pigeonholeRefusal(err)
+		}
+		messages := make([]interface{}, 0, len(page.Messages))
+		for _, e := range page.Messages {
+			messages = append(messages, map[string]interface{}{
+				"id": e.ID, "reply_to": e.ReplyTo, "depth": float64(e.Depth),
+				"sender": e.Sender, "recipient": e.Recipient, "subject": e.Subject,
+				"created_at": float64(e.CreatedAt), "read_at": e.ReadAt, "read_by": e.ReadBy,
+				"acknowledged_at": e.AcknowledgedAt, "acknowledged_by": e.AcknowledgedBy,
+			})
+		}
+		return map[string]interface{}{
+			"success":       true,
+			"project_id":    page.ProjectID,
+			"address":       page.Address,
+			"project_live":  page.ProjectLive,
+			"root_id":       page.RootID,
+			"focus_id":      page.FocusID,
+			"focus_on_page": page.FocusOnPage,
+			"messages":      messages,
+			"count":         float64(page.Count),
+			"next_cursor":   page.NextCursor,
+			"truncated":     page.Truncated,
+			"depth_limited": page.DepthLimited,
+		}, nil
+
 	default:
-		return nil, fmt.Errorf("unknown action %q for mpm_pigeonhole. Valid actions include send, check, read, ack, reply, address", action)
+		return nil, fmt.Errorf("unknown action %q for mpm_pigeonhole. Valid actions include send, check, read, ack, reply, address, sent, history, show, conversation", action)
 	}
 }
 

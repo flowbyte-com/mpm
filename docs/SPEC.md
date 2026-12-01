@@ -3413,6 +3413,59 @@ TTL, content update or per-message delete. A composite
 `(reply_to, project_id)` foreign key makes a cross-project reply a
 storage refusal.
 
+The `pigeonholes_history_v1` migration is **index-only**: it adds
+`idx_pigeonhole_sent` (`project_id, sender, created_at, id`) and the
+partial `idx_pigeonhole_acknowledged` (`project_id, recipient,
+created_at, id` where `acknowledged_at IS NOT NULL`), and no table or
+column. Sent, acknowledged and conversation views are projections of the
+existing rows, not copies.
+
+#### Correspondence history and conversation traversal
+
+Four query-only operations extend the six lifecycle verbs:
+
+- `sent` lists a sender's correspondence newest first, with the
+  recipient's read/ack attribution and no body or reference. Delivery is
+  the commit (`created_at`); there is no separate delivery state.
+- `history` lists acknowledged incoming correspondence newest first. It
+  includes acknowledged-without-read rows (`read_at: null`) and is
+  disjoint from `check` by acknowledgement state.
+- `show` returns one full message **to its sender only** and never
+  records a read. A recipient must use `read`.
+- `conversation` returns a flat, chronological page of the thread rooted
+  at the focus's discovered root. Envelopes only: no body, no reference.
+  Rows carry `reply_to` and `depth`; branches are parent links.
+
+Traversal follows the stored immediate-parent `reply_to` edge. Every
+traversed row must belong to the focus's project and must reverse its
+immediate parent's sender and recipient (the Reply contract); self-
+addressed correspondence reverses to itself. A cycle, missing parent,
+cross-project parent or participant violation is
+`pigeonhole_malformed_history` and the page is refused rather than
+partially exposed. More than 128 ancestors is
+`pigeonhole_history_too_deep`.
+
+Three bounds are independent and are not conflated: `truncated` means the
+page was cut by `limit`; `depth_limited` means traversal stopped at 128
+levels; more than 10,000 traversed nodes is `pigeonhole_history_too_large`.
+The node budget limits expansion (the child query is bounded by the
+remaining budget), so a wide thread is refused rather than silently
+truncated. Root discovery, validation and page construction share one
+read-only snapshot.
+
+Lists are newest first (`created_at DESC, id DESC`); a conversation is
+chronological (`created_at ASC, id ASC`). The id is the stable tie-breaker,
+so equal-second timestamps or a clock change may place a parent after its
+child; `root_id` is authoritative and page one is not guaranteed to start
+with the root row. Cursors are operation-scoped base64url positions, not
+authenticated tokens and not frozen snapshots; the `check` cursor keeps its
+original format.
+
+`sent` and `history` refuse an unknown project with `pigeonhole_not_found`
+instead of reporting an empty history. A withdrawn project remains readable
+with `project_live: false`; new `send` and `reply` stay refused. `check`
+keeps its existing unknown-project behaviour.
+
 Lifecycle is explicit and non-consuming: `send` commits a message to the
 recipient's inbox; `check` lists unacknowledged envelopes in stable
 `(created_at, id)` order and never marks read; `read` records first-read
@@ -3430,13 +3483,15 @@ project is withdrawn; **new** messages and replies are refused
 insert statement, so a concurrent withdrawal cannot be raced into a new
 row.
 
-Surfaces: `mpm pigeonhole send|check|read|ack|reply|address` and the
-read-only-shape `mpm_pigeonhole` MCP tool with the same six actions. Both
+Surfaces: `mpm pigeonhole
+send|check|read|ack|reply|address|sent|history|show|conversation` and the
+read-only-shape `mpm_pigeonhole` MCP tool with the same ten actions. Both
 call one service. The human empty inbox prints exactly `GTFO`; JSON and
-MCP return an empty typed `messages` array and never that literal.
-`mpm pigeonhole check` is the authoritative discovery path. The
-existing `mpm check` engineering-queue command is a different command
-and is unchanged.
+MCP return an empty typed `messages` array and never that literal. The
+new views are not inboxes: they print explicit prose instead of the
+sentinel. `mpm pigeonhole check` is the authoritative outstanding-inbox
+path. The existing `mpm check` engineering-queue command is a different
+command and is unchanged.
 
 `read_wake_context` accepts the optional pair `pigeonhole_project_id` and
 `pigeonhole_address` (both or neither). When supplied, the payload's

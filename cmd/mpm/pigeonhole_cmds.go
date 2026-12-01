@@ -42,11 +42,19 @@ func handlePigeonhole(args []string) int {
 		return runPigeonholeVerb(rest, pigeonholeReplyVerb)
 	case "address":
 		return runPigeonholeVerb(rest, pigeonholeAddressVerb)
+	case "sent":
+		return runPigeonholeVerb(rest, pigeonholeSentVerb)
+	case "history":
+		return runPigeonholeVerb(rest, pigeonholeHistoryVerb)
+	case "show":
+		return runPigeonholeVerb(rest, pigeonholeShowVerb)
+	case "conversation":
+		return runPigeonholeVerb(rest, pigeonholeConversationVerb)
 	case "help", "-h", "--help":
 		printPigeonholeHelp()
 		return 0
 	default:
-		usererror.Error("mpm pigeonhole: unknown verb %q (available: send, check, read, ack, reply, address)", sub)
+		usererror.Error("mpm pigeonhole: unknown verb %q (available: send, check, read, ack, reply, address, sent, history, show, conversation)", sub)
 		return 1
 	}
 }
@@ -367,10 +375,100 @@ func pigeonholeAddressVerb(store *pigeonhole.Store, f *pigeonholeFlags) (interfa
 	}, nil
 }
 
+// ── Pigeonholes 002: query-only verbs ─────────────────────────────────────
+
+func pigeonholeSentVerb(store *pigeonhole.Store, f *pigeonholeFlags) (interface{}, error) {
+	limit := 0
+	if f.limitSet {
+		limit = f.limit
+	}
+	return store.Sent(pigeonhole.SentParams{
+		ProjectID: f.projectID,
+		Address:   f.address,
+		Limit:     limit,
+		Cursor:    f.cursor,
+	})
+}
+
+func pigeonholeHistoryVerb(store *pigeonhole.Store, f *pigeonholeFlags) (interface{}, error) {
+	limit := 0
+	if f.limitSet {
+		limit = f.limit
+	}
+	return store.History(pigeonhole.HistoryParams{
+		ProjectID: f.projectID,
+		Address:   f.address,
+		Limit:     limit,
+		Cursor:    f.cursor,
+	})
+}
+
+func pigeonholeShowVerb(store *pigeonhole.Store, f *pigeonholeFlags) (interface{}, error) {
+	msg, err := store.Show(f.messageID, f.address)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]interface{}{
+		"success": true,
+		"message": msg,
+	}, nil
+}
+
+func pigeonholeConversationVerb(store *pigeonhole.Store, f *pigeonholeFlags) (interface{}, error) {
+	limit := 0
+	if f.limitSet {
+		limit = f.limit
+	}
+	return store.Conversation(pigeonhole.ConversationParams{
+		MessageID: f.messageID,
+		Address:   f.address,
+		Limit:     limit,
+		Cursor:    f.cursor,
+	})
+}
+
 // renderPigeonhole prints the human form. The empty inbox is exactly
-// "GTFO"; JSON and MCP never contain that literal.
+// "GTFO"; JSON and MCP never contain that literal. The Pigeonholes 002
+// views are not inboxes and deliberately print explicit prose instead of
+// inheriting the sentinel.
 func renderPigeonhole(out interface{}) int {
 	switch v := out.(type) {
+	case *pigeonhole.SentPage:
+		if len(v.Messages) == 0 {
+			fmt.Println("No sent correspondence.")
+			return 0
+		}
+		for _, e := range v.Messages {
+			fmt.Printf("%s  -> %-16s  %-12s  %s  (%s)\n",
+				e.ID, e.Recipient, pigeonholeSentStatus(e.ReadAt, e.AcknowledgedAt),
+				e.Subject, formatPigeonholeTime(e.CreatedAt))
+		}
+		return 0
+	case *pigeonhole.HistoryPage:
+		if len(v.Messages) == 0 {
+			fmt.Println("No acknowledged correspondence.")
+			return 0
+		}
+		for _, e := range v.Messages {
+			ack := "acknowledged"
+			if e.AcknowledgedAt != nil {
+				ack = formatPigeonholeTime(*e.AcknowledgedAt)
+			}
+			fmt.Printf("%s  <- %-16s  %s  %s  (%s)\n",
+				e.ID, e.Sender, ack, e.Subject, formatPigeonholeTime(e.CreatedAt))
+		}
+		return 0
+	case *pigeonhole.ConversationPage:
+		if len(v.Messages) == 0 {
+			fmt.Println("No messages in this conversation.")
+			return 0
+		}
+		for _, e := range v.Messages {
+			fmt.Printf("%s%s → %s  %s  (%s)\n",
+				strings.Repeat("  ", e.Depth), e.Sender, e.Recipient,
+				e.Subject, formatPigeonholeTime(e.CreatedAt))
+		}
+		return 0
 	case map[string]interface{}:
 		if page, ok := v["messages"].([]pigeonhole.Envelope); ok {
 			if len(page) == 0 {
@@ -425,6 +523,20 @@ func formatPigeonholeTime(unix int64) string {
 	return time.Unix(unix, 0).UTC().Format("2006-01-02 15:04:05Z")
 }
 
+// pigeonholeSentStatus derives the recipient-side status from the one
+// stored attribution. Delivery is the commit itself (created_at), so there
+// is no separate delivered state to invent.
+func pigeonholeSentStatus(readAt, acknowledgedAt *int64) string {
+	switch {
+	case acknowledgedAt != nil:
+		return "acknowledged"
+	case readAt != nil:
+		return "read"
+	default:
+		return "unread"
+	}
+}
+
 func derefPigeonhole(s *string) string {
 	if s == nil {
 		return ""
@@ -457,8 +569,24 @@ a runtime or triggers execution.
   address  report a mailbox identity and its outstanding count
              --project <cpj-id> --address <addr> [--json]
 
+  sent     list correspondence you sent, newest first (read-only)
+             --project <cpj-id> --address <addr>
+             [--limit N] [--cursor <opaque>] [--json]
+  history  list acknowledged correspondence you received, newest first
+             --project <cpj-id> --address <addr>
+             [--limit N] [--cursor <opaque>] [--json]
+  show     fetch one full message YOU SENT (never marks it read)
+             --id <msg-id> --address <addr> [--json]
+  conversation
+           reconstruct the thread around one message, oldest first
+             --id <msg-id> --address <addr>
+             [--limit N] [--cursor <opaque>] [--json]
+
 The empty human inbox prints exactly: GTFO
 JSON and MCP return an empty typed "messages" array and never GTFO.
+sent, history and conversation are query-only views of the same rows:
+they never mark read, acknowledge or mutate. An empty one prints explicit
+prose, not GTFO, because it is not an inbox.
 The address is a caller-supplied label in the existing single-operator
 trust domain; it is not authenticated identity.`)
 	return 0
