@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -885,24 +886,38 @@ func TestOrientationSortedCandidateOrder(t *testing.T) {
 	}
 }
 
-// TestOrientationDoesNotTouchTheProductionWorkspace is a guard: the
-// orientation surface must never reach outside the disposable workspace.
+// TestOrientationDoesNotTouchTheProductionWorkspace is a STATIC guard.
+//
+// On 2026-12-02 a manual smoke test wrote to the PRODUCTION substrate
+// because a disposable workspace had been exported under the wrong
+// variable name. This guard reads the SOURCE of the relevant subprocess
+// helpers and requires a disposable workspace pin in every function that
+// starts a process.
+//
+// What it proves, narrowly:
+//
+//   - every relevant helper function uses `exec.Command` OR
+//     `exec.CommandContext` and carries a RECOGNISED disposable pin —
+//     `"MPM_WORKSPACE="+ws` (a t.TempDir workspace) or `testenv.Env(t)`,
+//     which pins a temp workspace by construction;
+//   - a hardcoded absolute workspace (production or any other path) is
+//     refused, and a bare mention of the literal MPM_WORKSPACE in a
+//     comment or an unrelated string does NOT count as a pin.
+//
+// What it does NOT prove, and must never be claimed:
+//
+//   - that the runtime value of `ws` is disposable. Static source
+//     inspection cannot follow a caller's value through a parameter;
+//   - that the Go test harness is hermetic at runtime. That comes from
+//     `testenv.Env` and from the fail-closed manual wrapper documented
+//     in docs/dev/pigeonholes-003-evidence.md §9;
+//   - anything about a manually typed shell command. The 2026-12-02
+//     incident was a manual shell mistake, which no source guard can
+//     prevent.
+//
+// The negative controls are executable unit tests below, not assertions
+// in prose: TestOrientationWorkspacePinNegativeControls.
 func TestOrientationDoesNotTouchTheProductionWorkspace(t *testing.T) {
-	// A STATIC guard, not a runtime one.
-	//
-	// On 2026-12-02 a manual smoke test wrote to the PRODUCTION substrate
-	// because a disposable workspace had been exported under a variable
-	// name the binary does not read. A runtime check ("does a production
-	// database exist on this host?") proves nothing: the database exists
-	// and the failure is a MISSING OVERRIDE, not a missing file.
-	//
-	// So the guard reads the source of every subprocess helper in this
-	// slice and requires that each function which starts a process pins
-	// MPM_WORKSPACE. A helper that can launch the binary without an
-	// explicit workspace is exactly the defect that caused the incident.
-	//
-	// The check is per FUNCTION, not per line: the override may be
-	// applied to a command's Env a few lines below the exec.Command call.
 	entries, err := os.ReadDir(".")
 	if err != nil {
 		t.Fatal(err)
@@ -910,7 +925,10 @@ func TestOrientationDoesNotTouchTheProductionWorkspace(t *testing.T) {
 	checked := 0
 	for _, e := range entries {
 		name := e.Name()
-		if e.IsDir() || !strings.HasSuffix(name, "_test.go") || !strings.Contains(name, "orientation") {
+		// The orientation restore tests borrow pigeonRestoreRun from
+		// pigeonhole_restore_test.go, so that helper is in scope too.
+		inScope := strings.Contains(name, "orientation") || name == "pigeonhole_restore_test.go"
+		if e.IsDir() || !strings.HasSuffix(name, "_test.go") || !inScope {
 			continue
 		}
 		body, err := os.ReadFile(name)
@@ -918,14 +936,22 @@ func TestOrientationDoesNotTouchTheProductionWorkspace(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, fn := range splitTestFunctions(string(body)) {
-			if !strings.Contains(fn.body, "exec.Command(") {
+			self := false
+			for _, n := range orientationGuardSelfNames {
+				if strings.HasPrefix(fn.name, n+"(") {
+					self = true
+					break
+				}
+			}
+			if self || !orientationStartsProcess(fn.body) {
 				continue
 			}
 			checked++
-			if !strings.Contains(fn.body, "MPM_WORKSPACE") {
-				t.Errorf("%s: %s starts a process without pinning MPM_WORKSPACE. "+
-					"A subprocess without an explicit workspace resolves to $HOME/.mpm "+
-					"(the PRODUCTION substrate) through the documented fallback chain.",
+			if !orientationWorkspacePinOK(fn.body) {
+				t.Errorf("%s: %s starts a process without a RECOGNISED disposable "+
+					"MPM_WORKSPACE pin. Accepted pins are \"MPM_WORKSPACE=\"+ws "+
+					"(a t.TempDir workspace) or testenv.Env(t). A bare mention, "+
+					"a hardcoded path, or an unrecognised constructor does not count.",
 					name, fn.name)
 			}
 		}
@@ -973,4 +999,118 @@ func splitTestFunctions(src string) []testFunction {
 	}
 	flush()
 	return out
+}
+
+// orientationStartsProcess recognises BOTH ways this repository starts a
+// subprocess. The old guard only looked at exec.Command, so a helper
+// using exec.CommandContext with no pin slipped through.
+func orientationStartsProcess(body string) bool {
+	return strings.Contains(body, "exec.Command(") ||
+		strings.Contains(body, "exec.CommandContext(")
+}
+
+// orientationWorkspacePinOK reports whether a function body carries a
+// RECOGNISED disposable workspace pin.
+//
+// A production value is refused even when it is spelled as a pin. A
+// bare literal MPM_WORKSPACE in a comment or a string is refused: the
+// pin must be the assignment value itself.
+func orientationWorkspacePinOK(body string) bool {
+	// A hardcoded absolute path is never disposable, whatever it points
+	// at. This is the negative control Charlie demonstrated: the old
+	// guard passed `MPM_WORKSPACE=/home/v/.mpm`.
+	if orientationAbsoluteWorkspaceRe.MatchString(body) {
+		return false
+	}
+	// testenv.Env pins a t.TempDir workspace and HOME by construction.
+	if strings.Contains(body, "testenv.Env(") {
+		return true
+	}
+	// WithExtra/append must actually carry the disposable value.
+	if !orientationDisposablePinRe.MatchString(body) {
+		return false
+	}
+	return true
+}
+
+var (
+	// The `=` is INSIDE the quoted literal: the helpers write
+	// `"MPM_WORKSPACE="+ws`, not `"MPM_WORKSPACE"+ws`.
+	orientationDisposablePinRe     = regexp.MustCompile(`"MPM_WORKSPACE="\s*\+\s*ws\b`)
+	orientationAbsoluteWorkspaceRe = regexp.MustCompile("MPM_WORKSPACE\\s*=\\s*[\"'`]?/(?:home|tmp|var|etc|usr|root)/")
+
+	// The guard's own functions contain `exec.Command` as literal
+	// source in their negative-control fixtures. They are not
+	// subprocess helpers; inspecting them would be circular.
+	orientationGuardSelfNames = []string{
+		"TestOrientationDoesNotTouchTheProductionWorkspace",
+		"orientationStartsProcess",
+		"orientationWorkspacePinOK",
+		"TestOrientationWorkspacePinNegativeControls",
+	}
+)
+
+// TestOrientationWorkspacePinNegativeControls exercises the guard's own
+// predicate with the demonstrated failure modes. These are not prose
+// claims about what the guard would do — they are executed assertions.
+func TestOrientationWorkspacePinNegativeControls(t *testing.T) {
+	cases := []struct {
+		name   string
+		body   string
+		starts bool
+		pinned bool
+	}{
+		{
+			name:   "no pin",
+			body:   `cmd := exec.Command(bin, args...)`,
+			starts: true, pinned: false,
+		},
+		{
+			name:   "production value is refused",
+			body:   `cmd.Env = append(os.Environ(), "MPM_WORKSPACE=/home/v/.mpm")`,
+			starts: false, pinned: false,
+		},
+		{
+			// The exact failure mode Charlie demonstrated against the
+			// old guard: a real process start plus a production value.
+			name:   "process start with production value is refused",
+			body:   `cmd := exec.CommandContext(ctx, bin); cmd.Env = []string{"MPM_WORKSPACE=/home/v/.mpm"}`,
+			starts: true, pinned: false,
+		},
+		{
+			name:   "CommandContext with no pin",
+			body:   `cmd := exec.CommandContext(ctx, bin, args...)`,
+			starts: true, pinned: false,
+		},
+		{
+			name:   "a comment mentioning the variable is not a pin",
+			body:   "// MPM_WORKSPACE is set elsewhere\ncmd := exec.Command(bin)",
+			starts: true, pinned: false,
+		},
+		{
+			name:   "an unrelated string is not a pin",
+			body:   `fmt.Println("MPM_WORKSPACE")\ncmd := exec.Command(bin)`,
+			starts: true, pinned: false,
+		},
+		{
+			name:   "disposable WithExtra pin",
+			body:   `cmd.Env = testenv.WithExtra(t, "MPM_WORKSPACE="+ws, "MPM_SCHEDULER_DISABLED=1")`,
+			starts: false, pinned: true,
+		},
+		{
+			name:   "testenv default pins by construction",
+			body:   `cmd.Env = testenv.Env(t)`,
+			starts: false, pinned: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := orientationStartsProcess(tc.body); got != tc.starts {
+				t.Errorf("startsProcess = %v, want %v", got, tc.starts)
+			}
+			if got := orientationWorkspacePinOK(tc.body); got != tc.pinned {
+				t.Errorf("workspacePinOK = %v, want %v", got, tc.pinned)
+			}
+		})
+	}
 }

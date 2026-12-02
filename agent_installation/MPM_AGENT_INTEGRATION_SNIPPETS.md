@@ -187,6 +187,29 @@ Orientation is never inferred from the prompt, the model, the provider,
 the credentials, recent correspondence, recent assignments, the working
 directory, the git remote, or a host lifecycle project id.
 
+## Opt-in conversational workflow (operator's choice)
+
+**No environment variables are needed for this workflow.** At session
+start the operator says "You are Charlie". The agent passes that label to
+the resolver explicitly:
+
+```
+mpm_orientation  action=resolve  agent_id=charlie
+# or, on the CLI:
+mpm orientation resolve --agent charlie --json
+```
+
+Keep the successfully resolved project and pigeonhole address for the
+current session. When the operator asks to "Check", use the resolver's
+returned retrieval parameters. If the resolution refuses or is ambiguous,
+report the typed outcome and ask. Never configure or revoke an orientation
+from a session-start instruction, and never infer identity from unrelated
+conversation.
+
+The operator's statement is **explicit context**, not automatic identity
+inference by the substrate: the resolver reads only the configured
+relation for the label it is given. It is not framework session binding.
+
 # The canonical managed block (host-neutral)
 
 The block below is the **universal managed block** — host-neutral,

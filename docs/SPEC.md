@@ -3598,6 +3598,16 @@ describes that process, not the connected client. Where per-client context
 matters, the caller passes the agent explicitly, or the process is launched
 with the correct variables for that one logical agent.
 
+The operator's chosen workflow is the simple **opt-in** form and needs no
+environment variables: at session start the operator says "You are
+Charlie", and the agent calls `mpm_orientation` with `action=resolve` and
+`agent_id=charlie` (or `mpm orientation resolve --agent charlie --json`).
+It retains the resolved project and address for the current session and
+uses the returned retrieval parameters when asked to "Check". A refusal is
+reported and clarified; the agent never configures, revokes or infers an
+identity from unrelated conversation. The operator's statement is explicit
+context, not automatic identity inference by the substrate.
+
 ## 7. Core Stability
 
 The following concepts define MPM. They should change rarely.

@@ -220,6 +220,15 @@ a session. An OpenCode process serves one logical agent at a time, so the
 process-level fallback is the right shape here; a server that serves
 several clients must pass the agent explicitly instead.
 
+**The operator's chosen workflow needs none of these variables.** At
+session start the operator says "You are Charlie"; the agent calls
+`mpm_orientation` with `action=resolve` and `agent_id=charlie` (or
+`mpm orientation resolve --agent charlie --json` on the CLI), keeps the
+resolved project and address for the session, and uses the returned
+retrieval parameters when the operator asks to "Check". The label is
+explicit operator-supplied context, never an inference by the substrate
+from the prompt, the model, `ctx.sessionID` or an earlier assignment.
+
 ### Semantic Contract: Session End ≠ Claimed Complete
 
 > **An OpenCode session ending does not automatically emit `claimed_complete`.**

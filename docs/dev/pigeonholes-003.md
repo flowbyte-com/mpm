@@ -386,6 +386,17 @@ resolves to the same orientation under three different framework/model
 launch environments, and two distinct agents resolve concurrently in
 separate processes against the same substrate.
 
+**The operator's chosen conversational workflow is the simple opt-in form.**
+No environment variables are needed: at session start the operator says
+"You are Charlie", and the agent calls `mpm_orientation` with
+`action=resolve` and `agent_id=charlie` (or
+`mpm orientation resolve --agent charlie --json` on the CLI). It keeps the
+successfully resolved project and address for the current session and
+uses the returned retrieval parameters when asked to "Check". A refusal
+is reported and clarified; the agent never configures, revokes or infers
+an identity from unrelated conversation. The operator's statement is
+explicit context, not automatic identity inference by the substrate.
+
 HAL is unchanged.
 
 ## 7. Restore and compatibility

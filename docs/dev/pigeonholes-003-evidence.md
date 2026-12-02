@@ -22,6 +22,43 @@ sentinels: agent_orientation_v1, pigeonholes_v1, pigeonholes_history_v1
 never broadcasts it) and **present** in `CanonicalMPMSchema` (so a
 legitimate dump declaring it restores).
 
+### 1.1 Measured schema delta — fresh disposable databases
+
+Both binaries were run through the fail-closed wrapper (§9) against
+separate disposable workspaces under `/tmp/opencode/p003-disposable`, with
+disposable HOME/XDG/TMPDIR. No production path was used.
+
+| measure | base `6f4e6030` | head `805a277b` | delta |
+|---|---:|---:|---:|
+| tables (non-`sqlite_`) | 98 | 99 | +1 |
+| **named (explicit) indexes** | 140 | 143 | +3 |
+| SQLite autoindexes | 69 | 70 | +1 |
+| all indexes | 209 | 213 | +4 |
+| migration sentinels | 25 | 26 | +1 |
+
+**Counting conventions must not be mixed.** The incident verification's
+"209 indexes" counts **all** indexes including SQLite autoindexes; the
+review's "140→143" counts **explicit named indexes only**. Both are
+correct for what they count. The three named indexes added by this slice
+are `idx_agent_orientation_current`, `idx_agent_orientation_address` and
+`idx_agent_orientation_project`; the single added autoindex is the
+primary-key index on `(agent_id, project_id)`.
+
+### 1.2 Measured tool-surface inventory
+
+| convention | base | head | what it counts |
+|---|---:|---:|---|
+| `len(tools.Registry)` | 22 | **24** | substrate entries only; no `mpm_help`, no `mpm_route` |
+| Registry + `mpm_help` | 23 | **25** | the compact-surface policy helper's convention; excludes `mpm_route` |
+| full MCP `tools/list` (`MPM_EXPOSE_ALL_TOOLS=1`) | 25 | **26** | measured over stdio JSON-RPC: 24 Registry entries plus the `mpm_help` and `mpm_route` closures |
+
+The full-surface figure was **measured**, not extrapolated from the
+component counts: a stdio JSON-RPC `initialize` + `tools/list` against
+`.build/bin/mpm-mcp` returned 26 named tools, including both
+`mpm_orientation` and `mpm_route`. `docs/library/CONTEXT_EXPOSURE.md` now
+records all three conventions; its byte and token figures remain the
+Sept 2026 measurements and are explicitly labelled as such.
+
 ## 2. Query plans (disposable database with the 003 migration applied)
 
 ```
@@ -178,8 +215,10 @@ newest entry predates the incident, so no audit row was written.
 ### 6.2 What was NOT touched
 
 - the live correspondence project `cpj-f2fe1ca0fc4475d6` and its two
-  messages (`msg-3d1ff4cf4fa47c08`, `msg-63fd8b1e7470c834`) — unchanged and
-  unacknowledged exactly as before;
+  messages (`msg-3d1ff4cf4fa47c08`, `msg-63fd8b1e7470c834`). Both messages
+  were already **read and acknowledged** long before this incident, and
+  they remain so; no read, acknowledgement or body was changed by the
+  incident or the revert.
 - every other row of the production database;
 - the installed binaries — nothing was installed or replaced.
 
@@ -206,6 +245,34 @@ DELETE FROM projects WHERE id = 'cpj-0123456789abcdef';
 | `PRAGMA foreign_key_check` | 0 violations |
 | `PRAGMA integrity_check` | `ok` |
 | `pigeonhole_messages` for the live project | 2 (unchanged) |
+| 14-column correspondence digest | `183f48651677d398c34a356562bb97643601c3c5f32feb90fd772d81c0de6f58` — unchanged |
+
+### 6.4.1 Independent verification and its limitation
+
+Bravo independently verified the recovery; the full report is
+`/home/v/incident-evidence/pigeonholes-003/INCIDENT-VERIFICATION-REPORT.md`
+and the PR comment `7347150471`.
+
+- The schema inventory equals the independently recorded Pigeonholes 002
+  state (25 migration sentinels, 98 tables, 209 indexes including
+  autoindexes), `integrity_check = ok`, `foreign_key_check` = 0.
+- The complete 14-column correspondence digest is byte-identical across
+  the P002 pre-update dump, the preserved incident backup and recovered
+  production. Both messages are read and acknowledged: the request was
+  read by `charlie` at 2026-12-01T12:54:14Z and acknowledged at
+  12:54:18Z; the reply was read by `alpha` at 13:26:54Z and acknowledged
+  at 13:28:24Z — all many hours before this incident.
+- No orientation artifact, no test project row and no orphaned reference
+  remain. The preserved backup contains the incident artifacts and is
+  explicitly a **post-incident / pre-revert** snapshot — it is **not** a
+  pre-incident backup.
+
+**Limitation:** exact whole-database byte equivalence to the instant
+before 10:14:14 cannot be reconstructed, because no full pre-incident
+snapshot exists. A clean `integrity_check` is not historical proof. The
+recovery conclusion rests on schema identity, the unchanged correspondence
+digest, the preserved post-incident snapshot and the absence of residual
+artifacts — not on a hypothetical full comparison.
 
 The production database is back to its **pre-003** state, so the
 `agent_orientation_v1` migration will apply cleanly once the slice is
@@ -255,9 +322,16 @@ framework execution.
 
 ## 8. Gates
 
-All gates were run on the committed tree (`1d60f00fe3ec5d1c01dd334fb5129d180e5c9a8e`,
-tree `e13c763ede209da11cd12da8b64df046209c772d`) in the isolated worktree
-`/home/v/projects/mpm-pigeonholes-003-wt`.
+**Execution-tree attribution (corrected).** The local gates below were
+executed on the **implementation commit** `8862a24726150ab135a9a9f33a51d0a720d7cfd7`
+(tree `6f5dffb3eae33a6e83ff53e0184a4b99bfe6dc87`) in the isolated worktree
+`/home/v/projects/mpm-pigeonholes-003-wt` — the `make build` line in the
+gate log stamps `buildinfo.Commit=8862a247…`. An earlier version of this
+record attributed them to `1d60f00f`; that was inaccurate. The two
+follow-up commits (`1d60f00f`, `805a277b`) changed documentation only.
+Exact-head CI (`46877896541`) ran on the final approved head
+`805a277bbdfc371a1a2516a319af8ad7a251f6e3` (tree
+`2099cae72b95c68d8442d15d6b6df8cc776f1cae`) and all three jobs passed.
 
 | gate | command | result |
 |---|---|---|
@@ -354,3 +428,110 @@ guessed around). The commit carries the matching `Docs-Impact:` trailer.
 executed**. It is reported as not executed — neither passed nor failed.
 The substitute gates that did run are `go vet` (all three modules) and
 `mpm-lint --gate` with the measured delta above.
+
+## 9. Targeted corrections — execution evidence
+
+### 9.1 The restore test now executes
+
+`TestOrientationRestoreOfAPre003DumpThenMigration` used to match
+`CREATE TABLE IF NOT EXISTS agent_orientations` while the dump emits
+`CREATE TABLE agent_orientations`. It called `t.Skip` and was therefore a
+vacuous green. Correcting only the prefix would still have failed,
+because dropping matching LINES leaves the multi-line CREATE TABLE body
+behind.
+
+The fixture now removes **whole SQL statements**, each consumed from its
+first line through its terminating semicolon, and **requires** exactly one
+table statement, three index statements, one orientation INSERT and one
+sentinel INSERT. A missing or unexpected statement is a `t.Fatalf`, not a
+skip. It also asserts that no `agent_orientation` text remains in the
+rewritten dump.
+
+The test now asserts, in one run:
+
+- the pre-003 dump restores (rc 0);
+- `agent_orientation_v1` applies on the next open (table + sentinel);
+- the pre-existing correspondence row survives;
+- an orientation configured after the migration resolves to the expected
+  project and address;
+- `PRAGMA integrity_check = ok` and `PRAGMA foreign_key_check = 0`.
+
+Executed evidence (`evidence/targeted-corrections.log`):
+
+```
+=== RUN   TestOrientationRestoreOfAPre003DumpThenMigration
+--- PASS: TestOrientationRestoreOfAPre003DumpThenMigration (0.34s)
+PASS
+```
+
+### 9.2 Workspace isolation — fail-closed manual wrapper
+
+`evidence/bin/run-mpm-disposable.sh` is a small preflight for manual
+candidate-binary smoke tests. Before `exec` it requires:
+
+1. an explicit binary path in a designated candidate/worktree location —
+   installed binaries under `$HOME/.mpm/bin` are refused;
+2. an explicitly supplied `MPM_WORKSPACE` that resolves beneath
+   `MPM_DISPOSABLE_ROOT`;
+3. rejection of production (`~/.mpm`), the canonical checkout, unrelated
+   workspace paths and the allowed root itself;
+4. an existing workspace directory and a database that resolves inside
+   it;
+5. a disposable `HOME`, `XDG_*` and `TMPDIR` pinned beneath the workspace,
+   so offline tests cannot reach the operator's real configuration.
+
+Negative controls executed (no candidate binary was pointed at
+production):
+
+| case | exit |
+|---|---:|
+| empty `MPM_WORKSPACE` | 92 |
+| `MPM_WORKSPACE=/home/v/.mpm` | 93 |
+| `MPM_WORKSPACE=/home/v/src/mpm` | 93 |
+| installed binary as the candidate | 91 |
+| positive: disposable workspace, candidate binary | 0 |
+
+### 9.3 Workspace isolation — strengthened static guard
+
+`TestOrientationDoesNotTouchTheProductionWorkspace` was narrow: it
+checked only for the literal `MPM_WORKSPACE` in functions containing
+`exec.Command(`. Charlie demonstrated that it passed a **production
+value** and was blind to `exec.CommandContext(`. The guard now:
+
+- recognises **both** `exec.Command(` and `exec.CommandContext(`;
+- requires a **recognised disposable pin** — `"MPM_WORKSPACE="+ws`
+  (the `t.TempDir()` workspace variable) or `testenv.Env(t)`, which pins a
+  temp workspace and HOME by construction;
+- refuses a hardcoded absolute workspace path, a bare mention of the
+  variable in a comment or an unrelated string, and a `testenv.WithExtra`
+  that does not carry the workspace value;
+- inspects the `pigeonRestoreRun` helper in `pigeonhole_restore_test.go`
+   as well as the orientation helpers, and excludes the guard's own
+   functions (whose negative-control fixtures contain `exec.Command` as
+   literal source).
+
+`TestOrientationWorkspacePinNegativeControls` executes the guard's own
+predicate against the demonstrated failure modes; all seven cases pass
+(`evidence/targeted-corrections.log`).
+
+**This is static inspection and it is not runtime containment.** It
+cannot follow a caller's runtime value through a parameter, and it cannot
+prevent a manually typed shell command — which is exactly how the
+2026-12-02 incident happened. Runtime isolation comes from
+`internal/testenv` in the Go suite and from the fail-closed manual wrapper
+in §9.2. No new runtime containment subsystem was introduced.
+
+### 9.4 Conversational workflow documentation
+
+§1.4.1 of `agent_installation/mpm-agent-protocol.md` now documents the
+operator's chosen **opt-in** workflow: "You are Charlie" at session start
+→ `mpm_orientation action=resolve agent_id=charlie` (or
+`mpm orientation resolve --agent charlie --json`), retain the resolved
+project and address for the session, use the returned retrieval parameters
+for "Check", report and ask on a refusal, never configure or revoke from
+a session-start instruction, never infer identity from unrelated
+conversation, and distinguish explicitly supplied operator context from
+automatic identity inference by the substrate. No environment variables
+are required. The same contract is mirrored in
+`agent_installation/MPM_AGENT_INTEGRATION_SNIPPETS.md`, the OpenCode
+adapter README, `docs/dev/pigeonholes-003.md` and `docs/SPEC.md` §6.19.

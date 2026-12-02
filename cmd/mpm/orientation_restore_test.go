@@ -133,53 +133,101 @@ func TestOrientationBackupRestoreRoundTrip(t *testing.T) {
 	}
 }
 
-// TestOrientationRestoreOfAPre003DumpThenMigration proves a dump taken
-// before the orientation table existed restores, and that the next open
-// applies the migration and the resolver works against the migrated
-// database.
+// orientationPre003Dump rewrites a REAL dump into the shape a pre-003
+// binary emitted, by removing WHOLE SQL statements.
 //
-// The pre-003 shape is produced by removing the orientation objects from
-// a real dump: that is exactly what a dump taken by the previous binary
-// looks like.
-func TestOrientationRestoreOfAPre003DumpThenMigration(t *testing.T) {
-	ws := t.TempDir()
-	const project = "cpj-2121212121212121"
-	orientationSeedCLI(t, ws, project, "alpha", "alpha")
-
-	dumpPath := filepath.Join(t.TempDir(), "orientation-new.sql")
-	if out, errOut, code := orientRun(t, ws, nil, "backup", dumpPath); code != 0 {
-		t.Fatalf("backup: %d %s %s", code, out, errOut)
-	}
+// The previous version of this fixture did two things wrong:
+//
+//   - it matched `CREATE TABLE IF NOT EXISTS agent_orientations` while
+//     the dump actually emits `CREATE TABLE agent_orientations`, so the
+//     flag stayed false and the test silently skipped;
+//   - it dropped matching LINES, which left the multi-line CREATE TABLE
+//     body behind even if the prefix had been corrected.
+//
+// This version consumes each statement from its first line through its
+// terminating semicolon, and REQUIRES every expected statement to be
+// present exactly once. A fixture that cannot be constructed is a test
+// FAILURE, never a skip.
+func orientationPre003Dump(t *testing.T, dumpPath string) string {
+	t.Helper()
 	body, err := os.ReadFile(dumpPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	lines := strings.Split(string(body), "\n")
+
+	// The exact statement starts emitted by the 003 dump. Each is
+	// consumed whole, including continuation lines.
+	starts := []string{
+		"CREATE TABLE agent_orientations (",
+		"CREATE UNIQUE INDEX idx_agent_orientation_current",
+		"CREATE UNIQUE INDEX idx_agent_orientation_address",
+		"CREATE INDEX idx_agent_orientation_project",
+		"INSERT INTO agent_orientations VALUES(",
+		"INSERT INTO schema_migrations VALUES('agent_orientation_v1',",
+	}
+	// One table, three indexes, one seeded orientation row, one sentinel.
+	want := []int{1, 1, 1, 1, 1, 1}
+	counts := make([]int, len(starts))
+
 	kept := make([]string, 0, len(lines))
-	droppedTable := false
-	for _, line := range lines {
-		switch {
-		case strings.Contains(line, "CREATE TABLE IF NOT EXISTS agent_orientations"):
-			droppedTable = true
-			continue
-		case strings.Contains(line, "agent_orientations"):
-			// The indexes and the INSERT of the orientation rows.
-			continue
-		case strings.Contains(line, "'agent_orientation_v1'"):
-			// The migration sentinel.
+	for i := 0; i < len(lines); {
+		match := -1
+		for k, prefix := range starts {
+			if strings.HasPrefix(strings.TrimSpace(lines[i]), prefix) {
+				match = k
+				break
+			}
+		}
+		if match < 0 {
+			kept = append(kept, lines[i])
+			i++
 			continue
 		}
-		kept = append(kept, line)
+		counts[match]++
+		for i < len(lines) {
+			done := strings.HasSuffix(strings.TrimSpace(lines[i]), ";")
+			i++
+			if done {
+				break
+			}
+		}
 	}
-	if !droppedTable {
-		t.Skip("the dump did not carry the orientation table")
-	}
-	pre003 := filepath.Join(t.TempDir(), "orientation-pre003.sql")
-	if err := os.WriteFile(pre003, []byte(strings.Join(kept, "\n")), 0o600); err != nil {
-		t.Fatal(err)
+	for k, prefix := range starts {
+		if counts[k] != want[k] {
+			t.Fatalf("pre-003 fixture: expected %d statement starting %q, found %d; "+
+				"whole-block removal cannot be trusted, refusing to continue",
+				want[k], prefix, counts[k])
+		}
 	}
 
-	// Restore the pre-003 dump.
+	pre003 := filepath.Join(t.TempDir(), "orientation-pre003.sql")
+	filtered := strings.Join(kept, "\n")
+	if strings.Contains(filtered, "agent_orientation") {
+		t.Fatal("pre-003 fixture still contains orientation objects after whole-block removal")
+	}
+	if err := os.WriteFile(pre003, []byte(filtered), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return pre003
+}
+
+// TestOrientationRestoreOfAPre003DumpThenMigration proves a dump taken
+// before the orientation table existed restores, that the next open
+// applies agent_orientation_v1, that the existing correspondence survives,
+// and that the migrated database can be configured and resolved.
+func TestOrientationRestoreOfAPre003DumpThenMigration(t *testing.T) {
+	ws := t.TempDir()
+	const project = "cpj-2121212121212121"
+	messageID := orientationSeedCLI(t, ws, project, "alpha", "alpha")
+
+	dumpPath := filepath.Join(t.TempDir(), "orientation-new.sql")
+	if out, errOut, code := orientRun(t, ws, nil, "backup", dumpPath); code != 0 {
+		t.Fatalf("backup: %d %s %s", code, out, errOut)
+	}
+	pre003 := orientationPre003Dump(t, dumpPath)
+
+	// The pre-003 dump restores.
 	if out, errOut, code := pigeonRestoreRun(t, ws, "y\n", "restore-db", pre003); code != 0 {
 		t.Fatalf("restore the pre-003 dump: %d %s %s", code, out, errOut)
 	}
@@ -188,8 +236,9 @@ func TestOrientationRestoreOfAPre003DumpThenMigration(t *testing.T) {
 	if out, errOut, code := orientRun(t, ws, nil, "orientation", "list", "--json"); code != 0 {
 		t.Fatalf("the migration did not apply on the next open: %d %s %s", code, out, errOut)
 	}
+	db := pigeonOpenDB(t, ws)
 	var tables int
-	if err := pigeonOpenDB(t, ws).QueryRow(
+	if err := db.QueryRow(
 		`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='agent_orientations'`,
 	).Scan(&tables); err != nil {
 		t.Fatal(err)
@@ -198,7 +247,7 @@ func TestOrientationRestoreOfAPre003DumpThenMigration(t *testing.T) {
 		t.Fatal("the migration did not recreate the orientation table")
 	}
 	var sentinel int
-	if err := pigeonOpenDB(t, ws).QueryRow(
+	if err := db.QueryRow(
 		`SELECT COUNT(*) FROM schema_migrations WHERE id='agent_orientation_v1'`).Scan(&sentinel); err != nil {
 		t.Fatal(err)
 	}
@@ -206,15 +255,41 @@ func TestOrientationRestoreOfAPre003DumpThenMigration(t *testing.T) {
 		t.Fatalf("the migration sentinel count = %d, want 1", sentinel)
 	}
 
-	// The migrated database resolves an orientation configured after the
-	// migration.
+	// The existing correspondence survived the restore.
+	var messages int
+	if err := db.QueryRow(
+		`SELECT COUNT(*) FROM pigeonhole_messages WHERE id = ?`, messageID,
+	).Scan(&messages); err != nil {
+		t.Fatal(err)
+	}
+	if messages != 1 {
+		t.Fatalf("the pre-existing correspondence did not survive: %d rows for %s", messages, messageID)
+	}
+
+	// The migrated database can be configured and resolved.
 	orientConfigure(t, ws, "alpha", project, "alpha", true)
 	res, code := orientResolve(t, ws, []string{"MPM_AGENT_ID=alpha"})
 	if code != 0 {
 		t.Fatalf("the migrated orientation does not resolve: %+v", res)
 	}
-	if res["project_id"] != project {
+	if res["project_id"] != project || res["address"] != "alpha" {
 		t.Fatalf("resolved = %+v", res)
+	}
+
+	// Integrity and foreign-key validity after the whole round trip.
+	var integrity string
+	if err := db.QueryRow(`PRAGMA integrity_check`).Scan(&integrity); err != nil {
+		t.Fatal(err)
+	}
+	if integrity != "ok" {
+		t.Fatalf("integrity_check = %q", integrity)
+	}
+	var fkViolations int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_foreign_key_check`).Scan(&fkViolations); err != nil {
+		t.Fatal(err)
+	}
+	if fkViolations != 0 {
+		t.Fatalf("foreign_key_check found %d violations", fkViolations)
 	}
 }
 
