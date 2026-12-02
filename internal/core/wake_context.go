@@ -194,6 +194,22 @@ type WakeContextData struct {
 	// hint (Pigeonholes 001). Always present; checked=false when the
 	// caller supplied no explicit project/address pair.
 	Pigeonholes WakeContextPigeonholes `json:"pigeonholes"`
+	// Orientation is the persistent agent orientation (Pigeonholes 003).
+	// Always present.
+	//
+	// It is derived ONLY from the launch environment (MPM_AGENT_ID and
+	// friends) and the operator-configured rows. It is never inferred
+	// from the prompt, the model, the provider, the credentials, recent
+	// correspondence, recent assignments, the working directory, the git
+	// remote, the default mpm_cli attribution, or a host lifecycle
+	// project id.
+	//
+	// It carries NO correspondence body and NO reference: the
+	// outstanding figure is a COUNT. The status distinguishes missing
+	// context, a successful resolution, a typed refusal, an operational
+	// failure and a budget-induced omission, so a shed or failed
+	// resolution is never reported as an empty mailbox.
+	Orientation WakeContextOrientation `json:"orientation"`
 }
 
 // EpistemicPressureData is the structured payload of the substrate's
@@ -299,6 +315,68 @@ type WakeContextPigeonholes struct {
 	Truncated      bool                    `json:"truncated"`
 }
 
+// WakeContextOrientationCandidate is one alternative project in an
+// orientation ambiguity refusal. It carries no orientation claim: it is
+// a bounded list of what the operator could choose next.
+type WakeContextOrientationCandidate struct {
+	ProjectID   string `json:"project_id"`
+	Address     string `json:"address"`
+	IsCurrent   bool   `json:"is_current"`
+	ProjectLive bool   `json:"project_live"`
+}
+
+// WakeContextOrientationRetrieve is the exact retrieval instruction for
+// the resolved mailbox. It carries no correspondence body and no
+// reference.
+type WakeContextOrientationRetrieve struct {
+	Tool   string            `json:"tool,omitempty"`
+	Action string            `json:"action,omitempty"`
+	Params map[string]string `json:"params,omitempty"`
+}
+
+// WakeContextOrientation is the typed orientation outcome (Pigeonholes
+// 003). It is ALWAYS present in the delivered payload.
+//
+// The status distinguishes five states:
+//
+//	missing_agent_context  no agent label was supplied at all
+//	ok                     the orientation resolved
+//	<typed refusal>        unknown_agent, ambiguous_project, ...
+//	resolution_failed      the resolver could not complete
+//	budget_omitted         the field was shed to stay inside the 32 KB
+//	                       budget; recover it with `mpm orientation resolve`
+//
+// Checked is true only when the orientation actually resolved. A shed or
+// failed resolution therefore never reads as an empty mailbox.
+type WakeContextOrientation struct {
+	Status  string `json:"status"`
+	Checked bool   `json:"checked"`
+	// AgentID echoes the resolved label. It is the caller's own input,
+	// not a claim about a project.
+	AgentID string `json:"agent_id,omitempty"`
+	// ProjectID, Address, ProjectLive and ProjectSource are present only
+	// on a successful resolution.
+	ProjectID     string `json:"project_id,omitempty"`
+	Address       string `json:"address,omitempty"`
+	ProjectLive   bool   `json:"project_live,omitempty"`
+	ProjectSource string `json:"project_source,omitempty"`
+	// Unacknowledged is the outstanding correspondence COUNT.
+	Unacknowledged int `json:"unacknowledged"`
+	// Candidates is the bounded alternative list of an ambiguity
+	// refusal. It is never nil.
+	Candidates []WakeContextOrientationCandidate `json:"candidates"`
+	// CandidatesTruncated reports that the candidate list was cut by the
+	// resolver's bound.
+	CandidatesTruncated bool `json:"candidates_truncated"`
+	// Retrieve is the exact retrieval instruction for the resolved
+	// mailbox. It is empty on every refusal.
+	Retrieve WakeContextOrientationRetrieve `json:"retrieve"`
+	// Truncated reports a budget-induced omission.
+	Truncated bool `json:"truncated,omitempty"`
+	// Reason explains a refusal in prose. It is advisory only.
+	Reason string `json:"reason,omitempty"`
+}
+
 // OverdueWake is a single row in the wake-context overdue-wakes
 // surface. Derived from scheduled_wakes where fired=0 AND
 // target_time <= now. Slim payload: id, when it was due, what kind
@@ -314,6 +392,12 @@ type OverdueWake struct {
 	Kind        string `json:"kind,omitempty"`
 	OverdueSecs int64  `json:"overdue_secs"`
 }
+
+// wakeOrientationBudgetReason explains a budget-induced omission and
+// says how to recover the orientation. It is a constant so the shedding
+// path and its tests cannot drift.
+const wakeOrientationBudgetReason = "the orientation field was shed to stay inside the 32 KB wake budget; " +
+	"recover it with `mpm orientation resolve`"
 
 // EnforceSizeLimit marshals the wake-context data, checks it against
 // the MaxWakeContextBytes cap, and sheds the heaviest arrays first if
@@ -348,6 +432,20 @@ func EnforceSizeLimit(data *WakeContextData) ([]byte, error) {
 	// absence was a cap-induced drop and not "checked, none found".
 	for _, tier := range wakeContextTruncatedFieldNames { //nolint:gocritic // range is fine, switch is the actual control flow
 		switch tier {
+		case "orientation":
+			if data.Orientation.Status != "" && !data.Orientation.Truncated {
+				data.Orientation = WakeContextOrientation{
+					Status:     string(OrientationBudgetOmitted),
+					Checked:    false,
+					Truncated:  true,
+					Candidates: []WakeContextOrientationCandidate{},
+					Reason:     wakeOrientationBudgetReason,
+				}
+				b, _ = json.Marshal(data)
+				if len(b) <= MaxWakeContextBytes {
+					return b, nil
+				}
+			}
 		case "pigeonholes":
 			if len(data.Pigeonholes.Messages) > 0 {
 				data.Pigeonholes.Messages = make([]WakeContextPigeonhole, 0)
@@ -478,6 +576,9 @@ const MaxWakeContextBytes = 32 * 1024
 // already at 10 entries and is the heaviest single addition to the
 // payload under the Stage 2 cross-surface activity summary.
 var wakeContextTruncatedFieldNames = []string{
+	// orientation sheds first: it is entirely recoverable through the
+	// resolver, so dropping it costs the agent one call, not information.
+	"orientation",
 	"pigeonholes",
 	"available_skills",
 	"recent_activity",
@@ -803,7 +904,78 @@ func (dm *DatabaseManager) gatherWakeContext(markHandoffRead bool) (WakeContextD
 	data.AvailableSkills = populateAvailableSkills(dm, "all")
 	data.RecentActivity = dm.gatherRecentActivity(10)
 
+	// Pigeonholes 003: the persistent agent orientation.
+	//
+	// The resolver is READ-ONLY. It reads the operator-configured
+	// orientation rows and the outstanding-mail count in one consistent
+	// snapshot. It never marks a message read, acknowledges anything,
+	// claims an assignment, allocates or rotates a session, or consumes
+	// the handoff: orientation introduces NO new lifecycle behaviour.
+	//
+	// The context comes from the launch environment only. It is never
+	// inferred from the prompt, the model, the provider, the credentials,
+	// recent correspondence, recent assignments, the working directory,
+	// the git remote or the default mpm_cli attribution.
+	data.Orientation = dm.gatherOrientation()
+
 	return data, nil
+}
+
+// gatherOrientation resolves the persistent agent orientation for this
+// process's launch context.
+//
+// A resolution failure is reported as resolution_failed, never as an
+// empty mailbox: the agent must be able to tell "I have no mail" from
+// "I could not find out".
+func (dm *DatabaseManager) gatherOrientation() WakeContextOrientation {
+	params := MergeOrientationEnvParams(OrientationResolveParams{})
+	res, err := ResolveAgentOrientation(dm, params)
+	if err != nil {
+		return WakeContextOrientation{
+			Status:     string(OrientationResolutionFailed),
+			Checked:    false,
+			Candidates: []WakeContextOrientationCandidate{},
+			Reason:     "the orientation resolver could not complete: " + err.Error(),
+		}
+	}
+	return OrientationToWakeContext(res)
+}
+
+// OrientationToWakeContext projects a canonical resolution onto the
+// wake-context field.
+//
+// It is exported so every surface that renders an orientation (the wake
+// assembler, the `mpm wake` CLI) projects it identically.
+func OrientationToWakeContext(res *OrientationResolution) WakeContextOrientation {
+	out := WakeContextOrientation{
+		Status:              string(res.Status),
+		Checked:             res.Success,
+		AgentID:             res.AgentID,
+		Unacknowledged:      res.Unacknowledged,
+		Candidates:          make([]WakeContextOrientationCandidate, 0, len(res.Candidates)),
+		CandidatesTruncated: res.CandidatesTruncated,
+		Reason:              res.Reason,
+	}
+	if res.Success {
+		out.ProjectID = res.ProjectID
+		out.Address = res.Address
+		out.ProjectLive = res.ProjectLive
+		out.ProjectSource = res.ProjectSource
+		out.Retrieve = WakeContextOrientationRetrieve{
+			Tool:   res.Retrieve.Tool,
+			Action: res.Retrieve.Action,
+			Params: res.Retrieve.Params,
+		}
+	}
+	for _, c := range res.Candidates {
+		out.Candidates = append(out.Candidates, WakeContextOrientationCandidate{
+			ProjectID:   c.ProjectID,
+			Address:     c.Address,
+			IsCurrent:   c.IsCurrent,
+			ProjectLive: c.ProjectLive,
+		})
+	}
+	return out
 }
 
 // gatherRecentActivity returns the bounded cross-surface activity
@@ -1187,6 +1359,13 @@ func formatWakeContext(d WakeContextData) string {
 		personaLine += " [empty]"
 	}
 	lines = append(lines, personaLine)
+	// Pigeonholes 003: one orientation line. The typed field carries the
+	// full detail; the prose carries the answer an agent needs at a
+	// glance: which logical agent it is, which project and mailbox it is
+	// pointed at, and how much mail is waiting.
+	if d.Orientation.Status != "" {
+		lines = append(lines, formatWakeOrientation(d.Orientation))
+	}
 	if len(d.RecentTopics) > 0 {
 		lines = append(lines, "**Recent Topics:** "+strings.Join(d.RecentTopics, ", "))
 	}
@@ -1303,6 +1482,25 @@ func formatWakeContext(d WakeContextData) string {
 		lines = append(lines, formatContextualFocus(d.ContextualFocus))
 	}
 	return strings.Join(lines, "\n")
+}
+
+// formatWakeOrientation renders the orientation field as ONE line.
+//
+// A refusal is rendered as its typed status, so an agent can tell
+// "nothing is waiting" from "I am not oriented". The line never claims
+// an empty mailbox.
+func formatWakeOrientation(o WakeContextOrientation) string {
+	switch o.Status {
+	case string(OrientationOK):
+		return fmt.Sprintf("**Orientation:** %s → project %s, address %s (%d outstanding)",
+			o.AgentID, o.ProjectID, o.Address, o.Unacknowledged)
+	case string(OrientationMissingAgentContext):
+		return "**Orientation:** <none> (no agent label in the launch environment)"
+	case string(OrientationBudgetOmitted):
+		return "**Orientation:** <shed> (wake budget; resolve with `mpm orientation resolve`)"
+	default:
+		return fmt.Sprintf("**Orientation:** %s", o.Status)
+	}
 }
 
 // formatHandoff renders a Handoff as a structured block. Designed to be

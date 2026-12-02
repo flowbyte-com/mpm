@@ -95,6 +95,9 @@ func NewRouter() *CommandRouter {
 		"assignment": {Name: "assignment", Description: "Manage assignments (inbox|show|history|deliver|claim|delegate|record-review|handoff|create-project|create-root|record-approval)", MinArgs: 1, Help: printAssignmentHelp},
 		"pigeonhole": {Name: "pigeonhole", Description: "Durable project-scoped addressed correspondence (send|check|read|ack|reply|address|sent|history|show|conversation)", MinArgs: 1, Help: printPigeonholeHelp},
 
+		// Pigeonholes 003 — persistent, framework-neutral agent orientation.
+		"orientation": {Name: "orientation", Description: "Persistent, framework-neutral agent orientation (configure|list|revoke|resolve)", MinArgs: 1, Help: printOrientationHelp},
+
 		// Ingest / cascade / migrate
 		"ingest":  {Name: "ingest", Description: "Import from external SQLite"},
 		"cascade": {Name: "cascade", Description: "Materialize cascade intents"},
@@ -482,6 +485,8 @@ func (r *CommandRouter) Execute(args []string) int {
 		return handleAssignment(args[1:])
 	case "pigeonhole":
 		return handlePigeonhole(args[1:])
+	case "orientation":
+		return handleOrientation(args[1:])
 	case "lesson":
 		return handleLesson(args[1:])
 	case "hint":
@@ -705,6 +710,8 @@ func (r *CommandRouter) handleHelp(args []string) int {
 		helpFunc = printAssignmentHelp
 	case "pigeonhole":
 		helpFunc = printPigeonholeHelp
+	case "orientation":
+		helpFunc = printOrientationHelp
 	case "gateway":
 		helpFunc = printGatewayHelp
 	case "challenge":
@@ -855,6 +862,8 @@ func (r *CommandRouter) handleCommandHelp(name string, cmd *Command) int {
 		helpFunc = printAssignmentHelp
 	case "pigeonhole":
 		helpFunc = printPigeonholeHelp
+	case "orientation":
+		helpFunc = printOrientationHelp
 	case "gateway":
 		helpFunc = printGatewayHelp
 	case "challenge":
@@ -963,6 +972,7 @@ var commandsWithSubcommandDispatch = map[string]bool{
 	"session":     true, // add|search|show|shred|list
 	"assignment":  true, // inbox|show|history|deliver|claim|delegate|handoff
 	"pigeonhole":  true, // send|check|read|ack|reply|address|sent|history|show|conversation
+	"orientation": true, // configure|list|revoke|resolve
 	"engineering": true, // publish
 	"handoff":     true, // write|read|list|shred
 	"lesson":      true, // add|show|list|search|shred
@@ -1066,6 +1076,10 @@ var subcommandHelpOwners = map[string]bool{
 	"pigeonhole ack": true, "pigeonhole reply": true, "pigeonhole address": true,
 	"pigeonhole sent": true, "pigeonhole history": true,
 	"pigeonhole show": true, "pigeonhole conversation": true,
+	// Pigeonholes 003: each verb short-circuits on a help token before
+	// opening a database.
+	"orientation configure": true, "orientation list": true,
+	"orientation revoke": true, "orientation resolve": true,
 
 	// config — profile/component/capability print their own sub-pages;
 	// detect-embedding is the RETIRED probe, which must keep exiting
@@ -1468,6 +1482,7 @@ var opsSubcommandDescs = []struct {
 	{"session", "Session operations"},
 	{"assignment", "Assignment operations — inbox, deliver, claim, delegate, review, operator gate"},
 	{"pigeonhole", "Durable project-scoped addressed correspondence — send, check, read, ack, reply, address, sent, history, show, conversation"},
+	{"orientation", "Persistent, framework-neutral agent orientation — configure, list, revoke, resolve"},
 	{"memory", "Memory operations"},
 	{"reference", "Reference library"},
 	{"wake", "Show last session context"},
