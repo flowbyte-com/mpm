@@ -155,6 +155,40 @@ Explicit handoff tools (`mpm_handoff` action `write` / `read`)
 remain available for deliberate investigation, archival, or
 post-session creation.
 
+### 1.4 Agent orientation in the wake payload
+
+The full wake payload carries a typed `orientation` field: the logical
+agent's project, its project-scoped mailbox address, the outstanding
+correspondence count and the exact retrieval parameters for it. The
+status distinguishes **missing context** (no launch context was
+supplied), a **successful resolution**, a **typed refusal** (unknown
+agent, ambiguous project, withdrawn project, conflicting configuration,
+stale session binding, and the invalid-input variants), an **operational
+failure**, and a **budget-induced omission**.
+
+**Orientation is correspondence orientation, not permission.** Resolving
+an orientation grants no assignment, no lease, no claim, no attempt, no
+merge and no execution. It tells you where your mail is; it does not
+authorise you to act.
+
+The compact projection does not carry orientation. If the full payload
+reports `budget_omitted`, the orientation is recoverable at any time
+through `mpm orientation resolve` (or the read-only `mpm_orientation`
+tool) — you never need a stale copy of it.
+
+An orientation is **never inferred** from your prompt, your model, your
+provider, your credentials, recent correspondence, recent assignments,
+your working directory, your git remote, or a host lifecycle project
+id. Those are different identity domains, and none of them may select
+a project. The launch context is explicit — `MPM_AGENT_ID`,
+`MPM_AGENT_PROJECT`, `MPM_AGENT_ADDRESS`, or the `agent_id` parameter
+of the resolver — and it is **process-level**: a server that serves
+several clients describes its process, not the connected client. If
+your identity is per client, pass it explicitly.
+
+If the orientation is missing or refused, say so and ask. Do not guess a
+project, and do not treat a refused orientation as an empty mailbox.
+
 ---
 
 ## 2. DURING WORK — Persist meaningful state
