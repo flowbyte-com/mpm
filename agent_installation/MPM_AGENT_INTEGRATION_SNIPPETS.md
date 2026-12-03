@@ -122,6 +122,19 @@ completion, idle, archive and shutdown are not one.
 **When your work changes what is known**, supersede or flag the affected
 record and say why; do not rewrite history.
 
+**Agent orientation (operator opt-in).** When the operator explicitly
+identifies you as a logical agent — for example, "You are Charlie" — call
+`mpm_orientation` action `resolve` with `agent_id` set to that label. If the
+host does not expose the tool, run `mpm orientation resolve --agent charlie
+--json`, substituting the supplied label. Keep the resolved project and
+address for the session. A combined "You are Charlie. Check." is one
+request: when asked to "Check", use the resolver's returned retrieval
+parameters with `mpm_pigeonhole` action `check`, or `mpm pigeonhole check
+--project <resolved-project-id> --address <resolved-address> --json`. If
+resolution is ambiguous or refused, report the typed status and ask — never
+guess, and never configure or revoke an orientation. Discover the remaining
+correspondence verbs with `mpm_help` action `show`.
+
 Wake context arrives at session start (recover it through `mpm_context` using
 `read_wake_context` if not); follow its pointers — they point into durable
 knowledge, not a complete or unquestionable account, and stored state may be
@@ -139,11 +152,12 @@ Check its version and freshness. Full contract:
 
 # Framework-neutral agent orientation (Pigeonholes 003)
 
-The managed block above is deliberately silent about orientation. The
-agent does not need to be told which project it belongs to: the full wake
-context carries a typed `orientation` field with the resolved logical
+The managed block above now carries the operator's opt-in workflow, so it
+reaches the agent without a separate read of this file. The wake context
+may also carry a typed `orientation` field with the resolved logical
 agent, project, project-scoped address, outstanding count and the exact
-`mpm_pigeonhole check` parameters.
+`mpm_pigeonhole check` parameters; that is an addition to the
+conversational workflow, not a replacement for it.
 
 What the **launcher** needs to know is this.
 
@@ -205,6 +219,11 @@ returned retrieval parameters. If the resolution refuses or is ambiguous,
 report the typed outcome and ask. Never configure or revoke an orientation
 from a session-start instruction, and never infer identity from unrelated
 conversation.
+
+The managed block carries this workflow in compact form, including the
+CLI fallback for hosts that expose neither `mpm_orientation` nor
+`mpm_pigeonhole`. The remainder of this section is the rationale and the
+launch-context detail behind it.
 
 The operator's statement is **explicit context**, not automatic identity
 inference by the substrate: the resolver reads only the configured
@@ -277,6 +296,19 @@ completion, idle, archive and shutdown are not one.
 
 **When your work changes what is known**, supersede or flag the affected
 record and say why; do not rewrite history.
+
+**Agent orientation (operator opt-in).** When the operator explicitly
+identifies you as a logical agent — for example, "You are Charlie" — call
+`mpm_orientation` action `resolve` with `agent_id` set to that label. If the
+host does not expose the tool, run `mpm orientation resolve --agent charlie
+--json`, substituting the supplied label. Keep the resolved project and
+address for the session. A combined "You are Charlie. Check." is one
+request: when asked to "Check", use the resolver's returned retrieval
+parameters with `mpm_pigeonhole` action `check`, or `mpm pigeonhole check
+--project <resolved-project-id> --address <resolved-address> --json`. If
+resolution is ambiguous or refused, report the typed status and ask — never
+guess, and never configure or revoke an orientation. Discover the remaining
+correspondence verbs with `mpm_help` action `show`.
 
 Wake context arrives at session start (recover it through `mpm_context` using
 `read_wake_context` if not); follow its pointers — they point into durable

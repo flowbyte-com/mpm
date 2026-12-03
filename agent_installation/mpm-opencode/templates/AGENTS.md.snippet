@@ -44,6 +44,19 @@ completion, idle, archive and shutdown are not one.
 **When your work changes what is known**, supersede or flag the affected
 record and say why; do not rewrite history.
 
+**Agent orientation (operator opt-in).** When the operator explicitly
+identifies you as a logical agent — for example, "You are Charlie" — call
+`mpm_orientation` action `resolve` with `agent_id` set to that label. If the
+host does not expose the tool, run `mpm orientation resolve --agent charlie
+--json`, substituting the supplied label. Keep the resolved project and
+address for the session. A combined "You are Charlie. Check." is one
+request: when asked to "Check", use the resolver's returned retrieval
+parameters with `mpm_pigeonhole` action `check`, or `mpm pigeonhole check
+--project <resolved-project-id> --address <resolved-address> --json`. If
+resolution is ambiguous or refused, report the typed status and ask — never
+guess, and never configure or revoke an orientation. Discover the remaining
+correspondence verbs with `mpm_help` action `show`.
+
 Wake context arrives at session start (recover it through `mpm_context` using
 `read_wake_context` if not); follow its pointers — they point into durable
 knowledge, not a complete or unquestionable account, and stored state may be

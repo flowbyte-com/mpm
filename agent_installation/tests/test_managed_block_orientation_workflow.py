@@ -1,0 +1,401 @@
+"""
+test_managed_block_orientation_workflow.py — the operator's conversational
+orientation workflow must reach the agent in the ALWAYS-ON managed block.
+
+Why this exists
+---------------
+
+The Pigeonholes 003 review approved a live acceptance failure on
+2026-12-02 with two independent causes. One was a local OpenCode plugin
+reload; the other was a canonical instruction gap:
+
+  * `mpm-agent-protocol.md` §1.4.1 documented the workflow correctly,
+  * but the always-on managed block only pointed at the protocol, and
+  * the active OpenCode plugin exposes 17 tools that include neither
+    `mpm_orientation` nor `mpm_pigeonhole`.
+
+So the model received a path reference, not a behavioural instruction,
+and had no native tool to fall back on. A managed-block checksum PASS
+proved only that the block matched its canonical source; it did not prove
+the agent was told what to do.
+
+This suite pins the correction at the layer the agent actually reads:
+
+  1. CANONICAL — the host-neutral canonical block carries the workflow.
+  2. GENERATED — the checked-in OpenCode snippet carries it.
+  3. INSTALLED — the real installer writes it into AGENTS.md.
+  4. NON-VACUITY — the assertion rejects the previously installed block,
+     which contained no orientation paragraph at all.
+  5. OBSOLETE CLAIM — the canonical source no longer says the managed
+     block is "deliberately silent about orientation".
+  6. RESTART — the installation/update documentation requires a full host
+     restart and names the four post-restart checks.
+
+The assertion examines the generated, agent-facing instruction text. It
+does not merely search the full canonical protocol or surrounding docs.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+AGENT_INSTALLATION = REPO_ROOT / "agent_installation"
+CANONICAL_SOURCE = AGENT_INSTALLATION / "MPM_AGENT_INTEGRATION_SNIPPETS.md"
+RENDER_SCRIPT = AGENT_INSTALLATION / "scripts" / "render_managed_blocks.py"
+SNIPPET = (
+    AGENT_INSTALLATION / "mpm-opencode" / "templates" / "AGENTS.md.snippet"
+)
+INSTALLER = (
+    AGENT_INSTALLATION / "mpm-opencode" / "scripts"
+    / "install_agents_instructions.py"
+)
+README = REPO_ROOT / "README.md"
+INSTALL_DOC = AGENT_INSTALLATION / "INSTALL.md"
+UPDATE_DOC = REPO_ROOT / "docs" / "UPDATE.md"
+ADAPTER_README = AGENT_INSTALLATION / "mpm-opencode" / "README.md"
+
+OUTER_BEGIN = "<!-- BEGIN MPM-MANAGED SECTION:opencode-instructions -->"
+OUTER_END = "<!-- END MPM-MANAGED SECTION:opencode-instructions -->"
+
+# The paragraph's opening marker. Used by the negative control to remove
+# exactly the instruction under test and nothing else.
+ORIENTATION_HEADING = "**Agent orientation (operator opt-in).**"
+
+
+def _load_render_module():
+    spec = importlib.util.spec_from_file_location(
+        "_render_orientation_under_test", RENDER_SCRIPT,
+    )
+    assert spec and spec.loader, "the render script must be importable"
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+_render = _load_render_module()
+
+
+def _canonical_block() -> str:
+    return _render.extract_canonical_block(
+        CANONICAL_SOURCE.read_text(encoding="utf-8"),
+    )
+
+
+def _flat(text: str) -> str:
+    """Collapse whitespace so assertions test wording, not line wrapping."""
+    return re.sub(r"\s+", " ", text)
+
+
+def _without_orientation_paragraph(block: str) -> str:
+    """Return the block with the orientation paragraph removed.
+
+    This reproduces the shape of the previously installed block: the
+    always-on text ended with the wake/contract paragraph and carried no
+    orientation instruction at all.
+    """
+    lines = block.splitlines(keepends=True)
+    start = next(
+        (i for i, line in enumerate(lines) if ORIENTATION_HEADING in line),
+        None,
+    )
+    if start is None:
+        return block
+    end = start
+    while end < len(lines) and lines[end].strip():
+        end += 1
+    # Drop the paragraph and the blank separator that followed it.
+    return "".join(lines[:start] + lines[end + 1:])
+
+
+class ConversationalWorkflowAssertion:
+    """The required, agent-facing workflow — asserted as one unit.
+
+    Kept as a mixin-style helper so the positive tests and the negative
+    control evaluate EXACTLY the same predicate. A negative control with
+    its own hand-written predicate would prove nothing about this one.
+    """
+
+    def assert_conversational_orientation_workflow(self, text: str,
+                                                   where: str) -> None:
+        flat = _flat(text)
+
+        # 1. Explicit operator-supplied logical agent.
+        self.assertIn(
+            "When the operator explicitly identifies you as a logical agent",
+            flat, f"{where}: the block must state WHO supplies the label",
+        )
+        self.assertIn(
+            '"You are Charlie"', flat,
+            f"{where}: the block must name the canonical example",
+        )
+
+        # 2. Resolver action and the operator-supplied label.
+        self.assertRegex(
+            flat,
+            r"`mpm_orientation` action `resolve` with `agent_id` set to that "
+            r"label",
+            f"{where}: the block must name the resolver action and agent_id",
+        )
+
+        # 3. Orientation CLI fallback for hosts without the tool.
+        self.assertIn(
+            "`mpm orientation resolve --agent charlie --json`", flat,
+            f"{where}: the block must give the orientation CLI fallback",
+        )
+
+        # 4. Correspondence "Check" CLI fallback.
+        self.assertIn(
+            "`mpm pigeonhole check --project <resolved-project-id> "
+            "--address <resolved-address> --json`",
+            flat,
+            f"{where}: the block must give the correspondence check CLI "
+            f"fallback",
+        )
+
+        # 5. Session retention of the resolved project and address.
+        self.assertIn(
+            "Keep the resolved project and address for the session", flat,
+            f"{where}: the block must require session retention",
+        )
+
+        # 6. A combined request is answered in one turn.
+        self.assertIn(
+            'A combined "You are Charlie. Check." is one request', flat,
+            f"{where}: the combined request must not need two turns",
+        )
+
+        # 7. Typed refusal and ambiguity handling; no guessing, no config.
+        self.assertIn(
+            "If resolution is ambiguous or refused, report the typed status "
+            "and ask",
+            flat,
+            f"{where}: the block must report a typed refusal and ask",
+        )
+        self.assertIn(
+            "never guess, and never configure or revoke an orientation",
+            flat,
+            f"{where}: the block must forbid guessing and configuration",
+        )
+
+        # 8. Existing discovery path for the remaining correspondence verbs.
+        self.assertIn(
+            "Discover the remaining correspondence verbs with `mpm_help` "
+            "action `show`",
+            flat,
+            f"{where}: the block must point at the documented discovery path",
+        )
+
+
+class CanonicalBlockCarriesTheWorkflow(
+    ConversationalWorkflowAssertion, unittest.TestCase,
+):
+    """Layer 1 — the host-neutral canonical block."""
+
+    def test_canonical_block_carries_the_conversational_workflow(self):
+        self.assert_conversational_orientation_workflow(
+            _canonical_block(), "canonical managed block",
+        )
+
+    def test_the_block_carries_no_second_identity_mechanism(self):
+        """The correction is instruction delivery, not a new subsystem.
+
+        It must not mention environment variables, worktree bindings, a
+        framework selector or session binding as a prerequisite.
+        """
+        flat = _flat(_canonical_block())
+        for forbidden in (
+            "MPM_AGENT_ID",
+            "MPM_AGENT_PROJECT",
+            "MPM_AGENT_ADDRESS",
+            "worktree",
+            "framework selector",
+            "session binding",
+        ):
+            self.assertNotIn(
+                forbidden, flat,
+                f"the block must not require {forbidden!r}; the operator's "
+                f"conversational label is sufficient",
+            )
+
+
+class GeneratedAssetsCarryTheWorkflow(
+    ConversationalWorkflowAssertion, unittest.TestCase,
+):
+    """Layer 2 — the checked-in generated OpenCode snippet."""
+
+    def test_opencode_snippet_carries_the_conversational_workflow(self):
+        self.assert_conversational_orientation_workflow(
+            SNIPPET.read_text(encoding="utf-8"),
+            "generated OpenCode snippet",
+        )
+
+    def test_opencode_snippet_is_what_the_renderer_produces(self):
+        """The assertion above must examine GENERATED text, not a
+        hand-maintained copy: re-rendering converges byte-for-byte."""
+        rendered = _render.render_all(CANONICAL_SOURCE, AGENT_INSTALLATION)
+        self.assertEqual(
+            SNIPPET.read_text(encoding="utf-8"),
+            rendered["mpm-opencode"],
+            "the snippet must be the renderer's output",
+        )
+
+    def test_readme_managed_example_carries_the_workflow(self):
+        text = README.read_text(encoding="utf-8")
+        begin = text.index("<!-- BEGIN MPM-MANAGED README:managed-block -->")
+        end = text.index("<!-- END MPM-MANAGED README:managed-block -->")
+        self.assert_conversational_orientation_workflow(
+            text[begin:end], "README managed-block example",
+        )
+
+
+class InstalledBlockCarriesTheWorkflow(
+    ConversationalWorkflowAssertion, unittest.TestCase,
+):
+    """Layer 3 — what the real installer writes into AGENTS.md.
+
+    Runs against a DISPOSABLE HOME; the live installation is never read
+    for mutation and never written.
+    """
+
+    def setUp(self):
+        self.tmpdir = Path(tempfile.mkdtemp(prefix="mpm-orientation-block-"))
+        self.home = self.tmpdir / "home"
+        self.home.mkdir(parents=True, exist_ok=True)
+        self.target = self.home / ".config" / "opencode" / "AGENTS.md"
+        self.env = os.environ.copy()
+        self.env["HOME"] = str(self.home)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_the_installer_delivers_the_workflow_to_agents_md(self):
+        proc = subprocess.run(
+            [
+                sys.executable, str(INSTALLER),
+                "--scope", "user",
+                "--target", str(self.target),
+                "--snippet", str(SNIPPET),
+            ],
+            capture_output=True, text=True, env=self.env, timeout=120,
+        )
+        self.assertEqual(
+            proc.returncode, 0,
+            f"installer failed: {proc.stdout}\n{proc.stderr}",
+        )
+        installed = self.target.read_text(encoding="utf-8")
+        begin = installed.index(OUTER_BEGIN)
+        end = installed.index(OUTER_END) + len(OUTER_END)
+        self.assert_conversational_orientation_workflow(
+            installed[begin:end], "installed AGENTS.md managed region",
+        )
+
+
+class NonVacuity(ConversationalWorkflowAssertion, unittest.TestCase):
+    """Layer 4 — the assertion rejects the previously installed block.
+
+    The pre-correction block had no orientation paragraph: the managed
+    block was, in the canonical source's own words, "deliberately silent
+    about orientation". A test that passed on that block would not be
+    testing the correction.
+    """
+
+    def test_the_previously_installed_block_fails_the_assertion(self):
+        old_block = _without_orientation_paragraph(_canonical_block())
+        self.assertNotIn(
+            ORIENTATION_HEADING, old_block,
+            "the negative-control block must not contain the paragraph",
+        )
+        with self.assertRaises(AssertionError) as ctx:
+            self.assert_conversational_orientation_workflow(
+                old_block, "previously installed block",
+            )
+        self.assertIn(
+            "previously installed block", str(ctx.exception),
+            "the failure must name the block under test",
+        )
+
+    def test_the_canonical_source_no_longer_claims_silence(self):
+        """Layer 5 — the obsolete statement must be gone, not merely
+        contradicted by a new paragraph elsewhere."""
+        source = CANONICAL_SOURCE.read_text(encoding="utf-8")
+        self.assertNotIn(
+            "deliberately silent about orientation", source,
+            "the canonical source must not still claim the managed block is "
+            "silent about orientation",
+        )
+        self.assertIn(
+            "The managed block above now carries the operator's opt-in "
+            "workflow",
+            _flat(source),
+            "the orientation section must say the block now carries it",
+        )
+
+
+class RestartDocumentation(unittest.TestCase):
+    """Layer 6 — installation and update docs require a FULL restart.
+
+    The 2026-12-02 incident showed a new session alone was insufficient
+    after a release switch: the host never loaded a current plugin
+    instance. The docs must say so and must not promise that a restart
+    fixes every plugin-loading failure.
+    """
+
+    def test_installation_doc_requires_a_full_restart(self):
+        flat = _flat(INSTALL_DOC.read_text(encoding="utf-8"))
+        self.assertIn("quit OpenCode fully and start it again", flat)
+        self.assertIn("A new session is **not** enough", flat)
+
+    def test_installation_doc_names_the_four_post_restart_checks(self):
+        flat = _flat(INSTALL_DOC.read_text(encoding="utf-8"))
+        for check in (
+            "Active plugin registration",
+            "Entrypoint resolves to the current release",
+            "Fresh-session wake-context retrieval",
+            "Actual available tool surface",
+        ):
+            self.assertIn(
+                check, flat,
+                f"the restart checklist must name {check!r}",
+            )
+
+    def test_installation_doc_does_not_promise_a_restart_always_fixes_it(self):
+        flat = _flat(INSTALL_DOC.read_text(encoding="utf-8"))
+        self.assertIn(
+            "A restart is necessary, not sufficient", flat,
+            "the doc must not claim restarting fixes every plugin failure",
+        )
+        self.assertIn(
+            "host's own plugin reload mechanism", flat,
+            "the doc must point at separate host investigation when a full "
+            "restart still fails",
+        )
+
+    def test_update_doc_and_adapter_readme_carry_the_same_requirement(self):
+        update = _flat(UPDATE_DOC.read_text(encoding="utf-8"))
+        self.assertIn(
+            "A new OpenCode session is not enough after a release switch",
+            update,
+        )
+        self.assertIn("quit OpenCode fully and start it again", update)
+        adapter = _flat(ADAPTER_README.read_text(encoding="utf-8"))
+        self.assertIn(
+            "quit OpenCode fully and start it again", adapter,
+        )
+        self.assertIn(
+            "a new session is not enough after a release switch", adapter,
+        )
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

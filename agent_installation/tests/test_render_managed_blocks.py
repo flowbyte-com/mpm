@@ -1132,15 +1132,24 @@ COMMITMENT_ANCHORS = {
 # it back toward the old ceiling would undo the approved wording.
 #
 # Contract 4.0.0 (2026-10-28) replaced THAT block with the compact
-# behaviour matrix: 2544 bytes / 375 words. The ceiling is now 3100
-# bytes / 460 words — about 22% headroom, the same shape of margin the
-# 3.0.0 ceiling carried.
+# behaviour matrix: 2544 bytes / 375 words. The ceiling was raised to
+# 3100 bytes / 460 words — about 22% headroom, the same shape of margin
+# the 3.0.0 ceiling carried.
+#
+# Pigeonholes 003 conversational integration (2026-12-03) added the
+# operator opt-in orientation workflow to the block — the resolver call,
+# both CLI fallbacks, session retention and the refusal rule. The
+# measured block is 3597 bytes / 527 words; the ceiling is 4350
+# bytes / 640 words, again about 21% headroom. The instruction is the
+# minimum that carries the workflow into every host's always-on text,
+# including hosts whose tool surface lacks `mpm_orientation` and
+# `mpm_pigeonhole`.
 #
 # The ceiling remains a backstop against runaway growth. If a future
 # genuinely essential instruction would exceed it, raise the ceiling
 # rather than mutilating the instruction.
-COMPACT_BLOCK_BYTE_CEILING = 3100
-COMPACT_BLOCK_WORD_CEILING = 460
+COMPACT_BLOCK_BYTE_CEILING = 4350
+COMPACT_BLOCK_WORD_CEILING = 640
 
 
 class CompactBlockSizeCeiling(unittest.TestCase):
