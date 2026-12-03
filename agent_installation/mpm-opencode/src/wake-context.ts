@@ -1,4 +1,4 @@
-// src/wake-context.ts — wake-context extraction and per-session injection.
+// src/wake-context.ts — wake-context extraction and per-session delivery.
 //
 // WHY THIS MODULE EXISTS
 // ----------------------
@@ -27,10 +27,25 @@
 // "[object Object]" into the system prompt, so extraction only ever returns
 // a string, and only when the value really is one.
 //
-// The injector is separate from the plugin entry so the cache, retry and
-// duplicate-suppression rules can be tested without loading the OpenCode
-// host module (`src/index.v2.ts` imports `@opencode/plugin`, which is only
-// resolvable inside a running host).
+// RETRIEVAL IS NOT DELIVERY (Agent Readiness 001, F1)
+// ---------------------------------------------------
+// `ctx.session.hook("context")` runs for EVERY model request, and OpenCode
+// rebuilds the model-facing system array for later requests (after a tool
+// result, on a second turn, on a resumed turn in the same process). The
+// previous injector marked the session "done" after the first successful
+// push and returned early on every later hook. The host then built a fresh
+// system array with no wake in it.
+//
+// This injector keeps TWO separate facts:
+//
+//   * one validated wake TEXT is retrieved per session (so the substrate
+//     snapshot and its handoff consumption happen once);
+//   * that text is DELIVERED into every applicable system array the host
+//     builds, exactly once per array.
+//
+// The cached text is an INITIAL session snapshot. It is not a claim that
+// substrate state stays live; agents still retrieve current information
+// through the existing tools.
 
 /** A part appended to the host's system prompt for the current build. */
 export interface SystemPromptPart {
@@ -75,11 +90,15 @@ export function extractWakeContextText(payload: unknown): string {
   return "";
 }
 
+/** Bounded retries per session: a transient failure recovers, a permanent
+ *  substrate outage does not spawn a process on every model request. */
+export const DEFAULT_WAKE_MAX_ATTEMPTS = 3;
+
 export interface WakeContextInjectorDeps {
   /**
    * Performs the substrate call and returns the extracted text. Returning
-   * `""` means "this attempt produced nothing" — the session is NOT marked
-   * as injected, so a later hook can retry.
+   * `""` or throwing means "this attempt produced nothing" — the session is
+   * NOT cached, so a later hook can retry (up to `maxAttempts`).
    *
    * The session id is passed in so the call can be ATTRIBUTED: the wake
    * fetch is a real MPM tool call, and a row with a null
@@ -88,79 +107,131 @@ export interface WakeContextInjectorDeps {
   fetch: (sessionID?: string) => Promise<string>;
   /** Injectable for tests; defaults to a fresh Map. */
   cache?: Map<string, string>;
+  /** Failed retrieval attempts before this session degrades. Default 3. */
+  maxAttempts?: number;
 }
 
 export interface WakeContextInjector {
-  /** sessionID -> injected text. Populated only after a successful push. */
+  /** sessionID -> validated wake text. Populated only after a successful fetch. */
   readonly cache: Map<string, string>;
+  /** sessionID -> failed retrieval attempts. Exposed for gate assertions. */
+  readonly attempts: ReadonlyMap<string, number>;
   /**
-   * Fetch (if needed) and push the wake context onto `system`.
+   * Ensure this session's wake text is present in `system`.
    *
-   * Returns `true` exactly when this call pushed a part.
+   * Fetch at most once per session (concurrent callers share the in-flight
+   * retrieval), then push the cached text into THIS array if it is not
+   * already there.
+   *
+   * Returns `true` exactly when this call pushed a part — not when the
+   * array already carried it, and not when retrieval failed. Callers must
+   * measure fetch counts separately from delivery counts.
    *
    * Rules, in order:
-   *   1. no `sessionID`            -> no fetch, no push (unattributable)
-   *   2. already in the cache      -> no fetch, no push (duplicate suppression)
-   *   3. a fetch is already running for the session -> no fetch, no push
-   *      (two concurrent context builds must not double-inject)
-   *   4. empty/failed fetch        -> no push, NOT cached  -> retry allowed
-   *   5. non-empty fetch           -> cache + push         -> later calls skip
+   *   1. no sessionID                 -> no fetch, no push (unattributable)
+   *   2. no system array              -> no fetch, no push (no target)
+   *   3. cached text                  -> no fetch, push into this array
+   *   4. attempt budget exhausted     -> no fetch, no push (degraded)
+   *   5. fetch running for this session -> await it, then push (deduped)
+   *   6. empty/throwing fetch         -> no push, budget consumed, retry later
+   *   7. non-empty fetch              -> cache + push once into each array
    */
   inject(sessionID: string | undefined, system: unknown): Promise<boolean>;
-  /** Drops the cache and any in-flight bookkeeping (plugin teardown). */
+  /** Drops the cache and all per-session bookkeeping (plugin teardown). */
   clear(): void;
+  /** Drops one session's state (session disposal, if the host exposes it). */
+  forget(sessionID: string): void;
+}
+
+/** Push `text` into a freshly built OR already-populated system array.
+ *  Returns false when the array already contains exactly one copy. */
+function deliver(system: unknown, text: string): boolean {
+  if (!Array.isArray(system)) {
+    return false;
+  }
+  const parts = system as SystemPromptPart[];
+  for (const part of parts) {
+    if (part && typeof part.text === "string" && part.text === text) {
+      return false;
+    }
+  }
+  parts.push({ type: "text", text });
+  return true;
 }
 
 export function createWakeContextInjector(
   deps: WakeContextInjectorDeps,
 ): WakeContextInjector {
   const cache = deps.cache ?? new Map<string, string>();
-  const inFlight = new Set<string>();
+  const attempts = new Map<string, number>();
+  const inFlight = new Map<string, Promise<string>>();
+  const maxAttempts = Math.max(1, deps.maxAttempts ?? DEFAULT_WAKE_MAX_ATTEMPTS);
+
+  /** One retrieval per session; concurrent callers await the same promise. */
+  const retrieve = async (sessionID: string): Promise<string> => {
+    const existing = inFlight.get(sessionID);
+    if (existing) {
+      return existing;
+    }
+    attempts.set(sessionID, (attempts.get(sessionID) ?? 0) + 1);
+    const pending = (async () => {
+      try {
+        const text = await deps.fetch(sessionID);
+        if (typeof text === "string" && text.trim() !== "") {
+          cache.set(sessionID, text);
+          return text;
+        }
+      } catch {
+        // A thrown fetch is a failed attempt, not a permanent verdict.
+      }
+      return "";
+    })();
+    inFlight.set(sessionID, pending);
+    try {
+      return await pending;
+    } finally {
+      if (inFlight.get(sessionID) === pending) {
+        inFlight.delete(sessionID);
+      }
+    }
+  };
 
   return {
     cache,
+    attempts,
 
     async inject(sessionID: string | undefined, system: unknown): Promise<boolean> {
       if (!sessionID) {
         return false;
       }
-      if (cache.has(sessionID)) {
+      if (!Array.isArray(system)) {
+        // No target to deliver into. Do not consume a handoff by fetching.
         return false;
       }
-      if (inFlight.has(sessionID)) {
+      const cached = cache.get(sessionID);
+      if (cached) {
+        return deliver(system, cached);
+      }
+      if (!inFlight.has(sessionID) && (attempts.get(sessionID) ?? 0) >= maxAttempts) {
         return false;
       }
-
-      inFlight.add(sessionID);
-      let text: string;
-      try {
-        text = await deps.fetch(sessionID);
-      } catch {
-        // A thrown fetch is a failed attempt, not a permanent verdict: do
-        // not cache, so the next context hook can retry.
-        return false;
-      } finally {
-        inFlight.delete(sessionID);
-      }
-
+      const text = await retrieve(sessionID);
       if (!text) {
         return false;
       }
-      if (!Array.isArray(system)) {
-        // Nothing to push onto. Do not cache: the next attempt may get a
-        // usable event object, and caching here would suppress the
-        // injection permanently for this session.
-        return false;
-      }
-
-      cache.set(sessionID, text);
-      system.push({ type: "text", text });
-      return true;
+      return deliver(system, text);
     },
 
     clear(): void {
       cache.clear();
+      attempts.clear();
       inFlight.clear();
+    },
+
+    forget(sessionID: string): void {
+      cache.delete(sessionID);
+      attempts.delete(sessionID);
+      inFlight.delete(sessionID);
     },
   };
 }

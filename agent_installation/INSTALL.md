@@ -441,14 +441,35 @@ mpm recall --semantic "mpm-opencode integration smoke test"
 
 ### Wake-context delivery — `ctx.session.hook("context")`
 
-The OpenCode plugin delivers MPM wake context automatically at session
-start via OpenCode 2's `ctx.session.hook("context")` lifecycle hook. It
-calls `mpm_context.read_wake_context` with `format: "system-prompt"`
-through a subprocess and pushes the returned context into the
-`output.system` array that OpenCode ships as the model-facing system
-prompt. The wake context lands in the system prompt of the first turn;
-subsequent turns hit the cache by `sessionID`. Manual refresh path
-is `mpm call mpm_context --payload '{"action":"read_wake_context",…}'`
+The OpenCode plugin delivers MPM wake context automatically via OpenCode
+2's `ctx.session.hook("context")` lifecycle hook. Retrieval and delivery
+are deliberately separate:
+
+- **Retrieve once.** The first applicable request calls
+  `mpm_context.read_wake_context` with `format: "system-prompt"` through a
+  subprocess, validates the returned text, and caches it for that
+  `sessionID`. The snapshot's handoff consumption therefore happens once.
+- **Deliver on every request.** The hook runs for each model request and
+  the host rebuilds its system array; each rebuilt array receives the
+  cached text exactly once, including after tool results and on later
+  turns. A cache hit is not a delivery — the text is pushed again into
+  the array the host handed the hook.
+- **Process-local lifetime.** The cache lives in the host process only.
+  A full OpenCode restart clears it and the next session retrieves a
+  fresh snapshot. No session identity or lifecycle subsystem is added.
+- **Initial snapshot.** The cached text is what the substrate said at
+  first retrieval; it is not a claim that state remains live. Agents
+  retrieve current information through the existing tools.
+- **Compaction.** No separate re-injection hook is added: the same context
+  hook delivers the cached snapshot into the rebuilt system array on the
+  first applicable request after compaction.
+- **Failure and recovery.** An empty, malformed or throwing retrieval is
+  not cached; a later request retries within a bounded attempt budget.
+  A permanently failing substrate degrades to no wake rather than
+  spawning a process on every request.
+
+Manual refresh path is
+`mpm call mpm_context --payload '{"action":"read_wake_context",…}'`
 (or `mpm_context` typed tool action `read_wake_context`).
 
 > The experimental hook `experimental.chat.system.transform` is the

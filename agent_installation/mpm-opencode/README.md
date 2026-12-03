@@ -145,9 +145,11 @@ Triggers DEGRADED on:
 
 ### `ctx.session.hook("context")` — Wake Context Injection
 
-This hook runs as part of OpenCode's chat-prompt preparation, before the first model turn. It calls `mpm_context.read_wake_context` with `format: "system-prompt"` and pushes the returned context into the `output.system` array that OpenCode ships as the model-facing system prompt.
+This hook runs as part of OpenCode's chat-prompt preparation for each model request. Retrieval and delivery are separate: the first applicable request calls `mpm_context.read_wake_context` with `format: "system-prompt"`, validates and caches the text for that `sessionID`; every rebuilt `output.system` array then receives that cached text exactly once (after tool results and on later turns too).
 
-- Only injects once per session (cached by `sessionID`)
+- Retrieves once per host-process session lifecycle; delivers on every applicable model request. A cache hit still pushes into the current array.
+- The cache is process-local: a full OpenCode restart retrieves a fresh snapshot. It is an initial snapshot, not live substrate state; use the existing tools for current information.
+- Failed, malformed or empty retrievals are retried within a bounded budget and never cached.
 - This is OpenCode 2's native lifecycle surface. (The V1 plugin used the
   experimental hook `experimental.chat.system.transform`; V1 is not loadable
   by OpenCode 2 — see the naming note above.)

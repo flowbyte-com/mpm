@@ -1021,9 +1021,19 @@ or abandon what you began to understand.
   runtime owns wake-context delivery. The OpenCode adapter ships the only
   supported lifecycle integration: the `mpm-opencode` plugin registers a
   `ctx.session.hook("context")` hook and pushes wake context into the
-  system prompt before the first model call. On an unsupported host with
-  no plugin layer, the agent must call `mpm_context` action
-  `read_wake_context` itself at the start of its first turn.
+  model-facing system context. **Retrieval and delivery are separate.**
+  The adapter retrieves the wake snapshot once per host-process session
+  lifecycle (one read, one handoff consumption), caches the validated
+  text, and delivers that cached text into every applicable model request
+  the host constructs — including after tool results and on later turns,
+  exactly one copy per request. The cache is process-local: a process
+  restart retrieves a fresh snapshot. The cached wake is an **initial
+  snapshot**, not a claim that substrate state remains live; agents
+  retrieve current information through the existing tools. A failed or
+  malformed retrieval is retried on a later request within a bounded
+  attempt budget. On an unsupported host with no plugin layer, the agent
+  must call `mpm_context` action `read_wake_context` itself at the start
+  of its first turn.
 - It does **not** claim MPM provides any specific behavior beyond
   durability, retrieval, and write-shape contracts. Capabilities outside
   this list are host- or tool-specific.
