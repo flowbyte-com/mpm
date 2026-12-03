@@ -137,9 +137,19 @@ export interface WakeContextInjector {
    *   7. non-empty fetch              -> cache + push once into each array
    */
   inject(sessionID: string | undefined, system: unknown): Promise<boolean>;
-  /** Drops the cache and all per-session bookkeeping (plugin teardown). */
+  /**
+   * Drops the cache and ALL bookkeeping (plugin teardown). Outstanding
+   * retrievals from before this call are invalidated: their completions can
+   * neither repopulate the cache nor deliver wake.
+   */
   clear(): void;
-  /** Drops one session's state (session disposal, if the host exposes it). */
+  /**
+   * Drops one session's state and invalidates its outstanding retrieval.
+   *
+   * This is an exported helper for a future host session-disposal event.
+   * The supported OpenCode V2 surface exposes no such event, and the plugin
+   * does not call it; clear() is the only connected lifecycle call.
+   */
   forget(sessionID: string): void;
 }
 
@@ -167,8 +177,22 @@ export function createWakeContextInjector(
   const inFlight = new Map<string, Promise<string>>();
   const maxAttempts = Math.max(1, deps.maxAttempts ?? DEFAULT_WAKE_MAX_ATTEMPTS);
 
+  // Invalidation guard. Every retrieval captures a token; clear() bumps the
+  // global epoch and forget() bumps the session epoch. A completion whose
+  // token is stale may not cache, deliver, or touch newer bookkeeping.
+  // Without this, a retrieval that outlives clear()/forget() repopulated the
+  // cache and delivered an obsolete snapshot over a replacement.
+  let globalEpoch = 0;
+  const sessionEpoch = new Map<string, number>();
+
+  const epochToken = (sessionID: string): string =>
+    `${globalEpoch}:${sessionEpoch.get(sessionID) ?? 0}`;
+
+  const isCurrent = (sessionID: string, token: string): boolean =>
+    epochToken(sessionID) === token;
+
   /** One retrieval per session; concurrent callers await the same promise. */
-  const retrieve = async (sessionID: string): Promise<string> => {
+  const retrieve = async (sessionID: string, token: string): Promise<string> => {
     const existing = inFlight.get(sessionID);
     if (existing) {
       return existing;
@@ -177,10 +201,17 @@ export function createWakeContextInjector(
     const pending = (async () => {
       try {
         const text = await deps.fetch(sessionID);
-        if (typeof text === "string" && text.trim() !== "") {
-          cache.set(sessionID, text);
-          return text;
+        if (typeof text !== "string" || text.trim() === "") {
+          return "";
         }
+        if (!isCurrent(sessionID, token)) {
+          // Invalidated while the substrate call was outstanding. The call
+          // itself may already have consumed a handoff; this guard controls
+          // cache/delivery only, it cannot reverse that execution.
+          return "";
+        }
+        cache.set(sessionID, text);
+        return text;
       } catch {
         // A thrown fetch is a failed attempt, not a permanent verdict.
       }
@@ -190,6 +221,7 @@ export function createWakeContextInjector(
     try {
       return await pending;
     } finally {
+      // A stale completion must not delete a replacement's bookkeeping.
       if (inFlight.get(sessionID) === pending) {
         inFlight.delete(sessionID);
       }
@@ -215,20 +247,26 @@ export function createWakeContextInjector(
       if (!inFlight.has(sessionID) && (attempts.get(sessionID) ?? 0) >= maxAttempts) {
         return false;
       }
-      const text = await retrieve(sessionID);
-      if (!text) {
+      const token = epochToken(sessionID);
+      const text = await retrieve(sessionID, token);
+      // Re-check after the await: forget()/clear() may have invalidated this
+      // caller between the retrieval committing and this continuation.
+      if (!text || !isCurrent(sessionID, token)) {
         return false;
       }
       return deliver(system, text);
     },
 
     clear(): void {
+      globalEpoch += 1;
+      sessionEpoch.clear();
       cache.clear();
       attempts.clear();
       inFlight.clear();
     },
 
     forget(sessionID: string): void {
+      sessionEpoch.set(sessionID, (sessionEpoch.get(sessionID) ?? 0) + 1);
       cache.delete(sessionID);
       attempts.delete(sessionID);
       inFlight.delete(sessionID);

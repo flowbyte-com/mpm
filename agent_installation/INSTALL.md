@@ -445,10 +445,12 @@ The OpenCode plugin delivers MPM wake context automatically via OpenCode
 2's `ctx.session.hook("context")` lifecycle hook. Retrieval and delivery
 are deliberately separate:
 
-- **Retrieve once.** The first applicable request calls
-  `mpm_context.read_wake_context` with `format: "system-prompt"` through a
-  subprocess, validates the returned text, and caches it for that
-  `sessionID`. The snapshot's handoff consumption therefore happens once.
+- **One successfully cached snapshot.** The first successful retrieval
+  calls `mpm_context.read_wake_context` with `format: "system-prompt"`
+  through a subprocess, validates the returned text, and caches it for
+  that `sessionID`. Up to three failed attempts may be retried; ordinary
+  repeated delivery does not re-read the substrate, so a cached snapshot's
+  handoff consumption is not repeated.
 - **Deliver on every request.** The hook runs for each model request and
   the host rebuilds its system array; each rebuilt array receives the
   cached text exactly once, including after tool results and on later
@@ -467,6 +469,13 @@ are deliberately separate:
   not cached; a later request retries within a bounded attempt budget.
   A permanently failing substrate degrades to no wake rather than
   spawning a process on every request.
+- **Handoff transport ambiguity.** `read_wake_context` can consume an
+  unread handoff before the plugin receives its response. If the response
+  is lost or times out, the next successful snapshot may no longer carry
+  the dedicated `**Previous Session Handoff**` block. The durable handoff
+  remains available through `mpm_handoff` `read`/`list`; contextual focus
+  may reference it but does not guarantee the original block. Do not
+  claim exactly-once delivery across arbitrary transport failures.
 
 Manual refresh path is
 `mpm call mpm_context --payload '{"action":"read_wake_context",…}'`

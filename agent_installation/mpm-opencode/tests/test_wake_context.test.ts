@@ -567,3 +567,195 @@ test("7e: the cached wake is an initial snapshot, not a live substrate claim", (
     "the module must not promise live state",
   );
 });
+
+// ---------------------------------------------------------------------------
+// 8. In-flight invalidation (R1) — clear()/forget() must invalidate obsolete
+//    asynchronous work. A stale completion may not cache, deliver or touch a
+//    replacement's bookkeeping. It does NOT reverse a substrate call that
+//    already executed; only cache/delivery are guarded.
+// ---------------------------------------------------------------------------
+function deferred<T = string>() {
+  let resolve: (v: T) => void = () => {};
+  let reject: (e: unknown) => void = () => {};
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+const tick = () => new Promise((r) => setTimeout(r, 5));
+
+test("8a: clear() during an in-flight retrieval invalidates its completion", async () => {
+  const d = deferred();
+  let calls = 0;
+  const inj = createWakeContextInjector({
+    fetch: async () => {
+      calls++;
+      return d.promise;
+    },
+  });
+  const array: any[] = [];
+  const p = inj.inject("ses_clear_inflight", array);
+  await tick();
+  inj.clear();
+  d.resolve("OLD_AFTER_CLEAR");
+  const pushed = await p;
+
+  assert.equal(calls, 1);
+  assert.equal(pushed, false, "an obsolete retrieval must not deliver");
+  assert.deepEqual(array, [], "no wake may be pushed after invalidation");
+  assert.equal(inj.cache.size, 0, "an obsolete retrieval must not repopulate the cache");
+});
+
+test("8b: forget(session) invalidates that session only", async () => {
+  const dOld = deferred();
+  const dOther = deferred();
+  const inj = createWakeContextInjector({
+    fetch: async (id?: string) => (id === "ses_forget_old" ? dOld.promise : dOther.promise),
+  });
+  const oldArray: any[] = [];
+  const otherArray: any[] = [];
+  const pOld = inj.inject("ses_forget_old", oldArray);
+  const pOther = inj.inject("ses_forget_other", otherArray);
+  await tick();
+  inj.forget("ses_forget_old");
+  dOld.resolve("OLD_AFTER_FORGET");
+  dOther.resolve("OTHER_SNAPSHOT");
+  const [oldPushed, otherPushed] = await Promise.all([pOld, pOther]);
+
+  assert.equal(oldPushed, false);
+  assert.equal(otherPushed, true);
+  assert.deepEqual(oldArray, []);
+  assert.deepEqual(otherArray.map((p) => p.text), ["OTHER_SNAPSHOT"]);
+  assert.equal(inj.cache.has("ses_forget_old"), false);
+  assert.equal(inj.cache.get("ses_forget_other"), "OTHER_SNAPSHOT");
+});
+
+test("8c: forget, replacement, then the old retrieval completes last", async () => {
+  const dOld = deferred();
+  const dNew = deferred();
+  let calls = 0;
+  const inj = createWakeContextInjector({
+    fetch: async () => {
+      calls++;
+      return calls === 1 ? dOld.promise : dNew.promise;
+    },
+  });
+  const oldArray: any[] = [];
+  const pOld = inj.inject("ses_replace", oldArray);
+  await tick();
+  inj.forget("ses_replace");
+  const newArray: any[] = [];
+  const pNew = inj.inject("ses_replace", newArray);
+  await tick();
+  dNew.resolve("NEW_SNAPSHOT");
+  const newPushed = await pNew;
+  dOld.resolve("OLD_SNAPSHOT");
+  const oldPushed = await pOld;
+
+  const future: any[] = [];
+  const futurePushed = await inj.inject("ses_replace", future);
+
+  assert.equal(calls, 2);
+  assert.equal(newPushed, true);
+  assert.equal(oldPushed, false, "the obsolete retrieval must not deliver");
+  assert.deepEqual(oldArray, []);
+  assert.deepEqual(newArray.map((p) => p.text), ["NEW_SNAPSHOT"]);
+  assert.equal(futurePushed, true);
+  assert.deepEqual(future.map((p) => p.text), ["NEW_SNAPSHOT"]);
+  assert.equal(inj.cache.get("ses_replace"), "NEW_SNAPSHOT", "old must not overwrite the replacement");
+});
+
+test("8d: opposite completion order — replacement finishes last", async () => {
+  const dOld = deferred();
+  const dNew = deferred();
+  let calls = 0;
+  const inj = createWakeContextInjector({
+    fetch: async () => {
+      calls++;
+      return calls === 1 ? dOld.promise : dNew.promise;
+    },
+  });
+  const oldArray: any[] = [];
+  const pOld = inj.inject("ses_replace2", oldArray);
+  await tick();
+  inj.forget("ses_replace2");
+  const newArray: any[] = [];
+  const pNew = inj.inject("ses_replace2", newArray);
+  await tick();
+  dOld.resolve("OLD_SNAPSHOT");
+  const oldPushed = await pOld;
+  dNew.resolve("NEW_SNAPSHOT");
+  const newPushed = await pNew;
+
+  const future: any[] = [];
+  await inj.inject("ses_replace2", future);
+  assert.equal(oldPushed, false);
+  assert.equal(newPushed, true);
+  assert.deepEqual(oldArray, []);
+  assert.deepEqual(newArray.map((p) => p.text), ["NEW_SNAPSHOT"]);
+  assert.deepEqual(future.map((p) => p.text), ["NEW_SNAPSHOT"]);
+});
+
+test("8e: an obsolete FAILURE cannot disturb the replacement's bookkeeping", async () => {
+  const dOld = deferred();
+  const dNew = deferred();
+  let calls = 0;
+  const inj = createWakeContextInjector({
+    fetch: async () => {
+      calls++;
+      return calls === 1 ? dOld.promise : dNew.promise;
+    },
+  });
+  const pOld = inj.inject("ses_fail", []);
+  await tick();
+  inj.forget("ses_fail");
+  const replacement: any[] = [];
+  const pNew = inj.inject("ses_fail", replacement);
+  await tick();
+  dNew.resolve("REPLACEMENT");
+  assert.equal(await pNew, true);
+  dOld.reject(new Error("obsolete failure"));
+  assert.equal(await pOld, false);
+  assert.equal(inj.cache.get("ses_fail"), "REPLACEMENT");
+  const future: any[] = [];
+  assert.equal(await inj.inject("ses_fail", future), true);
+  assert.deepEqual(future.map((p) => p.text), ["REPLACEMENT"]);
+});
+
+test("8f: every awaiting caller of an invalidated retrieval is released safely", async () => {
+  const d = deferred();
+  let calls = 0;
+  const inj = createWakeContextInjector({
+    fetch: async () => {
+      calls++;
+      return d.promise;
+    },
+  });
+  const a: any[] = [];
+  const b: any[] = [];
+  const p1 = inj.inject("ses_awaiters", a);
+  const p2 = inj.inject("ses_awaiters", b);
+  await tick();
+  inj.clear();
+  d.resolve("OBSOLETE");
+  const results = await Promise.all([p1, p2]);
+  assert.deepEqual(results, [false, false]);
+  assert.equal(calls, 1, "one shared retrieval, not one per caller");
+  assert.deepEqual(a, []);
+  assert.deepEqual(b, []);
+  assert.equal(inj.cache.size, 0);
+});
+
+test("7f: lifecycle wiring is clear-at-teardown only; forget is not connected", () => {
+  const raw = readFileSync(SRC_ENTRY, "utf8");
+  const code = raw
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/^\s*\/\/.*$/gm, "");
+  assert.match(code, /wakeContext\.clear\(\)/, "clear() is the connected teardown call");
+  assert.ok(
+    !/wakeContext\.forget\(/.test(code),
+    "the supported host surface has no session-disposal event; forget() must not be presented as wired",
+  );
+});

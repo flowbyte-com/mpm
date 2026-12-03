@@ -147,9 +147,9 @@ Triggers DEGRADED on:
 
 This hook runs as part of OpenCode's chat-prompt preparation for each model request. Retrieval and delivery are separate: the first applicable request calls `mpm_context.read_wake_context` with `format: "system-prompt"`, validates and caches the text for that `sessionID`; every rebuilt `output.system` array then receives that cached text exactly once (after tool results and on later turns too).
 
-- Retrieves once per host-process session lifecycle; delivers on every applicable model request. A cache hit still pushes into the current array.
-- The cache is process-local: a full OpenCode restart retrieves a fresh snapshot. It is an initial snapshot, not live substrate state; use the existing tools for current information.
-- Failed, malformed or empty retrievals are retried within a bounded budget and never cached.
+- Retains one successfully cached initial snapshot per host-process session lifecycle; delivers it on every applicable model request. A cache hit still pushes into the current array and does not re-read the substrate.
+- Up to three failed retrieval attempts are retried on later applicable requests. The cache is process-local: a full OpenCode restart retrieves a fresh snapshot. The snapshot is not live substrate state; use the existing tools for current information.
+- **Handoff transport ambiguity.** `read_wake_context` may consume an unread handoff before its response reaches the plugin. If that response is lost or times out, the retry snapshot can be missing the dedicated `**Previous Session Handoff**` block even though the handoff was consumed. The durable row remains recoverable through `mpm_handoff` action `read`/`list`; contextual focus may reference it but is not guaranteed delivery of the original block. This is not exactly-once delivery across transport failures.
 - This is OpenCode 2's native lifecycle surface. (The V1 plugin used the
   experimental hook `experimental.chat.system.transform`; V1 is not loadable
   by OpenCode 2 — see the naming note above.)
