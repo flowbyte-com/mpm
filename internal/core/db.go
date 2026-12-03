@@ -3308,6 +3308,22 @@ func (dm *DatabaseManager) initUnifiedSchema() error {
 		return fmt.Errorf("pigeonholes history migration failed: %w", err)
 	}
 
+	// Pigeonholes 003: the durable agent orientation relation.
+	//
+	// Same reasoning as the migrations above: local-only (never in
+	// BaseTables, so attachShared never broadcasts an agent's project and
+	// mailbox into the shared schema), with a foreign key to projects.
+	// Idempotent via the agent_orientation_v1 sentinel, written last
+	// inside this same transaction, so an injected failure leaves no
+	// partial orientation schema.
+	//
+	// See internal/core/migration_agent_orientation.go for the DDL's
+	// provenance and for the address-continuity amendment.
+	if err := MigrateAgentOrientation(tx); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("agent orientation migration failed: %w", err)
+	}
+
 	// Continuity 001, PR 1: the durable assignment storage.
 	//
 	// Same reasoning as the Continuity migration above: the tables are NOT

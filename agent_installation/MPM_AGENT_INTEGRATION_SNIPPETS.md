@@ -137,6 +137,79 @@ Check its version and freshness. Full contract:
 <!-- END MPM-MANAGED SECTION:opencode-instructions -->
 ```
 
+# Framework-neutral agent orientation (Pigeonholes 003)
+
+The managed block above is deliberately silent about orientation. The
+agent does not need to be told which project it belongs to: the full wake
+context carries a typed `orientation` field with the resolved logical
+agent, project, project-scoped address, outstanding count and the exact
+`mpm_pigeonhole check` parameters.
+
+What the **launcher** needs to know is this.
+
+## Launch context for a persistent orientation
+
+An operator can configure a logical agent once:
+
+```
+mpm orientation configure --agent charlie --project cpj-… --address charlie --current
+```
+
+and then launch the agent with an explicit context:
+
+| Variable | Meaning |
+|---|---|
+| `MPM_AGENT_ID` | the logical agent label (1..64 bytes, exact) |
+| `MPM_AGENT_PROJECT` | an optional exact `cpj-` project id |
+| `MPM_AGENT_ADDRESS` | an optional project-scoped address assertion |
+
+These variables are **explicit launch context**, not provenance. They are
+read only when they are explicitly set: the default `mpm_cli` attribution
+never selects an agent, and an explicitly empty value is an invalid input
+rather than an absent one.
+
+Which launch arrangements propagate them safely:
+
+| arrangement | how the context reaches the resolver |
+|---|---|
+| a standalone CLI invocation | the launch environment, or an explicit `--agent` |
+| `mpm call` | the `agent_id` parameter, or the launch environment |
+| a running MCP server | the `agent_id` parameter, or the launch environment |
+| the OpenCode adapter | the launch environment; the adapter does not derive the label from `mpm-worker`, `ctx.sessionID`, the model or the git remote |
+
+**A launch environment is a PROCESS-level fact.** A server that serves
+several clients shares one process environment, so the environment
+fallback describes that process, not the connected client. Where
+per-client context matters, the caller passes the agent explicitly, or the
+process is launched with the correct variables for that one logical agent.
+
+Orientation is never inferred from the prompt, the model, the provider,
+the credentials, recent correspondence, recent assignments, the working
+directory, the git remote, or a host lifecycle project id.
+
+## Opt-in conversational workflow (operator's choice)
+
+**No environment variables are needed for this workflow.** At session
+start the operator says "You are Charlie". The agent passes that label to
+the resolver explicitly:
+
+```
+mpm_orientation  action=resolve  agent_id=charlie
+# or, on the CLI:
+mpm orientation resolve --agent charlie --json
+```
+
+Keep the successfully resolved project and pigeonhole address for the
+current session. When the operator asks to "Check", use the resolver's
+returned retrieval parameters. If the resolution refuses or is ambiguous,
+report the typed outcome and ask. Never configure or revoke an orientation
+from a session-start instruction, and never infer identity from unrelated
+conversation.
+
+The operator's statement is **explicit context**, not automatic identity
+inference by the substrate: the resolver reads only the configured
+relation for the label it is given. It is not framework session binding.
+
 # The canonical managed block (host-neutral)
 
 The block below is the **universal managed block** — host-neutral,

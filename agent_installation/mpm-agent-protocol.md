@@ -155,6 +155,81 @@ Explicit handoff tools (`mpm_handoff` action `write` / `read`)
 remain available for deliberate investigation, archival, or
 post-session creation.
 
+### 1.4 Agent orientation in the wake payload
+
+The full wake payload carries a typed `orientation` field: the logical
+agent's project, its project-scoped mailbox address, the outstanding
+correspondence count and the exact retrieval parameters for it. The
+status distinguishes **missing context** (no launch context was
+supplied), a **successful resolution**, a **typed refusal** (unknown
+agent, ambiguous project, withdrawn project, conflicting configuration,
+stale session binding, and the invalid-input variants), an **operational
+failure**, and a **budget-induced omission**.
+
+**Orientation is correspondence orientation, not permission.** Resolving
+an orientation grants no assignment, no lease, no claim, no attempt, no
+merge and no execution. It tells you where your mail is; it does not
+authorise you to act.
+
+The compact projection does not carry orientation. If the full payload
+reports `budget_omitted`, the orientation is recoverable at any time
+through `mpm orientation resolve` (or the read-only `mpm_orientation`
+tool) — you never need a stale copy of it.
+
+An orientation is **never inferred** from your prompt, your model, your
+provider, your credentials, recent correspondence, recent assignments,
+your working directory, your git remote, or a host lifecycle project
+id. Those are different identity domains, and none of them may select
+a project. The launch context is explicit — `MPM_AGENT_ID`,
+`MPM_AGENT_PROJECT`, `MPM_AGENT_ADDRESS`, or the `agent_id` parameter
+of the resolver — and it is **process-level**: a server that serves
+several clients describes its process, not the connected client. If
+your identity is per client, pass it explicitly.
+
+If the orientation is missing or refused, say so and ask. Do not guess a
+project, and do not treat a refused orientation as an empty mailbox.
+
+#### 1.4.1 The simple opt-in workflow (operator's choice)
+
+The operator has chosen the simple **opt-in** workflow. **No environment
+variables are required for it.** The agent name is supplied explicitly in
+the conversation at session start.
+
+When the operator says **"You are Charlie"** (or otherwise explicitly
+identifies a logical agent), call the resolver with that operator-supplied
+label:
+
+```
+mpm_orientation  action=resolve  agent_id=charlie
+```
+
+or, through the CLI:
+
+```
+mpm orientation resolve --agent charlie --json
+```
+
+Retain the successfully resolved project and pigeonhole orientation for
+the **current session**. When the operator later asks you to **"Check"**,
+use the exact retrieval parameters the resolver returned — do not
+reconstruct a project id or an address from memory, from the conversation
+or from a guess.
+
+If the resolution refuses or is ambiguous, report the typed outcome and
+ask for the clarification you need. Do **not** automatically configure or
+revoke an orientation: those are deliberate operator actions, never a
+consequence of a session-start instruction. Do not infer identity from
+unrelated conversation — a remark about another agent, a model name, an
+assignment or a previous task is not an identity claim.
+
+**Explicitly supplied operator context is not automatic identity
+inference by the substrate.** "You are Charlie" is an operator statement
+that the agent passes to the resolver as an explicit `agent_id`; the
+substrate does not infer an identity from the sentence, the conversation,
+the model, the provider or the credentials. It only reads the configured
+relation for the label it was given. Do not describe this workflow as
+framework session binding or as automatic identity inference.
+
 ---
 
 ## 2. DURING WORK — Persist meaningful state

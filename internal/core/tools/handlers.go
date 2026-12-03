@@ -2971,6 +2971,11 @@ func handleReadWakeContext(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, 
 		"available_skills_truncated": data.AvailableSkillsTruncated,
 		// Pigeonholes 001: always present; no body, no reference.
 		"pigeonholes": data.Pigeonholes,
+		// Pigeonholes 003: always present; no body, no reference. The
+		// status distinguishes missing context, a successful
+		// resolution, a typed refusal, an operational failure and a
+		// budget-induced omission.
+		"orientation": data.Orientation,
 		// System health.
 		"audit_summary":      data.AuditSummary,
 		"epistemic_pressure": data.EpistemicPressure,

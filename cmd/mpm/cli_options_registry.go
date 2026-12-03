@@ -165,6 +165,11 @@ func init() {
 		// refused by the router before the verb ran.
 		"pigeonhole": {"json", "j", "project", "from", "to", "subject", "body",
 			"body-file", "reference", "idempotency-key", "address", "id", "limit", "cursor"},
+		// Pigeonholes 003. The vocabulary is the flag set parsed in
+		// cmd/mpm/orientation_cmds.go; an unregistered option would be
+		// refused by the router before the verb ran.
+		"orientation": {"json", "j", "agent", "project", "address", "session-id",
+			"current", "limit"},
 		// Continuity 001 PR 2. The vocabulary is the flag registrations
 		// in cmd/mpm/assignment_cmds.go; the drift test derives it
 		// from that source, so the two cannot disagree.
@@ -416,9 +421,10 @@ var cliOptionDeferred = map[string]bool{
 var cliOptionSubcommandFamilies = map[string]bool{
 	// The families of the router's own dispatch table.
 	"work": true, "session": true, "handoff": true, "lesson": true,
-	"assignment": true,
-	"pigeonhole": true,
-	"skill":      true, "ops": true, "call": true, "kb": true, "topic": true,
+	"assignment":  true,
+	"pigeonhole":  true,
+	"orientation": true,
+	"skill":       true, "ops": true, "call": true, "kb": true, "topic": true,
 	"reference": true, "memory": true, "mode": true, "persona": true,
 	"integration": true, "self-heal": true, "why": true, "config": true,
 	"onboard": true, "compact": true, "capability": true, "debug": true,

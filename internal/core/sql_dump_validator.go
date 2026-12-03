@@ -147,6 +147,11 @@ type DumpValidator struct {
 //  3. Run `go test -run TestCanonicalSchemaSync ./internal/core/`
 //     to verify the static guard passes
 var CanonicalMPMSchema = []string{
+	// agent_orientations — Pigeonholes 003 (issue #258), created by the
+	// migration in internal/core/migration_agent_orientation.go. Local-only
+	// operator configuration: the logical agent label, its project and its
+	// project-scoped pigeonhole address. A dump declaring it is legitimate.
+	"agent_orientations",
 	// Continuity 001, PR 1 — the durable assignment storage. Two tables
 	// created by the migration in
 	// internal/core/migration_agent_assignments.go — NOT by BaseTables,

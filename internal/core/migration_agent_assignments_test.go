@@ -996,12 +996,13 @@ func TestAgentAssignmentAT8RestoreAllowList(t *testing.T) {
 	// so the pre-change reproduction removes all four. The assertion's
 	// purpose is unchanged: the list must have gained the Continuity 001
 	// tables and nothing else. Pigeonholes 001 adds pigeonhole_messages
-	// later, so it is removed too when reproducing the pre-Continuity
-	// baseline.
+	// later, and Pigeonholes 003 adds agent_orientations later still, so
+	// they are removed too when reproducing the pre-Continuity baseline.
 	var without []string
 	for _, name := range CanonicalMPMSchema {
 		if name == "agent_tasks" || name == "agent_task_events" || name == "agent_task_sessions" ||
-			name == "agent_task_supersessions" || name == "pigeonhole_messages" {
+			name == "agent_task_supersessions" || name == "pigeonhole_messages" ||
+			name == "agent_orientations" {
 			continue
 		}
 		without = append(without, name)

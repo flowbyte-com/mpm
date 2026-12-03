@@ -185,6 +185,50 @@ These four variables are the canonical `MPM_PROVENANCE_*` set for any MPM
 host integration; the substrate records them on `tool_invocations` and
 `artifact_provenance` regardless of which host produced them.
 
+### Framework-neutral agent orientation (Pigeonholes 003)
+
+The OpenCode adapter does **not** derive the logical agent. It sets
+provenance (`MPM_PROVENANCE_*`), which records who called; it does not
+decide what project that caller belongs to.
+
+If the operator has configured a persistent orientation for a logical
+agent, the launcher may export the explicit orientation context:
+
+| Variable | Meaning |
+|---|---|
+| `MPM_AGENT_ID` | the logical agent label (1..64 bytes, exact) |
+| `MPM_AGENT_PROJECT` | an optional exact `cpj-` project id |
+| `MPM_AGENT_ADDRESS` | an optional project-scoped address assertion |
+
+These are **explicit launch context**, not provenance. `MPM_AGENT_ID` is
+the same variable the substrate already uses for agent attribution, but
+here it is read only when it is explicitly set: the default `mpm_cli`
+attribution never selects an agent.
+
+Do **not** derive the label from OpenCode's `mpm-worker` definition,
+`ctx.sessionID`, the model, the git remote, or the lifecycle
+`MPM_PROJECT_ID`. OpenCode's `MPM_PROJECT_ID` is a lifecycle-event
+project identity in a different format (`pj_...`) from a different
+authority, and it can never select a `cpj-` project.
+
+The full wake context carries the resolved orientation in its typed
+`orientation` field, so a session that needs to check its own mailbox
+does not have to be handed a project id and an address.
+
+**Process scope.** These variables belong to a process, not to a client or
+a session. An OpenCode process serves one logical agent at a time, so the
+process-level fallback is the right shape here; a server that serves
+several clients must pass the agent explicitly instead.
+
+**The operator's chosen workflow needs none of these variables.** At
+session start the operator says "You are Charlie"; the agent calls
+`mpm_orientation` with `action=resolve` and `agent_id=charlie` (or
+`mpm orientation resolve --agent charlie --json` on the CLI), keeps the
+resolved project and address for the session, and uses the returned
+retrieval parameters when the operator asks to "Check". The label is
+explicit operator-supplied context, never an inference by the substrate
+from the prompt, the model, `ctx.sessionID` or an earlier assignment.
+
 ### Semantic Contract: Session End ≠ Claimed Complete
 
 > **An OpenCode session ending does not automatically emit `claimed_complete`.**

@@ -1121,6 +1121,28 @@ Use when: you need to leave an addressed message for another stable agent addres
 		}`),
 		Handler: handleMpmPigeonhole,
 	},
+	{
+		Name:        "mpm_orientation",
+		Description: `Persistent, framework-neutral agent orientation (Pigeonholes 003). Use when: you need to find out which project and which project-scoped mailbox you are oriented to, so you can check your correspondence without being handed a project id and an address. A logical agent's identity is independent of its session, framework, model, provider, credentials and current assignment; orientation records where such an agent is pointed. This tool is READ-ONLY: the only action is resolve, and there is no configure, revoke, list or any other write action. An operator configures orientation through "mpm orientation configure". Resolution never infers an agent from the prompt, the model, the provider, the credentials, recent correspondence, recent assignments, the working directory, the git remote, the default mpm_cli attribution, or a host lifecycle project id. The agent_id parameter is explicit; MPM_AGENT_ID, MPM_AGENT_PROJECT and MPM_AGENT_ADDRESS are a PROCESS-level fallback, so a server that serves several clients describes the process, not the connected client — pass agent_id explicitly when the client matters. A refusal carries a typed status (missing_agent_context, invalid_agent_context, unknown_agent, missing_project_context, ambiguous_project, unknown_project, withdrawn_project, conflicting_configuration, stale_session_binding, invalid_project_context, invalid_address_context, invalid_session_context) and never a partial project or address. The resolution is non-consuming: it counts outstanding mail and never marks it read.`,
+		Schema: json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"action": {"type": "string", "enum": ["resolve"], "description": "The only action. There is no write action."},
+				"params": {
+					"type": "object",
+					"properties": {
+						"agent_id":   {"type": "string", "description": "The logical agent label. Exact, 1..64 bytes, not whitespace-only. Falls back to MPM_AGENT_ID when omitted; an explicitly empty value is invalid, not absent."},
+						"project_id": {"type": "string", "description": "An exact cpj- project id to select instead of the configured current or single orientation. Falls back to MPM_AGENT_PROJECT when omitted. An explicitly empty or malformed value is invalid."},
+						"address":    {"type": "string", "description": "An assertion of the configured project-scoped address. It is only compared against the configuration; it never selects one. Falls back to MPM_AGENT_ADDRESS when omitted."},
+						"session_id": {"type": "string", "description": "An ASSERTION of the current MPM session id. It is never an identity selector; a mismatch is refused as stale_session_binding. It never allocates or rotates a session."}
+					},
+					"additionalProperties": false
+				}
+			},
+			"required": ["action"]
+		}`),
+		Handler: handleMpmOrientation,
+	},
 }
 
 // ByName returns the tool with the given name, or false.

@@ -9,6 +9,7 @@ import (
 	"github.com/flowbyte-com/mpm-core/usererror"
 
 	mpminternal "github.com/flowbyte-com/mpm-core"
+	"github.com/flowbyte-com/mpm-core/orientation"
 	"github.com/flowbyte-com/mpm-core/pigeonhole"
 )
 
@@ -271,6 +272,29 @@ func handleWake(args []string) int {
 		}
 	}
 
+	// Pigeonholes 003: the persistent agent orientation.
+	//
+	// The resolver is READ-ONLY: it reads the operator-configured rows
+	// and counts outstanding mail in one consistent snapshot. It never
+	// marks a message read, acknowledges anything, claims an assignment
+	// or allocates a session.
+	//
+	// The context comes from the launch environment only. It is never
+	// inferred from the prompt, the model, the provider, the credentials,
+	// recent correspondence, recent assignments, the working directory,
+	// the git remote or the default mpm_cli attribution.
+	orient := mpminternal.WakeContextOrientation{
+		Candidates: []mpminternal.WakeContextOrientationCandidate{},
+	}
+	if res, oerr := orientation.NewService(dm).Resolve(
+		orientation.MergeEnvParams(mpminternal.OrientationResolveParams{}),
+	); oerr != nil {
+		orient.Status = string(mpminternal.OrientationResolutionFailed)
+		orient.Reason = "the orientation resolver could not complete: " + oerr.Error()
+	} else {
+		orient = mpminternal.OrientationToWakeContext(res)
+	}
+
 	var sessionID string
 
 	// Try to get the most recent explicit session record
@@ -411,6 +435,7 @@ func handleWake(args []string) int {
 		CompletedWorks []workRef                          `json:"completed_works"`
 		LastHandoff    *mpminternal.Handoff               `json:"last_handoff,omitempty"`
 		Pigeonholes    mpminternal.WakeContextPigeonholes `json:"pigeonholes"`
+		Orientation    mpminternal.WakeContextOrientation `json:"orientation"`
 	}
 
 	// Collect memory references; topics are pulled from the topics table
@@ -460,6 +485,7 @@ func handleWake(args []string) int {
 		LastHandoff:    handoff,
 		CompletedWorks: completedRefs,
 		Pigeonholes:    hint,
+		Orientation:    orient,
 	}
 
 	if jsonOutput {
@@ -476,6 +502,10 @@ func handleWake(args []string) int {
 	if len(memRefs) == 0 && len(completedRefs) == 0 && activeMode == "" && activePersona == "" {
 		if hint.Checked {
 			renderWakePigeonholes(hint)
+			return 0
+		}
+		if orient.Status == string(mpminternal.OrientationOK) {
+			renderWakeOrientation(orient)
 			return 0
 		}
 		fmt.Println("No previous session found.")
@@ -559,7 +589,28 @@ func handleWake(args []string) int {
 	if hint.Checked {
 		renderWakePigeonholes(hint)
 	}
+	renderWakeOrientation(orient)
 	return 0
+}
+
+// renderWakeOrientation prints ONE orientation line.
+//
+// A refusal prints its typed status, so an agent can tell "no mail is
+// waiting" from "I am not oriented". The line never claims an empty
+// mailbox, and it never prints the GTFO sentinel: that belongs to
+// `mpm pigeonhole check` only.
+func renderWakeOrientation(o mpminternal.WakeContextOrientation) {
+	switch o.Status {
+	case string(mpminternal.OrientationOK):
+		fmt.Printf("Orientation (%s): %s / %s — %d outstanding\n",
+			o.AgentID, o.ProjectID, o.Address, o.Unacknowledged)
+	case string(mpminternal.OrientationMissingAgentContext):
+		fmt.Println("Orientation: <none> (no agent label in the launch environment)")
+	case "":
+		// No orientation was attempted. Nothing to report.
+	default:
+		fmt.Printf("Orientation: %s\n", o.Status)
+	}
 }
 
 // renderWakePigeonholes prints the bounded, non-consuming correspondence
