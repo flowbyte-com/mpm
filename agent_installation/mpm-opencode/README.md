@@ -229,6 +229,11 @@ retrieval parameters when the operator asks to "Check". The label is
 explicit operator-supplied context, never an inference by the substrate
 from the prompt, the model, `ctx.sessionID` or an earlier assignment.
 
+This plugin's tool surface does not currently register `mpm_orientation`
+or `mpm_pigeonhole`. The always-on managed block therefore names the CLI
+fallbacks (`mpm orientation resolve ...` and `mpm pigeonhole check ...`),
+which work on the CLI-only surface without a plugin change.
+
 ### Semantic Contract: Session End ≠ Claimed Complete
 
 > **An OpenCode session ending does not automatically emit `claimed_complete`.**
@@ -283,8 +288,13 @@ cd ~/.mpm/agent_installation/mpm-opencode
    `~/.config/opencode/AGENTS.md` (delegating the content work to
    `scripts/install_agents_instructions.py`).
 
-Then restart OpenCode. The plugin registers, emits the boot health check,
-and delivers wake context on the first session turn.
+Then **quit OpenCode fully and start it again** — a new session is not
+enough after a release switch. On a full restart the plugin registers,
+emits the boot health check and delivers wake context on the first session
+turn. Verify the registration, the entrypoint resolving into the active
+release, a fresh-session wake fetch and the actual tool surface; the
+checklist is under "Restart the host after an install or update" in
+[`../INSTALL.md`](../INSTALL.md).
 
 > **There is no symlink.** The OpenCode 2 loader resolves a *directory*
 > plugin from the `plugins` array in `opencode.jsonc`; a hand-made symlink

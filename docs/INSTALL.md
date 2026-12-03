@@ -506,7 +506,12 @@ why pre-compute `next_run_at`) documented in [Specification: Agentic Cron](SPEC.
 >
 > The installer builds the plugin payload, registers it in
 > `~/.config/opencode/opencode.jsonc`, and refreshes the managed block in
-> `~/.config/opencode/AGENTS.md`. Restart OpenCode afterwards.
+> `~/.config/opencode/AGENTS.md`. Then **quit OpenCode fully and start it
+> again** — a new session alone is not enough after a release switch. Verify
+> plugin registration, the plugin entrypoint resolving into the active
+> release, a fresh-session wake fetch and the actual tool surface; the
+> checklist is under "Restart the host after an install or update" in
+> `agent_installation/INSTALL.md`.
 >
 > `agent_installation/INSTALL.md` is the canonical installation and
 > integration authority and carries the full OpenCode walkthrough —
@@ -534,12 +539,20 @@ walkthrough. The short form:
 cd ~/.mpm/agent_installation/mpm-opencode
 ./install.sh
 
-# Verify the plugin registered and the managed block is present.
+# Quit OpenCode fully and start it again, THEN verify:
+#   - the plugin is registered in ~/.config/opencode/opencode.jsonc
+#   - the plugin entrypoint resolves into the active release
+#   - a fresh session receives wake context
+#   - the actual tool surface (below)
 opencode # then :tools — expect 17 tool registrations named `mpm_*`
 grep -c 'BEGIN MPM-MANAGED SECTION:opencode-instructions' \
   ~/.config/opencode/AGENTS.md
 # expect: 1
 ```
+
+If a tool the managed block names is absent from the host's surface, the
+block's CLI fallback is the supported path; the orientation workflow does
+not require the native tool.
 
 ### 3b. Other adapters (retired)
 

@@ -371,8 +371,11 @@ the user-level one when both exist.
 cd ~/.mpm/agent_installation/mpm-opencode
 ./install.sh
 
-# 2. (re)start opencode — the plugin will register and emit the boot
-#    health check
+# 2. quit OpenCode fully and start it again — a new session is not
+#    enough after a release switch. The plugin registers, emits the boot
+#    health check and delivers wake context on the first turn.
+#    Verify with the checklist under "Restart the host after an install
+#    or update" below.
 ```
 
 The installer performs four steps in order: build the payload (`npm ci`
@@ -391,6 +394,32 @@ The plugin resolves the MPM binary deterministically rather than trusting
 used for every subprocess invocation, so the integration does not depend on
 `$PATH` being sane in the OpenCode runtime environment. `MPM_WORKSPACE`
 defaults to `$HOME/.mpm` when unset.
+
+### Restart the host after an install or update
+
+A new session is **not** enough. OpenCode loads plugin code and the
+persistent instruction file when the application process starts, so after
+an MPM install or update — and in particular after `~/.mpm/current` moves
+to a different release — quit OpenCode fully and start it again. A
+long-running host can keep serving the previously loaded plugin: the
+2026-12-02 incident left the host with no plugin instance after the
+release switch even though new sessions were opened and the plugin files
+were byte-identical.
+
+After the full restart, verify:
+
+| Check | How |
+|---|---|
+| Active plugin registration | `grep -n 'mpm-opencode' ~/.config/opencode/opencode.jsonc` — the entry belongs in `plugins[]` |
+| Entrypoint resolves to the current release | `readlink -f ~/.mpm/agent_installation/mpm-opencode` must sit under the directory `readlink -f ~/.mpm/current` names |
+| Fresh-session wake-context retrieval | the first turn's system prompt carries MPM wake content without a manual `read_wake_context`; the host log shows the plugin's context hook running |
+| Actual available tool surface | `:tools` lists the `mpm_*` registrations. If a tool the managed block names is absent, use the block's CLI fallback — the workflow does not depend on the native tool |
+
+A restart is necessary, not sufficient. It does not repair a broken plugin
+path, a stale `plugins[]` entry or a host loader fault. If the checks
+still fail after a full restart, investigate the local plugin path
+(`~/.config/opencode/opencode.jsonc`, `~/.mpm/agent_installation`) and the
+host's own plugin reload mechanism separately.
 
 ### Verification
 
@@ -521,8 +550,11 @@ make build && make install
 # 2. re-run the host's install command — the installer detects
 #    the new snippet content and replaces the managed section.
 
-# 3. restart the host so it re-loads the plugin and re-reads the
-#    persistent instruction file
+# 3. quit OpenCode FULLY and start it again, then run the four checks
+#    under "Restart the host after an install or update": registration,
+#    entrypoint resolving into the active release, a fresh-session wake
+#    fetch, and the actual tool surface. A new session alone is not
+#    enough after a release switch.
 ```
 
 If the host adapter's installer doesn't exist yet for your host, the
@@ -539,7 +571,7 @@ contract honest.
 |---|---|---|
 | `mpm-mcp` boots but tools/list returns 0 tools | Binary built without FTS5 tag | Rebuild with `-tags fts5 -DSQLITE_ENABLE_FTS5=1` |
 | `db_path` in health_check differs across hosts | MPM_DB_PATH / MPM_WORKSPACE / symlink drift | Set `MPM_REQUIRED_DB_PATH` in `~/.config/mpm/mpm.env` to the canonical DB path; restart scheduler |
-| OpenCode's `mpm_*` tools don't appear | Plugin not reloaded after install.sh | Restart OpenCode (plugins and `AGENTS.md` are loaded at session start) |
+| OpenCode's `mpm_*` tools don't appear | Plugin not reloaded after install.sh, or the host is still serving the previous release's plugin | Quit OpenCode fully and start it again, then run the four checks under "Restart the host after an install or update". If they still fail, inspect `~/.config/opencode/opencode.jsonc` and the resolved plugin path — a restart does not repair a broken registration |
 | Installer refuses to modify target file | Corrupted managed block (one marker without the other) | Restore from `~/.config/opencode/AGENTS.md.bak.<TS>` or hand-remove the orphan marker, then re-run installer |
 | AGENTS.md missing after uninstall | Uninstall correctly unlinked an empty file | Re-run the installer's install command (not uninstall) to recreate |
 | `mpm call` returns "session disposed" / "not connected" | MCP bundle disposed mid-session | Canonical protocol §5 fallback: `mpm call <tool> --payload '{"action":"<op>","params":{...}}'` |

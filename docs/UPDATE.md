@@ -254,6 +254,26 @@ an older release, which agent sessions exist. It restarts nothing on
 its own. Managed services restart only with `--restart-services`;
 OpenCode sessions are reported and left to the operator.
 
+**A new OpenCode session is not enough after a release switch.** The host
+loads plugin code and the persistent instruction file at application
+start, and a long-running host can keep serving the previously loaded
+plugin even though `~/.mpm/current` already names the new release (the
+2026-12-02 incident left the host with no plugin instance after an MPM
+install for exactly this reason). After an update, quit OpenCode fully and
+start it again, then verify:
+
+1. the plugin is still registered in `~/.config/opencode/opencode.jsonc`;
+2. `readlink -f ~/.mpm/agent_installation/mpm-opencode` resolves under the
+   release `readlink -f ~/.mpm/current` names;
+3. a fresh session receives MPM wake context on its first turn;
+4. the actual tool surface is what the host reports (`:tools`), not what
+   the managed block promises.
+
+A restart is necessary, not sufficient: it does not repair a broken plugin
+path, a stale registration or a host loader fault. If the checks still
+fail, investigate the local plugin path and the host's reload mechanism
+separately. The full procedure is in `agent_installation/INSTALL.md`.
+
 ## Recovery
 
 - **Active runtime broken:** run `~/.mpm/mpm-update --status`, then

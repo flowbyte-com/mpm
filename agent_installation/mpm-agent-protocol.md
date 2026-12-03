@@ -197,7 +197,10 @@ the conversation at session start.
 
 When the operator says **"You are Charlie"** (or otherwise explicitly
 identifies a logical agent), call the resolver with that operator-supplied
-label:
+label. The always-on managed block carries this workflow in compact form
+for every host, including the CLI fallbacks used where the host's tool
+surface lacks `mpm_orientation` or `mpm_pigeonhole`; this section is the
+full contract behind it.
 
 ```
 mpm_orientation  action=resolve  agent_id=charlie
