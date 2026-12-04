@@ -731,19 +731,65 @@ func handleQueryLongTermMemory(dm mpminternal.CoreDB, ac mpminternal.ActiveConte
 	return fullResp, nil
 }
 
+// memoryShowID resolves the memory identifier from the three advertised
+// spellings: canonical `memory_id`, legacy camelCase `memoryId`, and the
+// historical `id`. Empty values are ignored; two DIFFERENT non-empty values
+// are a contract conflict, not a precedence puzzle. The dispatcher already
+// normalises memoryId -> memory_id for mpm_memory, but the handler supports
+// the alias directly so MCP wrappers, HAL and direct handler calls share the
+// same contract.
+func memoryShowID(p map[string]interface{}) (string, error) {
+	keys := []string{"memory_id", "memoryId", "id"}
+	foundKey, foundVal := "", ""
+	for _, key := range keys {
+		raw, ok := p[key]
+		if !ok || raw == nil {
+			continue
+		}
+		s, ok := raw.(string)
+		if !ok {
+			return "", fmt.Errorf("%s must be a string", key)
+		}
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if foundVal != "" && s != foundVal {
+			return "", fmt.Errorf(
+				"conflicting memory identifiers: %s=%q and %s=%q — supply only one",
+				foundKey, foundVal, key, s,
+			)
+		}
+		if foundVal == "" {
+			foundKey, foundVal = key, s
+		}
+	}
+	if foundVal == "" {
+		return "", fmt.Errorf("id is required")
+	}
+	return foundVal, nil
+}
+
 // handleShowMemory fetches a single memory record by id and returns it
 // verbatim. W-003: agents used to have to run a search query to fetch a
 // known id — wasteful when the id is already in hand. Mirrors the
 // canonical CLI surface at `mpm show <id>` (see cmd/mpm/handlers.go).
 //
-// Required params: id (string).
-// Tags and metadata are JSON-decoded into native Go types before
-// returning so the response is array/object-shaped (not stringified),
-// which is the W-013 contract.
+// Required params: memory_id (canonical), memoryId (legacy camelCase), or
+// id (historical). Conflicting values are refused. Tags and metadata are
+// JSON-decoded into native Go types before returning so the response is
+// array/object-shaped (not stringified), which is the W-013 contract.
 func handleShowMemory(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, p map[string]interface{}) (interface{}, error) {
-	id, _ := p["id"].(string)
-	if id == "" {
-		return nil, fmt.Errorf("id is required")
+	// F2 (AR-001B): the registry and the native adapter advertise
+	// `memory_id` as the canonical retrieval key (the adapter additionally
+	// documents the legacy camelCase `memoryId` alias), while this handler
+	// historically read only `id`. Accept all three without changing
+	// storage or retrieval semantics. A conflicting pair is refused rather
+	// than silently picking one: returning a different memory than the
+	// caller named is worse than an explicit error.
+	id, err := memoryShowID(p)
+	if err != nil {
+		return nil, err
 	}
 
 	// Alpha cleanup (2026-09-10): projection parity with query. Default
@@ -5780,8 +5826,14 @@ func normalizeSupporting(raw interface{}) (string, error) {
 func handleFlushScratchpad(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, p map[string]interface{}) (interface{}, error) {
 	sessionID := getString(p, "session_id")
 	thesis := getString(p, "thesis")
-	if sessionID == "" || thesis == "" {
-		return nil, fmt.Errorf("session_id and thesis are required")
+	if sessionID == "" {
+		// F11 (AR-001B): use the canonical recovery hint shared by
+		// scratchpad read/discard/promote. The old combined message did
+		// not tell the agent where the session id comes from.
+		return nil, internal.ErrSessionIDRequired()
+	}
+	if thesis == "" {
+		return nil, fmt.Errorf("thesis is required")
 	}
 
 	supporting, err := normalizeSupporting(p["supporting"])

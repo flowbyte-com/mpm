@@ -293,7 +293,8 @@ Do not use when: the material is ephemeral, or you only want to record a URL for
 		Name: "mpm_evidence",
 		Description: `Attach observations, test results, or external references as evidence to any artifact.
 Use when: you want to substantiate a memory, theory, or decision with a concrete observation ("tested on 3 machines, same result"), a test output, a reproduction case, or an external source.
-Do not use when: you are storing raw facts without evidentiary context (mpm_memory save). Evidence gives artifacts weight — use it when the truth of something is important enough to require proof.`,
+Do not use when: you are storing raw facts without evidentiary context (mpm_memory save). Evidence gives artifacts weight — use it when the truth of something is important enough to require proof.
+Per-action requirements: list requires BOTH artifact_id and artifact_type (an artifact id alone is not enough to select a type-scoped evidence row). add requires artifact_id, type, source_group and created_by.`,
 		Schema: json.RawMessage(`{
 			"type": "object",
 			"properties": {
@@ -316,7 +317,29 @@ Do not use when: you are storing raw facts without evidentiary context (mpm_memo
 					"additionalProperties": true
 				}
 			},
-			"required": ["action"]
+			"required": ["action"],
+			"oneOf": [
+				{
+					"properties": {
+						"action": {"const": "add"},
+						"params": {"type": "object", "required": ["artifact_id", "type", "source_group", "created_by"]}
+					},
+					"required": ["params"]
+				},
+				{
+					"properties": {
+						"action": {"const": "list"},
+						"params": {"type": "object", "required": ["artifact_id", "artifact_type"]}
+					},
+					"required": ["params"]
+				},
+				{
+					"properties": {
+						"action": {"const": "source_groups"},
+						"params": {"type": "object"}
+					}
+				}
+			]
 		}`),
 		Handler: handleMpmEvidence,
 	},
@@ -362,8 +385,8 @@ Lifecycle asymmetry: promote_to_global is one-way / additive. The local memory r
 				"params": {
 					"type": "object",
 					"properties": {
-						"projection":          {"type": "string", "enum": ["compact"], "description": "Wake-context projection. 'compact' returns a small id+summary envelope; other values fall through to the full WakeContextData branch. Other canonical projection values (summary, full) belong to mpm_memory query, not mpm_context."},
-						"format":              {"type": "string", "enum": ["system-prompt"]},
+						"projection":          {"type": "string", "enum": ["compact"], "description": "Wake-context projection. 'compact' returns a small id+summary envelope and OMITS orientation; other values fall through to the full WakeContextData branch. Other canonical projection values (summary, full) belong to mpm_memory query, not mpm_context."},
+						"format":              {"type": "string", "enum": ["system-prompt"], "description": "Wake-context output format. 'system-prompt' returns the prose body the host injects into the model-facing system prompt. Omit for the full WakeContextData JSON."},
 						"conversation_text":   {"type": "string"},
 						"max_hints":          {"type": "number"},
 						"min_score":          {"type": "number"},
@@ -530,8 +553,9 @@ Optional commitments and open_questions are persisted and round-tripped: open_qu
 						"params": {
 							"type": "object",
 							"properties": {
-								"session_id": {"type": "string"},
-								"limit":      {"type": "number"}
+								"handoff_id": {"type": "string", "description": "Read this specific handoff. Omit to read the latest handoff (or the latest unread when unread=true)."},
+								"unread":     {"type": "boolean", "description": "Only consider unread handoffs. Default false (latest regardless of read state)."},
+								"mark_read":  {"type": "boolean", "description": "Mark the returned handoff read after returning. Default false."}
 							},
 							"additionalProperties": true
 						}

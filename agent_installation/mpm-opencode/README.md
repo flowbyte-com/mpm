@@ -43,8 +43,17 @@ adapter. The current MPM Registry exposes every tool plus the
 Registry entries + the `mpm_help` discovery closure registered via
 `cmd/mpm-mcp`), so this adapter is a hand-curated 17-tool subset.
 Tools in the full registry not registered here (`mpm_work`,
-`mpm_resolve`, `mpm_blob_read`, `mpm_blob_search`) remain reachable
-via the canonical `mpm call <tool> --payload '<json>'` CLI fallback.
+`mpm_orientation`, `mpm_pigeonhole`, `mpm_assignment`, `mpm_resolve`,
+`mpm_blob_read`, `mpm_blob_search`) remain reachable via the canonical
+`mpm call <tool> --payload '<json>'` CLI fallback.
+
+The host's native `search` indexes only this adapter's 17 tools, so it
+will not find the tools in that list. Discover them with
+`mpm call mpm_help --payload '{"action":"list"}'`, then
+`mpm call mpm_help --payload '{"action":"show","params":{"tool":"<name>"}}'`.
+For `mpm://` pointers: `mpm_resolve` handles memory/work/lesson/theory/blob;
+decision pointers use `mpm_decisions` `show`; handoff pointers use
+`mpm_handoff` `read`.
 Each registered Domain Tool dispatches on an `action` enum with
 free-form `params`:
 
