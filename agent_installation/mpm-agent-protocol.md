@@ -141,10 +141,22 @@ what `contextual_focus` is for.
 ### 1.3 Handoff in the wake payload
 
 `read_wake_context` may mark the current unread handoff read
-according to existing lifecycle semantics. The returned context is
-built from pre-consumption state, so the receiving agent still
-receives the handoff (in `last_handoff` and as a focus item where
-selection chooses it) **before** the consumption mutation happens.
+according to existing lifecycle semantics. On a **successful response**,
+the returned context is built from pre-consumption state, so the
+receiving agent still receives the handoff (in `last_handoff` and as a
+focus item where selection chooses it) **before** the consumption
+mutation happens.
+
+**Transport ambiguity — do not read this as exactly-once delivery.** If
+the response is lost, times out or is malformed **after** the substrate
+has consumed the handoff, the plugin never receives the prose. A later
+retry within the bounded attempt budget may succeed with a snapshot that
+no longer contains the dedicated `**Previous Session Handoff**` block.
+The durable handoff row still exists and is recoverable with the existing
+`mpm_handoff` `read`/`list` operations. Contextual focus may still
+reference it, but that is not guaranteed delivery of the original block.
+No new handoff lifecycle state, delivery acknowledgement or automatic
+restoration exists; ordinary repeated delivery does not repeat retrieval.
 
 Do not call `mpm_handoff` separately before `read_wake_context` —
 the wake delivery path already includes handoff continuity.
@@ -1021,9 +1033,19 @@ or abandon what you began to understand.
   runtime owns wake-context delivery. The OpenCode adapter ships the only
   supported lifecycle integration: the `mpm-opencode` plugin registers a
   `ctx.session.hook("context")` hook and pushes wake context into the
-  system prompt before the first model call. On an unsupported host with
-  no plugin layer, the agent must call `mpm_context` action
-  `read_wake_context` itself at the start of its first turn.
+  model-facing system context. **Retrieval and delivery are separate.**
+  The adapter retrieves the wake snapshot once per host-process session
+  lifecycle (one read, one handoff consumption), caches the validated
+  text, and delivers that cached text into every applicable model request
+  the host constructs — including after tool results and on later turns,
+  exactly one copy per request. The cache is process-local: a process
+  restart retrieves a fresh snapshot. The cached wake is an **initial
+  snapshot**, not a claim that substrate state remains live; agents
+  retrieve current information through the existing tools. A failed or
+  malformed retrieval is retried on a later request within a bounded
+  attempt budget. On an unsupported host with no plugin layer, the agent
+  must call `mpm_context` action `read_wake_context` itself at the start
+  of its first turn.
 - It does **not** claim MPM provides any specific behavior beyond
   durability, retrieval, and write-shape contracts. Capabilities outside
   this list are host- or tool-specific.

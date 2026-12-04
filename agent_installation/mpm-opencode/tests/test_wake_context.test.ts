@@ -209,57 +209,111 @@ test("3e: an empty object and an unrelated envelope yield empty", () => {
 });
 
 // ---------------------------------------------------------------------------
-// 4. Per-session caching after a successful extraction
+// 4. Retrieval once, delivery to every rebuilt system array (F1)
 // ---------------------------------------------------------------------------
-test("4a: one successful injection caches, and the second call does not fetch", async () => {
+test("4a: one fetch, but a later freshly built array receives the same wake", async () => {
+  // F1: the old injector returned false on the second hook and the host's
+  // rebuilt array carried no wake. The array must now receive the text.
   const stub = fetchStub(["CACHED CONTEXT"]);
   const inj = createWakeContextInjector({ fetch: stub.fetch });
-  const system: any[] = [];
+  const first: any[] = [];
+  const second: any[] = [];
 
-  assert.equal(await inj.inject("ses_a", system), true);
+  assert.equal(await inj.inject("ses_a", first), true);
   assert.equal(stub.calls, 1);
-  assert.equal(system.length, 1);
+  assert.equal(await inj.inject("ses_a", second), true);
+  assert.equal(stub.calls, 1, "delivery must not refetch");
+  assert.deepEqual(
+    second.map((p) => p.text),
+    ["CACHED CONTEXT"],
+    "the second model request must carry the wake",
+  );
   assert.equal(inj.cache.get("ses_a"), "CACHED CONTEXT");
-
-  assert.equal(await inj.inject("ses_a", system), false);
-  assert.equal(stub.calls, 1, "second call must not spawn mpm again");
-  assert.equal(system.length, 1, "second call must not push again");
 });
 
-test("4b: the cache is per session, not global", async () => {
-  const stub = fetchStub(["CTX"]);
-  const inj = createWakeContextInjector({ fetch: stub.fetch });
+test("4b: the cache is per session, with no cross-session leakage", async () => {
+  const calls: string[] = [];
+  const inj = createWakeContextInjector({
+    fetch: async (sessionID?: string) => {
+      calls.push(sessionID ?? "");
+      return `WAKE_FOR_${sessionID}`;
+    },
+  });
   const a: any[] = [];
   const b: any[] = [];
 
   assert.equal(await inj.inject("ses_a", a), true);
   assert.equal(await inj.inject("ses_b", b), true);
-  assert.equal(stub.calls, 2, "each session fetches once");
-  assert.equal(a.length, 1);
-  assert.equal(b.length, 1);
+  assert.equal(await inj.inject("ses_a", []), true);
+  assert.deepEqual(calls, ["ses_a", "ses_b"], "one fetch per session");
+  assert.deepEqual(a.map((p) => p.text), ["WAKE_FOR_ses_a"]);
+  assert.deepEqual(b.map((p) => p.text), ["WAKE_FOR_ses_b"]);
+  assert.ok(!b.some((p) => (p.text || "").includes("ses_a")));
 });
 
-test("4c: clear() drops the cache so the next session cycle re-injects", async () => {
-  const stub = fetchStub(["CTX"]);
+test("4c: clear() drops the cache so a new process cycle re-fetches", async () => {
+  const stub = fetchStub(["OLD", "NEW"]);
   const inj = createWakeContextInjector({ fetch: stub.fetch });
   const system: any[] = [];
 
   assert.equal(await inj.inject("ses_a", system), true);
   inj.clear();
   assert.equal(inj.cache.size, 0);
-  assert.equal(await inj.inject("ses_a", system), true);
+  // A new process builds new arrays; there is no old array to deduplicate.
+  const fresh: any[] = [];
+  assert.equal(await inj.inject("ses_a", fresh), true);
   assert.equal(stub.calls, 2);
+  assert.deepEqual(fresh.map((p) => p.text), ["NEW"]);
 });
 
-test("4d: a caller-supplied cache map is the one used (injectable state)", async () => {
+test("4d: a caller-supplied cache map is the one used", async () => {
   const cache = new Map<string, string>();
   const inj = createWakeContextInjector({ fetch: fetchStub(["CTX"]).fetch, cache });
   await inj.inject("ses_x", []);
   assert.equal(cache.get("ses_x"), "CTX");
 });
 
+test("4e: repeated hooks on the SAME array never duplicate the wake", async () => {
+  const stub = fetchStub(["ONCE"]);
+  const inj = createWakeContextInjector({ fetch: stub.fetch });
+  const system: any[] = [{ type: "text", text: "host preamble" }];
+
+  const results = [];
+  for (let i = 0; i < 5; i++) results.push(await inj.inject("ses_seq", system));
+
+  assert.deepEqual(results, [true, false, false, false, false]);
+  assert.equal(stub.calls, 1);
+  assert.equal(system.filter((p) => p.text === "ONCE").length, 1);
+});
+
+test("4f: an already populated array carrying the wake is left untouched", async () => {
+  const stub = fetchStub(["SKIP"]);
+  const inj = createWakeContextInjector({ fetch: stub.fetch });
+  // Pre-seed the cache as a host-preserved array would be.
+  await inj.inject("ses_pre", []);
+  const preserved: any[] = [{ type: "text", text: "other" }, { type: "text", text: "SKIP" }];
+
+  assert.equal(await inj.inject("ses_pre", preserved), false);
+  assert.equal(stub.calls, 1);
+  assert.equal(preserved.length, 2, "exactly one copy in the request");
+});
+
+test("4g: forget(sessionID) drops only that session", async () => {
+  const inj = createWakeContextInjector({
+    fetch: async (id?: string) => `WAKE_${id}`,
+  });
+  await inj.inject("a", []);
+  await inj.inject("b", []);
+  inj.forget("a");
+  assert.equal(inj.cache.has("a"), false);
+  assert.equal(inj.cache.has("b"), true);
+  const a2: any[] = [];
+  assert.equal(await inj.inject("a", a2), true);
+  assert.deepEqual(a2.map((p) => p.text), ["WAKE_a"]);
+});
+
 // ---------------------------------------------------------------------------
-// 5. Failed retrieval and retry behaviour
+// 5. Failed retrieval, bounded retries and recovery
 // ---------------------------------------------------------------------------
 test("5a: an empty fetch is not cached, and a later attempt injects", async () => {
   const stub = fetchStub(["", "SECOND TRY"]);
@@ -287,16 +341,17 @@ test("5b: a throwing fetch is not cached, and a later attempt injects", async ()
   assert.equal(system[0].text, "RECOVERED");
 });
 
-test("5c: a missing `system` array does not cache, so the next hook can still inject", async () => {
+test("5c: a missing system array neither fetches nor caches", async () => {
   const stub = fetchStub(["CTX"]);
   const inj = createWakeContextInjector({ fetch: stub.fetch });
 
   assert.equal(await inj.inject("ses_s", undefined), false);
-  assert.equal(inj.cache.has("ses_s"), false, "nothing was pushed, so nothing may be cached");
+  assert.equal(inj.cache.has("ses_s"), false);
+  assert.equal(stub.calls, 0, "do not consume a handoff with no delivery target");
 
   const system: any[] = [];
   assert.equal(await inj.inject("ses_s", system), true);
-  assert.equal(system.length, 1);
+  assert.equal(stub.calls, 1);
 });
 
 test("5d: an absent sessionID never fetches (unattributable observation)", async () => {
@@ -307,14 +362,7 @@ test("5d: an absent sessionID never fetches (unattributable observation)", async
   assert.equal(stub.calls, 0);
 });
 
-// ---------------------------------------------------------------------------
-// 5e. Attribution — the fetch must be told which session it is for
-// ---------------------------------------------------------------------------
 test("5e: the fetch is given the session id, so the call can be attributed", async () => {
-  // The wake fetch is a real MPM tool call. If it is issued without the
-  // host's session identity, the substrate records the row with
-  // framework_session_id = NULL and the traffic cannot be tied to any
-  // conversation. The injector therefore hands the session id to the fetch.
   const seen: (string | undefined)[] = [];
   const inj = createWakeContextInjector({
     fetch: async (sessionID?: string) => {
@@ -327,25 +375,48 @@ test("5e: the fetch is given the session id, so the call can be attributed", asy
   assert.deepEqual(seen, ["ses_attributed"]);
 });
 
-// ---------------------------------------------------------------------------
-// 6. Duplicate injection prevention
-// ---------------------------------------------------------------------------
-test("6a: repeated sequential hooks produce exactly one injection", async () => {
-  const stub = fetchStub(["ONCE"]);
-  const inj = createWakeContextInjector({ fetch: stub.fetch });
-  const system: any[] = [];
+test("5f: bounded retries prevent both permanent suppression and unbounded fetch", async () => {
+  const stub = fetchStub(["", "", "", "LATE"]);
+  const inj = createWakeContextInjector({ fetch: stub.fetch, maxAttempts: 3 });
 
-  const results = [];
-  for (let i = 0; i < 5; i++) results.push(await inj.inject("ses_seq", system));
-
-  assert.deepEqual(results, [true, false, false, false, false]);
-  assert.equal(stub.calls, 1);
-  assert.equal(system.length, 1);
+  assert.equal(await inj.inject("ses_b", []), false);
+  assert.equal(await inj.inject("ses_b", []), false, "transient failure does not suppress");
+  assert.equal(await inj.inject("ses_b", []), false);
+  assert.equal(stub.calls, 3, "third failure exhausts the bounded budget");
+  assert.equal(await inj.inject("ses_b", []), false, "no unbounded re-spawn on every request");
+  assert.equal(stub.calls, 3);
+  inj.forget("ses_b");
+  const fresh: any[] = [];
+  assert.equal(await inj.inject("ses_b", fresh), true, "a new lifecycle can retry");
+  assert.deepEqual(fresh.map((p) => p.text), ["LATE"]);
 });
 
-test("6b: concurrent hooks for one session produce exactly one injection and one fetch", async () => {
-  // Two context builds racing before the cache is populated must not both
-  // fetch and both push.
+test("5g: malformed (non-string) fetch results are never pushed", async () => {
+  const inj = createWakeContextInjector({
+    fetch: async () => ({ context: { nested: true } }) as unknown as string,
+    maxAttempts: 1,
+  });
+  const system: any[] = [];
+  assert.equal(await inj.inject("ses_m", system), false);
+  assert.equal(system.length, 0);
+  assert.equal(inj.cache.has("ses_m"), false);
+});
+
+// ---------------------------------------------------------------------------
+// 6. Concurrency and handoff consumption
+// ---------------------------------------------------------------------------
+test("6a: five sequential hooks deliver five times but fetch once", async () => {
+  const stub = fetchStub(["ONCE"]);
+  const inj = createWakeContextInjector({ fetch: stub.fetch });
+  const results: boolean[] = [];
+  for (let i = 0; i < 5; i++) {
+    results.push(await inj.inject("ses_seq", []));
+  }
+  assert.deepEqual(results, [true, true, true, true, true]);
+  assert.equal(stub.calls, 1, "one substrate read, no repeated handoff consumption");
+});
+
+test("6b: concurrent first requests share one fetch and both get the wake", async () => {
   let release: (v: string) => void = () => {};
   const gate = new Promise<string>((res) => (release = res));
   let calls = 0;
@@ -355,16 +426,18 @@ test("6b: concurrent hooks for one session produce exactly one injection and one
       return gate;
     },
   });
-  const system: any[] = [];
+  const a: any[] = [];
+  const b: any[] = [];
 
-  const p1 = inj.inject("ses_conc", system);
-  const p2 = inj.inject("ses_conc", system);
+  const p1 = inj.inject("ses_conc", a);
+  const p2 = inj.inject("ses_conc", b);
   release("RACED");
-
   const [r1, r2] = await Promise.all([p1, p2]);
-  assert.deepEqual([r1, r2], [true, false], "exactly one caller wins");
+
+  assert.deepEqual([r1, r2], [true, true], "both rebuilt arrays must carry the wake");
   assert.equal(calls, 1, "only one spawn for a concurrent pair");
-  assert.equal(system.length, 1);
+  assert.deepEqual(a.map((p) => p.text), ["RACED"]);
+  assert.deepEqual(b.map((p) => p.text), ["RACED"]);
 });
 
 test("6c: a failed in-flight attempt does not block the next attempt", async () => {
@@ -382,26 +455,59 @@ test("6c: a failed in-flight attempt does not block the next attempt", async () 
   assert.equal(system.length, 1);
 });
 
+test("6d: concurrent hooks on ONE array produce exactly one copy", async () => {
+  let release: (v: string) => void = () => {};
+  const gate = new Promise<string>((res) => (release = res));
+  const inj = createWakeContextInjector({ fetch: async () => gate });
+  const shared: any[] = [];
+  const p1 = inj.inject("ses_one", shared);
+  const p2 = inj.inject("ses_one", shared);
+  release("ONE");
+  const results = await Promise.all([p1, p2]);
+  assert.ok(results.some(Boolean), "one caller delivered");
+  assert.equal(shared.filter((p) => p.text === "ONE").length, 1);
+});
+
+test("6e: many deliveries across tool steps consume the handoff once", async () => {
+  let fetches = 0;
+  const inj = createWakeContextInjector({
+    fetch: async () => {
+      fetches++;
+      return "WAKE_SNAPSHOT";
+    },
+  });
+  const arrays: any[][] = [];
+  for (let step = 0; step < 8; step++) {
+    const system: any[] = [];
+    await inj.inject("ses_steps", system);
+    arrays.push(system);
+  }
+  assert.equal(fetches, 1, "one read_wake_context per session");
+  assert.equal(arrays.length, 8);
+  for (const system of arrays) {
+    assert.deepEqual(system.map((p) => p.text), ["WAKE_SNAPSHOT"]);
+  }
+});
+
 // ---------------------------------------------------------------------------
-// 7. A non-empty context actually reaches the OpenCode hook
+// 7. Hook wiring, snapshot semantics and real event shape
 // ---------------------------------------------------------------------------
 test("7a: the hook event receives a non-empty text part with the exact body", async () => {
-  // Mirrors the real hook signature: ctx.session.hook("context", event => …)
-  // where event = { sessionID, system: SystemPromptPart[] }.
-  const inj = createWakeContextInjector({ fetch: fetchStub([REAL_SYSTEM_PROMPT_ENVELOPE.content]).fetch });
+  const inj = createWakeContextInjector({
+    fetch: fetchStub([REAL_SYSTEM_PROMPT_ENVELOPE.content]).fetch,
+  });
   const event = { sessionID: "ses_hook", system: [] as any[] };
 
   const pushed = await inj.inject(event.sessionID, event.system);
 
   assert.equal(pushed, true);
-  assert.equal(event.system.length, 1, "the hook's system prompt must gain exactly one part");
+  assert.equal(event.system.length, 1);
   const part = event.system[0];
   assert.equal(part.type, "text");
   assert.equal(part.text, REAL_SYSTEM_PROMPT_ENVELOPE.content);
-  assert.ok(part.text.length > 0, "the injected part must be non-empty (the original defect)");
 });
 
-test("7b: the second context build for the same session leaves the system prompt untouched", async () => {
+test("7b: a second context build receives the SAME snapshot", async () => {
   const inj = createWakeContextInjector({ fetch: fetchStub(["BODY"]).fetch });
   const first = { sessionID: "ses_hook2", system: [] as any[] };
   const second = { sessionID: "ses_hook2", system: [] as any[] };
@@ -409,14 +515,12 @@ test("7b: the second context build for the same session leaves the system prompt
   await inj.inject(first.sessionID, first.system);
   const pushedAgain = await inj.inject(second.sessionID, second.system);
 
-  assert.equal(pushedAgain, false);
+  assert.equal(pushedAgain, true, "F1: the rebuilt system array must receive the wake");
   assert.equal(first.system.length, 1);
-  assert.equal(second.system.length, 0, "no duplicate injection into a later build");
+  assert.equal(second.system.length, 1);
+  assert.equal(second.system[0].text, first.system[0].text);
 });
 
-// ---------------------------------------------------------------------------
-// Wiring guard for src/index.v2.ts (not importable without a live host)
-// ---------------------------------------------------------------------------
 test("7c: the plugin entry delegates the context hook to the injector", () => {
   const raw = readFileSync(SRC_ENTRY, "utf8");
   const code = raw
@@ -424,22 +528,16 @@ test("7c: the plugin entry delegates the context hook to the injector", () => {
     .replace(/^\s*\/\/.*$/gm, "");
 
   assert.match(code, /from "\.\/wake-context\.js"/, "the entry must import the wake-context module");
-  assert.match(
-    code,
-    /ctx\.session\.hook\("context"/,
-    "the context hook must still be registered",
-  );
+  assert.match(code, /ctx\.session\.hook\("context"/, "the context hook must still be registered");
   assert.match(
     code,
     /wakeContext\.inject\(\s*event\.sessionID\s*,\s*event\.system\s*\)/,
     "the hook must delegate to the injector with the hook's sessionID and system array",
   );
-  // The defect itself must not reappear.
   assert.ok(
     !/payload\?\.context\s*\?\?\s*payload\?\.text/.test(code),
     "the pre-fix `payload?.context ?? payload?.text` extraction must not return",
   );
-  // And the fetch path must go through the tested extractor.
   assert.match(
     code,
     /extractWakeContextText\(\s*r\.payload\s*\)/,
@@ -453,5 +551,211 @@ test("7d: the extractor module documents no silent coercion path", () => {
   assert.ok(
     !/String\(/.test(src.replace(/\/\*[\s\S]*?\*\//g, "")),
     "the extractor must not coerce values through String()",
+  );
+});
+
+test("7e: the cached wake is an initial snapshot, not a live substrate claim", () => {
+  const src = readFileSync(SRC_MODULE, "utf8");
+  assert.match(
+    src,
+    /INITIAL session snapshot/,
+    "the module must state that the cached wake is a snapshot",
+  );
+  assert.match(
+    src,
+    /not a claim that\s*\/\/ substrate state stays live|substrate state stays live/,
+    "the module must not promise live state",
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 8. In-flight invalidation (R1) — clear()/forget() must invalidate obsolete
+//    asynchronous work. A stale completion may not cache, deliver or touch a
+//    replacement's bookkeeping. It does NOT reverse a substrate call that
+//    already executed; only cache/delivery are guarded.
+// ---------------------------------------------------------------------------
+function deferred<T = string>() {
+  let resolve: (v: T) => void = () => {};
+  let reject: (e: unknown) => void = () => {};
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+const tick = () => new Promise((r) => setTimeout(r, 5));
+
+test("8a: clear() during an in-flight retrieval invalidates its completion", async () => {
+  const d = deferred();
+  let calls = 0;
+  const inj = createWakeContextInjector({
+    fetch: async () => {
+      calls++;
+      return d.promise;
+    },
+  });
+  const array: any[] = [];
+  const p = inj.inject("ses_clear_inflight", array);
+  await tick();
+  inj.clear();
+  d.resolve("OLD_AFTER_CLEAR");
+  const pushed = await p;
+
+  assert.equal(calls, 1);
+  assert.equal(pushed, false, "an obsolete retrieval must not deliver");
+  assert.deepEqual(array, [], "no wake may be pushed after invalidation");
+  assert.equal(inj.cache.size, 0, "an obsolete retrieval must not repopulate the cache");
+});
+
+test("8b: forget(session) invalidates that session only", async () => {
+  const dOld = deferred();
+  const dOther = deferred();
+  const inj = createWakeContextInjector({
+    fetch: async (id?: string) => (id === "ses_forget_old" ? dOld.promise : dOther.promise),
+  });
+  const oldArray: any[] = [];
+  const otherArray: any[] = [];
+  const pOld = inj.inject("ses_forget_old", oldArray);
+  const pOther = inj.inject("ses_forget_other", otherArray);
+  await tick();
+  inj.forget("ses_forget_old");
+  dOld.resolve("OLD_AFTER_FORGET");
+  dOther.resolve("OTHER_SNAPSHOT");
+  const [oldPushed, otherPushed] = await Promise.all([pOld, pOther]);
+
+  assert.equal(oldPushed, false);
+  assert.equal(otherPushed, true);
+  assert.deepEqual(oldArray, []);
+  assert.deepEqual(otherArray.map((p) => p.text), ["OTHER_SNAPSHOT"]);
+  assert.equal(inj.cache.has("ses_forget_old"), false);
+  assert.equal(inj.cache.get("ses_forget_other"), "OTHER_SNAPSHOT");
+});
+
+test("8c: forget, replacement, then the old retrieval completes last", async () => {
+  const dOld = deferred();
+  const dNew = deferred();
+  let calls = 0;
+  const inj = createWakeContextInjector({
+    fetch: async () => {
+      calls++;
+      return calls === 1 ? dOld.promise : dNew.promise;
+    },
+  });
+  const oldArray: any[] = [];
+  const pOld = inj.inject("ses_replace", oldArray);
+  await tick();
+  inj.forget("ses_replace");
+  const newArray: any[] = [];
+  const pNew = inj.inject("ses_replace", newArray);
+  await tick();
+  dNew.resolve("NEW_SNAPSHOT");
+  const newPushed = await pNew;
+  dOld.resolve("OLD_SNAPSHOT");
+  const oldPushed = await pOld;
+
+  const future: any[] = [];
+  const futurePushed = await inj.inject("ses_replace", future);
+
+  assert.equal(calls, 2);
+  assert.equal(newPushed, true);
+  assert.equal(oldPushed, false, "the obsolete retrieval must not deliver");
+  assert.deepEqual(oldArray, []);
+  assert.deepEqual(newArray.map((p) => p.text), ["NEW_SNAPSHOT"]);
+  assert.equal(futurePushed, true);
+  assert.deepEqual(future.map((p) => p.text), ["NEW_SNAPSHOT"]);
+  assert.equal(inj.cache.get("ses_replace"), "NEW_SNAPSHOT", "old must not overwrite the replacement");
+});
+
+test("8d: opposite completion order — replacement finishes last", async () => {
+  const dOld = deferred();
+  const dNew = deferred();
+  let calls = 0;
+  const inj = createWakeContextInjector({
+    fetch: async () => {
+      calls++;
+      return calls === 1 ? dOld.promise : dNew.promise;
+    },
+  });
+  const oldArray: any[] = [];
+  const pOld = inj.inject("ses_replace2", oldArray);
+  await tick();
+  inj.forget("ses_replace2");
+  const newArray: any[] = [];
+  const pNew = inj.inject("ses_replace2", newArray);
+  await tick();
+  dOld.resolve("OLD_SNAPSHOT");
+  const oldPushed = await pOld;
+  dNew.resolve("NEW_SNAPSHOT");
+  const newPushed = await pNew;
+
+  const future: any[] = [];
+  await inj.inject("ses_replace2", future);
+  assert.equal(oldPushed, false);
+  assert.equal(newPushed, true);
+  assert.deepEqual(oldArray, []);
+  assert.deepEqual(newArray.map((p) => p.text), ["NEW_SNAPSHOT"]);
+  assert.deepEqual(future.map((p) => p.text), ["NEW_SNAPSHOT"]);
+});
+
+test("8e: an obsolete FAILURE cannot disturb the replacement's bookkeeping", async () => {
+  const dOld = deferred();
+  const dNew = deferred();
+  let calls = 0;
+  const inj = createWakeContextInjector({
+    fetch: async () => {
+      calls++;
+      return calls === 1 ? dOld.promise : dNew.promise;
+    },
+  });
+  const pOld = inj.inject("ses_fail", []);
+  await tick();
+  inj.forget("ses_fail");
+  const replacement: any[] = [];
+  const pNew = inj.inject("ses_fail", replacement);
+  await tick();
+  dNew.resolve("REPLACEMENT");
+  assert.equal(await pNew, true);
+  dOld.reject(new Error("obsolete failure"));
+  assert.equal(await pOld, false);
+  assert.equal(inj.cache.get("ses_fail"), "REPLACEMENT");
+  const future: any[] = [];
+  assert.equal(await inj.inject("ses_fail", future), true);
+  assert.deepEqual(future.map((p) => p.text), ["REPLACEMENT"]);
+});
+
+test("8f: every awaiting caller of an invalidated retrieval is released safely", async () => {
+  const d = deferred();
+  let calls = 0;
+  const inj = createWakeContextInjector({
+    fetch: async () => {
+      calls++;
+      return d.promise;
+    },
+  });
+  const a: any[] = [];
+  const b: any[] = [];
+  const p1 = inj.inject("ses_awaiters", a);
+  const p2 = inj.inject("ses_awaiters", b);
+  await tick();
+  inj.clear();
+  d.resolve("OBSOLETE");
+  const results = await Promise.all([p1, p2]);
+  assert.deepEqual(results, [false, false]);
+  assert.equal(calls, 1, "one shared retrieval, not one per caller");
+  assert.deepEqual(a, []);
+  assert.deepEqual(b, []);
+  assert.equal(inj.cache.size, 0);
+});
+
+test("7f: lifecycle wiring is clear-at-teardown only; forget is not connected", () => {
+  const raw = readFileSync(SRC_ENTRY, "utf8");
+  const code = raw
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/^\s*\/\/.*$/gm, "");
+  assert.match(code, /wakeContext\.clear\(\)/, "clear() is the connected teardown call");
+  assert.ok(
+    !/wakeContext\.forget\(/.test(code),
+    "the supported host surface has no session-disposal event; forget() must not be presented as wired",
   );
 });

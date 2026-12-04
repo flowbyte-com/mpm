@@ -754,13 +754,17 @@ export default Plugin.define({
             }
         });
 
-        // ----- Hook: wake context injection ---------------------------------
-        // V1: experimental.chat.system.transform. Injects MPM wake context
-        // into the system prompt once per session (cached by sessionID).
+        // ----- Hook: wake context delivery ----------------------------------
+        // V1: experimental.chat.system.transform. The context hook runs for
+        // EVERY model request, and the host rebuilds the system array. The
+        // injector therefore RETRIEVES the wake snapshot once per session and
+        // DELIVERS that cached text into every rebuilt array (once per array).
         //
-        // The injection rules (skip-without-session, cache, concurrent
-        // suppression, retry-on-empty) live in src/wake-context.ts so they
-        // are testable without loading the host module.
+        // The rules (skip-without-session, per-session fetch dedup, bounded
+        // retries, duplicate suppression, process-local cache lifetime) live
+        // in src/wake-context.ts so they are testable without loading the host
+        // module. A cache hit is NOT a delivery: the hook still pushes into
+        // the array the host handed it.
         const wakeContext = createWakeContextInjector({
             fetch: (sessionID?: string) => fetchWakeContext(bin, sessionID),
         });
