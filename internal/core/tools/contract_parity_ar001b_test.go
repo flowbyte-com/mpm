@@ -152,53 +152,84 @@ func pluginDescriptionLine(t *testing.T, source, toolName, action string) string
 	return ""
 }
 
-// TestF2_MemoryShowAcceptsEveryAdvertisedKey executes show through the real
-// dispatcher with each key the registry/plugin advertise.
+// TestF2_MemoryShowAcceptsEveryAdvertisedKey executes the PUBLIC dispatcher
+// (handleMpmMemory) across the full identifier matrix, including the
+// canonical/camelCase conflicts that the pre-correction normalizer hid.
 func TestF2_MemoryShowAcceptsEveryAdvertisedKey(t *testing.T) {
 	dm := newTestSharedDM(t)
-	saved, err := handleMpmMemory(dm, internal.ActiveContext{}, map[string]interface{}{
-		"action": "save",
-		"params": map[string]interface{}{"fact": "AR-001B F2 retrieval probe", "collection": "memories"},
-	})
-	if err != nil {
-		t.Fatalf("save: %v", err)
+	save := func(fact string) string {
+		saved, err := handleMpmMemory(dm, internal.ActiveContext{}, map[string]interface{}{
+			"action": "save",
+			"params": map[string]interface{}{"fact": fact, "collection": "memories"},
+		})
+		if err != nil {
+			t.Fatalf("save %q: %v", fact, err)
+		}
+		return asMap(t, saved, "save result")["id"].(string)
 	}
-	id := asMap(t, saved, "save result")["id"].(string)
+	a := save("F2_ALPHA regression memory")
+	b := save("F2_BETA regression memory")
 
-	for _, key := range []string{"id", "memory_id", "memoryId"} {
-		t.Run(key, func(t *testing.T) {
-			got, err := handleMpmMemory(dm, internal.ActiveContext{}, map[string]interface{}{
-				"action": "show",
-				"params": map[string]interface{}{key: id},
-			})
+	show := func(params map[string]interface{}) (string, error) {
+		got, err := handleMpmMemory(dm, internal.ActiveContext{}, map[string]interface{}{
+			"action": "show", "params": params,
+		})
+		if err != nil {
+			return "", err
+		}
+		return asMap(t, got, "show result")["id"].(string), nil
+	}
+
+	type tc struct {
+		name    string
+		params  map[string]interface{}
+		wantID  string
+		wantErr string
+	}
+	cases := []tc{
+		{"single memory_id", map[string]interface{}{"memory_id": a}, a, ""},
+		{"single memoryId", map[string]interface{}{"memoryId": a}, a, ""},
+		{"single id", map[string]interface{}{"id": a}, a, ""},
+		{"memory_id+memoryId equal", map[string]interface{}{"memory_id": a, "memoryId": a}, a, ""},
+		{"memory_id+id equal", map[string]interface{}{"memory_id": a, "id": a}, a, ""},
+		{"memoryId+id equal", map[string]interface{}{"memoryId": a, "id": a}, a, ""},
+		{"all three equal", map[string]interface{}{"memory_id": a, "memoryId": a, "id": a}, a, ""},
+		{"memory_id=A memoryId=B", map[string]interface{}{"memory_id": a, "memoryId": b}, "", "conflicting memory identifiers"},
+		{"memoryId=A memory_id=B", map[string]interface{}{"memoryId": a, "memory_id": b}, "", "conflicting memory identifiers"},
+		{"memory_id=A id=B", map[string]interface{}{"memory_id": a, "id": b}, "", "conflicting memory identifiers"},
+		{"id=A memory_id=B", map[string]interface{}{"id": a, "memory_id": b}, "", "conflicting memory identifiers"},
+		{"memoryId=A id=B", map[string]interface{}{"memoryId": a, "id": b}, "", "conflicting memory identifiers"},
+		{"all three conflict", map[string]interface{}{"memory_id": a, "memoryId": b, "id": a}, "", "conflicting memory identifiers"},
+		{"memory_id=A memoryId empty", map[string]interface{}{"memory_id": a, "memoryId": ""}, a, ""},
+		{"memory_id=A id empty", map[string]interface{}{"memory_id": a, "id": ""}, a, ""},
+		{"memoryId=A memory_id empty", map[string]interface{}{"memoryId": a, "memory_id": ""}, a, ""},
+		{"memory_id=A memoryId non-string", map[string]interface{}{"memory_id": a, "memoryId": 42}, "", "memoryId must be a string"},
+		{"memory_id=A id non-string", map[string]interface{}{"memory_id": a, "id": 42}, "", "id must be a string"},
+		{"missing identifiers", map[string]interface{}{}, "", "id is required"},
+		{"all empty", map[string]interface{}{"memory_id": "", "memoryId": "", "id": ""}, "", "id is required"},
+		{"unknown valid id", map[string]interface{}{"id": "does-not-exist"}, "", "not found"},
+		{"malformed id", map[string]interface{}{"id": "!!not-an-id!!"}, "", "not found"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			gotID, err := show(c.params)
+			if c.wantErr != "" {
+				if err == nil {
+					t.Fatalf("expected error containing %q, got id %q", c.wantErr, gotID)
+				}
+				if !strings.Contains(err.Error(), c.wantErr) {
+					t.Fatalf("expected error containing %q, got %v", c.wantErr, err)
+				}
+				return
+			}
 			if err != nil {
-				t.Fatalf("show with %s: %v", key, err)
+				t.Fatalf("unexpected error: %v", err)
 			}
-			if gotID := asMap(t, got, "show result")["id"]; gotID != id {
-				t.Fatalf("show with %s returned id %v, want %s", key, gotID, id)
+			if gotID != c.wantID {
+				t.Fatalf("returned id %q, want %q", gotID, c.wantID)
 			}
 		})
 	}
-
-	t.Run("conflicting keys are refused", func(t *testing.T) {
-		_, err := handleMpmMemory(dm, internal.ActiveContext{}, map[string]interface{}{
-			"action": "show",
-			"params": map[string]interface{}{"memory_id": id, "id": "different-id"},
-		})
-		if err == nil || !strings.Contains(err.Error(), "conflicting memory identifiers") {
-			t.Fatalf("conflicting identifiers must be refused explicitly, got: %v", err)
-		}
-	})
-
-	t.Run("non-string identifier is refused", func(t *testing.T) {
-		_, err := handleMpmMemory(dm, internal.ActiveContext{}, map[string]interface{}{
-			"action": "show",
-			"params": map[string]interface{}{"memory_id": 42},
-		})
-		if err == nil || !strings.Contains(err.Error(), "must be a string") {
-			t.Fatalf("non-string identifier must be refused, got: %v", err)
-		}
-	})
 }
 
 // TestF8_EvidenceListContractMatchesRuntime derives the runtime requirement
@@ -291,6 +322,11 @@ func TestF9b_HandoffReadDoesNotAdvertiseIgnoredParameters(t *testing.T) {
 	}
 
 	advertised := handoffReadAdvertised(ar001bSchema(t, "mpm_handoff"))
+	for _, key := range []string{"handoff_id", "unread", "mark_read"} {
+		if !advertised[key] {
+			t.Fatalf("mpm_handoff read must advertise supported key %q", key)
+		}
+	}
 	for _, ignored := range []string{"session_id", "limit"} {
 		if advertised[ignored] {
 			t.Fatalf("mpm_handoff read advertises %q, but the handler ignores it", ignored)
@@ -366,46 +402,87 @@ func TestF9_WakeDescriptionDocumentsRuntimeParameters(t *testing.T) {
 	}
 }
 
-// TestF11_ScratchpadRecoveryHintIsCanonical compares flush's missing-session
-// error with the shared canonical hint used by read/discard/promote.
+// TestF11_ScratchpadRecoveryHintIsCanonical executes the documented
+// recovery route. `mpm session allocate` is CLI-level; the unit-level
+// equivalent is a populated ActiveContext.MPMSessionID (the value that
+// command/read_wake_context surface). Explicit params must win.
 func TestF11_ScratchpadRecoveryHintIsCanonical(t *testing.T) {
 	dm := newTestSharedDM(t)
-	call := func(action string, params map[string]interface{}) error {
-		_, err := handleMpmScratchpad(dm, internal.ActiveContext{}, map[string]interface{}{
-			"action": action, "params": params,
-		})
-		return err
+	call := func(ac internal.ActiveContext, action string, params map[string]interface{}) (interface{}, error) {
+		return handleMpmScratchpad(dm, ac, map[string]interface{}{"action": action, "params": params})
 	}
 
-	readErr := call("read", map[string]interface{}{})
+	_, readErr := call(internal.ActiveContext{}, "read", map[string]interface{}{})
 	if readErr == nil {
 		t.Fatal("read without session must fail")
 	}
 	canonical := readErr.Error()
-	for _, want := range []string{"session_id is required", "read_wake_context", "session_current_id", "MPM_SESSION_ID"} {
+	for _, want := range []string{"session_id is required", "mpm session allocate", "read_wake_context", "session_current_id"} {
 		if !strings.Contains(canonical, want) {
 			t.Fatalf("canonical hint missing %q: %s", want, canonical)
 		}
 	}
+	if strings.Contains(canonical, "MPM_SESSION_ID") {
+		t.Fatalf("canonical hint must not advertise MPM_SESSION_ID: %s", canonical)
+	}
 
-	for _, tc := range []struct {
-		name   string
-		action string
-		params map[string]interface{}
-	}{
-		{"flush missing both", "flush", map[string]interface{}{}},
-		{"flush missing session", "flush", map[string]interface{}{"thesis": "probe"}},
-	} {
-		err := call(tc.action, tc.params)
-		if err == nil || err.Error() != canonical {
-			t.Fatalf("%s: want canonical hint %q, got %v", tc.name, canonical, err)
+	// Fresh workspace / no MPM session: still refused with the executable hint.
+	for _, action := range []string{"flush", "read", "discard", "promote"} {
+		params := map[string]interface{}{}
+		if action == "flush" {
+			params["thesis"] = "t"
+		}
+		if _, err := call(internal.ActiveContext{}, action, params); err == nil || err.Error() != canonical {
+			t.Fatalf("%s without session: want canonical hint, got %v", action, err)
 		}
 	}
-	if err := call("flush", map[string]interface{}{"session_id": "s"}); err == nil || err.Error() != "thesis is required" {
-		t.Fatalf("flush with session but no thesis must name thesis, got %v", err)
+
+	// Populated MPM session (what `mpm session allocate` creates and
+	// read_wake_context reports): omitted session_id is resolved, so the
+	// documented route actually works.
+	ac := internal.ActiveContext{MPMSessionID: "mpm-unit-session"}
+	if _, err := call(ac, "flush", map[string]interface{}{"thesis": "recovered thesis"}); err != nil {
+		t.Fatalf("flush with resolved MPM session: %v", err)
 	}
-	if err := call("flush", map[string]interface{}{"session_id": "s", "thesis": "t"}); err != nil {
-		t.Fatalf("valid flush must succeed: %v", err)
+	got, err := call(ac, "read", map[string]interface{}{})
+	if err != nil {
+		t.Fatalf("read with resolved MPM session: %v", err)
+	}
+	row, ok := got.(map[string]string)
+	if !ok || row["thesis"] != "recovered thesis" {
+		t.Fatalf("read returned the wrong scratchpad: %#v", got)
+	}
+
+	// A native host session id is a different identity domain and must not
+	// substitute for an MPM session id.
+	if _, err := call(internal.ActiveContext{SessionID: "host-native-session"}, "flush", map[string]interface{}{"thesis": "t"}); err == nil || err.Error() != canonical {
+		t.Fatalf("native SessionID must not substitute for MPMSessionID, got %v", err)
+	}
+
+	// Explicit params.session_id wins over the context default.
+	explicit := "mpm-explicit-session"
+	if _, err := call(ac, "flush", map[string]interface{}{"thesis": "explicit thesis", "session_id": explicit}); err != nil {
+		t.Fatalf("explicit flush: %v", err)
+	}
+	var owner string
+	if err := dm.SQLDB().QueryRow(`SELECT session_id FROM ephemeral_scratchpad WHERE thesis = ?`, "explicit thesis").Scan(&owner); err != nil {
+		t.Fatalf("query explicit row: %v", err)
+	}
+	if owner != explicit {
+		t.Fatalf("explicit session_id did not win: row owner %q", owner)
+	}
+
+	// Missing thesis with a resolved session names thesis.
+	if _, err := call(ac, "flush", map[string]interface{}{}); err == nil || err.Error() != "thesis is required" {
+		t.Fatalf("missing thesis must be named, got %v", err)
+	}
+
+	// discard also resolves the context session and removes the row.
+	if _, err := call(ac, "discard", map[string]interface{}{}); err != nil {
+		t.Fatalf("discard with resolved MPM session: %v", err)
+	}
+	if _, err := call(ac, "read", map[string]interface{}{}); err == nil {
+		t.Fatal("discard must remove the resolved session's scratchpad")
 	}
 }
 
