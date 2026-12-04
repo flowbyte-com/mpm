@@ -527,3 +527,79 @@ func TestF3F4_ManagedBlockDiscoveryIsExecutable(t *testing.T) {
 		t.Fatal("mpm_help show without tool must still be refused")
 	}
 }
+
+// TestF11_ExplicitSessionValidation pins F11.2: a PRESENT malformed
+// session_id must refuse before any read/mutation, even when a canonical
+// fallback exists. Omitted and empty string keep the fallback contract.
+func TestF11_ExplicitSessionValidation(t *testing.T) {
+	dm := newTestSharedDM(t)
+	ac := internal.ActiveContext{MPMSessionID: "mpm-canonical-test"}
+	call := func(action string, params map[string]interface{}) (interface{}, error) {
+		return handleMpmScratchpad(dm, ac, map[string]interface{}{"action": action, "params": params})
+	}
+
+	if _, err := call("flush", map[string]interface{}{"thesis": "canonical-safe"}); err != nil {
+		t.Fatalf("seed canonical: %v", err)
+	}
+	if _, err := call("flush", map[string]interface{}{"session_id": "explicit-safe-session", "thesis": "explicit-safe"}); err != nil {
+		t.Fatalf("seed explicit: %v", err)
+	}
+
+	malformed := map[string]interface{}{
+		"null":    nil,
+		"number":  float64(42),
+		"boolean": true,
+		"array":   []interface{}{"x"},
+		"object":  map[string]interface{}{"x": "y"},
+	}
+	for name, bad := range malformed {
+		for _, action := range []string{"read", "flush", "discard", "promote"} {
+			t.Run(action+"/"+name, func(t *testing.T) {
+				params := map[string]interface{}{"session_id": bad}
+				if action == "flush" {
+					params["thesis"] = "malformed-must-not-write"
+				}
+				_, err := call(action, params)
+				if err == nil || err.Error() != "session_id must be a string" {
+					t.Fatalf("%s with %s session_id must refuse as malformed, got %v", action, name, err)
+				}
+			})
+		}
+	}
+
+	// Both seeded rows must be untouched after every malformed attempt.
+	got, err := call("read", map[string]interface{}{})
+	if err != nil {
+		t.Fatalf("canonical row read: %v", err)
+	}
+	if row, ok := got.(map[string]string); !ok || row["thesis"] != "canonical-safe" {
+		t.Fatalf("canonical row was mutated by malformed input: %#v", got)
+	}
+	got, err = call("read", map[string]interface{}{"session_id": "explicit-safe-session"})
+	if err != nil {
+		t.Fatalf("explicit row read: %v", err)
+	}
+	if row, ok := got.(map[string]string); !ok || row["thesis"] != "explicit-safe" {
+		t.Fatalf("explicit row was mutated by malformed input: %#v", got)
+	}
+
+	// Empty string is the accepted fallback contract, not malformed.
+	if _, err := call("flush", map[string]interface{}{"session_id": "", "thesis": "empty-falls-back"}); err != nil {
+		t.Fatalf("empty session_id must fall back: %v", err)
+	}
+	got, err = call("read", map[string]interface{}{})
+	if err != nil || got.(map[string]string)["thesis"] != "empty-falls-back" {
+		t.Fatalf("empty fallback did not write canonical row: %v %#v", err, got)
+	}
+
+	// With NO canonical session, a malformed explicit value is still
+	// malformed (not the missing-session hint).
+	noSession := internal.ActiveContext{}
+	_, err = handleMpmScratchpad(dm, noSession, map[string]interface{}{
+		"action": "flush",
+		"params": map[string]interface{}{"session_id": float64(7), "thesis": "x"},
+	})
+	if err == nil || err.Error() != "session_id must be a string" {
+		t.Fatalf("malformed must win over missing canonical session, got %v", err)
+	}
+}

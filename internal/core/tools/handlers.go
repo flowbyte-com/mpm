@@ -5830,15 +5830,32 @@ func normalizeSupporting(raw interface{}) (string, error) {
 // session_current_id by read_wake_context). The per-process host session id
 // (ActiveContext.SessionID) is deliberately NOT substituted: it is a
 // different identity domain and is not the value scratchpad ownership uses.
-func scratchpadSessionID(ac mpminternal.ActiveContext, p map[string]interface{}) string {
-	if id := getString(p, "session_id"); id != "" {
-		return id
+func scratchpadSessionID(ac mpminternal.ActiveContext, p map[string]interface{}) (string, error) {
+	raw, present := p["session_id"]
+	if !present {
+		return ac.MPMSessionID, nil
 	}
-	return ac.MPMSessionID
+	id, ok := raw.(string)
+	if !ok {
+		// A present non-string is a malformed explicit value, not an
+		// omitted one. Falling back here would silently redirect a
+		// mutating operation to the canonical session.
+		return "", fmt.Errorf("session_id must be a string")
+	}
+	if id != "" {
+		return id, nil
+	}
+	// An explicitly empty string is the accepted fallback contract
+	// (same as omission). Whitespace is a non-empty string and remains
+	// an explicit identifier, matching the previous getString behaviour.
+	return ac.MPMSessionID, nil
 }
 
 func handleFlushScratchpad(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, p map[string]interface{}) (interface{}, error) {
-	sessionID := scratchpadSessionID(ac, p)
+	sessionID, err := scratchpadSessionID(ac, p)
+	if err != nil {
+		return nil, err
+	}
 	thesis := getString(p, "thesis")
 	if sessionID == "" {
 		// F11 (AR-001B): use the canonical recovery hint shared by
@@ -5850,9 +5867,9 @@ func handleFlushScratchpad(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, 
 		return nil, fmt.Errorf("thesis is required")
 	}
 
-	supporting, err := normalizeSupporting(p["supporting"])
-	if err != nil {
-		return nil, fmt.Errorf("failed to normalize supporting data: %w", err)
+	supporting, supportErr := normalizeSupporting(p["supporting"])
+	if supportErr != nil {
+		return nil, fmt.Errorf("failed to normalize supporting data: %w", supportErr)
 	}
 
 	const query = `
@@ -5880,24 +5897,29 @@ func handleFlushScratchpad(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, 
 }
 
 // handleReadScratchpad returns the current scratchpad row for a session.
-// Empty payload errors loudly so the agent can self-correct; we do NOT
-// default to the current session — explicit session_id is the contract.
+// An explicit params.session_id wins; when omitted (or empty) the canonical
+// MPM session from the dispatch context is used. A malformed explicit value
+// is refused before any read. With no session available the canonical
+// recovery hint is returned.
 func handleReadScratchpad(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, p map[string]interface{}) (interface{}, error) {
-	sessionID := scratchpadSessionID(ac, p)
+	sessionID, err := scratchpadSessionID(ac, p)
+	if err != nil {
+		return nil, err
+	}
 	if sessionID == "" {
 		return nil, internal.ErrSessionIDRequired()
 	}
 
 	var thesis, supporting, updatedAt string
-	err := dm.QueryRowTracked(
+	queryErr := dm.QueryRowTracked(
 		`SELECT thesis, supporting, updated_at FROM ephemeral_scratchpad WHERE session_id = ?`,
 		sessionID,
 	).Scan(&thesis, &supporting, &updatedAt)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
+	if queryErr != nil {
+		if errors.Is(queryErr, sql.ErrNoRows) {
 			return nil, fmt.Errorf("no scratchpad found for session: %s", sessionID)
 		}
-		return nil, err
+		return nil, queryErr
 	}
 	return map[string]string{
 		"session_id": sessionID,
@@ -5911,7 +5933,10 @@ func handleReadScratchpad(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, p
 // overhead — scratchpads are volatile by design. Idempotent: deleting a
 // non-existent row is a no-op (RowsAffected=0, no error).
 func handleDiscardScratchpad(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, p map[string]interface{}) (interface{}, error) {
-	sessionID := scratchpadSessionID(ac, p)
+	sessionID, err := scratchpadSessionID(ac, p)
+	if err != nil {
+		return nil, err
+	}
 	if sessionID == "" {
 		return nil, internal.ErrSessionIDRequired()
 	}
@@ -5939,7 +5964,10 @@ func handleDiscardScratchpad(dm mpminternal.CoreDB, ac mpminternal.ActiveContext
 // automatically, so future queries can trace the memory back to the
 // scratchpad session that produced it.
 func handlePromoteScratchpad(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, p map[string]interface{}) (interface{}, error) {
-	sessionID := scratchpadSessionID(ac, p)
+	sessionID, err := scratchpadSessionID(ac, p)
+	if err != nil {
+		return nil, err
+	}
 	if sessionID == "" {
 		return nil, internal.ErrSessionIDRequired()
 	}
@@ -5947,7 +5975,7 @@ func handlePromoteScratchpad(dm mpminternal.CoreDB, ac mpminternal.ActiveContext
 	var memoryID string
 	lineage := fmt.Sprintf("from-scratchpad:%s", sessionID)
 
-	err := dm.WithTx(func(node mpminternal.DBNode) error {
+	txErr := dm.WithTx(func(node mpminternal.DBNode) error {
 		// Step 1: SELECT inside the tx. If the row vanishes between
 		// this read and the DELETE (concurrent discard, or external
 		// cleanup), QueryRowTracked returns ErrNoRows and the tx
@@ -5994,8 +6022,8 @@ func handlePromoteScratchpad(dm mpminternal.CoreDB, ac mpminternal.ActiveContext
 		}
 		return nil
 	})
-	if err != nil {
-		return nil, err
+	if txErr != nil {
+		return nil, txErr
 	}
 
 	return map[string]string{
