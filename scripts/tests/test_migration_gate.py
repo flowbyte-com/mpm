@@ -201,6 +201,8 @@ class GateFixture(unittest.TestCase):
             "export default async function () { return { name: 'mpm' }; }\n"
         )
         (adapter / "README.md").write_text("# fixture adapter\n\nRecovery details.\n")
+        (adapter / "scripts").mkdir(exist_ok=True)
+        (adapter / "scripts" / "check_host_readiness.py").write_text("# fixture checker\n")
         for js in (
             "index.v2.js",
             "wake-context.js",

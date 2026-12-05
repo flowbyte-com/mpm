@@ -427,7 +427,7 @@ A successful installation does **not** establish that a running host loaded
 the current plugin or delivered wake context. Use the read-only inspector:
 
 ```bash
-python3 scripts/check_host_readiness.py \
+python3 ~/.mpm/current/agent_installation/mpm-opencode/scripts/check_host_readiness.py \
   --workspace "$HOME/.mpm" \
   --config "${XDG_CONFIG_HOME:-$HOME/.config}/opencode/opencode.jsonc" \
   --host-log <path-to-current-host-log> \
@@ -444,11 +444,28 @@ restart). The inspector never restarts a host, allocates a session,
 consumes a handoff, writes domain records, creates a missing database or
 modifies configuration.
 
-Condition E cannot be established from installed state. Run
-`agent_installation/mpm-opencode/measure/wake_continuity_e2e.sh` with the
-loopback synthetic provider against a disposable workspace and pass its
-summary JSON via `--delivery-evidence`. A substrate `read_wake_context`
-row or a CLI precheck does not prove delivery into outgoing model requests.
+Condition E cannot be established from installed state. Run the isolated
+wake harness with its loopback synthetic provider and pass the summary JSON
+it writes (`<run-root>/<label>/out/delivery-evidence.json`) via
+`--delivery-evidence`:
+
+```bash
+RUN_ROOT=/tmp/opencode/wake-evidence
+RELEASE="$(readlink -f "$HOME/.mpm/current")"
+WAKE_E2E_ROOT="$RUN_ROOT" \
+WAKE_E2E_MPM_BINARY="$RELEASE/bin/mpm" \
+WAKE_E2E_SOURCE_REVISION="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["commit"])' "$RELEASE/RELEASE.json")" \
+  bash "$RELEASE/agent_installation/mpm-opencode/measure/wake_continuity_e2e.sh" \
+    readiness-check "$RELEASE/agent_installation/mpm-opencode"
+# summary: "$RUN_ROOT/readiness-check/out/delivery-evidence.json"
+```
+
+The plugin argument must be absolute: the harness registers it as a
+`file://` URL. The summary binds the exact release commit, plugin path,
+disposable workspace, host session, expected marker, completion counts,
+capture checksum and timestamp; the checker rejects stale, mismatched or
+internally inconsistent evidence. A substrate `read_wake_context` row or a
+CLI precheck does not prove delivery into outgoing model requests.
 Historical wakes, unrelated sessions and generic process reports are not
 readiness evidence.
 

@@ -131,15 +131,16 @@ func fixtureCheckout(t *testing.T, mutate func(root string)) string {
 	}
 
 	adapter := filepath.Join(root, "agent_installation", "mpm-opencode")
-	if err := os.MkdirAll(adapter, 0755); err != nil {
+	if err := os.MkdirAll(filepath.Join(adapter, "scripts"), 0755); err != nil {
 		t.Fatal(err)
 	}
 	files := map[string]string{
-		"package.json":      fixturePackageJSON,
-		"package-lock.json": fixturePackageLock,
-		"build.mjs":         fixtureBuildScript,
-		"server.js":         "export { default } from \"./dist/index.v2.js\";\n",
-		"README.md":         "# fixture adapter\n\nRecovery details live here.\n",
+		"package.json":                    fixturePackageJSON,
+		"package-lock.json":               fixturePackageLock,
+		"build.mjs":                       fixtureBuildScript,
+		"server.js":                       "export { default } from \"./dist/index.v2.js\";\n",
+		"README.md":                       "# fixture adapter\n\nRecovery details live here.\n",
+		"scripts/check_host_readiness.py": "# fixture checker\n",
 	}
 	for name, content := range files {
 		if err := os.WriteFile(filepath.Join(adapter, name), []byte(content), 0644); err != nil {
@@ -221,6 +222,7 @@ func TestTheCanonicalManifestIsTheOneTheUpdaterReads(t *testing.T) {
 		want := []string{
 			"server.js",
 			"README.md",
+			"scripts/check_host_readiness.py",
 			"dist/index.v2.js",
 			"dist/wake-context.js",
 			"dist/event-envelope.js",

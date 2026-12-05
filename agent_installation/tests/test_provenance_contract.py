@@ -1,18 +1,19 @@
-"""test_provenance_contract.py — AR-001C F5 measured provenance contract.
+"""test_provenance_contract.py — AR-001C F5 provenance gate.
 
-Runs a real OpenCode host against a loopback-only recording provider and
-inspects `tool_invocations` / `artifact_provenance` in a disposable workspace.
-Skips when the host binary is unavailable, so this remains CI-portable.
+Host-independent documentation checks run in ordinary CI. The behavioural
+test is environment-dependent: it runs a real OpenCode host against a
+loopback provider from a disposable project directory, asserts the plugin
+actually loaded, and only then inspects real invocation/provenance rows.
 """
 from __future__ import annotations
 
-import contextlib
 import json
 import os
 import shutil
 import socket
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -24,6 +25,23 @@ MPM = REPO / ".build" / "bin" / "mpm"
 RECORDER = ADAPTER / "measure" / "recorder.py"
 
 
+class ProvenanceDocumentation(unittest.TestCase):
+    def test_note_matches_measured_surface(self):
+        template = (ADAPTER / "templates" / "AGENTS.md.snippet").read_text(encoding="utf-8")
+        for phrase in ("framework_name=opencode", "invocation_id", "host `ses_…` id",
+                       "shell fallback", "Model attribution is unavailable"):
+            self.assertIn(phrase, template, f"provenance note missing {phrase!r}")
+        self.assertNotIn("with `model_name` and", template)
+
+    def test_protocol_and_readme_state_the_same_limits(self):
+        protocol = (REPO / "agent_installation" / "mpm-agent-protocol.md").read_text(encoding="utf-8")
+        readme = (ADAPTER / "README.md").read_text(encoding="utf-8")
+        for text in (protocol, readme):
+            self.assertIn("model_name", text.lower())
+            self.assertIn("MPM_SESSION_ID", text)
+            self.assertNotIn("Current model ID", text)
+
+
 def free_port() -> int:
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
@@ -33,12 +51,14 @@ def free_port() -> int:
 
 
 @unittest.skipUnless(shutil.which("opencode"), "OpenCode host binary not available")
-@unittest.skipUnless((REPO / ".build" / "bin" / "mpm").is_file(), "run after make build")
+@unittest.skipUnless(MPM.is_file(), "run after make build")
 @unittest.skipUnless((ADAPTER / "dist" / "index.v2.js").is_file(), "run after adapter build")
-class ProvenanceContract(unittest.TestCase):
+class ProvenanceBehaviour(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="ar001c-provenance-"))
-        for name in ("home", "config", "opencode-config", "data", "state", "cache", "scratch", "out"):
+        self.project = self.tmp / "project"
+        self.project.mkdir()
+        for name in ("home", "config/opencode", "data", "state", "cache", "scratch", "out", "run"):
             (self.tmp / name).mkdir(parents=True, exist_ok=True)
         self.db = self.tmp / "scratch" / "src" / "db" / "mpm.db"
         self.env = {
@@ -53,7 +73,12 @@ class ProvenanceContract(unittest.TestCase):
             "MPM_BINARY": str(MPM),
             "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
         }
-        self.cli("init")
+        # Supported initialization command, with a checked result.
+        init = subprocess.run([str(MPM), "call", "mpm_system", "--payload",
+                               '{"action":"health_check","params":{}}'],
+                              env=self.env, text=True, capture_output=True, timeout=120)
+        self.assertEqual(init.returncode, 0, f"init failed: {init.stdout}\n{init.stderr}")
+        self.assertTrue(self.db.is_file(), f"initialization did not create {self.db}")
         self.session_id = "ses_ar001c_prov_test"
 
     def tearDown(self):
@@ -61,12 +86,6 @@ class ProvenanceContract(unittest.TestCase):
         if handle is not None:
             handle.close()
         shutil.rmtree(self.tmp, ignore_errors=True)
-
-    def cli(self, *args, extra=None):
-        env = dict(self.env)
-        env.update(extra or {})
-        return subprocess.run([str(MPM), *args], env=env, text=True,
-                              capture_output=True, timeout=120)
 
     def rows(self, sql, params=()):
         con = sqlite3.connect(f"file:{self.db}?mode=ro", uri=True)
@@ -77,7 +96,6 @@ class ProvenanceContract(unittest.TestCase):
 
     def start_server(self, port, server_port):
         cfg = self.tmp / "config" / "opencode" / "opencode.jsonc"
-        cfg.parent.mkdir(parents=True, exist_ok=True)
         cfg.write_text(json.dumps({
             "$schema": "https://opencode.ai/config.json",
             "providers": {"recorder": {
@@ -91,52 +109,58 @@ class ProvenanceContract(unittest.TestCase):
         env = dict(self.env, RECORDER_API_KEY="synthetic",
                    OPENCODE_CONFIG_DIR=str(self.tmp / "config" / "opencode"))
         recorder_env = dict(env, RECORDER_LOG=str(self.tmp / "out" / "requests.jsonl"),
-                            RECORDER_PORT=str(port),
-                            RECORDER_MODE="toolcall",
+                            RECORDER_PORT=str(port), RECORDER_MODE="toolcall",
                             RECORDER_ARGS_JSON=json.dumps({"action": "save", "params": {
                                 "fact": "AR001C provenance unit write", "collection": "memories"}}))
-        rec = subprocess.Popen([sys_executable(), str(RECORDER)], env=recorder_env,
+        rec = subprocess.Popen([sys.executable, str(RECORDER)], env=recorder_env,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.server_log = (self.tmp / "out" / "server.log").open("w")
+        self.server_log = (self.tmp / "run" / "server.log").open("w")
         srv = subprocess.Popen([shutil.which("opencode"), "serve", "--hostname", "127.0.0.1",
                                 "--port", str(server_port)], env=env, text=True,
-                               stdout=self.server_log, stderr=subprocess.STDOUT)
+                               cwd=self.project, stdout=self.server_log, stderr=subprocess.STDOUT)
         deadline = time.time() + 30
         password = ""
         while time.time() < deadline:
-            log = (self.tmp / "out" / "server.log").read_text(errors="replace")
+            log = (self.tmp / "run" / "server.log").read_text(errors="replace")
             if "server password" in log:
                 password = log.split("server password", 1)[1].strip().split()[0]
                 break
             time.sleep(0.2)
         self.assertTrue(password, "host did not start")
+
         return rec, srv, env, password
 
+    def assert_plugin_loaded(self):
+        log_path = self.tmp / "run" / "server.log"
+        self.assertTrue(log_path.is_file(), "host wrote no plugin load log")
+        text = log_path.read_text(errors="replace")
+        self.assertIn("mpm-opencode (V2 port) loading", text, "host never loaded the MPM plugin")
+        self.assertIn(str(MPM), text, "plugin loaded with an unexpected MPM binary")
+
     def test_measured_provenance_fields(self):
-        alloc = self.cli("session", "allocate")
+        alloc = subprocess.run([str(MPM), "session", "allocate"], env=self.env,
+                               text=True, capture_output=True, timeout=120)
+        self.assertEqual(alloc.returncode, 0, alloc.stderr)
         mpm_sid = alloc.stdout.strip().splitlines()[-1].removeprefix("mpm_session_id: ")
-        self.assertTrue(mpm_sid.startswith("mpm-"), alloc.stdout + alloc.stderr)
+        self.assertTrue(mpm_sid.startswith("mpm-"), alloc.stdout)
 
         port, server_port = free_port(), free_port()
         rec, srv, env, password = self.start_server(port, server_port)
         try:
-            run_env = dict(env, OPENCODE_SERVER_PASSWORD=password)
             run = subprocess.run([shutil.which("opencode"), "run", "--server",
                                   f"http://127.0.0.1:{server_port}", "--session", self.session_id,
                                   "-m", "recorder/recorder-model", "--auto", "PROVENANCE_PROBE. Reply exactly: E2E_DONE"],
-                                 env=run_env, text=True, capture_output=True, timeout=180)
-            self.assertEqual(run.returncode, 0, f"run failed: {run.stdout}\n{run.stderr}\nserver: {(self.tmp / 'out' / 'server.log').read_text(errors='replace')[-2000:]}")
+                                 env=dict(env, OPENCODE_SERVER_PASSWORD=password), text=True,
+                                 capture_output=True, timeout=180, cwd=self.project)
+            self.assertEqual(run.returncode, 0, f"run failed: {run.stdout}\n{run.stderr}")
+            self.assert_plugin_loaded()
         finally:
-            srv.terminate()
-            rec.terminate()
-            try:
-                srv.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                srv.kill()
-            try:
-                rec.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                rec.kill()
+            srv.terminate(); rec.terminate()
+            for p in (srv, rec):
+                try:
+                    p.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    p.kill()
 
         native = self.rows(
             "SELECT framework_name, framework_session_id, mpm_session_id, invocation_id "
@@ -149,36 +173,27 @@ class ProvenanceContract(unittest.TestCase):
         self.assertTrue(native[0][3])
 
         wake = self.rows(
-            "SELECT framework_name, framework_session_id, mpm_session_id, invocation_id, result_status "
+            "SELECT framework_name, mpm_session_id, invocation_id, result_status "
             "FROM tool_invocations WHERE tool_name='mpm_context' AND action='read_wake_context' "
             "AND framework_session_id=?", (self.session_id,))
         self.assertTrue(wake, "no wake invocation row")
         self.assertEqual(wake[0][0], "opencode")
-        self.assertEqual(wake[0][2], mpm_sid)
-        self.assertEqual(wake[0][4], "success")
+        self.assertEqual(wake[0][1], mpm_sid)
+        self.assertEqual(wake[0][3], "success")
 
-        # Shell fallback under the plugin's provenance env: framework and
-        # invocation are stamped, host session id is not.
-        self.cli("call", "mpm_system", "--payload", '{"action":"health_check","params":{}}',
-                 extra={"MPM_PROVENANCE_FRAMEWORK": "opencode",
-                        "MPM_PROVENANCE_INVOCATION_ID": "inv_ar001c_shell"})
-        shell = self.rows(
+        shell = subprocess.run([str(MPM), "call", "mpm_system", "--payload",
+                                '{"action":"health_check","params":{}}'], env=dict(
+                                    self.env, MPM_PROVENANCE_FRAMEWORK="opencode",
+                                    MPM_PROVENANCE_INVOCATION_ID="inv_ar001c_shell"),
+                               text=True, capture_output=True, timeout=120)
+        self.assertEqual(shell.returncode, 0, shell.stderr)
+        shell_rows = self.rows(
             "SELECT framework_name, coalesce(framework_session_id,''), mpm_session_id, invocation_id "
             "FROM tool_invocations WHERE invocation_id='inv_ar001c_shell'")
-        self.assertTrue(shell, "no shell fallback row")
-        self.assertEqual(shell[0][0], "opencode")
-        self.assertEqual(shell[0][1], "")
-        self.assertEqual(shell[0][3], "inv_ar001c_shell")
-
-        # The always-on note must not claim model attribution.
-        template = (ADAPTER / "templates" / "AGENTS.md.snippet").read_text(encoding="utf-8")
-        self.assertIn("Model attribution is unavailable on this host", template)
-        self.assertNotIn("with `model_name` and", template)
-
-
-def sys_executable():
-    import sys
-    return sys.executable
+        self.assertTrue(shell_rows, "no shell fallback row")
+        self.assertEqual(shell_rows[0][0], "opencode")
+        self.assertEqual(shell_rows[0][1], "")
+        self.assertEqual(shell_rows[0][3], "inv_ar001c_shell")
 
 
 if __name__ == "__main__":

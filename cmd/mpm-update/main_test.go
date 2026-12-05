@@ -198,3 +198,72 @@ func TestRunReadOnlyModesKeepTheirSemantics(t *testing.T) {
 		t.Error("--status reached the update workflow")
 	}
 }
+
+func TestReadinessVerdict(t *testing.T) {
+	cases := []struct {
+		name    string
+		st      update.Status
+		verdict string
+		exit    int
+	}{
+		{
+			name:    "stale MPM process needs a restart",
+			st:      update.Status{Stale: update.StaleReport{ActiveRev: "rev-new", Stale: []update.LiveProcess{{PID: 7, Name: "mpm"}}}},
+			verdict: "STALE",
+			exit:    1,
+		},
+		{
+			name:    "no active release is unknown",
+			st:      update.Status{},
+			verdict: "UNKNOWN",
+			exit:    0,
+		},
+		{
+			name:    "unreadable evidence is unknown",
+			st:      update.Status{Stale: update.StaleReport{ActiveRev: "rev-new", UnknownCount: 2}},
+			verdict: "UNKNOWN",
+			exit:    0,
+		},
+		{
+			name:    "clean inventory is OK",
+			st:      update.Status{Stale: update.StaleReport{ActiveRev: "rev-new"}},
+			verdict: "OK",
+			exit:    0,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			verdict, detail, exit := update.ReadinessVerdict(tc.st)
+			if verdict != tc.verdict || exit != tc.exit || detail == "" {
+				t.Fatalf("readinessVerdict = (%q, %q, %d), want (%q, non-empty, %d)",
+					verdict, detail, exit, tc.verdict, tc.exit)
+			}
+		})
+	}
+}
+
+func TestStatusJSONCarriesProcessReportWithoutUnknownFlood(t *testing.T) {
+	st := update.Status{
+		ActiveRev: "rev-current",
+		Stale: update.StaleReport{
+			ActiveRev: "rev-current",
+			Processes: []update.LiveProcess{
+				{PID: 7, Name: "mpm", Release: "rev-current"},
+				{PID: 8, Name: "pid 8", Unknown: true},
+			},
+			OpenCodeSessions: []update.LiveProcess{{PID: 9, Name: "ai.opencode", OpenCode: true}},
+			Stale:            []update.LiveProcess{{PID: 7, Name: "mpm", Release: "rev-old"}},
+			UnknownCount:     1,
+		},
+	}
+	out := update.BuildStatusReport(st, "/tmp/ws")
+	if len(out.Processes) != 1 || out.Processes[0].PID != 7 {
+		t.Fatalf("process report must omit unknown evidence, got %#v", out.Processes)
+	}
+	if out.StaleMPMProcesses != 1 || out.OpenCodeHosts != 1 || out.UnknownEvidence != 1 {
+		t.Fatalf("counts = stale:%d hosts:%d unknown:%d", out.StaleMPMProcesses, out.OpenCodeHosts, out.UnknownEvidence)
+	}
+	if out.ReadinessVerdict != "STALE" || out.ReadinessCheck == "" {
+		t.Fatalf("readiness fields missing: %#v", out)
+	}
+}

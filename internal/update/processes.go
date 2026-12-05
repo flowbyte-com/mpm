@@ -17,18 +17,18 @@ import (
 // release — or which looks like an agent session the operator must
 // restart by hand.
 type LiveProcess struct {
-	PID int
+	PID int `json:"pid"`
 	// Name is the executable's basename or command.
-	Name string
+	Name string `json:"name"`
 	// Release is the release revision the process runs from ("" when
 	// the process is not a versioned MPM binary).
-	Release string
+	Release string `json:"release,omitempty"`
 	// OpenCode is true when the process looks like an OpenCode/agent
 	// session rather than an MPM binary.
-	OpenCode bool
+	OpenCode bool `json:"opencode"`
 	// Unknown means /proc evidence was unavailable; the process is
 	// neither classified nor silently dropped.
-	Unknown bool
+	Unknown bool `json:"unknown,omitempty"`
 }
 
 // StaleReport compares the running processes against the active
@@ -44,8 +44,11 @@ type StaleReport struct {
 	// OpenCodeSessions are agent sessions the updater will never touch.
 	OpenCodeSessions []LiveProcess
 	// Unknown processes had unreadable /proc evidence; presence alone
-	// establishes neither staleness nor readiness.
+	// establishes neither staleness nor readiness. Kept for deterministic
+	// tests; the human report summarizes the count instead of flooding it.
 	Unknown []LiveProcess
+	// UnknownCount is the compact summary count for operator output.
+	UnknownCount int
 }
 
 // ScanLiveProcesses inventories the processes relevant to an update.
@@ -82,6 +85,7 @@ func ScanLiveProcesses(dataRoot string) (StaleReport, error) {
 			rep.OpenCodeSessions = append(rep.OpenCodeSessions, p)
 		case p.Unknown:
 			rep.Unknown = append(rep.Unknown, p)
+			rep.UnknownCount++
 		case rep.ActiveRev != "" && p.Release != "" && p.Release != rep.ActiveRev:
 			rep.Stale = append(rep.Stale, p)
 		}
@@ -93,9 +97,12 @@ func classifyPID(dataRoot string, pid int) (LiveProcess, bool) {
 	base := filepath.Join(procFSRoot, strconv.Itoa(pid))
 	exe, err := os.Readlink(base + "/exe")
 	if err != nil {
+		if irrelevantUnreadable(pid, base) {
+			return LiveProcess{}, false
+		}
 		// Unreadable /proc/<pid>/exe is EVIDENCE UNAVAILABLE, not proof
-		// that the process is unrelated. Report it as unknown rather
-		// than silently dropping it or guessing it is an agent.
+		// that the process is unrelated, but only for plausible host
+		// processes. Kernel threads are summarized, not listed.
 		return LiveProcess{PID: pid, Name: fmt.Sprintf("pid %d", pid), Unknown: true}, true
 	}
 	if pid == os.Getpid() {
@@ -173,7 +180,73 @@ func isOpenCodeExecutable(base string) bool {
 	}
 	lower := strings.ToLower(base)
 	return lower == "opencode" || lower == "opencode.exe" ||
-		strings.HasPrefix(lower, "opencode@")
+		lower == "ai.opencode" || strings.HasPrefix(lower, "opencode@")
+}
+
+// isOpenCodeServerCLI recognizes `opencode-cli` only in its supported
+// host/server role; a helper invocation is not an independent host.
+func isOpenCodeServerCLI(base string, argv []string) bool {
+	if isHelperProcess(base) || !isOpenCodeCLI(base) {
+		return false
+	}
+	for _, tok := range argv {
+		switch tok {
+		case "serve", "--service", "server":
+			return true
+		}
+	}
+	return false
+}
+
+func isOpenCodeCLI(base string) bool {
+	lower := strings.ToLower(base)
+	return lower == "opencode-cli" || lower == "opencode-cli.exe"
+}
+
+// isElectronHelper recognizes the desktop app's renderer/zygote/GPU/utility
+// children. They share the host executable but are not independent hosts:
+// reporting eight "OpenCode sessions" for one desktop app is the same
+// noise in a new place.
+func isElectronHelper(argv []string) bool {
+	for _, tok := range argv {
+		if strings.HasPrefix(tok, "--type=") {
+			return true
+		}
+	}
+	return false
+}
+
+func irrelevantUnreadable(pid int, base string) bool {
+	if pid <= 1 {
+		return true
+	}
+	comm, err := os.ReadFile(base + "/comm")
+	if err != nil {
+		// No comm is available; keep a plausible unknown only if the
+		// cmdline mentions a supported host form.
+		raw, rerr := os.ReadFile(base + "/cmdline")
+		if rerr != nil {
+			return true
+		}
+		return !containsHostToken(strings.Split(string(raw), "\x00"))
+	}
+	name := strings.TrimSpace(string(comm))
+	for _, prefix := range []string{"kworker", "ksoftirqd", "kthreadd", "migration/", "rcu_", "watchdog/", "khugepaged", "kswapd"} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return !containsHostToken([]string{name})
+}
+
+func containsHostToken(parts []string) bool {
+	for _, tok := range parts {
+		base := cmdBase(tok)
+		if isOpenCodeExecutable(base) || isOpenCodeCLI(base) {
+			return true
+		}
+	}
+	return false
 }
 
 // isAgentSession reports whether a process is the OpenCode host itself.
@@ -187,6 +260,12 @@ func isAgentSession(exeBase string, argv []string) bool {
 		return false
 	}
 	if isOpenCodeExecutable(exeBase) {
+		if strings.EqualFold(exeBase, "ai.opencode") && isElectronHelper(argv) {
+			return false
+		}
+		return true
+	}
+	if isOpenCodeServerCLI(exeBase, argv) {
 		return true
 	}
 	for _, tok := range argv {
@@ -636,15 +715,22 @@ func procComm(pid int) string {
 // the filesystem, not running processes.
 func FormatStaleReport(rep StaleReport) string {
 	var b strings.Builder
-	if len(rep.Processes) == 0 {
+	// Unknown evidence is summarized by count below. Listing each entry
+	// here would either flood the report (every kernel thread) or state
+	// "current" for a process that was never classified.
+	visible := make([]LiveProcess, 0, len(rep.Processes))
+	for _, p := range rep.Processes {
+		if !p.Unknown {
+			visible = append(visible, p)
+		}
+	}
+	if len(visible) == 0 {
 		b.WriteString("no running MPM processes found\n")
 	} else {
 		fmt.Fprintf(&b, "active release: %s\n", displayRev(rep.ActiveRev))
-		for _, p := range rep.Processes {
+		for _, p := range visible {
 			state := "current"
-			if p.Unknown {
-				state = "unreadable evidence — not classified (no readiness claim)"
-			} else if p.OpenCode {
+			if p.OpenCode {
 				state = "OpenCode host — restart by hand; the updater will never touch it"
 			} else if rep.ActiveRev != "" && p.Release != "" && p.Release != rep.ActiveRev {
 				state = "STALE — predates the active release; restart it to pick up the new runtime"
@@ -657,8 +743,8 @@ func FormatStaleReport(rep StaleReport) string {
 	if len(rep.OpenCodeSessions) > 0 {
 		fmt.Fprintf(&b, "%d OpenCode host process(es) detected — restart OpenCode by hand; the updater does not terminate host sessions\n", len(rep.OpenCodeSessions))
 	}
-	if len(rep.Unknown) > 0 {
-		fmt.Fprintf(&b, "%d process(es) had unreadable evidence and were not classified — no readiness claim made\n", len(rep.Unknown))
+	if rep.UnknownCount > 0 {
+		fmt.Fprintf(&b, "%d process(es) had unreadable evidence and were not classified (no readiness claim made)\n", rep.UnknownCount)
 	}
 	return b.String()
 }

@@ -53,6 +53,7 @@ BINARIES = (
 OPENCODE_MANIFEST = (
     "server.js",
     "README.md",
+    "scripts/check_host_readiness.py",
     "dist/index.v2.js",
     "dist/wake-context.js",
     "dist/event-envelope.js",

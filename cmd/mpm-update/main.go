@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/flowbyte-com/mpm/internal/buildinfo"
@@ -239,10 +240,11 @@ func splitFlag(a string) (name, value string, hasValue bool) {
 
 func runStatus(o update.Options, jsonOut bool) int {
 	st := update.GetStatus(o.DataRoot)
+	verdict, detail, exit := update.ReadinessVerdict(st)
 	if jsonOut {
-		raw, _ := json.MarshalIndent(toStatusJSON(st), "", "  ")
+		raw, _ := json.MarshalIndent(update.BuildStatusReport(st, o.DataRoot), "", "  ")
 		fmt.Println(string(raw))
-		return 0
+		return exit
 	}
 	fmt.Println("MPM · Update · Status")
 	fmt.Println()
@@ -262,6 +264,9 @@ func runStatus(o update.Options, jsonOut bool) int {
 	}
 	fmt.Println()
 	fmt.Print(update.FormatStaleReport(st.Stale))
+	fmt.Printf("Readiness: %s — %s\n", verdict, detail)
+	fmt.Printf("Full A-E host readiness: python3 %s --json  (exit 0 verified, 1 failed, 2 pending)\n",
+		filepath.Join(o.DataRoot, "current", "agent_installation", "mpm-opencode", "scripts", "check_host_readiness.py"))
 	if len(st.History) > 0 {
 		last := st.History[len(st.History)-1]
 		fmt.Printf("\nLast outcome: %s %s -> %s (%s)\n", last.Action, displayOr(last.FromRev, "(none)"), displayOr(last.ToRev, "(none)"), last.Outcome)
@@ -269,29 +274,7 @@ func runStatus(o update.Options, jsonOut bool) int {
 			fmt.Printf("  recovery point: %s\n", last.BackupDir)
 		}
 	}
-	return 0
-}
-
-type statusJSON struct {
-	ActiveRev     string `json:"active_rev"`
-	ActiveCommit  string `json:"active_commit,omitempty"`
-	ActiveVersion string `json:"active_version,omitempty"`
-	PreviousRev   string `json:"previous_rev,omitempty"`
-	StableUpdater bool   `json:"stable_updater"`
-	Services      []svc  `json:"services"`
-}
-
-type svc struct {
-	Name   string `json:"name"`
-	Active bool   `json:"active"`
-}
-
-func toStatusJSON(st update.Status) statusJSON {
-	out := statusJSON{ActiveRev: st.ActiveRev, ActiveCommit: st.ActiveCommit, ActiveVersion: st.ActiveVersion, PreviousRev: st.PreviousRev, StableUpdater: st.StableUpdater}
-	for _, s := range st.Services {
-		out.Services = append(out.Services, svc{Name: s.Name, Active: s.Active})
-	}
-	return out
+	return exit
 }
 
 func runCheck(ctx context.Context, o update.Options, jsonOut bool) int {

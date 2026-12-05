@@ -1942,7 +1942,7 @@ mode_install() {
     log "next steps (manual):"
     log "  $cli status                # verify DB reachable"
     log "  $cli call mpm_context --payload '{\"action\":\"read_wake_context\"}'  # first agent tool call"
-    log "  python3 scripts/check_host_readiness.py --json  # A-E conditions; exit 2 means pending host verification"
+    log "  host readiness: see agent_installation/INSTALL.md (post-install integration check; exit 2 = pending)"
     log ""
     log "tip: ~/.local/bin/mpm will normally be available after a new login session;"
     log "     until then, use $cli directly."

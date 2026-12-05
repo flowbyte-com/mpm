@@ -78,6 +78,11 @@ func TestF16_OpenCodeHostClassificationWithFixtures(t *testing.T) {
 		writeFakeProcess(t, root, 103, "/usr/bin/opencode-pty", "opencode-pty", "--helper")
 		writeFakeProcess(t, root, 104, "/usr/bin/mpm-update", "mpm-update", "--status")
 		writeFakeProcess(t, root, 105, "", "")
+		// Plausible host evidence exists, but /proc/<pid>/exe is unreadable:
+		// report it compactly as unknown rather than dropping or listing per PID.
+		if err := os.WriteFile(filepath.Join(root, "105", "comm"), []byte("ai.opencode\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
 		writeFakeProcess(t, root, 106, filepath.Join(dataRoot, "releases", "rev-current", "bin", "mpm"), "mpm", "scheduler")
 	})
 
@@ -103,6 +108,9 @@ func TestF16_OpenCodeHostClassificationWithFixtures(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Fatalf("report missing %q:\n%s", want, text)
 		}
+	}
+	if strings.Contains(text, "pid 105") {
+		t.Fatalf("unknown evidence must be summarized, not listed per PID:\n%s", text)
 	}
 }
 
@@ -143,5 +151,68 @@ func TestF16_NoHostRunningIsNotAReadinessClaim(t *testing.T) {
 	text := FormatStaleReport(rep)
 	if strings.Contains(text, "OpenCode session(s) detected") {
 		t.Fatalf("must not report a session when none exists:\n%s", text)
+	}
+}
+
+func TestF16_DesktopAndServerHostForms(t *testing.T) {
+	cases := []struct {
+		name  string
+		exe   string
+		argv  []string
+		agent bool
+	}{
+		{"desktop host", "ai.opencode", []string{"/opt/OpenCode/ai.opencode"}, true},
+		{"desktop zygote helper", "ai.opencode", []string{"/opt/OpenCode/ai.opencode", "--type=zygote"}, false},
+		{"desktop renderer helper", "ai.opencode", []string{"/opt/OpenCode/ai.opencode", "--type=renderer"}, false},
+		{"desktop gpu helper", "ai.opencode", []string{"/opt/OpenCode/ai.opencode", "--type=gpu-process"}, false},
+		{"server cli", "opencode-cli", []string{"opencode-cli", "serve", "--service"}, true},
+		{"cli help is not a host", "opencode-cli", []string{"opencode-cli", "--help"}, false},
+		{"pty helper", "opencode-pty", []string{"opencode-pty"}, false},
+		{"crash handler", "chrome_crashpad_handler", []string{"chrome_crashpad_handler", "/opt/OpenCode/ai.opencode"}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isAgentSession(tc.exe, tc.argv); got != tc.agent {
+				t.Fatalf("isAgentSession(%q, %v) = %v, want %v", tc.exe, tc.argv, got, tc.agent)
+			}
+		})
+	}
+}
+
+func TestF16_ScaleFixtureDoesNotFloodUnreadableDetails(t *testing.T) {
+	const irrelevant = 200
+	rep := withFakeProcessTree(t, func(root, dataRoot string) {
+		for i := 1000; i < 1000+irrelevant; i++ {
+			dir := filepath.Join(root, itoa(i))
+			if err := os.MkdirAll(dir, 0755); err != nil {
+				t.Fatal(err)
+			}
+			// Kernel threads have no exe and an irrelevant comm.
+			if err := os.WriteFile(filepath.Join(dir, "comm"), []byte("kworker/1:0\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeFakeProcess(t, root, 101, "/opt/OpenCode/ai.opencode", "/opt/OpenCode/ai.opencode")
+		writeFakeProcess(t, root, 102, "/opt/OpenCode/ai.opencode", "/opt/OpenCode/ai.opencode", "--type=renderer")
+		writeFakeProcess(t, root, 103, "/home/v/.config/ai.opencode.desktop/cli/2.4.4-x64/opencode-cli", "opencode-cli", "serve", "--service")
+		writeFakeProcess(t, root, 100, filepath.Join(dataRoot, "releases", "rev-old", "bin", "mpm"), "mpm", "scheduler")
+	})
+	if rep.UnknownCount != 0 || len(rep.Unknown) != 0 {
+		t.Fatalf("irreachable kernel threads must be skipped, got count=%d list=%#v", rep.UnknownCount, rep.Unknown)
+	}
+	if len(rep.OpenCodeSessions) != 2 || rep.OpenCodeSessions[0].PID != 101 || rep.OpenCodeSessions[1].PID != 103 {
+		t.Fatalf("desktop host/server missing or helper overreported: %#v", rep.OpenCodeSessions)
+	}
+	if len(rep.Stale) != 1 {
+		t.Fatalf("stale MPM process missing: %#v", rep.Stale)
+	}
+	text := FormatStaleReport(rep)
+	if strings.Contains(text, "unreadable evidence") {
+		t.Fatalf("scale fixture must not flood unreadable details:\n%s", text)
+	}
+	for _, want := range []string{"ai.opencode", "STALE", "OpenCode host process"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("actionable information missing (%q):\n%s", want, text)
+		}
 	}
 }

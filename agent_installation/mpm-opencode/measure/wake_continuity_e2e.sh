@@ -45,6 +45,10 @@ PROMPT_EXTRA="${WAKE_E2E_PROMPT_EXTRA:-}"
 MINIMAL="${WAKE_E2E_MINIMAL:-0}"
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
+# Bind any emitted delivery evidence to the exact source revision/tree under
+# test. A bundle-only run may set these explicitly.
+export WAKE_E2E_SOURCE_REVISION="${WAKE_E2E_SOURCE_REVISION:-$(git -C "$HERE/.." rev-parse HEAD 2>/dev/null || true)}"
+export WAKE_E2E_SOURCE_TREE="${WAKE_E2E_SOURCE_TREE:-$(git -C "$HERE/.." rev-parse HEAD^{tree} 2>/dev/null || true)}"
 ROOT="${WAKE_E2E_ROOT:-/tmp/opencode/wake-continuity-e2e}"
 RUN="$ROOT/$LABEL"
 MPM_BIN="${WAKE_E2E_MPM_BINARY:-${MPM_BINARY:-$(command -v mpm || true)}}"
@@ -196,9 +200,10 @@ HANDOFF_AFTER=$(count_handoff)
 FETCHES_TOTAL=$(sqlite3 "$MPM_DB_PATH" "SELECT count(*) FROM tool_invocations WHERE tool_name='mpm_context' AND action='read_wake_context';" 2>/dev/null || echo 0)
 FETCHES_HOST=$(sqlite3 "$MPM_DB_PATH" "SELECT count(*) FROM tool_invocations WHERE tool_name='mpm_context' AND action='read_wake_context' AND framework_session_id LIKE 'ses_%';" 2>/dev/null || echo 0)
 
-python3 - "$RUN" "$MARKER_ONE" "$MARKER_TWO" "$MODE" "$HANDOFF_BEFORE" "$HANDOFF_AFTER" "$FETCHES_TOTAL" "$FETCHES_HOST" "$PRECHECK_FETCHES" <<'PY'
-import json, os, sys
-run, m1, m2, mode, before, after, total, host, precheck = sys.argv[1:]
+python3 - "$RUN" "$MARKER_ONE" "$MARKER_TWO" "$MODE" "$HANDOFF_BEFORE" "$HANDOFF_AFTER" "$FETCHES_TOTAL" "$FETCHES_HOST" "$PRECHECK_FETCHES" "$PLUGIN_DIR" "$S1" <<'PY'
+import hashlib, json, os, sys
+from datetime import datetime, timezone
+run, m1, m2, mode, before, after, total, host, precheck, plugin_dir, primary_session = sys.argv[1:]
 path = os.path.join(run, "out", "requests.jsonl")
 reqs = []
 if os.path.exists(path):
@@ -308,7 +313,40 @@ if mode in ("unavailable", "minimal"):
     ok = len(agent) > 0 and all(m1 not in system(b) and m2 not in system(b) for b in agent)
 else:
     ok = ok_normal()
-print(f"VERDICT                   : {'PASS' if ok else 'FAIL'}")
+verdict = "PASS" if ok else "FAIL"
+print(f"VERDICT                   : {verdict}")
+capture = os.path.join(run, "out", "requests.jsonl")
+plugin_prov = os.path.join(plugin_dir, "dist", "mpm-build-provenance.json")
+source_rev = os.environ.get("WAKE_E2E_SOURCE_REVISION", "")
+if not source_rev and os.path.isfile(plugin_prov):
+    try:
+        source_rev = json.load(open(plugin_prov)).get("source_commit", "")
+    except Exception:
+        source_rev = ""
+source_tree = os.environ.get("WAKE_E2E_SOURCE_TREE", "")
+summary = {
+    "format": "mpm-wake-delivery-evidence/v1",
+    "verdict": verdict,
+    "source_revision": source_rev,
+    "source_tree": source_tree,
+    "plugin": os.path.abspath(plugin_dir),
+    "workspace": os.path.abspath(run),
+    "run": os.path.basename(run),
+    "session_id": primary_session,
+    "verified_at": datetime.now(timezone.utc).isoformat(),
+    "expected_marker": m1,
+    "applicable_completions": len(agent),
+    "delivered_completions": sum(1 for b in agent if system(b).count(m1) == 1),
+    "marker_counts": [system(b).count(m1) for b in agent],
+    "host_fetches": int(host),
+    "precheck_fetches": int(precheck),
+    "capture": capture,
+    "capture_sha256": hashlib.sha256(open(capture, "rb").read()).hexdigest() if os.path.isfile(capture) else "",
+    "checks": {"title_requests": len(title), "compaction_summary_requests": len(compaction_request),
+               "unknown_phrase_requests": len(unknown), "handoff_consumed_once": (before, after) == ("0", "1")},
+}
+with open(os.path.join(run, "out", "delivery-evidence.json"), "w", encoding="utf-8") as f:
+    json.dump(summary, f, indent=2)
 sys.exit(0 if ok else 1)
 PY
 V=$?
