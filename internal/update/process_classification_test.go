@@ -31,6 +31,20 @@ func writeFakeProcess(t *testing.T, root string, pid int, exeTarget string, argv
 	}
 }
 
+func TestF16_SplitCmdlineHandlesRewrittenTitles(t *testing.T) {
+	// Electron rewrites /proc/pid/cmdline to one space-separated
+	// string; the classifier must still see --type= and the role
+	// tokens.
+	parts := splitCmdline([]byte("/opt/OpenCode/ai.opencode --type=zygote --no-zygote-sandbox\x00"))
+	if !isElectronHelper(parts) {
+		t.Fatalf("rewritten title hid the Electron role: %q", parts)
+	}
+	serve := splitCmdline([]byte("opencode-cli serve --service\x00"))
+	if !isOpenCodeServerCLI("opencode-cli", serve) {
+		t.Fatalf("rewritten title hid the server role: %q", serve)
+	}
+}
+
 func itoa(n int) string {
 	if n == 0 {
 		return "0"
@@ -127,6 +141,7 @@ func TestF16_isAgentSessionRejectsHelpersAndPathMentions(t *testing.T) {
 		{"pty helper", "opencode-pty", []string{"opencode-pty"}, false},
 		{"updater", "mpm-update", []string{"mpm-update", "--status"}, false},
 		{"mpm binary", "mpm", []string{"mpm", "call"}, false},
+		{"shell mentioning host", "bash", []string{"bash", "-c", "/home/v/.opencode/bin/opencode run"}, false},
 		{"unrelated", "firefox", []string{"firefox", "https://opencode.ai"}, false},
 	}
 	for _, tc := range caseTests {

@@ -114,7 +114,7 @@ func classifyPID(dataRoot string, pid int) (LiveProcess, bool) {
 	if err != nil {
 		return LiveProcess{PID: pid, Name: filepath.Base(exe), Unknown: true}, true
 	}
-	parts := strings.Split(string(raw), "\x00")
+	parts := splitCmdline(raw)
 	cmd := ""
 	for _, p := range parts {
 		if p != "" {
@@ -228,7 +228,7 @@ func irrelevantUnreadable(pid int, base string) bool {
 		if rerr != nil {
 			return true
 		}
-		return !containsHostToken(strings.Split(string(raw), "\x00"))
+		return !containsHostToken(splitCmdline(raw))
 	}
 	name := strings.TrimSpace(string(comm))
 	for _, prefix := range []string{"kworker", "ksoftirqd", "kthreadd", "migration/", "rcu_", "watchdog/", "khugepaged", "kswapd"} {
@@ -237,6 +237,18 @@ func irrelevantUnreadable(pid int, base string) bool {
 		}
 	}
 	return !containsHostToken([]string{name})
+}
+
+// splitCmdline tokenizes /proc/<pid>/cmdline. The kernel NUL-separates
+// argv, but some programs (Electron's setproctitle, for example)
+// rewrite the whole command line into one space-separated string; both
+// forms must yield the role tokens the classifier matches on.
+func splitCmdline(raw []byte) []string {
+	var out []string
+	for _, chunk := range strings.Split(string(raw), "\x00") {
+		out = append(out, strings.Fields(chunk)...)
+	}
+	return out
 }
 
 func containsHostToken(parts []string) bool {
@@ -268,10 +280,26 @@ func isAgentSession(exeBase string, argv []string) bool {
 	if isOpenCodeServerCLI(exeBase, argv) {
 		return true
 	}
+	if isShellOrWrapper(exeBase) {
+		// A shell's command line may mention the host as an argument;
+		// the host itself runs in a child process with its own exe.
+		return false
+	}
 	for _, tok := range argv {
 		if isOpenCodeExecutable(cmdBase(tok)) {
 			return true
 		}
+	}
+	return false
+}
+
+// isShellOrWrapper names processes that may carry a host path in their
+// own argv without being the host.
+func isShellOrWrapper(base string) bool {
+	switch strings.ToLower(base) {
+	case "bash", "sh", "dash", "zsh", "fish", "ksh", "tcsh", "csh",
+		"env", "sudo", "timeout", "nohup", "xargs", "watch", "tmux", "screen", "script":
+		return true
 	}
 	return false
 }
