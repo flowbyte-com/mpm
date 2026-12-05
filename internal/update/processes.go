@@ -26,6 +26,9 @@ type LiveProcess struct {
 	// OpenCode is true when the process looks like an OpenCode/agent
 	// session rather than an MPM binary.
 	OpenCode bool
+	// Unknown means /proc evidence was unavailable; the process is
+	// neither classified nor silently dropped.
+	Unknown bool
 }
 
 // StaleReport compares the running processes against the active
@@ -40,6 +43,9 @@ type StaleReport struct {
 	Stale []LiveProcess
 	// OpenCodeSessions are agent sessions the updater will never touch.
 	OpenCodeSessions []LiveProcess
+	// Unknown processes had unreadable /proc evidence; presence alone
+	// establishes neither staleness nor readiness.
+	Unknown []LiveProcess
 }
 
 // ScanLiveProcesses inventories the processes relevant to an update.
@@ -54,7 +60,7 @@ func ScanLiveProcesses(dataRoot string) (StaleReport, error) {
 	if runtime.GOOS != "linux" {
 		return rep, fmt.Errorf("process inventory is supported on Linux; on %s the operator must check running processes by hand", runtime.GOOS)
 	}
-	entries, err := os.ReadDir("/proc")
+	entries, err := os.ReadDir(procFSRoot)
 	if err != nil {
 		return rep, fmt.Errorf("could not inventory processes: %w", err)
 	}
@@ -74,6 +80,8 @@ func ScanLiveProcesses(dataRoot string) (StaleReport, error) {
 		switch {
 		case p.OpenCode:
 			rep.OpenCodeSessions = append(rep.OpenCodeSessions, p)
+		case p.Unknown:
+			rep.Unknown = append(rep.Unknown, p)
 		case rep.ActiveRev != "" && p.Release != "" && p.Release != rep.ActiveRev:
 			rep.Stale = append(rep.Stale, p)
 		}
@@ -82,16 +90,22 @@ func ScanLiveProcesses(dataRoot string) (StaleReport, error) {
 }
 
 func classifyPID(dataRoot string, pid int) (LiveProcess, bool) {
-	base := fmt.Sprintf("/proc/%d", pid)
+	base := filepath.Join(procFSRoot, strconv.Itoa(pid))
 	exe, err := os.Readlink(base + "/exe")
 	if err != nil {
-		// Kernel threads and processes owned by other users have no
-		// readable exe. They are not ours.
+		// Unreadable /proc/<pid>/exe is EVIDENCE UNAVAILABLE, not proof
+		// that the process is unrelated. Report it as unknown rather
+		// than silently dropping it or guessing it is an agent.
+		return LiveProcess{PID: pid, Name: fmt.Sprintf("pid %d", pid), Unknown: true}, true
+	}
+	if pid == os.Getpid() {
+		// The updater itself must never be counted as a stale process
+		// or an OpenCode session.
 		return LiveProcess{}, false
 	}
 	raw, err := os.ReadFile(base + "/cmdline")
 	if err != nil {
-		return LiveProcess{}, false
+		return LiveProcess{PID: pid, Name: filepath.Base(exe), Unknown: true}, true
 	}
 	parts := strings.Split(string(raw), "\x00")
 	cmd := ""
@@ -134,18 +148,49 @@ func classifyPID(dataRoot string, pid int) (LiveProcess, bool) {
 	return LiveProcess{}, false
 }
 
-// isAgentSession reports whether a process looks like an agent
-// session the updater must never touch.
+// isHelperProcess names processes that may carry "opencode" in an argv
+// token or executable path but are not independent OpenCode host
+// sessions: browser crash handlers, PTY helpers, the updater itself and
+// other MPM binaries. They must never be reported as agent sessions.
+func isHelperProcess(base string) bool {
+	switch base {
+	case "mpm", "mpm-mcp", "mpm-scheduler", "mpm-critic", "mpm-telemetry", "mpm-update",
+		"opencode-pty", "chrome_crashpad_handler", "chrome_crashpad_handler.exe",
+		"opencode-updater":
+		return true
+	}
+	lower := strings.ToLower(base)
+	return strings.HasPrefix(lower, "chrome_crashpad") ||
+		strings.HasPrefix(lower, "opencode-pty")
+}
+
+// isOpenCodeExecutable matches the actual host executable (basename
+// `opencode`, with an optional platform suffix) rather than any path
+// containing the word "opencode".
+func isOpenCodeExecutable(base string) bool {
+	if isHelperProcess(base) {
+		return false
+	}
+	lower := strings.ToLower(base)
+	return lower == "opencode" || lower == "opencode.exe" ||
+		strings.HasPrefix(lower, "opencode@")
+}
+
+// isAgentSession reports whether a process is the OpenCode host itself.
+// Native host binaries win; argv tokens are checked only for an exact
+// host basename, and helper processes are excluded. A plugin or config
+// path merely mentioning "opencode" is not evidence of a running host.
 func isAgentSession(exeBase string, argv []string) bool {
-	if strings.Contains(strings.ToLower(exeBase), "opencode") {
+	// A known helper process is never a host, even when its argv mentions
+	// an OpenCode path (the original crash-handler false positive).
+	if isHelperProcess(exeBase) {
+		return false
+	}
+	if isOpenCodeExecutable(exeBase) {
 		return true
 	}
 	for _, tok := range argv {
-		base := tok
-		if i := strings.LastIndex(tok, "/"); i >= 0 {
-			base = tok[i+1:]
-		}
-		if strings.Contains(strings.ToLower(base), "opencode") {
+		if isOpenCodeExecutable(cmdBase(tok)) {
 			return true
 		}
 	}
@@ -597,8 +642,10 @@ func FormatStaleReport(rep StaleReport) string {
 		fmt.Fprintf(&b, "active release: %s\n", displayRev(rep.ActiveRev))
 		for _, p := range rep.Processes {
 			state := "current"
-			if p.OpenCode {
-				state = "agent session — restart by hand; the updater will never touch it"
+			if p.Unknown {
+				state = "unreadable evidence — not classified (no readiness claim)"
+			} else if p.OpenCode {
+				state = "OpenCode host — restart by hand; the updater will never touch it"
 			} else if rep.ActiveRev != "" && p.Release != "" && p.Release != rep.ActiveRev {
 				state = "STALE — predates the active release; restart it to pick up the new runtime"
 			} else if p.Release == "" {
@@ -608,7 +655,10 @@ func FormatStaleReport(rep StaleReport) string {
 		}
 	}
 	if len(rep.OpenCodeSessions) > 0 {
-		fmt.Fprintf(&b, "%d OpenCode session(s) detected — restart OpenCode by hand; the updater does not terminate agent sessions\n", len(rep.OpenCodeSessions))
+		fmt.Fprintf(&b, "%d OpenCode host process(es) detected — restart OpenCode by hand; the updater does not terminate host sessions\n", len(rep.OpenCodeSessions))
+	}
+	if len(rep.Unknown) > 0 {
+		fmt.Fprintf(&b, "%d process(es) had unreadable evidence and were not classified — no readiness claim made\n", len(rep.Unknown))
 	}
 	return b.String()
 }

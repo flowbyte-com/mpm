@@ -13,6 +13,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 LOG = os.environ.get("RECORDER_LOG", "requests.jsonl")
 MODEL = "recorder-model"
+# Optional JSON tool call for the first agent request, used by provenance
+# probes (otherwise the recorder asks mpm_system health_check).
+TOOL_ARGS = os.environ.get("RECORDER_ARGS_JSON")
 
 
 def log(record):
@@ -156,8 +159,8 @@ class Handler(BaseHTTPRequestHandler):
                             "id": "call_audit_1",
                             "type": "function",
                             "function": {
-                                "name": "mpm_system",
-                                "arguments": json.dumps({"action": "health_check", "params": {}}),
+                                "name": "mpm_memory" if TOOL_ARGS else "mpm_system",
+                                "arguments": TOOL_ARGS or json.dumps({"action": "health_check", "params": {}}),
                             },
                         }],
                     },
@@ -196,7 +199,7 @@ class Handler(BaseHTTPRequestHandler):
                 "index": 0,
                 "id": "call_audit_1",
                 "type": "function",
-                "function": {"name": "mpm_system", "arguments": json.dumps({"action": "health_check", "params": {}})},
+                "function": {"name": "mpm_memory" if TOOL_ARGS else "mpm_system", "arguments": TOOL_ARGS or json.dumps({"action": "health_check", "params": {}})},
             }]}, "finish_reason": None}]})
             chunk2({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
                     "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}})

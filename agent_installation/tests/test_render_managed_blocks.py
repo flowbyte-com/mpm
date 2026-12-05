@@ -1610,3 +1610,25 @@ class CopyPasteExampleStructure(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CanonicalSourcePointerNotInstalledRelease(unittest.TestCase):
+    """F13b: generated instructions must name the repository source,
+    never the installed release copy that the next update replaces."""
+
+    def test_header_names_repository_source_and_regeneration(self):
+        snippet = (
+            Path(__file__).resolve().parents[1]
+            / "mpm-opencode" / "templates" / "AGENTS.md.snippet"
+        ).read_text(encoding="utf-8")
+        self.assertNotIn(
+            "`~/.mpm/agent_installation/MPM_AGENT_INTEGRATION_SNIPPETS.md`",
+            snippet,
+            "generated instructions must not point maintainers at an installed release file",
+        )
+        self.assertIn(
+            "`agent_installation/MPM_AGENT_INTEGRATION_SNIPPETS.md`",
+            snippet,
+        )
+        self.assertIn("render_managed_blocks.py", snippet)
+        self.assertIn("make refresh-installed", snippet)
