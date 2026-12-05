@@ -4,12 +4,13 @@
 // commands without a session ID saw a bare "session_id is required" error
 // with no guidance on how to recover.
 //
-// Fix (alpha-4 W-006): ErrSessionIDRequired returns a canonical message
-// naming both recovery paths (mpm_context read_wake_context's
-// session_current_id, and the MPM_SESSION_ID env var). 11 call sites
-// consolidated.
+// Fix: ErrSessionIDRequired returns a canonical message naming both
+// EXECUTABLE recovery paths: `mpm session allocate` (which creates an MPM
+// session in a fresh workspace) and `mpm_context read_wake_context`'s
+// session_current_id once a session exists. `MPM_SESSION_ID` is not the
+// canonical MPM session identity and is no longer advertised.
 //
-// This test pins the post-fix contract.
+// This test pins the corrected contract.
 
 package internal
 
@@ -31,8 +32,11 @@ func TestErrSessionIDRequired_NamesBothRecoveryPaths(t *testing.T) {
 	if !strings.Contains(msg, "session_current_id") {
 		t.Errorf("error must name session_current_id as a recovery path, got: %s", msg)
 	}
-	if !strings.Contains(msg, "MPM_SESSION_ID") {
-		t.Errorf("error must name MPM_SESSION_ID env var as a recovery path, got: %s", msg)
+	if !strings.Contains(msg, "mpm session allocate") {
+		t.Errorf("error must name the executable mpm session allocate path, got: %s", msg)
+	}
+	if strings.Contains(msg, "MPM_SESSION_ID") {
+		t.Errorf("error must not advertise MPM_SESSION_ID as a session recovery path, got: %s", msg)
 	}
 }
 

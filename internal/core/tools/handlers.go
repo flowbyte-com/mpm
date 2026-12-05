@@ -731,19 +731,65 @@ func handleQueryLongTermMemory(dm mpminternal.CoreDB, ac mpminternal.ActiveConte
 	return fullResp, nil
 }
 
+// memoryShowID resolves the memory identifier from the three advertised
+// spellings: canonical `memory_id`, legacy camelCase `memoryId`, and the
+// historical `id`. Empty values are ignored; two DIFFERENT non-empty values
+// are a contract conflict, not a precedence puzzle. The dispatcher already
+// normalises memoryId -> memory_id for mpm_memory, but the handler supports
+// the alias directly so MCP wrappers, HAL and direct handler calls share the
+// same contract.
+func memoryShowID(p map[string]interface{}) (string, error) {
+	keys := []string{"memory_id", "memoryId", "id"}
+	foundKey, foundVal := "", ""
+	for _, key := range keys {
+		raw, ok := p[key]
+		if !ok || raw == nil {
+			continue
+		}
+		s, ok := raw.(string)
+		if !ok {
+			return "", fmt.Errorf("%s must be a string", key)
+		}
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if foundVal != "" && s != foundVal {
+			return "", fmt.Errorf(
+				"conflicting memory identifiers: %s=%q and %s=%q — supply only one",
+				foundKey, foundVal, key, s,
+			)
+		}
+		if foundVal == "" {
+			foundKey, foundVal = key, s
+		}
+	}
+	if foundVal == "" {
+		return "", fmt.Errorf("id is required")
+	}
+	return foundVal, nil
+}
+
 // handleShowMemory fetches a single memory record by id and returns it
 // verbatim. W-003: agents used to have to run a search query to fetch a
 // known id — wasteful when the id is already in hand. Mirrors the
 // canonical CLI surface at `mpm show <id>` (see cmd/mpm/handlers.go).
 //
-// Required params: id (string).
-// Tags and metadata are JSON-decoded into native Go types before
-// returning so the response is array/object-shaped (not stringified),
-// which is the W-013 contract.
+// Required params: memory_id (canonical), memoryId (legacy camelCase), or
+// id (historical). Conflicting values are refused. Tags and metadata are
+// JSON-decoded into native Go types before returning so the response is
+// array/object-shaped (not stringified), which is the W-013 contract.
 func handleShowMemory(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, p map[string]interface{}) (interface{}, error) {
-	id, _ := p["id"].(string)
-	if id == "" {
-		return nil, fmt.Errorf("id is required")
+	// F2 (AR-001B): the registry and the native adapter advertise
+	// `memory_id` as the canonical retrieval key (the adapter additionally
+	// documents the legacy camelCase `memoryId` alias), while this handler
+	// historically read only `id`. Accept all three without changing
+	// storage or retrieval semantics. A conflicting pair is refused rather
+	// than silently picking one: returning a different memory than the
+	// caller named is worse than an explicit error.
+	id, err := memoryShowID(p)
+	if err != nil {
+		return nil, err
 	}
 
 	// Alpha cleanup (2026-09-10): projection parity with query. Default
@@ -5777,16 +5823,53 @@ func normalizeSupporting(raw interface{}) (string, error) {
 // future `mpm ops gc --scratchpads`); updated_at is reset for thesis
 // evolution velocity tracking. The wake-context surface query IGNORES
 // decay_at — orphan-surfacing is the whole point.
+// scratchpadSessionID resolves the session for a scratchpad action. An
+// explicit params.session_id always wins. When it is absent, use the
+// canonical MPM session identity carried by the dispatch context (populated
+// by `mpm session allocate` / an existing handoff, and surfaced as
+// session_current_id by read_wake_context). The per-process host session id
+// (ActiveContext.SessionID) is deliberately NOT substituted: it is a
+// different identity domain and is not the value scratchpad ownership uses.
+func scratchpadSessionID(ac mpminternal.ActiveContext, p map[string]interface{}) (string, error) {
+	raw, present := p["session_id"]
+	if !present {
+		return ac.MPMSessionID, nil
+	}
+	id, ok := raw.(string)
+	if !ok {
+		// A present non-string is a malformed explicit value, not an
+		// omitted one. Falling back here would silently redirect a
+		// mutating operation to the canonical session.
+		return "", fmt.Errorf("session_id must be a string")
+	}
+	if id != "" {
+		return id, nil
+	}
+	// An explicitly empty string is the accepted fallback contract
+	// (same as omission). Whitespace is a non-empty string and remains
+	// an explicit identifier, matching the previous getString behaviour.
+	return ac.MPMSessionID, nil
+}
+
 func handleFlushScratchpad(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, p map[string]interface{}) (interface{}, error) {
-	sessionID := getString(p, "session_id")
+	sessionID, err := scratchpadSessionID(ac, p)
+	if err != nil {
+		return nil, err
+	}
 	thesis := getString(p, "thesis")
-	if sessionID == "" || thesis == "" {
-		return nil, fmt.Errorf("session_id and thesis are required")
+	if sessionID == "" {
+		// F11 (AR-001B): use the canonical recovery hint shared by
+		// scratchpad read/discard/promote. The old combined message did
+		// not tell the agent where the session id comes from.
+		return nil, internal.ErrSessionIDRequired()
+	}
+	if thesis == "" {
+		return nil, fmt.Errorf("thesis is required")
 	}
 
-	supporting, err := normalizeSupporting(p["supporting"])
-	if err != nil {
-		return nil, fmt.Errorf("failed to normalize supporting data: %w", err)
+	supporting, supportErr := normalizeSupporting(p["supporting"])
+	if supportErr != nil {
+		return nil, fmt.Errorf("failed to normalize supporting data: %w", supportErr)
 	}
 
 	const query = `
@@ -5814,24 +5897,29 @@ func handleFlushScratchpad(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, 
 }
 
 // handleReadScratchpad returns the current scratchpad row for a session.
-// Empty payload errors loudly so the agent can self-correct; we do NOT
-// default to the current session — explicit session_id is the contract.
+// An explicit params.session_id wins; when omitted (or empty) the canonical
+// MPM session from the dispatch context is used. A malformed explicit value
+// is refused before any read. With no session available the canonical
+// recovery hint is returned.
 func handleReadScratchpad(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, p map[string]interface{}) (interface{}, error) {
-	sessionID := getString(p, "session_id")
+	sessionID, err := scratchpadSessionID(ac, p)
+	if err != nil {
+		return nil, err
+	}
 	if sessionID == "" {
 		return nil, internal.ErrSessionIDRequired()
 	}
 
 	var thesis, supporting, updatedAt string
-	err := dm.QueryRowTracked(
+	queryErr := dm.QueryRowTracked(
 		`SELECT thesis, supporting, updated_at FROM ephemeral_scratchpad WHERE session_id = ?`,
 		sessionID,
 	).Scan(&thesis, &supporting, &updatedAt)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
+	if queryErr != nil {
+		if errors.Is(queryErr, sql.ErrNoRows) {
 			return nil, fmt.Errorf("no scratchpad found for session: %s", sessionID)
 		}
-		return nil, err
+		return nil, queryErr
 	}
 	return map[string]string{
 		"session_id": sessionID,
@@ -5845,7 +5933,10 @@ func handleReadScratchpad(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, p
 // overhead — scratchpads are volatile by design. Idempotent: deleting a
 // non-existent row is a no-op (RowsAffected=0, no error).
 func handleDiscardScratchpad(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, p map[string]interface{}) (interface{}, error) {
-	sessionID := getString(p, "session_id")
+	sessionID, err := scratchpadSessionID(ac, p)
+	if err != nil {
+		return nil, err
+	}
 	if sessionID == "" {
 		return nil, internal.ErrSessionIDRequired()
 	}
@@ -5873,7 +5964,10 @@ func handleDiscardScratchpad(dm mpminternal.CoreDB, ac mpminternal.ActiveContext
 // automatically, so future queries can trace the memory back to the
 // scratchpad session that produced it.
 func handlePromoteScratchpad(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, p map[string]interface{}) (interface{}, error) {
-	sessionID := getString(p, "session_id")
+	sessionID, err := scratchpadSessionID(ac, p)
+	if err != nil {
+		return nil, err
+	}
 	if sessionID == "" {
 		return nil, internal.ErrSessionIDRequired()
 	}
@@ -5881,7 +5975,7 @@ func handlePromoteScratchpad(dm mpminternal.CoreDB, ac mpminternal.ActiveContext
 	var memoryID string
 	lineage := fmt.Sprintf("from-scratchpad:%s", sessionID)
 
-	err := dm.WithTx(func(node mpminternal.DBNode) error {
+	txErr := dm.WithTx(func(node mpminternal.DBNode) error {
 		// Step 1: SELECT inside the tx. If the row vanishes between
 		// this read and the DELETE (concurrent discard, or external
 		// cleanup), QueryRowTracked returns ErrNoRows and the tx
@@ -5928,8 +6022,8 @@ func handlePromoteScratchpad(dm mpminternal.CoreDB, ac mpminternal.ActiveContext
 		}
 		return nil
 	})
-	if err != nil {
-		return nil, err
+	if txErr != nil {
+		return nil, txErr
 	}
 
 	return map[string]string{
@@ -6576,11 +6670,16 @@ func handleMpmMemory(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, payloa
 
 	// Wire-format (2026-08-25 D6 + 2026-08-27 F4 convergence): canonical
 	// input field name is snake_case `memory_id`. Legacy camelCase
-	// `memoryId` callers are normalized onto the canonical form on every
-	// action. The challenge action previously aliased the other way
-	// (snake_case → camelCase) — that asymmetry was the F4 rough edge.
-	// Now every action routes through the same single mapping below.
-	normalizeCamelCaseKeys(params, map[string]string{"memoryId": "memory_id"})
+	// `memoryId` callers are normalized onto the canonical form.
+	//
+	// AR-001B review correction: `show` is the one action that must see
+	// the ORIGINAL spellings. The normalizer copies unconditionally, so
+	// running it before show would overwrite `memory_id` with `memoryId`
+	// (including an empty legacy value) and hide a genuine conflict from
+	// memoryShowID. Every other action keeps the established mapping.
+	if action != "show" {
+		normalizeCamelCaseKeys(params, map[string]string{"memoryId": "memory_id"})
+	}
 
 	switch action {
 	case "save":

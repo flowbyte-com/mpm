@@ -222,9 +222,9 @@ func TestD101_HandoffShredSurfacesSessionIDHint(t *testing.T) {
 		t.Fatal("handleShredHandoff with no id: expected error, got nil")
 	}
 	msg := err.Error()
-	// The canonical W-006 hint names BOTH recovery paths: the
-	// session_current_id from mpm_context read_wake_context, and
-	// the MPM_SESSION_ID env var. Pre-fix only a bare "id is required"
+	// The canonical hint names BOTH executable recovery paths: `mpm session
+	// allocate` and the session_current_id from read_wake_context. Pre-fix
+	// only a bare "id is required"
 	// was returned (no recovery path), so the canonical message must
 	// start with the canonical shape.
 	if !strings.HasPrefix(msg, "session_id is required") {
@@ -233,8 +233,8 @@ func TestD101_HandoffShredSurfacesSessionIDHint(t *testing.T) {
 	if !strings.Contains(msg, "session_current_id") {
 		t.Errorf("shred error must surface session_current_id recovery hint; got: %q", msg)
 	}
-	if !strings.Contains(msg, "MPM_SESSION_ID") {
-		t.Errorf("shred error must surface MPM_SESSION_ID env-var recovery hint; got: %q", msg)
+	if !strings.Contains(msg, "mpm session allocate") {
+		t.Errorf("shred error must surface the executable mpm session allocate hint; got: %q", msg)
 	}
 }
 

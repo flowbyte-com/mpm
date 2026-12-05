@@ -182,6 +182,21 @@ func CurrentMPMSessionID() string {
 	return sessionCacheValue
 }
 
+// CurrentMPMSessionIDFresh returns the workspace's canonical MPM session id
+// by reading active.json WITHOUT the process-local cache. Long-lived
+// processes (notably mpm-mcp) use this at the per-call context boundary so a
+// session allocated or rotated by another process is observed immediately.
+// The cache is keyed to second-resolution mtime, which cannot distinguish
+// two transitions within one second. This reads state only; it never
+// allocates or rotates.
+func CurrentMPMSessionIDFresh() string {
+	state, err := LoadActiveJSON()
+	if err != nil {
+		return ""
+	}
+	return state.MPMSessionID
+}
+
 // CurrentMPMSessionIDCreatedAt returns the unix epoch seconds at
 // which the active mpm_session_id was allocated, or 0 if no active
 // session exists. Read-only; mirrors CurrentMPMSessionID's

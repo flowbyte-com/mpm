@@ -133,15 +133,17 @@ parameters with `mpm_pigeonhole` action `check`, or `mpm pigeonhole check
 --project <resolved-project-id> --address <resolved-address> --json`. If
 resolution is ambiguous or refused, report the typed status and ask — never
 guess, and never configure or revoke an orientation. Discover the remaining
-correspondence verbs with `mpm_help` action `show`.
+correspondence verbs with `mpm_help` action `list`, then `show` with `tool`.
 
 Wake context arrives at session start (recover it through `mpm_context` using
 `read_wake_context` if not); follow its pointers — they point into durable
 knowledge, not a complete or unquestionable account, and stored state may be
 outdated or superseded. Discover unfamiliar operations with `mpm_help` action
-`show` — `mpm_help` and `mpm_work` are reached with `mpm call <tool>`, not as
-native tools on this host; the same path reaches whatever else it does not
-expose.
+`list`, then `show` with `tool` — `mpm_help` and `mpm_work` are reached with
+`mpm call <tool>`, not as native tools on this host; the same path reaches
+whatever else it does not expose. Pointers use `mpm://`; resolve them with
+`mpm_resolve` through `mpm call` (decision pointers: `mpm_decisions` `show`;
+handoff pointers: `mpm_handoff` `read`).
 References are a distinct corpus, not memories: read the underlying source rather than relying solely on a search-result summary.
 Check its version and freshness. Full contract:
 `~/.mpm/agent_installation/mpm-agent-protocol.md`.
@@ -308,15 +310,17 @@ parameters with `mpm_pigeonhole` action `check`, or `mpm pigeonhole check
 --project <resolved-project-id> --address <resolved-address> --json`. If
 resolution is ambiguous or refused, report the typed status and ask — never
 guess, and never configure or revoke an orientation. Discover the remaining
-correspondence verbs with `mpm_help` action `show`.
+correspondence verbs with `mpm_help` action `list`, then `show` with `tool`.
 
 Wake context arrives at session start (recover it through `mpm_context` using
 `read_wake_context` if not); follow its pointers — they point into durable
 knowledge, not a complete or unquestionable account, and stored state may be
 outdated or superseded. Discover unfamiliar operations with `mpm_help` action
-`show` — `mpm_help` and `mpm_work` are reached with `mpm call <tool>`, not as
-native tools on this host; the same path reaches whatever else it does not
-expose.
+`list`, then `show` with `tool` — `mpm_help` and `mpm_work` are reached with
+`mpm call <tool>`, not as native tools on this host; the same path reaches
+whatever else it does not expose. Pointers use `mpm://`; resolve them with
+`mpm_resolve` through `mpm call` (decision pointers: `mpm_decisions` `show`;
+handoff pointers: `mpm_handoff` `read`).
 References are a distinct corpus, not memories: read the underlying source rather than relying solely on a search-result summary.
 Check its version and freshness. Full contract:
 `~/.mpm/agent_installation/mpm-agent-protocol.md`.

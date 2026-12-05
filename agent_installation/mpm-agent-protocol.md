@@ -559,6 +559,22 @@ need one of those actions, use the surface that advertises them.
 Do not abandon persistence when the preferred integration breaks — use
 the fallback until the host recovers.
 
+**Discovery scope and pointers.** The OpenCode adapter's native `search`
+indexes only its 17 registered tools. Orientation, correspondence, work,
+pointer resolution, blobs and assignment are deliberately **not** native
+tools; discover them with `mpm_help` `action=list`, then `action=show`
+with `tool`, through `mpm call`, and invoke them through the same CLI
+fallback. The managed block names the corresponding commands. This is an
+intentional surface difference, not an omission to repair by expanding the
+native surface.
+
+Wake and diagnostic payloads emit `mpm://` URIs. Resolve `memory`, `work`,
+`lesson`, `theory` and `blob` pointers with `mpm_resolve` through
+`mpm call` (it is not a native adapter tool). `decision` pointers are read
+with `mpm_decisions` action `show`; `handoff` pointers with `mpm_handoff`
+action `read` and the `handoff_id` from the URI. A pointer is an
+identifier, not a claim: the resolved record may be stale — see §8.
+
 **Host-specific recovery details** (e.g., gateway-restart commands,
 MCP-bundle disposal recovery, runtime-quirk workarounds for a specific
 framework's tool runtime) belong in the host adapter's own documentation,

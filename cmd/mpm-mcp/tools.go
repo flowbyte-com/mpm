@@ -596,6 +596,14 @@ func mcpAdapter(dm *core.DatabaseManager, ac core.ActiveContext, handler tools.H
 		// so work_events.invocation_id == tool_invocations.invocation_id for
 		// this turn. Honors MPM_FRAMEWORK/MPM_PROVENANCE_FRAMEWORK already on ac.
 		callAC := ac
+		// F11.1 (AR-001B): refresh the canonical MPM session identity on
+		// every call. `ac` is built once at boot, but `mpm session
+		// allocate`/`rotate` (and a handoff write) update the
+		// workspace-scoped active.json while this process is running.
+		// CurrentMPMSessionID reads that state and never allocates.
+		// Deliberately NOT ActiveContext.SessionID (the native host
+		// session) and not MPM_SESSION_ID (correlation metadata).
+		callAC.MPMSessionID = core.CurrentMPMSessionIDFresh()
 		if callAC.InvocationID == "" {
 			callAC.InvocationID = uuid.NewString()
 		}

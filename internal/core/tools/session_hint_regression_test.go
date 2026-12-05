@@ -4,7 +4,7 @@
 // Pins the canonical "session_id is required" error message. Every
 // call site that needs session_id must route through
 // internal.ErrSessionIDRequired() so the agent gets a single,
-// nameable error to grep for, with both recovery paths named.
+// nameable error to grep for, with both executable recovery paths named.
 
 package tools
 
@@ -15,11 +15,11 @@ import (
 	mpminternal "github.com/flowbyte-com/mpm-core"
 )
 
-// TestSessionIDRequired_HintNamesBothRecoveryPaths is the W-006
-// pin: the canonical error message must name BOTH recovery paths
-// (mpm_context read_wake_context → session_current_id, and the
-// MPM_SESSION_ID env var). If either path is missing, an agent that
-// only knows one will silently fail to recover.
+// TestSessionIDRequired_HintNamesBothRecoveryPaths pins the corrected
+// contract: the canonical error names `mpm session allocate` (fresh
+// workspace) and `mpm_context read_wake_context` → session_current_id
+// (existing session). It must NOT advertise MPM_SESSION_ID, which is not
+// the canonical MPM session identity.
 func TestSessionIDRequired_HintNamesBothRecoveryPaths(t *testing.T) {
 	err := mpminternal.ErrSessionIDRequired()
 	if err == nil {
@@ -30,9 +30,12 @@ func TestSessionIDRequired_HintNamesBothRecoveryPaths(t *testing.T) {
 
 	wantSubstrings := []string{
 		"session_id is required",
+		"mpm session allocate",
 		"mpm_context read_wake_context",
 		"session_current_id",
-		"MPM_SESSION_ID",
+	}
+	if strings.Contains(msg, "MPM_SESSION_ID") {
+		t.Errorf("canonical error must not advertise MPM_SESSION_ID; got %q", msg)
 	}
 	for _, want := range wantSubstrings {
 		if !strings.Contains(msg, want) {

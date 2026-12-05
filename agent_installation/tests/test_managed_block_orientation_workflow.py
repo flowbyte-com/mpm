@@ -191,9 +191,9 @@ class ConversationalWorkflowAssertion:
         # 8. Existing discovery path for the remaining correspondence verbs.
         self.assertIn(
             "Discover the remaining correspondence verbs with `mpm_help` "
-            "action `show`",
+            "action `list`, then `show` with `tool`",
             flat,
-            f"{where}: the block must point at the documented discovery path",
+            f"{where}: the block must point at the executable discovery path",
         )
 
 

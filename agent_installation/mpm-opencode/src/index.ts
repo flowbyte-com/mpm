@@ -566,7 +566,7 @@ To record a URL for later WITHOUT fetching it, use mpm_evidence action=add with 
 		name: "mpm_evidence",
 		description: `Evidence management. Literal actions:
   add — Attach evidence to an artifact. Required params.artifact_id, params.type ("observation"|"test"|"reproduction"|"challenge"|"decision_outcome"|"external_reference"), params.source_group, params.created_by. Optional: params.artifact_type, params.notes, params.strength (-1..1), params.independence_factor.
-  list — List evidence for an artifact. Required params.artifact_id. Optional: params.artifact_type.
+  list — List evidence for an artifact. Required params.artifact_id AND params.artifact_type (the type selects the evidence row set; it is not optional).
   source_groups — Enumerate the accepted source_group vocabulary. No params.`,
 	});
 
@@ -585,7 +585,7 @@ To record a URL for later WITHOUT fetching it, use mpm_evidence action=add with 
 	registerDomainTool(bin, tools, {
 		name: "mpm_context",
 		description: `Agent state and routing. Literal actions:
-  read_wake_context — Session state, active mode, recent memories. No params.
+  read_wake_context — Session state, active mode, recent memories. Optional: params.format ("system-prompt" returns the host's prose body), params.projection ("compact" returns a small id+summary envelope and omits orientation). Default is the full WakeContextData JSON.
   read_directives — Active behavioral directives. No params.
   proactive_recall_hint — Surface conversation-relevant memories. Required params.conversation_text. Optional: params.max_hints (default 3), params.min_score.
   query_global_rules — Query shared rules. Optional: params.query, params.limit.
@@ -631,7 +631,7 @@ To record a URL for later WITHOUT fetching it, use mpm_evidence action=add with 
 		name: "mpm_handoff",
 		description: `Inter-session communication: write, read, and audit handoff records. Literal actions:
   write — Write a handoff for the next session. Required params.summary. Optional: params.session_id, params.state ("clean"|"crashed"|"interrupted"|"force_end"), params.commitments, params.open_questions. There is NO params.note: the write surface persists only summary, session_id, state, commitments and open_questions, and any other params key is accepted and SILENTLY DROPPED — so put the next actions in params.commitments and the blockers in params.open_questions.
-  read — Read a specific handoff. Required params.handoff_id. Optional: params.mark_read.
+  read — Read the LATEST handoff, or a specific one with params.handoff_id. Optional: params.unread (latest unread only), params.mark_read. There is no session_id filter on read.
   list — List handoffs. Optional: params.session_id, params.unread, params.limit (default 10).
   shred — Hard-delete a handoff. Required params.handoff_id. Optional: params.confirm (true).`,
 	});
