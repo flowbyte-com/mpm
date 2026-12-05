@@ -74,6 +74,12 @@ type payloadRecord struct {
 	Validator string `json:"validator"`
 	// Files is the EXPLICIT allowlist of files the package contains.
 	Files []string `json:"files"`
+	// SHA256 optionally binds each allowlisted file to a content digest.
+	// A release that declares hashes is checked against them at staging
+	// and by the installed readiness checker. It stays optional so a
+	// bundle built by an older assembler still loads; the readiness
+	// checker refuses to describe such a release as integrity-verified.
+	SHA256 map[string]string `json:"sha256,omitempty"`
 }
 
 // loadPayloadManifest reads and validates the manifest at path.
@@ -129,6 +135,23 @@ func parsePayloadManifest(raw []byte, origin string) (payloadManifest, error) {
 				return payloadManifest{}, fmt.Errorf("the runtime payload manifest at %s declares the file %q twice for adapter %q", origin, f, p.Adapter)
 			}
 			declared[f] = true
+		}
+		// A hash declaration is all-or-nothing: a partial map would let
+		// a caller leave the one file it wants unbounded while the rest
+		// of the release still looks hashed.
+		if p.SHA256 != nil {
+			if len(p.SHA256) != len(declared) {
+				return payloadManifest{}, fmt.Errorf("the runtime payload manifest at %s declares %d sha256 entries for %d files for adapter %q; the hash map must cover every declared file and no others", origin, len(p.SHA256), len(declared), p.Adapter)
+			}
+			for f := range declared {
+				digest, ok := p.SHA256[f]
+				if !ok {
+					return payloadManifest{}, fmt.Errorf("the runtime payload manifest at %s declares no sha256 for %q (adapter %q)", origin, f, p.Adapter)
+				}
+				if !payloadDigestPattern.MatchString(digest) {
+					return payloadManifest{}, fmt.Errorf("the runtime payload manifest at %s declares an invalid sha256 for %q (adapter %q): %q", origin, f, p.Adapter, digest)
+				}
+			}
 		}
 	}
 	return m, nil
@@ -220,6 +243,15 @@ func stagePayloads(srcDir, dstDir string, sources payloadSources) error {
 			if err := copyPayloadFile(src, dst, p.Adapter, f); err != nil {
 				return err
 			}
+			if p.SHA256 != nil {
+				digest, err := fileSHA256(dst)
+				if err != nil {
+					return fmt.Errorf("the runtime payload for %q could not be hashed at %s: %w", p.Adapter, f, err)
+				}
+				if digest != p.SHA256[f] {
+					return fmt.Errorf("the runtime payload for %q has digest %s at %s but the manifest declares %s", p.Adapter, digest, f, p.SHA256[f])
+				}
+			}
 		}
 		// The staged package must be able to LOAD. A package that is
 		// present but unloadable is the failure this whole path
@@ -268,6 +300,8 @@ func writeBundlePayloadManifest(dstDir string, m payloadManifest) error {
 	}
 	return os.WriteFile(dst, append(raw, '\n'), 0644)
 }
+
+var payloadDigestPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // ---------------------------------------------------------------------
 // Loadability

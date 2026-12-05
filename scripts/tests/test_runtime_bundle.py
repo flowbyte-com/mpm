@@ -1282,6 +1282,23 @@ class TestOpenCodeManifestSync(unittest.TestCase):
             "register a plugin that loads nothing",
         )
 
+    def test_the_payload_hashes_match_the_source_files(self):
+        """Every declared sha256 binds the source payload content.
+
+        A hash map is all-or-nothing: a file with no digest is a file the
+        installed checker cannot treat as integrity-verified.
+        """
+        doc = json.loads((REPO_ROOT / "scripts" / "runtime_payloads.json").read_text())
+        for entry in doc["payloads"]:
+            files = list(entry["files"])
+            hashes = entry.get("sha256")
+            self.assertIsInstance(hashes, dict)
+            self.assertEqual(set(hashes), set(files))
+            base = REPO_ROOT / "agent_installation" / entry["adapter"]
+            for rel in files:
+                digest = hashlib.sha256((base / rel).read_bytes()).hexdigest()
+                self.assertEqual(hashes[rel], digest, f"stale payload hash for {rel}")
+
     def test_the_library_manifest_matches_the_data_file(self):
         import json
 

@@ -231,3 +231,66 @@ func TestF16_ScaleFixtureDoesNotFloodUnreadableDetails(t *testing.T) {
 		}
 	}
 }
+
+func TestF16_UnreadableNodeHostIsPreservedAsUnknown(t *testing.T) {
+	rep := withFakeProcessTree(t, func(root, dataRoot string) {
+		// The demonstrated case: /proc/<pid>/exe is unreadable, comm is
+		// `node`, and the readable command line names the host. Dropping
+		// it would convert relevant inaccessible evidence into absence.
+		writeFakeProcess(t, root, 201, "", "node", "/opt/opencode/bin/opencode", "run")
+		if err := os.WriteFile(filepath.Join(root, "201", "comm"), []byte("node\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if rep.UnknownCount != 1 || len(rep.Unknown) != 1 || rep.Unknown[0].PID != 201 {
+		t.Fatalf("relevant unreadable host must be one compact unknown: count=%d %#v", rep.UnknownCount, rep.Unknown)
+	}
+	text := FormatStaleReport(rep)
+	if !strings.Contains(text, "1 process(es) had unreadable evidence") {
+		t.Fatalf("human report lost the uncertainty summary:\n%s", text)
+	}
+	jsonReport := BuildStatusReport(Status{Stale: rep}, "/tmp/ws")
+	if jsonReport.UnknownEvidence != 1 || len(jsonReport.Processes) != 0 {
+		t.Fatalf("JSON report must summarize unknown evidence, not list it: %#v", jsonReport)
+	}
+}
+
+func TestF16_IrrelevantUnreadableEvidenceStaysCompact(t *testing.T) {
+	rep := withFakeProcessTree(t, func(root, dataRoot string) {
+		for i := 300; i < 340; i++ {
+			writeFakeProcess(t, root, i, "", "/usr/bin/unrelated", "--flag")
+			if err := os.WriteFile(filepath.Join(root, itoa(i), "comm"), []byte("unrelated\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	if rep.UnknownCount != 0 {
+		t.Fatalf("irrelevant unreadable processes became unknown: %d", rep.UnknownCount)
+	}
+	text := FormatStaleReport(rep)
+	if strings.Contains(text, "unreadable evidence") {
+		t.Fatalf("irrelevant inaccessible processes restored per-process noise:\n%s", text)
+	}
+}
+
+func TestF16_GenericOpencodeElectronHelperIsExcluded(t *testing.T) {
+	cases := []struct {
+		name string
+		exe  string
+		argv []string
+		want bool
+	}{
+		{"opencode renderer", "opencode", []string{"opencode", "--type=renderer"}, false},
+		{"opencode gpu", "opencode", []string{"opencode", "--type=gpu-process"}, false},
+		{"opencode host", "opencode", []string{"opencode", "serve"}, true},
+		{"ai.opencode renderer", "ai.opencode", []string{"ai.opencode", "--type=renderer"}, false},
+		{"opencode-cli service", "opencode-cli", []string{"opencode-cli", "serve", "--service"}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isAgentSession(tc.exe, tc.argv); got != tc.want {
+				t.Fatalf("isAgentSession(%q, %v) = %v, want %v", tc.exe, tc.argv, got, tc.want)
+			}
+		})
+	}
+}

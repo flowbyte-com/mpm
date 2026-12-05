@@ -236,7 +236,19 @@ func irrelevantUnreadable(pid int, base string) bool {
 			return true
 		}
 	}
-	return !containsHostToken([]string{name})
+	if containsHostToken([]string{name}) {
+		return false
+	}
+	// The executable is unreadable, but the command line may still name
+	// a supported host (the demonstrated `comm=node` + opencode path).
+	// Dropping it would turn relevant inaccessible evidence into
+	// verified absence.
+	if raw, rerr := os.ReadFile(base + "/cmdline"); rerr == nil {
+		if containsHostToken(splitCmdline(raw)) {
+			return false
+		}
+	}
+	return true
 }
 
 // splitCmdline tokenizes /proc/<pid>/cmdline. The kernel NUL-separates
@@ -272,7 +284,9 @@ func isAgentSession(exeBase string, argv []string) bool {
 		return false
 	}
 	if isOpenCodeExecutable(exeBase) {
-		if strings.EqualFold(exeBase, "ai.opencode") && isElectronHelper(argv) {
+		// Electron rewrites its children's titles to `opencode` as well
+		// as `ai.opencode`; the --type= role is the discriminator.
+		if isElectronHelper(argv) {
 			return false
 		}
 		return true

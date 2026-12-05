@@ -38,6 +38,7 @@ class ReadinessFixtures(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="ar001c-readiness-"))
         self.ws = self.tmp / "workspace"
         self.rev = "rev-current"
+        self.tree = "tree-current"
         self.release = self.ws / "releases" / self.rev
         self.adapter = self.release / "agent_installation" / "mpm-opencode"
         self.adapter.mkdir(parents=True)
@@ -49,9 +50,10 @@ class ReadinessFixtures(unittest.TestCase):
             else:
                 p.write_text(f"// fixture {rel}\n")
         shutil.copy2(CHECKER_DIR / "jsonc_config.py", self.adapter / "scripts" / "jsonc_config.py")
-        (self.release / "RELEASE.json").write_text(json.dumps({"commit": self.rev, "version": "test"}))
-        (self.release / "agent_installation" / "runtime_payloads.json").write_text(json.dumps({
-            "version": 1, "payloads": [{"adapter": "mpm-opencode", "plugin_id": "mpm-opencode", "files": PAYLOAD_FILES}]}))
+        (self.release / "agent_installation" / "MPM_AGENT_INTEGRATION_SNIPPETS.md").write_text("# fixture snippets\n")
+        self.set_release()
+        self.set_payload_manifest()
+        self.set_host_assets()
         os.symlink(self.release, self.ws / "current")
         self.activation = int((self.ws / "current").lstat().st_mtime)
         self.db = self.ws / "src" / "db" / "mpm.db"
@@ -70,6 +72,37 @@ class ReadinessFixtures(unittest.TestCase):
         self.argv = ["--workspace", str(self.ws), "--config", str(self.config),
                      "--host-log", str(self.log), "--session-id", self.session,
                      "--run", self.run_id, "--delivery-evidence", str(self.delivery)]
+
+    @staticmethod
+    def write_binary(path: Path, commit: str):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/sh\nprintf 'MPM fixture\\n  binary:  mpm\\n"
+                        f"  commit:  {commit}\\n'\n")
+        path.chmod(0o755)
+
+    def set_release(self, commit: str | None = None, tree: str | None = None):
+        commit = commit or self.rev
+        tree = self.tree if tree is None else tree
+        (self.release / "RELEASE.json").write_text(json.dumps(
+            {"commit": commit, "tree": tree, "version": "test"}))
+        self.write_binary(self.release / "bin" / "mpm", commit)
+
+    def set_payload_manifest(self):
+        hashes = {rel: hashlib.sha256((self.adapter / rel).read_bytes()).hexdigest()
+                  for rel in PAYLOAD_FILES}
+        (self.release / "agent_installation" / "runtime_payloads.json").write_text(json.dumps({
+            "version": 1,
+            "payloads": [{"adapter": "mpm-opencode", "plugin_id": "mpm-opencode",
+                          "files": PAYLOAD_FILES, "sha256": hashes}]}))
+
+    def set_host_assets(self):
+        assets = {}
+        for rel in ("agent_installation/MPM_AGENT_INTEGRATION_SNIPPETS.md",
+                    "agent_installation/mpm-opencode/scripts/jsonc_config.py"):
+            assets[rel] = {"sha256": hashlib.sha256((self.release / rel).read_bytes()).hexdigest()}
+        (self.release / "config").mkdir(parents=True, exist_ok=True)
+        (self.release / "config" / "runtime-assets.json").write_text(json.dumps(
+            {"version": 1, "assets": assets}))
 
     def db_state(self):
         if not self.db.is_file():
@@ -102,7 +135,10 @@ class ReadinessFixtures(unittest.TestCase):
     def snapshot(self):
         files = {}
         for p in [self.config, self.log, self.delivery, self.ws / "current",
-                  self.release / "agent_installation" / "runtime_payloads.json"]:
+                  self.release / "agent_installation" / "runtime_payloads.json",
+                  self.release / "config" / "runtime-assets.json",
+                  self.release / "bin" / "mpm",
+                  self.tmp / "isolated-run" / "out" / "run-metadata.json"]:
             try:
                 files[str(p)] = (p.read_bytes() if p.is_file() else os.readlink(p) if p.is_symlink() else None)
             except OSError:
@@ -122,25 +158,95 @@ class ReadinessFixtures(unittest.TestCase):
 
     def set_log(self, events):
         lines = []
-        for i, (ts, run, entry) in enumerate(events):
+        for ts, run, entry in events:
             stamp = datetime.fromtimestamp(ts, timezone.utc).isoformat().replace("+00:00", "Z")
-            lines.append(f'timestamp={stamp} level=INFO run={run} msg="loading plugin" id=/adapter entrypoint=file://{entry}')
+            run_field = "" if run is None else f"run={run} "
+            lines.append(f'timestamp={stamp} level=INFO {run_field}msg="loading plugin" id=/adapter entrypoint=file://{entry}')
         self.log.write_text("\n".join(lines) + "\n")
+
+    @staticmethod
+    def _agent_body(index: int) -> dict:
+        return {"messages": [
+            {"role": "system", "content": "MPM wake context. Marker: WAKE_ONE"},
+            {"role": "user", "content": f"S{index}_TURN_ONE. Reply exactly: E2E_DONE"},
+        ]}
+
+    @staticmethod
+    def _title_body() -> dict:
+        return {"messages": [
+            {"role": "system", "content": "You name conversations so the user can find them later."},
+            {"role": "user", "content": "name this conversation"},
+        ]}
+
+    def _capture_text(self, agents: int = 5, system: str | None = None) -> str:
+        records = [{"t": 1, "path": "/v1/chat/completions", "body": self._title_body()}]
+        for i in range(agents):
+            body = self._agent_body(i)
+            if system is not None:
+                body["messages"][0]["content"] = system
+            records.append({"t": 10 + i, "path": "/v1/chat/completions", "body": body})
+        return "\n".join(json.dumps(r) for r in records) + "\n"
+
+    def _write_metadata(self, capture: Path, digest: str) -> tuple[Path, str]:
+        run_dir = self.tmp / "isolated-run"
+        out = run_dir / "out"
+        out.mkdir(parents=True, exist_ok=True)
+        metadata_path = out / "run-metadata.json"
+        metadata = {
+            "format": "mpm-wake-delivery-run/v1",
+            "source_revision": self.rev,
+            "source_tree": self.tree,
+            "plugin": str(self.adapter),
+            "workspace": str(run_dir),
+            "run": "isolated-run",
+            "session_id": "ses_isolated",
+            "sessions": ["ses_isolated", "ses_isolated_two"],
+            "expected_marker": "WAKE_ONE",
+            "capture": str(capture),
+            "capture_sha256": digest,
+        }
+        metadata_path.write_text(json.dumps(metadata, indent=2, sort_keys=True))
+        return metadata_path, hashlib.sha256(metadata_path.read_bytes()).hexdigest()
 
     def set_delivery(self, **overrides):
         capture = self.tmp / "requests.jsonl"
-        capture.write_text(json.dumps({"body": {"marker": "WAKE_ONE"}}) + "\n")
+        capture.write_text(self._capture_text())
+        digest = hashlib.sha256(capture.read_bytes()).hexdigest()
+        metadata_path, metadata_digest = self._write_metadata(capture, digest)
         data = {
             "format": "mpm-wake-delivery-evidence/v1", "verdict": "PASS",
-            "source_revision": self.rev, "source_tree": "tree-current",
+            "source_revision": self.rev, "source_tree": self.tree,
             "plugin": str(self.adapter), "workspace": str(self.tmp / "isolated-run"),
             "run": "isolated-run", "session_id": "ses_isolated",
             "verified_at": datetime.now(timezone.utc).isoformat(),
-            "expected_marker": "WAKE_ONE", "applicable_completions": 7,
-            "delivered_completions": 7, "marker_counts": [1] * 7,
-            "capture": str(capture), "capture_sha256": hashlib.sha256(capture.read_bytes()).hexdigest(),
+            "expected_marker": "WAKE_ONE", "applicable_completions": 5,
+            "delivered_completions": 5, "marker_counts": [1] * 5,
+            "capture": str(capture), "capture_sha256": digest,
+            "run_metadata": str(metadata_path), "run_metadata_sha256": metadata_digest,
         }
         data.update(overrides)
+        self.delivery.write_text(json.dumps(data))
+
+    def update_metadata(self, **fields):
+        data = json.loads(self.delivery.read_text())
+        path = Path(data["run_metadata"])
+        doc = json.loads(path.read_text())
+        doc.update(fields)
+        path.write_text(json.dumps(doc, indent=2, sort_keys=True))
+        data["run_metadata_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        self.delivery.write_text(json.dumps(data))
+
+    def rewrite_capture(self, text: str, **summary_updates):
+        """Rewrite the capture and all checksums so content validation is
+        the only thing that can refuse it."""
+        data = json.loads(self.delivery.read_text())
+        capture = Path(data["capture"])
+        capture.write_text(text)
+        digest = hashlib.sha256(capture.read_bytes()).hexdigest()
+        metadata_path, metadata_digest = self._write_metadata(capture, digest)
+        data.update({"capture_sha256": digest, "run_metadata": str(metadata_path),
+                     "run_metadata_sha256": metadata_digest})
+        data.update(summary_updates)
         self.delivery.write_text(json.dumps(data))
 
     def run_check(self, extra=None):
@@ -351,7 +457,11 @@ class ReadinessFixtures(unittest.TestCase):
         new_release = self.ws / "releases" / label
         (new_release / "agent_installation").mkdir(parents=True)
         os.symlink(self.adapter, new_release / "agent_installation" / "mpm-opencode")
-        (new_release / "RELEASE.json").write_text(json.dumps({"commit": commit}))
+        shutil.copy2(self.release / "agent_installation" / "MPM_AGENT_INTEGRATION_SNIPPETS.md",
+                     new_release / "agent_installation" / "MPM_AGENT_INTEGRATION_SNIPPETS.md")
+        (new_release / "RELEASE.json").write_text(json.dumps({"commit": commit, "tree": self.tree}))
+        self.write_binary(new_release / "bin" / "mpm", commit)
+        shutil.copytree(self.release / "config", new_release / "config")
         (new_release / "agent_installation" / "runtime_payloads.json").write_text(
             (self.release / "agent_installation" / "runtime_payloads.json").read_text())
         (self.ws / "current").unlink()
@@ -361,6 +471,7 @@ class ReadinessFixtures(unittest.TestCase):
         self.set_wake(self.session, "success", stamp)
         self.set_log([(stamp, self.run_id, str(self.adapter / "dist" / "index.v2.js"))])
         self.set_delivery(source_revision=commit)
+        self.update_metadata(source_revision=commit)
         code, out = self.run_check()
         self.assertEqual(code, 0, out)
         self.assertEqual(self.statuses(out)["A_release_integrity"], "VERIFIED")
@@ -391,6 +502,213 @@ class ReadinessFixtures(unittest.TestCase):
             os.chdir(old)
         self.assertEqual(code, 0, out)
 
+
+    # ---- A: content integrity -------------------------------------
+
+    def test_30_modified_nonempty_readme_is_failed(self):
+        (self.adapter / "README.md").write_text("tampered but non-empty\n")
+        code, out = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.statuses(out)["A_release_integrity"], "FAILED")
+        self.assertIn("README.md", out)
+
+    def test_31_modified_payload_dist_is_failed(self):
+        (self.adapter / "dist" / "index.v2.js").write_text("tampered\n")
+        code, out = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.statuses(out)["A_release_integrity"], "FAILED")
+
+    def test_32_modified_declared_host_asset_is_failed(self):
+        (self.adapter / "scripts" / "jsonc_config.py").write_text("# tampered\n")
+        code, out = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.statuses(out)["A_release_integrity"], "FAILED")
+        self.assertIn("jsonc_config.py", out)
+
+    def test_33_wrong_release_commit_is_failed(self):
+        doc = json.loads((self.release / "RELEASE.json").read_text())
+        doc["commit"] = "deadbeef" * 5
+        (self.release / "RELEASE.json").write_text(json.dumps(doc))
+        code, out = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.statuses(out)["A_release_integrity"], "FAILED")
+        self.assertIn("installed binary reports commit", out)
+
+    def test_34_wrong_binary_identity_is_failed(self):
+        self.write_binary(self.release / "bin" / "mpm", "cafebabe" * 5)
+        code, out = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.statuses(out)["A_release_integrity"], "FAILED")
+
+    def test_35_missing_payload_hash_declaration_is_failed(self):
+        doc = json.loads((self.release / "agent_installation" / "runtime_payloads.json").read_text())
+        doc["payloads"][0].pop("sha256")
+        (self.release / "agent_installation" / "runtime_payloads.json").write_text(json.dumps(doc))
+        code, out = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.statuses(out)["A_release_integrity"], "FAILED")
+
+    def test_36_partial_or_invalid_payload_hash_declaration_is_failed(self):
+        self.skip_state_check = True  # fixture is reset between probe iterations
+        for mutate in (
+            lambda h: h.pop("README.md"),
+            lambda h: h.__setitem__("README.md", "0" * 63),
+        ):
+            doc = json.loads((self.release / "agent_installation" / "runtime_payloads.json").read_text())
+            mutate(doc["payloads"][0]["sha256"])
+            (self.release / "agent_installation" / "runtime_payloads.json").write_text(json.dumps(doc))
+            code, out = self.run_check()
+            self.assertEqual(code, 1, out)
+            self.assertEqual(self.statuses(out)["A_release_integrity"], "FAILED")
+            self.set_payload_manifest()
+
+    def test_37_missing_host_asset_declaration_is_failed(self):
+        (self.release / "config" / "runtime-assets.json").unlink()
+        code, out = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.statuses(out)["A_release_integrity"], "FAILED")
+
+    def test_38_malformed_host_asset_declaration_is_failed(self):
+        self.skip_state_check = True  # fixture is reset between probe iterations
+        for text in ("not json", json.dumps({"version": 1, "assets": {}}),
+                     json.dumps({"version": 1, "assets": []})):
+            (self.release / "config" / "runtime-assets.json").write_text(text)
+            code, out = self.run_check()
+            self.assertEqual(code, 1, out)
+            self.assertEqual(self.statuses(out)["A_release_integrity"], "FAILED")
+            self.set_host_assets()
+
+    def test_39_missing_and_empty_payload_are_failed(self):
+        (self.adapter / "README.md").unlink()
+        code, out = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.statuses(out)["A_release_integrity"], "FAILED")
+        (self.adapter / "README.md").write_text("")
+        code, out = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.statuses(out)["A_release_integrity"], "FAILED")
+
+    # ---- C: mandatory current-run association ---------------------
+
+    def test_40_missing_expected_run_is_unverified(self):
+        args = list(self.argv)
+        i = args.index("--run")
+        self.argv = args[:i] + args[i + 2:]
+        code, out = self.run_check()
+        self.assertEqual(code, 2)
+        self.assertEqual(self.statuses(out)["C_host_plugin_loaded"], "UNVERIFIED")
+        self.assertIn("--run is required", out)
+
+    def test_41_empty_expected_run_is_unverified(self):
+        args = list(self.argv)
+        args[args.index("--run") + 1] = ""
+        self.argv = args
+        code, out = self.run_check()
+        self.assertEqual(code, 2)
+        self.assertEqual(self.statuses(out)["C_host_plugin_loaded"], "UNVERIFIED")
+
+    def test_42_event_without_run_is_unverified(self):
+        self.set_log([(self.now_s, None, str(self.adapter / "dist" / "index.v2.js"))])
+        code, out = self.run_check()
+        self.assertEqual(code, 2)
+        self.assertEqual(self.statuses(out)["C_host_plugin_loaded"], "UNVERIFIED")
+
+    def test_43_event_with_empty_run_is_unverified(self):
+        self.set_log([(self.now_s, "", str(self.adapter / "dist" / "index.v2.js"))])
+        code, out = self.run_check()
+        self.assertEqual(code, 2)
+        self.assertEqual(self.statuses(out)["C_host_plugin_loaded"], "UNVERIFIED")
+
+    def test_44_append_only_other_then_current_is_verified(self):
+        self.set_log([(self.now_s, "run-other", str(self.adapter / "dist" / "index.v2.js")),
+                      (self.now_s + 1, self.run_id, str(self.adapter / "dist" / "index.v2.js"))])
+        code, out = self.run_check()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.statuses(out)["C_host_plugin_loaded"], "VERIFIED")
+
+    def test_45_current_then_later_other_run_is_unverified(self):
+        self.set_log([(self.now_s, self.run_id, str(self.adapter / "dist" / "index.v2.js")),
+                      (self.now_s + 1, "run-other", str(self.adapter / "dist" / "index.v2.js"))])
+        code, out = self.run_check()
+        self.assertEqual(code, 2)
+        self.assertEqual(self.statuses(out)["C_host_plugin_loaded"], "UNVERIFIED")
+
+    # ---- E: identity and capture content --------------------------
+
+    def test_46_wrong_source_tree_is_failed(self):
+        self.set_delivery(source_tree="wrong-tree")
+        code, out = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.statuses(out)["E_model_facing_delivery"], "FAILED")
+
+    def test_47_missing_source_tree_is_failed(self):
+        data = json.loads(self.delivery.read_text())
+        data.pop("source_tree")
+        self.delivery.write_text(json.dumps(data))
+        code, out = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.statuses(out)["E_model_facing_delivery"], "FAILED")
+
+    def test_48_wrong_workspace_run_session_are_failed(self):
+        self.skip_state_check = True  # fixture is reset between probe iterations
+        for field, value in (("workspace", "/tmp/unrelated-run"),
+                             ("run", "unrelated-run"),
+                             ("session_id", "ses_unrelated")):
+            self.set_delivery()
+            self.set_delivery(**{field: value})
+            code, out = self.run_check()
+            self.assertEqual(code, 1, f"{field}: {out}")
+            self.assertEqual(self.statuses(out)["E_model_facing_delivery"], "FAILED")
+            self.set_delivery()
+
+    def test_49_capture_without_marker_is_failed_even_with_matching_checksum(self):
+        self.rewrite_capture(self._capture_text(system="no marker in this prompt"))
+        code, out = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.statuses(out)["E_model_facing_delivery"], "FAILED")
+        self.assertIn("capture-derived", out)
+
+    def test_50_empty_capture_is_failed_even_with_matching_checksum(self):
+        self.rewrite_capture("")
+        code, out = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.statuses(out)["E_model_facing_delivery"], "FAILED")
+        self.assertIn("empty", out)
+
+    def test_51_invalid_capture_structure_is_failed(self):
+        self.rewrite_capture("{not json\n")
+        code, out = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.statuses(out)["E_model_facing_delivery"], "FAILED")
+
+    def test_52_capture_count_mismatch_is_failed(self):
+        self.rewrite_capture(self._capture_text(agents=4))
+        code, out = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.statuses(out)["E_model_facing_delivery"], "FAILED")
+
+    def test_53_duplicate_marker_is_failed(self):
+        self.rewrite_capture(self._capture_text(system="WAKE_ONE WAKE_ONE"))
+        code, out = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.statuses(out)["E_model_facing_delivery"], "FAILED")
+
+    def test_54_run_metadata_checksum_and_missing_metadata_are_failed(self):
+        self.set_delivery(run_metadata_sha256="0" * 64)
+        code, out = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.statuses(out)["E_model_facing_delivery"], "FAILED")
+        self.set_delivery()
+        self.set_delivery(run_metadata=str(self.tmp / "missing-metadata.json"))
+        code, out = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.statuses(out)["E_model_facing_delivery"], "FAILED")
+
+    def test_55_release_without_source_tree_cannot_verify_e(self):
+        self.set_release(tree="")
+        code, out = self.run_check()
+        self.assertEqual(code, 2)
+        self.assertEqual(self.statuses(out)["E_model_facing_delivery"], "UNVERIFIED")
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

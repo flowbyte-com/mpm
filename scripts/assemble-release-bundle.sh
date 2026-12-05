@@ -55,6 +55,7 @@ case "$(uname -s)-$(uname -m)" in
 esac
 
 COMMIT="$(bash "$PROJECT_ROOT/scripts/build-provenance.sh" commit)" || exit 1
+TREE="$(git -C "$PROJECT_ROOT" rev-parse "HEAD^{tree}" 2>/dev/null || true)"
 VERSION="$(bash "$PROJECT_ROOT/scripts/build-provenance.sh" version)" || exit 1
 EPOCH="$(bash "$PROJECT_ROOT/scripts/build-provenance.sh" build-epoch)" || exit 1
 case "$EPOCH" in ''|*[!0-9]*) EPOCH=0 ;; esac
@@ -93,7 +94,7 @@ fi
 
 # 4. The identity. The revision is the TAG: releases/<tag> is what the
 #    updater installs, and the exact commit rides alongside it.
-rb_write_release "$CANDIDATE" "$TAG" "$COMMIT" "$EPOCH" "$VERSION"
+rb_write_release "$CANDIDATE" "$TAG" "$COMMIT" "$EPOCH" "$VERSION" "$TREE"
 
 # 5. The substrate's own schema, so the preflight travels with the bundle.
 #

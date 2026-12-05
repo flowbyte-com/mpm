@@ -126,6 +126,25 @@ func fixtureCheckout(t *testing.T, mutate func(root string)) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// These fixtures exercise the loader/stager rules, not the
+	// canonical digest map: their files are generated, so the copy of
+	// the canonical manifest would describe a different payload. Strip
+	// the optional map; the hash-enforcement test adds its own.
+	var doc map[string]interface{}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if payloads, ok := doc["payloads"].([]interface{}); ok {
+		for _, entry := range payloads {
+			if record, ok := entry.(map[string]interface{}); ok {
+				delete(record, "sha256")
+			}
+		}
+	}
+	raw, err = json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(manifest, raw, 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -600,5 +619,43 @@ func buildFixturePayload(t *testing.T, root string) {
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("the fixture payload could not be built: %v\n%s", err, out)
+	}
+}
+
+func TestStagingRefusesPayloadThatDoesNotMatchDeclaredHash(t *testing.T) {
+	root := fixtureCheckout(t, nil)
+	buildFixturePayload(t, root)
+	manifest := filepath.Join(root, filepath.FromSlash(payloadManifestRelPath))
+	raw, err := os.ReadFile(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]interface{}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	record := doc["payloads"].([]interface{})[0].(map[string]interface{})
+	files := record["files"].([]interface{})
+	hashes := map[string]interface{}{}
+	base := filepath.Join(root, "agent_installation", "mpm-opencode")
+	for _, f := range files {
+		name := f.(string)
+		digest, err := fileSHA256(filepath.Join(base, filepath.FromSlash(name)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		hashes[name] = digest
+	}
+	record["sha256"] = hashes
+	raw, _ = json.MarshalIndent(doc, "", "  ")
+	if err := os.WriteFile(manifest, raw, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(base, "README.md"), []byte("tampered\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(t.TempDir(), "bundle")
+	if err := stagePayloads(root, dst, nil); err == nil {
+		t.Fatal("staging accepted a payload whose content contradicts the manifest hash")
 	}
 }

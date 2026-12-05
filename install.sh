@@ -845,6 +845,8 @@ given one, and the revision label would be a guess. Nothing was installed." 3
     esac
 
     local rev="$BUNDLE_REV"
+    local tree=""
+    tree="$(git -C "$PROJECT_ROOT" rev-parse "HEAD^{tree}" 2>/dev/null || true)"
     if [ -z "$rev" ]; then
         rev="$commit"
         if [ -z "$rev" ] || [ "$rev" = "unknown" ]; then
@@ -960,7 +962,7 @@ nothing. Nothing was activated." 3
     }
 
     # ---- the build identity ----
-    rb_write_release "$candidate" "$rev" "$commit" "$epoch" "$version"
+    rb_write_release "$candidate" "$rev" "$commit" "$epoch" "$version" "$tree"
 
     # ---- the substrate's own schema, so the preflight can travel ----
     #

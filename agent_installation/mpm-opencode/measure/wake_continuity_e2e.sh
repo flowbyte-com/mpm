@@ -200,10 +200,10 @@ HANDOFF_AFTER=$(count_handoff)
 FETCHES_TOTAL=$(sqlite3 "$MPM_DB_PATH" "SELECT count(*) FROM tool_invocations WHERE tool_name='mpm_context' AND action='read_wake_context';" 2>/dev/null || echo 0)
 FETCHES_HOST=$(sqlite3 "$MPM_DB_PATH" "SELECT count(*) FROM tool_invocations WHERE tool_name='mpm_context' AND action='read_wake_context' AND framework_session_id LIKE 'ses_%';" 2>/dev/null || echo 0)
 
-python3 - "$RUN" "$MARKER_ONE" "$MARKER_TWO" "$MODE" "$HANDOFF_BEFORE" "$HANDOFF_AFTER" "$FETCHES_TOTAL" "$FETCHES_HOST" "$PRECHECK_FETCHES" "$PLUGIN_DIR" "$S1" <<'PY'
+python3 - "$RUN" "$MARKER_ONE" "$MARKER_TWO" "$MODE" "$HANDOFF_BEFORE" "$HANDOFF_AFTER" "$FETCHES_TOTAL" "$FETCHES_HOST" "$PRECHECK_FETCHES" "$PLUGIN_DIR" "$S1" "$S2" <<'PY'
 import hashlib, json, os, sys
 from datetime import datetime, timezone
-run, m1, m2, mode, before, after, total, host, precheck, plugin_dir, primary_session = sys.argv[1:]
+run, m1, m2, mode, before, after, total, host, precheck, plugin_dir, primary_session, second_session = sys.argv[1:]
 path = os.path.join(run, "out", "requests.jsonl")
 reqs = []
 if os.path.exists(path):
@@ -324,6 +324,24 @@ if not source_rev and os.path.isfile(plugin_prov):
     except Exception:
         source_rev = ""
 source_tree = os.environ.get("WAKE_E2E_SOURCE_TREE", "")
+capture_digest = hashlib.sha256(open(capture, "rb").read()).hexdigest() if os.path.isfile(capture) else ""
+run_metadata = os.path.join(run, "out", "run-metadata.json")
+metadata = {
+    "format": "mpm-wake-delivery-run/v1",
+    "source_revision": source_rev,
+    "source_tree": source_tree,
+    "plugin": os.path.abspath(plugin_dir),
+    "workspace": os.path.abspath(run),
+    "run": os.path.basename(run),
+    "session_id": primary_session,
+    "sessions": [primary_session, second_session],
+    "expected_marker": m1,
+    "capture": capture,
+    "capture_sha256": capture_digest,
+}
+with open(run_metadata, "w", encoding="utf-8") as f:
+    json.dump(metadata, f, indent=2, sort_keys=True)
+metadata_digest = hashlib.sha256(open(run_metadata, "rb").read()).hexdigest()
 summary = {
     "format": "mpm-wake-delivery-evidence/v1",
     "verdict": verdict,
@@ -341,7 +359,9 @@ summary = {
     "host_fetches": int(host),
     "precheck_fetches": int(precheck),
     "capture": capture,
-    "capture_sha256": hashlib.sha256(open(capture, "rb").read()).hexdigest() if os.path.isfile(capture) else "",
+    "capture_sha256": capture_digest,
+    "run_metadata": run_metadata,
+    "run_metadata_sha256": metadata_digest,
     "checks": {"title_requests": len(title), "compaction_summary_requests": len(compaction_request),
                "unknown_phrase_requests": len(unknown), "handoff_consumed_once": (before, after) == ("0", "1")},
 }

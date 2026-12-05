@@ -15,6 +15,7 @@ import (
 type Release struct {
 	Revision     string `json:"revision"`
 	Commit       string `json:"commit"`
+	Tree         string `json:"tree,omitempty"`
 	ShortCommit  string `json:"short_commit"`
 	BuildEpoch   int64  `json:"build_epoch"`
 	Version      string `json:"version"`
@@ -41,8 +42,9 @@ func ReadRelease(bundleDir string) (Release, error) {
 }
 
 // WriteRelease writes RELEASE.json into a bundle directory. The shape
-// matches rb_write_release exactly.
-func WriteRelease(bundleDir, rev, commit string, epoch int64, version string) error {
+// matches rb_write_release exactly. Tree is the Git tree of the source
+// revision; it is empty for a build that could not establish one.
+func WriteRelease(bundleDir, rev, commit, tree string, epoch int64, version string) error {
 	short := commit
 	if len(short) > 8 {
 		short = short[:8]
@@ -50,6 +52,7 @@ func WriteRelease(bundleDir, rev, commit string, epoch int64, version string) er
 	rel := Release{
 		Revision:     rev,
 		Commit:       commit,
+		Tree:         tree,
 		ShortCommit:  short,
 		BuildEpoch:   epoch,
 		Version:      version,

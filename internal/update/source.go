@@ -152,6 +152,7 @@ func (b GoBuilder) BuildFromCheckout(srcDir, dstDir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	tree := gitHeadTree(srcDir)
 	version := readVersionFile(srcDir)
 	goBin := b.Go
 	if goBin == "" {
@@ -188,7 +189,7 @@ func (b GoBuilder) BuildFromCheckout(srcDir, dstDir string) (string, error) {
 			return "", fmt.Errorf("building %s failed: %v\n%s", bin, err, raw)
 		}
 	}
-	if err := WriteRelease(dstDir, commit, commit, time.Now().Unix(), version); err != nil {
+	if err := WriteRelease(dstDir, commit, commit, tree, time.Now().Unix(), version); err != nil {
 		return "", err
 	}
 	// The runtime package payload is a BUILD PRODUCT and must be built
@@ -266,6 +267,17 @@ func provenanceLdflags(srcDir string) string {
 }
 
 func (b GoBuilder) payloadRequired() bool { return true }
+
+// gitHeadTree returns the tree of the checkout's HEAD. An unavailable
+// tree is reported as empty: the release can still be built, but the
+// readiness checker cannot bind model-facing evidence to a source tree.
+func gitHeadTree(srcDir string) string {
+	out, err := exec.Command("git", "-C", srcDir, "rev-parse", "HEAD^{tree}").Output() //nolint:gosec
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
 
 // gitHeadCommit resolves a checkout to its immutable HEAD SHA without
 // changing anything.
