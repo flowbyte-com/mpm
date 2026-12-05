@@ -1043,6 +1043,27 @@ or abandon what you began to understand.
 
 ---
 
+## Host provenance and attribution limits
+
+The OpenCode V2 integration stamps `framework_name=opencode` and a per-call
+`invocation_id` on native tool calls, wake retrieval and shell fallback
+calls. Native and wake calls also carry the host's `ses_…` id; shell
+fallback calls do not. The canonical MPM session id is recorded only when
+one has already been allocated (`mpm session allocate`, or a handoff write)
+— read paths never allocate one. `model_name` is not populated by the
+supported V2 surface, so do not rely on model attribution. `MPM_SESSION_ID`
+is process correlation metadata, not the canonical MPM session identity.
+These are documented limitations of the host interface, not new identity
+mechanisms; check `artifact_provenance` and `tool_invocations` when exact
+attribution matters.
+
+The full substrate exposes 24 registry-backed operations (26 tools on the
+full MCP surface), the default compact MCP surface exposes 3, the OpenCode
+adapter registers 17 native tools, and HAL exposes a curated static subset
+of 8. Operations that are not native (work, assignment, orientation,
+correspondence, pointer resolution, blobs) are discovered with
+`mpm_help list`/`show` and invoked through `mpm call`; see §6.
+
 ## What this protocol does NOT claim
 
 - It does **not** claim MPM wakes the agent by itself. The host

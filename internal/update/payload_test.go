@@ -44,7 +44,6 @@ func repoRoot(t *testing.T) string {
 // The graph is the whole point of the fixture. A package carrying only
 // server.js and dist/index.v2.js — what the updater used to stage —
 // has six unresolvable imports and loads NOTHING, silently.
-//
 var fixtureDistModules = map[string][]string{
 	"event-envelope.js":     {},
 	"event-mapper.js":       {"event-envelope.js"},
@@ -140,6 +139,7 @@ func fixtureCheckout(t *testing.T, mutate func(root string)) string {
 		"package-lock.json": fixturePackageLock,
 		"build.mjs":         fixtureBuildScript,
 		"server.js":         "export { default } from \"./dist/index.v2.js\";\n",
+		"README.md":         "# fixture adapter\n\nRecovery details live here.\n",
 	}
 	for name, content := range files {
 		if err := os.WriteFile(filepath.Join(adapter, name), []byte(content), 0644); err != nil {
@@ -214,11 +214,13 @@ func TestTheCanonicalManifestIsTheOneTheUpdaterReads(t *testing.T) {
 			continue
 		}
 		found = true
-		// The nine files the adapter's installer declares. If the two
-		// lists drift, one of the two paths stages a package the other
+		// The ten files the adapter's installer declares (the shipped
+		// README is included so installed recovery docs resolve). If
+		// the two lists drift, one path stages a package the other
 		// refuses.
 		want := []string{
 			"server.js",
+			"README.md",
 			"dist/index.v2.js",
 			"dist/wake-context.js",
 			"dist/event-envelope.js",

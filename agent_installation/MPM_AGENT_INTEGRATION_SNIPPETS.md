@@ -16,15 +16,18 @@
 > hooks, recovery notes, and transport mechanics belong in the host
 > adapter (header / footer), not in the universal block.
 >
-> **Default MCP surface (Sept 2026 launch):** the model initially sees
-> three MCP tools (`mpm_memory`, `mpm_context`, `mpm_help`). The full
-> 22-tool substrate (21 Registry entries + the `mpm_help` discovery
-> closure) is reachable via `mpm_help list` discovery + the
-> `mpm call <tool> --payload '…'` CLI fallback, and is fully restored
-> on hosts that set `MPM_EXPOSE_ALL_TOOLS=1` in their MCP env block.
-> Discovery itself is reachable over that CLI fallback
-> (`mpm call mpm_help --payload '{"action":"list"}'`), so a shell-only
-> agent can enumerate the surface without a hard-coded tool list.
+> **Tool surfaces (measured at the AR-001C baseline):** the default
+> compact MCP surface exposes three tools (`mpm_memory`, `mpm_context`,
+> `mpm_help`); `MPM_EXPOSE_ALL_TOOLS=1` exposes 26 (24 Registry entries
+> plus the `mpm_help` and `mpm_route` closures). The OpenCode adapter
+> registers 17 native tools; the HAL integration exposes a curated
+> static subset of eight. Registry-backed operations not registered as
+> native tools include `mpm_work`, `mpm_assignment`, `mpm_orientation`,
+> `mpm_pigeonhole`, `mpm_resolve` and the blob operations. They remain
+> reachable through `mpm_help list` discovery and the
+> `mpm call <tool> --payload '…'` CLI fallback, the same path that
+> lets a shell-only agent enumerate the surface without a hard-coded
+> tool list (`mpm call mpm_help --payload '{"action":"list"}'`).
 > `mpm_handoff` is reachable on the compact surface through
 > `mpm_context action=write_handoff` / `read_handoff`.
 >
@@ -43,11 +46,11 @@
 > cheaper than letting the agent guess it.
 >
 > **The OpenCode adapter registers its own 17 typed tools** through
-> OpenCode's plugin API, so it is NOT bound by the compact three-tool
-> `mpm-mcp` surface described above — every tool the matrix names is a
-> native OpenCode tool there. (`mpm_work` is the exception: it is a
-> registry tool that reaches OpenCode through the `mpm call <tool>` CLI
-> fallback the block names.)
+> OpenCode's plugin API, so it is NOT bound by the compact `mpm-mcp`
+> surface. Several tools the matrix and the wake text name are NOT
+> native there (`mpm_work`, `mpm_orientation`, `mpm_pigeonhole`,
+> `mpm_resolve`, assignment and blob operations); they use the
+> documented `mpm_help` discovery and `mpm call` fallback.
 
 ---
 

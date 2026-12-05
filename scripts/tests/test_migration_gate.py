@@ -200,6 +200,7 @@ class GateFixture(unittest.TestCase):
         (adapter / "server.js").write_text(
             "export default async function () { return { name: 'mpm' }; }\n"
         )
+        (adapter / "README.md").write_text("# fixture adapter\n\nRecovery details.\n")
         for js in (
             "index.v2.js",
             "wake-context.js",

@@ -421,7 +421,36 @@ still fail after a full restart, investigate the local plugin path
 (`~/.config/opencode/opencode.jsonc`, `~/.mpm/agent_installation`) and the
 host's own plugin reload mechanism separately.
 
-### Verification
+### Operational host readiness check
+
+A successful installation does **not** establish that a running host loaded
+the current plugin or delivered wake context. Use the read-only inspector:
+
+```bash
+python3 scripts/check_host_readiness.py \
+  --workspace "$HOME/.mpm" \
+  --config "${XDG_CONFIG_HOME:-$HOME/.config}/opencode/opencode.jsonc" \
+  --host-log <path-to-current-host-log> \
+  --session-id <current-opencode-session-id> \
+  [--delivery-evidence <harness-summary.json>] [--json]
+```
+
+It reports five independently verified conditions: A release integrity,
+B plugin registration/resolution, C loaded host revision, D fresh-session
+wake retrieval and E model-facing delivery. Exit status: `0` only when all
+five are VERIFIED; `1` when any condition is FAILED; `2` when nothing failed
+but evidence is UNVERIFIED (for example a valid install awaiting a host
+restart). The inspector never restarts a host, allocates a session,
+consumes a handoff, writes domain records, creates a missing database or
+modifies configuration.
+
+Condition E cannot be established from installed state. Run
+`agent_installation/mpm-opencode/measure/wake_continuity_e2e.sh` with the
+loopback synthetic provider against a disposable workspace and pass its
+summary JSON via `--delivery-evidence`. A substrate `read_wake_context`
+row or a CLI precheck does not prove delivery into outgoing model requests.
+Historical wakes, unrelated sessions and generic process reports are not
+readiness evidence.
 
 ```bash
 # Plugin loaded? List its typed tools in an OpenCode session:
