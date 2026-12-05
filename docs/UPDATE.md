@@ -109,7 +109,8 @@ installed A-E checker). A stale MPM process makes `--status` exit 1; no
 active release or unreadable evidence exits 0 with `UNKNOWN`. Process
 presence is not the full readiness verdict: run the checker printed in
 `readiness_check` for release integrity, plugin registration/load,
-fresh-session wake and model-facing delivery.
+fresh-session wake and model-facing delivery. `mpm-update --status` and
+the in-process `mpm update --status` marshal the same report shape.
 
 ## Threat model
 
