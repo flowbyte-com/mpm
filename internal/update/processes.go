@@ -17,15 +17,18 @@ import (
 // release — or which looks like an agent session the operator must
 // restart by hand.
 type LiveProcess struct {
-	PID int
+	PID int `json:"pid"`
 	// Name is the executable's basename or command.
-	Name string
+	Name string `json:"name"`
 	// Release is the release revision the process runs from ("" when
 	// the process is not a versioned MPM binary).
-	Release string
+	Release string `json:"release,omitempty"`
 	// OpenCode is true when the process looks like an OpenCode/agent
 	// session rather than an MPM binary.
-	OpenCode bool
+	OpenCode bool `json:"opencode"`
+	// Unknown means /proc evidence was unavailable; the process is
+	// neither classified nor silently dropped.
+	Unknown bool `json:"unknown,omitempty"`
 }
 
 // StaleReport compares the running processes against the active
@@ -40,6 +43,12 @@ type StaleReport struct {
 	Stale []LiveProcess
 	// OpenCodeSessions are agent sessions the updater will never touch.
 	OpenCodeSessions []LiveProcess
+	// Unknown processes had unreadable /proc evidence; presence alone
+	// establishes neither staleness nor readiness. Kept for deterministic
+	// tests; the human report summarizes the count instead of flooding it.
+	Unknown []LiveProcess
+	// UnknownCount is the compact summary count for operator output.
+	UnknownCount int
 }
 
 // ScanLiveProcesses inventories the processes relevant to an update.
@@ -54,7 +63,7 @@ func ScanLiveProcesses(dataRoot string) (StaleReport, error) {
 	if runtime.GOOS != "linux" {
 		return rep, fmt.Errorf("process inventory is supported on Linux; on %s the operator must check running processes by hand", runtime.GOOS)
 	}
-	entries, err := os.ReadDir("/proc")
+	entries, err := os.ReadDir(procFSRoot)
 	if err != nil {
 		return rep, fmt.Errorf("could not inventory processes: %w", err)
 	}
@@ -74,6 +83,9 @@ func ScanLiveProcesses(dataRoot string) (StaleReport, error) {
 		switch {
 		case p.OpenCode:
 			rep.OpenCodeSessions = append(rep.OpenCodeSessions, p)
+		case p.Unknown:
+			rep.Unknown = append(rep.Unknown, p)
+			rep.UnknownCount++
 		case rep.ActiveRev != "" && p.Release != "" && p.Release != rep.ActiveRev:
 			rep.Stale = append(rep.Stale, p)
 		}
@@ -82,18 +94,27 @@ func ScanLiveProcesses(dataRoot string) (StaleReport, error) {
 }
 
 func classifyPID(dataRoot string, pid int) (LiveProcess, bool) {
-	base := fmt.Sprintf("/proc/%d", pid)
+	base := filepath.Join(procFSRoot, strconv.Itoa(pid))
 	exe, err := os.Readlink(base + "/exe")
 	if err != nil {
-		// Kernel threads and processes owned by other users have no
-		// readable exe. They are not ours.
+		if irrelevantUnreadable(pid, base) {
+			return LiveProcess{}, false
+		}
+		// Unreadable /proc/<pid>/exe is EVIDENCE UNAVAILABLE, not proof
+		// that the process is unrelated, but only for plausible host
+		// processes. Kernel threads are summarized, not listed.
+		return LiveProcess{PID: pid, Name: fmt.Sprintf("pid %d", pid), Unknown: true}, true
+	}
+	if pid == os.Getpid() {
+		// The updater itself must never be counted as a stale process
+		// or an OpenCode session.
 		return LiveProcess{}, false
 	}
 	raw, err := os.ReadFile(base + "/cmdline")
 	if err != nil {
-		return LiveProcess{}, false
+		return LiveProcess{PID: pid, Name: filepath.Base(exe), Unknown: true}, true
 	}
-	parts := strings.Split(string(raw), "\x00")
+	parts := splitCmdline(raw)
 	cmd := ""
 	for _, p := range parts {
 		if p != "" {
@@ -134,20 +155,165 @@ func classifyPID(dataRoot string, pid int) (LiveProcess, bool) {
 	return LiveProcess{}, false
 }
 
-// isAgentSession reports whether a process looks like an agent
-// session the updater must never touch.
-func isAgentSession(exeBase string, argv []string) bool {
-	if strings.Contains(strings.ToLower(exeBase), "opencode") {
+// isHelperProcess names processes that may carry "opencode" in an argv
+// token or executable path but are not independent OpenCode host
+// sessions: browser crash handlers, PTY helpers, the updater itself and
+// other MPM binaries. They must never be reported as agent sessions.
+func isHelperProcess(base string) bool {
+	switch base {
+	case "mpm", "mpm-mcp", "mpm-scheduler", "mpm-critic", "mpm-telemetry", "mpm-update",
+		"opencode-pty", "chrome_crashpad_handler", "chrome_crashpad_handler.exe",
+		"opencode-updater":
 		return true
 	}
+	lower := strings.ToLower(base)
+	return strings.HasPrefix(lower, "chrome_crashpad") ||
+		strings.HasPrefix(lower, "opencode-pty")
+}
+
+// isOpenCodeExecutable matches the actual host executable (basename
+// `opencode`, with an optional platform suffix) rather than any path
+// containing the word "opencode".
+func isOpenCodeExecutable(base string) bool {
+	if isHelperProcess(base) {
+		return false
+	}
+	lower := strings.ToLower(base)
+	return lower == "opencode" || lower == "opencode.exe" ||
+		lower == "ai.opencode" || strings.HasPrefix(lower, "opencode@")
+}
+
+// isOpenCodeServerCLI recognizes `opencode-cli` only in its supported
+// host/server role; a helper invocation is not an independent host.
+func isOpenCodeServerCLI(base string, argv []string) bool {
+	if isHelperProcess(base) || !isOpenCodeCLI(base) {
+		return false
+	}
 	for _, tok := range argv {
-		base := tok
-		if i := strings.LastIndex(tok, "/"); i >= 0 {
-			base = tok[i+1:]
-		}
-		if strings.Contains(strings.ToLower(base), "opencode") {
+		switch tok {
+		case "serve", "--service", "server":
 			return true
 		}
+	}
+	return false
+}
+
+func isOpenCodeCLI(base string) bool {
+	lower := strings.ToLower(base)
+	return lower == "opencode-cli" || lower == "opencode-cli.exe"
+}
+
+// isElectronHelper recognizes the desktop app's renderer/zygote/GPU/utility
+// children. They share the host executable but are not independent hosts:
+// reporting eight "OpenCode sessions" for one desktop app is the same
+// noise in a new place.
+func isElectronHelper(argv []string) bool {
+	for _, tok := range argv {
+		if strings.HasPrefix(tok, "--type=") {
+			return true
+		}
+	}
+	return false
+}
+
+func irrelevantUnreadable(pid int, base string) bool {
+	if pid <= 1 {
+		return true
+	}
+	comm, err := os.ReadFile(base + "/comm")
+	if err != nil {
+		// No comm is available; keep a plausible unknown only if the
+		// cmdline mentions a supported host form.
+		raw, rerr := os.ReadFile(base + "/cmdline")
+		if rerr != nil {
+			return true
+		}
+		return !containsHostToken(splitCmdline(raw))
+	}
+	name := strings.TrimSpace(string(comm))
+	for _, prefix := range []string{"kworker", "ksoftirqd", "kthreadd", "migration/", "rcu_", "watchdog/", "khugepaged", "kswapd"} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	if containsHostToken([]string{name}) {
+		return false
+	}
+	// The executable is unreadable, but the command line may still name
+	// a supported host (the demonstrated `comm=node` + opencode path).
+	// Dropping it would turn relevant inaccessible evidence into
+	// verified absence.
+	if raw, rerr := os.ReadFile(base + "/cmdline"); rerr == nil {
+		if containsHostToken(splitCmdline(raw)) {
+			return false
+		}
+	}
+	return true
+}
+
+// splitCmdline tokenizes /proc/<pid>/cmdline. The kernel NUL-separates
+// argv, but some programs (Electron's setproctitle, for example)
+// rewrite the whole command line into one space-separated string; both
+// forms must yield the role tokens the classifier matches on.
+func splitCmdline(raw []byte) []string {
+	var out []string
+	for _, chunk := range strings.Split(string(raw), "\x00") {
+		out = append(out, strings.Fields(chunk)...)
+	}
+	return out
+}
+
+func containsHostToken(parts []string) bool {
+	for _, tok := range parts {
+		base := cmdBase(tok)
+		if isOpenCodeExecutable(base) || isOpenCodeCLI(base) {
+			return true
+		}
+	}
+	return false
+}
+
+// isAgentSession reports whether a process is the OpenCode host itself.
+// Native host binaries win; argv tokens are checked only for an exact
+// host basename, and helper processes are excluded. A plugin or config
+// path merely mentioning "opencode" is not evidence of a running host.
+func isAgentSession(exeBase string, argv []string) bool {
+	// A known helper process is never a host, even when its argv mentions
+	// an OpenCode path (the original crash-handler false positive).
+	if isHelperProcess(exeBase) {
+		return false
+	}
+	if isOpenCodeExecutable(exeBase) {
+		// Electron rewrites its children's titles to `opencode` as well
+		// as `ai.opencode`; the --type= role is the discriminator.
+		if isElectronHelper(argv) {
+			return false
+		}
+		return true
+	}
+	if isOpenCodeServerCLI(exeBase, argv) {
+		return true
+	}
+	if isShellOrWrapper(exeBase) {
+		// A shell's command line may mention the host as an argument;
+		// the host itself runs in a child process with its own exe.
+		return false
+	}
+	for _, tok := range argv {
+		if isOpenCodeExecutable(cmdBase(tok)) {
+			return true
+		}
+	}
+	return false
+}
+
+// isShellOrWrapper names processes that may carry a host path in their
+// own argv without being the host.
+func isShellOrWrapper(base string) bool {
+	switch strings.ToLower(base) {
+	case "bash", "sh", "dash", "zsh", "fish", "ksh", "tcsh", "csh",
+		"env", "sudo", "timeout", "nohup", "xargs", "watch", "tmux", "screen", "script":
+		return true
 	}
 	return false
 }
@@ -591,14 +757,23 @@ func procComm(pid int) string {
 // the filesystem, not running processes.
 func FormatStaleReport(rep StaleReport) string {
 	var b strings.Builder
-	if len(rep.Processes) == 0 {
+	// Unknown evidence is summarized by count below. Listing each entry
+	// here would either flood the report (every kernel thread) or state
+	// "current" for a process that was never classified.
+	visible := make([]LiveProcess, 0, len(rep.Processes))
+	for _, p := range rep.Processes {
+		if !p.Unknown {
+			visible = append(visible, p)
+		}
+	}
+	if len(visible) == 0 {
 		b.WriteString("no running MPM processes found\n")
 	} else {
 		fmt.Fprintf(&b, "active release: %s\n", displayRev(rep.ActiveRev))
-		for _, p := range rep.Processes {
+		for _, p := range visible {
 			state := "current"
 			if p.OpenCode {
-				state = "agent session — restart by hand; the updater will never touch it"
+				state = "OpenCode host — restart by hand; the updater will never touch it"
 			} else if rep.ActiveRev != "" && p.Release != "" && p.Release != rep.ActiveRev {
 				state = "STALE — predates the active release; restart it to pick up the new runtime"
 			} else if p.Release == "" {
@@ -608,7 +783,10 @@ func FormatStaleReport(rep StaleReport) string {
 		}
 	}
 	if len(rep.OpenCodeSessions) > 0 {
-		fmt.Fprintf(&b, "%d OpenCode session(s) detected — restart OpenCode by hand; the updater does not terminate agent sessions\n", len(rep.OpenCodeSessions))
+		fmt.Fprintf(&b, "%d OpenCode host process(es) detected — restart OpenCode by hand; the updater does not terminate host sessions\n", len(rep.OpenCodeSessions))
+	}
+	if rep.UnknownCount > 0 {
+		fmt.Fprintf(&b, "%d process(es) had unreadable evidence and were not classified (no readiness claim made)\n", rep.UnknownCount)
 	}
 	return b.String()
 }

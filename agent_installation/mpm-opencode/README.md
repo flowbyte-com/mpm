@@ -174,27 +174,28 @@ Variables set:
 | `MPM_PROVENANCE_FRAMEWORK` | `opencode` |
 | `MPM_PROVENANCE_FRAMEWORK_SESSION_ID` | OpenCode `ctx.sessionID` |
 
-Additionally, **every programmatic tool call** (via the 17 registered typed tools) includes provenance env vars via `callMpmWithProvenance`:
-| Variable | Value |
-|---|---|
-| `MPM_PROVENANCE_FRAMEWORK` | `opencode` |
-| `MPM_PROVENANCE_MODEL` | Current model ID (e.g., `deepseek-v4-flash-free`) |
-| `MPM_PROVENANCE_INVOCATION_ID` | Unique per-call UUID (`inv_...`) |
-| `MPM_PROVENANCE_FRAMEWORK_SESSION_ID` | OpenCode `ctx.sessionID` |
+Additionally, **every programmatic tool call** (via the 17 registered typed tools) includes provenance env vars via `callMpmWithProvenance`. Measured under the OpenCode V2 host (AR-001C):
 
-Stage 2C.2 (2026-09-20): OpenCode's `ctx.sessionID` is the host's
-continuing conversation/session identity, NOT an invocation-lineage
-ancestor. It maps to the canonical framework-session slot so the
-substrate records it as framework-owned session identity on
-`tool_invocations.framework_session_id`,
-`artifact_provenance.framework_session_id`, and
-`session_handoffs.framework_session_id`. The
-`MPM_PROVENANCE_PARENT_INVOCATION_ID` slot stays empty unless OpenCode
-separately exposes a true causal parent invocation identifier.
+| Surface | `framework_name` | `invocation_id` | Host `ses_…` id | Canonical MPM id | `model_name` |
+|---|---|---|---|---|---|
+| Native plugin tool call | `opencode` | set | set | set when an MPM session exists | empty |
+| Wake retrieval | `opencode` | set | set | set when an MPM session exists | empty |
+| Shell fallback (`mpm call`) | `opencode` | set | empty | set when an MPM session exists | empty |
 
-These four variables are the canonical `MPM_PROVENANCE_*` set for any MPM
-host integration; the substrate records them on `tool_invocations` and
-`artifact_provenance` regardless of which host produced them.
+The supported V2 surface does not expose a model id, so no model
+attribution is claimed (`MPM_PROVENANCE_MODEL` is not emitted and
+`model_name` stays empty). `MPM_PROVENANCE_PARENT_INVOCATION_ID` stays
+empty unless the host exposes a true causal parent invocation.
+`MPM_SESSION_ID` is process correlation metadata, not the canonical MPM
+session identity; read paths never allocate a session. The host's
+`ses_…` value is recorded as `tool_invocations.framework_session_id` on
+native and wake calls, not on shell fallback calls;
+`artifact_provenance` has its own `session_id` column and does not carry a
+separate framework-session field.
+
+These are measured limits of the host interface (F5/F15), not new identity
+mechanisms. Inspect `tool_invocations` and `artifact_provenance` when exact
+attribution matters.
 
 ### Framework-neutral agent orientation (Pigeonholes 003)
 

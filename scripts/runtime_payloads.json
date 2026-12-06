@@ -9,7 +9,7 @@
     "",
     "This file is DATA, not code. The staging code iterates over whatever",
     "is declared here and names no adapter itself, so adding an adapter is",
-    "a data change rather than a code change — and the root installer stays",
+    "a data change rather than a code change \u2014 and the root installer stays",
     "host-agnostic, which is a boundary the repository enforces.",
     "",
     "  adapter    the directory under agent_installation/ that owns the",
@@ -33,6 +33,8 @@
       "validator": "mpm_validate_runtime_package_opencode",
       "files": [
         "server.js",
+        "README.md",
+        "scripts/check_host_readiness.py",
         "dist/index.v2.js",
         "dist/wake-context.js",
         "dist/event-envelope.js",
@@ -41,7 +43,20 @@
         "dist/workspace.js",
         "dist/resolve-mpm-binary.js",
         "package.json"
-      ]
+      ],
+      "sha256": {
+        "server.js": "e70483c9d619f97dfb1c252bc27e5bc0d668ce1e361ef213017970219eac2d92",
+        "README.md": "33ed0e4026a251c3eac5f7ab55627660e007e99d870feb6ab27a8a2113eb6e7b",
+        "scripts/check_host_readiness.py": "bb5e4164c0a8463c92860e3201af6bb7a86b085a162ec54f71c985c5d4e78d3d",
+        "dist/index.v2.js": "54e70bdd8dc5abb8051eef445aa9469e1d5048e9d665f4354110fbd26866c9ba",
+        "dist/wake-context.js": "fec740f5624c1f399f846ce9e046e59784f4b86d66bd2e95101958bd1dc1b9e4",
+        "dist/event-envelope.js": "2bd139a3866cb43e8519019517b3cbb531ddd7bafeef68f28bd50b1c75ab2b83",
+        "dist/event-mapper.js": "364cd0c6c3d26f14fbcc27aaaeb4e2fcb6ce3e289dae2bde101d043b1be8b7db",
+        "dist/event-subscriber.js": "8d90a12dd2131a4ba07d649cfc0a496087c1db367af7707a397c652aada8d5f1",
+        "dist/workspace.js": "59d0b2ec693f0bc2a9260c7630aba979e41218bbdec35ab32ffe321faccd63e9",
+        "dist/resolve-mpm-binary.js": "fe8ac96f1ddaa377288d53b6fa465c48e5a32d98604d858201b97a8b81f61b79",
+        "package.json": "144b803519aadb2b3921b12cbfc8b7cfcd9348a2a4ae41c835996837cc490af3"
+      }
     }
   ]
 }

@@ -225,7 +225,7 @@ esac
 			return "", err
 		}
 	}
-	if err := WriteRelease(dstDir, commit, commit, 1700000000, "v-mig"); err != nil {
+	if err := WriteRelease(dstDir, commit, commit, "", 1700000000, "v-mig"); err != nil {
 		return "", err
 	}
 	// A COMPLETE, loadable payload: the bundle must carry the whole
@@ -487,7 +487,7 @@ esac
 			return "", err
 		}
 	}
-	if err := WriteRelease(dstDir, commit, commit, 1700000000, "v-old"); err != nil {
+	if err := WriteRelease(dstDir, commit, commit, "", 1700000000, "v-old"); err != nil {
 		return "", err
 	}
 	// A COMPLETE, loadable payload: the bundle must carry the whole

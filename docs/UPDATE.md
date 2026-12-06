@@ -101,6 +101,17 @@ The `--bundle` is required: the recovery-executable check is a
 bundle-layout check, and without it the validation silently skips the
 one thing this bootstrap guarantees.
 
+`--status --json` also reports the running-process inventory: `processes`
+(classified processes only), `opencode_hosts`, `stale_mpm_processes`,
+`unknown_evidence_count`, `readiness_verdict` (`STALE`, `UNKNOWN` or
+`OK`), `readiness_detail`, and `readiness_check` (the absolute path to the
+installed A-E checker). A stale MPM process makes `--status` exit 1; no
+active release or unreadable evidence exits 0 with `UNKNOWN`. Process
+presence is not the full readiness verdict: run the checker printed in
+`readiness_check` for release integrity, plugin registration/load,
+fresh-session wake and model-facing delivery. `mpm-update --status` and
+the in-process `mpm update --status` marshal the same report shape.
+
 ## Threat model
 
 | Threat | Mitigation |

@@ -44,7 +44,6 @@ func repoRoot(t *testing.T) string {
 // The graph is the whole point of the fixture. A package carrying only
 // server.js and dist/index.v2.js — what the updater used to stage —
 // has six unresolvable imports and loads NOTHING, silently.
-//
 var fixtureDistModules = map[string][]string{
 	"event-envelope.js":     {},
 	"event-mapper.js":       {"event-envelope.js"},
@@ -127,19 +126,40 @@ func fixtureCheckout(t *testing.T, mutate func(root string)) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// These fixtures exercise the loader/stager rules, not the
+	// canonical digest map: their files are generated, so the copy of
+	// the canonical manifest would describe a different payload. Strip
+	// the optional map; the hash-enforcement test adds its own.
+	var doc map[string]interface{}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if payloads, ok := doc["payloads"].([]interface{}); ok {
+		for _, entry := range payloads {
+			if record, ok := entry.(map[string]interface{}); ok {
+				delete(record, "sha256")
+			}
+		}
+	}
+	raw, err = json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(manifest, raw, 0644); err != nil {
 		t.Fatal(err)
 	}
 
 	adapter := filepath.Join(root, "agent_installation", "mpm-opencode")
-	if err := os.MkdirAll(adapter, 0755); err != nil {
+	if err := os.MkdirAll(filepath.Join(adapter, "scripts"), 0755); err != nil {
 		t.Fatal(err)
 	}
 	files := map[string]string{
-		"package.json":      fixturePackageJSON,
-		"package-lock.json": fixturePackageLock,
-		"build.mjs":         fixtureBuildScript,
-		"server.js":         "export { default } from \"./dist/index.v2.js\";\n",
+		"package.json":                    fixturePackageJSON,
+		"package-lock.json":               fixturePackageLock,
+		"build.mjs":                       fixtureBuildScript,
+		"server.js":                       "export { default } from \"./dist/index.v2.js\";\n",
+		"README.md":                       "# fixture adapter\n\nRecovery details live here.\n",
+		"scripts/check_host_readiness.py": "# fixture checker\n",
 	}
 	for name, content := range files {
 		if err := os.WriteFile(filepath.Join(adapter, name), []byte(content), 0644); err != nil {
@@ -214,11 +234,14 @@ func TestTheCanonicalManifestIsTheOneTheUpdaterReads(t *testing.T) {
 			continue
 		}
 		found = true
-		// The nine files the adapter's installer declares. If the two
-		// lists drift, one of the two paths stages a package the other
+		// The ten files the adapter's installer declares (the shipped
+		// README is included so installed recovery docs resolve). If
+		// the two lists drift, one path stages a package the other
 		// refuses.
 		want := []string{
 			"server.js",
+			"README.md",
+			"scripts/check_host_readiness.py",
 			"dist/index.v2.js",
 			"dist/wake-context.js",
 			"dist/event-envelope.js",
@@ -596,5 +619,43 @@ func buildFixturePayload(t *testing.T, root string) {
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("the fixture payload could not be built: %v\n%s", err, out)
+	}
+}
+
+func TestStagingRefusesPayloadThatDoesNotMatchDeclaredHash(t *testing.T) {
+	root := fixtureCheckout(t, nil)
+	buildFixturePayload(t, root)
+	manifest := filepath.Join(root, filepath.FromSlash(payloadManifestRelPath))
+	raw, err := os.ReadFile(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]interface{}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	record := doc["payloads"].([]interface{})[0].(map[string]interface{})
+	files := record["files"].([]interface{})
+	hashes := map[string]interface{}{}
+	base := filepath.Join(root, "agent_installation", "mpm-opencode")
+	for _, f := range files {
+		name := f.(string)
+		digest, err := fileSHA256(filepath.Join(base, filepath.FromSlash(name)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		hashes[name] = digest
+	}
+	record["sha256"] = hashes
+	raw, _ = json.MarshalIndent(doc, "", "  ")
+	if err := os.WriteFile(manifest, raw, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(base, "README.md"), []byte("tampered\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(t.TempDir(), "bundle")
+	if err := stagePayloads(root, dst, nil); err == nil {
+		t.Fatal("staging accepted a payload whose content contradicts the manifest hash")
 	}
 }

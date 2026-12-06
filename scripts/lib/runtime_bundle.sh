@@ -370,6 +370,43 @@ rb_stage_payloads() {
         rb_log "  runtime payload staged: $staged"
     done <<< "$records"
 
+    # A declared digest is a promise about CONTENT, not a file name. A
+    # release assembled from a source tree that no longer matches its
+    # own manifest must be refused here, not discovered by the installed
+    # readiness checker after promotion.
+    if ! python3 - "$source_root" "$bundle_dir" "$manifest" <<'PYHASH'
+import hashlib, json, os, sys
+source, bundle, manifest = sys.argv[1:]
+try:
+    doc = json.load(open(manifest, encoding="utf-8"))
+except Exception as exc:
+    sys.exit(f"the runtime payload manifest could not be read: {exc}")
+for entry in doc.get("payloads", []):
+    hashes = entry.get("sha256")
+    files = entry.get("files") or []
+    if hashes is None:
+        continue
+    if not isinstance(hashes, dict) or set(hashes) != set(files):
+        sys.exit(f"the runtime payload for {entry.get('adapter')!r} must declare sha256 for every file and no others")
+    for rel in files:
+        digest = hashes[rel]
+        if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            sys.exit(f"the runtime payload for {entry.get('adapter')!r} declares an invalid sha256 for {rel!r}")
+        for root, label in ((os.path.join(source, "agent_installation", entry["adapter"]), "source"),
+                            (os.path.join(bundle, "agent_installation", entry["adapter"]), "bundle")):
+            path = os.path.join(root, rel)
+            try:
+                actual = hashlib.sha256(open(path, "rb").read()).hexdigest()
+            except OSError as exc:
+                sys.exit(f"the {label} payload file {rel!r} cannot be read: {exc}")
+            if actual != digest:
+                sys.exit(f"the {label} payload file {rel!r} has sha256 {actual} but the manifest declares {digest}")
+PYHASH
+    then
+        rb_err "the runtime payload content does not match its declared sha256"
+        return 1
+    fi
+
     # The bundle carries its own declaration.
     #
     # The staged payload is validated HERE, but the bundle is validated
@@ -394,20 +431,22 @@ rb_stage_payloads() {
 
 # ---------- the build identity ----------
 
-# rb_write_release <bundle_dir> <rev> <commit> <epoch> <version>
+# rb_write_release <bundle_dir> <rev> <commit> <epoch> <version> [tree]
 #
 # RELEASE.json is the bundle's identity, readable WITHOUT executing Git
 # and without running any binary. It is what an operator, a rollback
 # procedure or a support conversation can read to know what is
-# installed.
+# installed. tree is the Git tree of commit; it is empty for a build
+# that could not establish one.
 rb_write_release() {
-    local bundle="$1" rev="$2" commit="$3" epoch="$4" version="$5"
+    local bundle="$1" rev="$2" commit="$3" epoch="$4" version="$5" tree="${6:-}"
     local built_at="unknown"
     built_at="$(date -u -d "@$epoch" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || printf 'unknown')"
     cat > "$bundle/RELEASE.json" <<EOF
 {
   "revision": "$rev",
   "commit": "$commit",
+  "tree": "$tree",
   "short_commit": "$(printf '%s' "$commit" | cut -c1-8)",
   "build_epoch": $epoch,
   "version": "$version",

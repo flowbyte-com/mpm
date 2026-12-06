@@ -421,7 +421,82 @@ still fail after a full restart, investigate the local plugin path
 (`~/.config/opencode/opencode.jsonc`, `~/.mpm/agent_installation`) and the
 host's own plugin reload mechanism separately.
 
-### Verification
+### Operational host readiness check
+
+A successful installation does **not** establish that a running host loaded
+the current plugin or delivered wake context. Use the read-only inspector:
+
+```bash
+python3 ~/.mpm/current/agent_installation/mpm-opencode/scripts/check_host_readiness.py \
+  --workspace "$HOME/.mpm" \
+  --config "${XDG_CONFIG_HOME:-$HOME/.config}/opencode/opencode.jsonc" \
+  --host-log <path-to-current-host-log> \
+  --session-id <current-opencode-session-id> \
+  --run <current-host-run-id> \
+  [--delivery-evidence <harness-summary.json>] [--json]
+```
+
+`--run` is required for a current-run association. Take it from the
+`run=` value on the **latest** `mpm-opencode` plugin-load event in the
+current host log, for example:
+
+```bash
+grep 'msg="loading plugin".*mpm-opencode' <current-host-log> | tail -n 1
+# timestamp=... run=<current-host-run-id> msg="loading plugin" ...
+```
+
+Use the run that belongs to the host process you are checking. Do not pick
+an arbitrary historical run to obtain a passing result; if the current run
+cannot be established, C is UNVERIFIED. A load event without `run=`, or an
+invocation without `--run`, is never associated by omission.
+
+It reports five independently verified conditions: A release integrity,
+B plugin registration/resolution, C loaded host revision, D fresh-session
+wake retrieval and E model-facing delivery. Exit status: `0` only when all
+five are VERIFIED; `1` when any condition is FAILED; `2` when nothing failed
+but evidence is UNVERIFIED (for example a valid install awaiting a host
+restart). The inspector never restarts a host, allocates a session,
+consumes a handoff, writes domain records, creates a missing database or
+modifies configuration.
+
+A verifies the release-owned `config/runtime-assets.json` SHA-256 map, the
+payload SHA-256 map in `agent_installation/runtime_payloads.json`, and that
+the installed runtime binary reports the commit in `RELEASE.json`. It does not
+claim content-hash coverage for files no declaration names (for example the
+binaries beyond their reported commit, the schema preflight file, or
+operator files added after installation).
+
+Condition E cannot be established from installed state. Run the isolated
+wake harness from a clean source checkout of the release commit, against
+the installed plugin, and pass the summary JSON it writes
+(`<run-root>/<label>/out/delivery-evidence.json`) via
+`--delivery-evidence`:
+
+```bash
+# from the MPM source checkout at the release commit
+RELEASE="$(readlink -f "$HOME/.mpm/current")"
+WAKE_E2E_ROOT=/tmp/opencode/wake-evidence \
+WAKE_E2E_MPM_BINARY="$RELEASE/bin/mpm" \
+  bash agent_installation/mpm-opencode/measure/wake_continuity_e2e.sh \
+    readiness-check "$RELEASE/agent_installation/mpm-opencode"
+# summary: /tmp/opencode/wake-evidence/readiness-check/out/delivery-evidence.json
+```
+
+The harness is a source-tree measurement tool, not part of the installed
+payload. It derives `WAKE_E2E_SOURCE_REVISION` and `WAKE_E2E_SOURCE_TREE`
+from the checkout's `HEAD`; from an archive without git metadata, set both
+explicitly. The plugin argument must be the absolute installed path
+because the harness registers it as a `file://` URL. The harness writes
+`run-metadata.json` beside the summary; the checker requires the summary
+to agree with that run metadata, binds the source tree to the release's
+`RELEASE.json.tree`, and re-derives the applicable completions and marker
+counts from the recorded requests. A checksum alone is not accepted as
+proof of the claimed markers. The evidence still describes isolated
+harness capability, not outgoing traffic from a different installed host.
+A substrate `read_wake_context` row or a
+CLI precheck does not prove delivery into outgoing model requests.
+Historical wakes, unrelated sessions and generic process reports are not
+readiness evidence.
 
 ```bash
 # Plugin loaded? List its typed tools in an OpenCode session:

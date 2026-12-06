@@ -46,6 +46,7 @@ shell stubs: this file is about which files exist and what they contain,
 not about what the runtime does.
 """
 
+import json
 import os
 import re
 import shutil
@@ -186,6 +187,9 @@ class BootstrapFixture(unittest.TestCase):
         (adapter / "server.js").write_text(
             "export default async function () { return { name: 'mpm' }; }\n"
         )
+        (adapter / "README.md").write_text("# fixture adapter\n\nRecovery details.\n")
+        (adapter / "scripts").mkdir(exist_ok=True)
+        (adapter / "scripts" / "check_host_readiness.py").write_text("# fixture checker\n")
         for js in (
             "index.v2.js",
             "wake-context.js",
@@ -197,6 +201,17 @@ class BootstrapFixture(unittest.TestCase):
         ):
             (adapter / "dist" / js).write_text(f"// {js}\nexport const name = '{js}';\n")
         (adapter / "package.json").write_text('{"name":"mpm-opencode"}\n')
+
+        # This fixture is a synthetic payload. The canonical manifest is
+        # copied above for its file allowlist; its sha256 map describes
+        # the real payload and cannot describe these generated files.
+        # Remove the optional map here; the canonical map is enforced by
+        # the manifest contract tests and the real bundle assembly.
+        manifest = self.project / "scripts" / "runtime_payloads.json"
+        doc = json.loads(manifest.read_text())
+        for entry in doc.get("payloads", []):
+            entry.pop("sha256", None)
+        manifest.write_text(json.dumps(doc, indent=2) + "\n")
 
         (self.project / "install.sh.lib").write_text(
             build_sourced_lib(INSTALL_SH.read_text())

@@ -178,6 +178,11 @@ func TestUpdate_InProcessStatus(t *testing.T) {
 	if _, ok := got["active_rev"]; !ok {
 		t.Errorf("status JSON has no active_rev:\n%s", stdout)
 	}
+	for _, key := range []string{"processes", "opencode_hosts", "stale_mpm_processes", "unknown_evidence_count", "readiness_verdict", "readiness_check"} {
+		if _, ok := got[key]; !ok {
+			t.Errorf("status JSON has no %s:\n%s", key, stdout)
+		}
+	}
 }
 
 // recordingUpdateBin writes the arguments it received to a file and

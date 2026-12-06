@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 
 	"github.com/flowbyte-com/mpm-core/usererror"
@@ -278,7 +279,7 @@ func runUpdateInProcess(f updateFlagSet) int {
 	// Bare `mpm update` runs the default update (same contract as the
 	// standalone binary). Read-only views need their explicit flag.
 	if f.status {
-		return renderUpdateStatus(mpmupdate.GetStatus(o.DataRoot), f.jsonOut)
+		return renderUpdateStatus(mpmupdate.GetStatus(o.DataRoot), f.jsonOut, o.DataRoot)
 	}
 	if f.rollback {
 		out, err := mpmupdate.Rollback(o)
@@ -301,28 +302,22 @@ func runUpdateInProcess(f updateFlagSet) int {
 	return renderUpdateOutcome("update", out, f.jsonOut)
 }
 
-func renderUpdateStatus(st mpmupdate.Status, jsonOut bool) int {
+func renderUpdateStatus(st mpmupdate.Status, jsonOut bool, dataRoot string) int {
+	verdict, detail, exit := mpmupdate.ReadinessVerdict(st)
 	if jsonOut {
-		services := make([]map[string]interface{}, 0, len(st.Services))
-		for _, s := range st.Services {
-			services = append(services, map[string]interface{}{"name": s.Name, "active": s.Active})
-		}
-		raw, _ := json.MarshalIndent(map[string]interface{}{
-			"active_rev":     st.ActiveRev,
-			"active_commit":  st.ActiveCommit,
-			"active_version": st.ActiveVersion,
-			"previous_rev":   st.PreviousRev,
-			"stable_updater": st.StableUpdater,
-			"services":       services,
-		}, "", "  ")
+		raw, _ := json.MarshalIndent(mpmupdate.BuildStatusReport(st, dataRoot), "", "  ")
 		fmt.Println(string(raw))
-		return 0
+		return exit
 	}
 	render.Heading(os.Stdout, "Update · Status")
 	render.BlankLine(os.Stdout)
 	fmt.Printf("Active release:   %s\n", updateOrDash(st.ActiveRev))
 	fmt.Printf("Previous release: %s\n", updateOrDash(st.PreviousRev))
-	return 0
+	fmt.Print(mpmupdate.FormatStaleReport(st.Stale))
+	fmt.Printf("Readiness: %s — %s\n", verdict, detail)
+	fmt.Printf("Full A-E host readiness: python3 %s --json  (exit 0 verified, 1 failed, 2 pending)\n",
+		filepath.Join(dataRoot, "current", "agent_installation", "mpm-opencode", "scripts", "check_host_readiness.py"))
+	return exit
 }
 
 func renderUpdateOutcome(action string, out mpmupdate.Outcome, jsonOut bool) int {

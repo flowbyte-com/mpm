@@ -137,7 +137,7 @@ func (f fakeBuilder) BuildFromCheckout(srcDir, dstDir string) (string, error) {
 	if version == "" {
 		version = "v0.0.0-test"
 	}
-	if err := WriteRelease(dstDir, commit, commit, 1700000000, version); err != nil {
+	if err := WriteRelease(dstDir, commit, commit, "", 1700000000, version); err != nil {
 		return "", err
 	}
 	if !f.noPayload {

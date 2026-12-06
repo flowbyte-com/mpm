@@ -31,6 +31,7 @@ Nothing here resolves into the operator's real ~/.mpm. Every root is a
 fresh mktemp directory, and proof 7 asserts that at the end of the run.
 """
 
+import json
 import hashlib
 import os
 import re
@@ -200,6 +201,9 @@ class GateFixture(unittest.TestCase):
         (adapter / "server.js").write_text(
             "export default async function () { return { name: 'mpm' }; }\n"
         )
+        (adapter / "README.md").write_text("# fixture adapter\n\nRecovery details.\n")
+        (adapter / "scripts").mkdir(exist_ok=True)
+        (adapter / "scripts" / "check_host_readiness.py").write_text("# fixture checker\n")
         for js in (
             "index.v2.js",
             "wake-context.js",
@@ -213,6 +217,17 @@ class GateFixture(unittest.TestCase):
                 f"// {js}\nexport const name = '{js}';\n"
             )
         (adapter / "package.json").write_text('{"name":"mpm-opencode"}\n')
+
+        # This fixture is a synthetic payload. The canonical manifest is
+        # copied above for its file allowlist; its sha256 map describes
+        # the real payload and cannot describe these generated files.
+        # Remove the optional map here; the canonical map is enforced by
+        # the manifest contract tests and the real bundle assembly.
+        manifest = self.project / "scripts" / "runtime_payloads.json"
+        doc = json.loads(manifest.read_text())
+        for entry in doc.get("payloads", []):
+            entry.pop("sha256", None)
+        manifest.write_text(json.dumps(doc, indent=2) + "\n")
 
         # The installer's own source, stripped for sourcing.
         (self.project / "install.sh.lib").write_text(

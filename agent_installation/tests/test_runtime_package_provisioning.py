@@ -63,6 +63,8 @@ PLUGIN_ID = "mpm-opencode"
 # two ever drift.
 OPENCODE_MANIFEST = [
     "server.js",
+    "README.md",
+    "scripts/check_host_readiness.py",
     "dist/index.v2.js",
     "dist/wake-context.js",
     "dist/event-envelope.js",
@@ -77,6 +79,7 @@ OPENCODE_MANIFEST = [
 # the sandbox script the plugin spawns, and the package descriptor.
 OPENCODE_MANIFEST_NON_TSC = (
     "server.js",
+    "README.md",
     "package.json",
 )
 
@@ -102,6 +105,9 @@ def opencode_source_tree(root: Path) -> Path:
     (src / "server.js").write_text(
         'export { default } from "./dist/index.v2.js";\n', encoding="utf-8"
     )
+    (src / "README.md").write_text("# fixture adapter\n\nRecovery details.\n", encoding="utf-8")
+    (src / "scripts").mkdir(exist_ok=True)
+    (src / "scripts" / "check_host_readiness.py").write_text("# fixture checker\n", encoding="utf-8")
     (src / "dist" / "index.v2.js").write_text(
         'import { w } from "./workspace.js";\n'
         'import { r } from "./resolve-mpm-binary.js";\n'
