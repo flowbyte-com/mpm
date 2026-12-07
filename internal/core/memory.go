@@ -1765,7 +1765,7 @@ func (s *MemoryStore) DecayWeights(policies map[string]DecayPolicy, intervalDays
 		next float64
 	}
 	var steps []step
-	rows, err := tx.Query(`SELECT m.id, m.weight FROM memories m WHERE ` + AgeingEligibleWithKeepM)
+	rows, err := tx.Query(`SELECT m.id, m.weight FROM memories m WHERE ` + AgeingEligibleForDBM(tx))
 	if err != nil {
 		return 0, fmt.Errorf("weight ageing: select: %w", err)
 	}

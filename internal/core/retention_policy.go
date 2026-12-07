@@ -123,6 +123,18 @@ func GenericRetentionEligibleSQL(a string, approvedOnly bool) string {
 	return base
 }
 
+// AgeingEligibleForDBM returns the ageing predicate appropriate to the
+// database's schema: review-keep protection applies only when the review
+// table exists.
+func AgeingEligibleForDBM(q interface {
+	QueryRow(string, ...interface{}) *sql.Row
+}) string {
+	if HasTable(q, "memory_reviews") {
+		return AgeingEligibleWithKeepM
+	}
+	return AgeingEligibleM
+}
+
 // AgeingEligibleSQL returns the SQL predicate for stability-tier ageing.
 // Weight representation is retained; malformed and non-finite values are
 // excluded by the typeof and comparison guards.
