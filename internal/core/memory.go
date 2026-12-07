@@ -1765,7 +1765,14 @@ func (s *MemoryStore) DecayWeights(policies map[string]DecayPolicy, intervalDays
 		next float64
 	}
 	var steps []step
-	rows, err := tx.Query(`SELECT m.id, m.weight FROM memories m WHERE ` + AgeingEligibleForDBM(tx))
+	// Literal predicates keep the SQL statically classified (sql-built=0).
+	// Review-keep protection is applied only when the review table exists.
+	var rows *sql.Rows
+	if HasTable(tx, "memory_reviews") {
+		rows, err = tx.Query(`SELECT m.id, m.weight FROM memories m WHERE ` + AgeingEligibleWithKeepM)
+	} else {
+		rows, err = tx.Query(`SELECT m.id, m.weight FROM memories m WHERE ` + AgeingEligibleM)
+	}
 	if err != nil {
 		return 0, fmt.Errorf("weight ageing: select: %w", err)
 	}
