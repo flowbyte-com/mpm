@@ -36,6 +36,8 @@ func gcOptions() []OptionSpec {
 		{Name: "purge", Usage: "Hard-delete the reviewed memories", Kind: OptBool},
 		{Name: "shred-negative", Usage: "Hard-delete negative-weight memories", Kind: OptBool},
 		{Name: "max-age", Usage: "The age, in hours, above which a memory is dead", Kind: OptInt, ValueName: "N", ValueForm: "=N", DefaultText: "default 24"},
+		{Name: "manifest", Usage: "Reviewed-candidate manifest for hard deletion", Kind: OptString},
+		{Name: "approval", Usage: "Approved manifest digest for hard deletion", Kind: OptString},
 	}
 }
 
@@ -52,6 +54,8 @@ func handleGC(args []string) int {
 	review := false
 	purge := false
 	maxAgeHours := 24
+	manifestPath := ""
+	approvalDigest := ""
 	_ = aggressive // retained as a compatibility flag; runtime ageing is disabled
 
 	for _, arg := range args {
@@ -73,6 +77,12 @@ func handleGC(args []string) int {
 		if strings.HasPrefix(arg, "--max-age=") {
 			fmt.Sscanf(arg, "--max-age=%d", &maxAgeHours)
 		}
+		if strings.HasPrefix(arg, "--manifest=") {
+			manifestPath = strings.TrimPrefix(arg, "--manifest=")
+		}
+		if strings.HasPrefix(arg, "--approval=") {
+			approvalDigest = strings.TrimPrefix(arg, "--approval=")
+		}
 	}
 
 	dm := getDB()
@@ -89,6 +99,10 @@ func handleGC(args []string) int {
 		}
 		return false
 	}(); shredNegative {
+		if !dryRun && (manifestPath == "" || approvalDigest == "") {
+			usererror.Error("gc --shred-negative requires --manifest and --approval")
+			return 1
+		}
 		negMemories, err := dm.GetNegativeWeightMemories()
 		if err != nil {
 			// Fail closed. The previous shape printed the error and then
@@ -218,26 +232,35 @@ func handleGC(args []string) int {
 	//   SET deleted_at = datetime(deleted_at, 'unixepoch')
 	//   WHERE typeof(deleted_at) = 'integer';
 	if purge && !dryRun {
-		result, err := dm.ExecTracked(`
-			DELETE FROM memories
-			WHERE deleted_at IS NOT NULL
-			AND deleted_at < strftime('%s','now', '-30 days')
-			AND `+mpminternal.DirectiveExclusionClause+`
-		`, 5)
-		if err != nil {
-			// Fail closed. The previous shape logged the error, then
-			// called RowsAffected on the nil Result (panic) and, if that
-			// had not panicked, printed "Purged 0" and exited 0 — a
-			// failed destructive sweep reported as a successful no-op.
-			usererror.Error("gc --purge: delete failed, nothing was purged: %v", err)
+		if manifestPath == "" || approvalDigest == "" {
+			usererror.Error("gc --purge requires --manifest and --approval for hard deletion")
 			return 1
 		}
-		purged, err := result.RowsAffected()
-		if err != nil {
-			usererror.Error("gc --purge: cannot confirm the purge row count: %v", err)
+		dmManager, ok := dm.(*mpminternal.DatabaseManager)
+		if !ok {
+			usererror.Error("gc --purge requires the shared DatabaseManager")
 			return 1
 		}
-		fmt.Printf("Purged %d old deleted memories\n", purged)
+		m, err := mpminternal.ReadManifest(manifestPath)
+		if err != nil {
+			usererror.Error("gc --purge: %v", err)
+			return 1
+		}
+		if m.ManifestDigest != approvalDigest {
+			usererror.Error("gc --purge: approval digest does not match manifest")
+			return 1
+		}
+		rel, err := releaseIdentity()
+		if err != nil {
+			usererror.Error("gc --purge: %v", err)
+			return 1
+		}
+		purged, err := mpminternal.ApplyApprovedRetention(dmManager, manifestPath, "hard_delete", rel, time.Now(), false)
+		if err != nil {
+			usererror.Error("gc --purge: %v", err)
+			return 1
+		}
+		fmt.Printf("Purged %d approved candidate(s)\n", purged)
 		return 0
 	}
 	if purge && dryRun {
@@ -296,7 +319,7 @@ func handleGC(args []string) int {
 	var deadMemories []map[string]interface{}
 	updated, scanned := 0, 0
 	rows, err := dm.SQLDB().Query(`SELECT m.id, SUBSTR(m.content, 1, 60), m.weight FROM memories m
-		WHERE m.deleted_at IS NULL AND m.weight <= 0 AND NOT ` + mpminternal.ProtectedFromAutoPruneM + ` LIMIT 50`)
+		WHERE m.deleted_at IS NULL AND m.weight <= 0 AND NOT ` + mpminternal.ProtectedWithKeepM + ` LIMIT 50`)
 	if err != nil {
 		usererror.Error("gc: could not read the dead-memory preview: %v", err)
 		return 1

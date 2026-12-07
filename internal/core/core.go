@@ -186,7 +186,7 @@ type CoreDB interface {
 	PruneOlderThan(beforeUnixSec int64) (int, error)
 	PruneNeverAccessed() (int, error)
 	DecayWeights(policies map[string]DecayPolicy, intervalDays int) (int, error)
-	RunSelfMaintenance() (map[string]interface{}, error)
+	RunSelfMaintenance(approvedIDs ...string) (map[string]interface{}, error)
 
 	// ─── Topics ──────────────────────────────────────────────────────
 	CreateTopic(name, description, fromDate, toDate string) (string, error)

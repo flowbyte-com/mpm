@@ -1765,7 +1765,7 @@ func (s *MemoryStore) DecayWeights(policies map[string]DecayPolicy, intervalDays
 		next float64
 	}
 	var steps []step
-	rows, err := tx.Query(`SELECT m.id, m.weight FROM memories m WHERE ` + AgeingEligibleM)
+	rows, err := tx.Query(`SELECT m.id, m.weight FROM memories m WHERE ` + AgeingEligibleWithKeepM)
 	if err != nil {
 		return 0, fmt.Errorf("weight ageing: select: %w", err)
 	}
@@ -1848,15 +1848,18 @@ func (s *MemoryStore) AutoPrunePolicy(cfg AutoPruneConfig) (int, error) {
 			return 0, fmt.Errorf("failed to init db: %w", err)
 		}
 	}
+	if !cfg.DryRun && len(cfg.ApprovedIDs) == 0 {
+		// Refuse mutation without an approved candidate set. Public CLI and
+		// tool callers surface the explicit requires_reviewed_candidates
+		// disposition; core callers simply perform no retention mutation.
+		return 0, nil
+	}
 
 	totalPruned := 0
 	var errs []error
 
 	approvedClause, approvedArgs := approvedIDClause(cfg.ApprovedIDs)
-	protected := ProtectedFromAutoPruneM
-	if HasTable(s.DB.DB, "memory_reviews") {
-		protected += ReviewKeepProtectionSQL("m")
-	}
+	protected := ProtectionForDBM(s.DB.DB)
 
 	runArm := func(name, extraWhere, mutation string, args ...interface{}) {
 		where := `m.deleted_at IS NULL AND m.collection = 'memories' AND NOT ` + protected +
@@ -1909,7 +1912,7 @@ func (s *MemoryStore) AutoPrunePolicy(cfg AutoPruneConfig) (int, error) {
 // ConsolidateMemories merges similar memories about the same topic.
 // Uses hash-based similarity to find near-duplicates and merges them.
 // Returns number of memories consolidated.
-func (s *MemoryStore) ConsolidateMemories(similarityThreshold float64, maxPerTopic int) (int, error) {
+func (s *MemoryStore) ConsolidateMemories(similarityThreshold float64, maxPerTopic int, approvedIDs ...string) (int, error) {
 	if s.DB == nil {
 		if err := s.InitSQLite(); err != nil {
 			return 0, fmt.Errorf("failed to init db: %w", err)
@@ -1920,7 +1923,15 @@ func (s *MemoryStore) ConsolidateMemories(similarityThreshold float64, maxPerTop
 		similarityThreshold = 0.85
 	}
 
-	// Get all LTM and reinforced memories grouped by tag
+	// Destructive consolidation requires a reviewed candidate set. Without
+	// one this function performs no mutation.
+	if len(approvedIDs) == 0 {
+		return 0, nil
+	}
+	approvedClause, approvedArgs := approvedIDClause(approvedIDs)
+	protected := ProtectionForDBM(s.DB.DB)
+
+	// Get all eligible ordinary memories grouped by tag
 	// LIMIT prevents O(n²) CPU lock on massive databases
 	consolidationLimit := 500
 	if s.DM != nil {
@@ -1942,14 +1953,15 @@ func (s *MemoryStore) ConsolidateMemories(similarityThreshold float64, maxPerTop
 	// the protection resting on "directives have no vector" is exactly
 	// the dependency the policy forbids.
 	rows, err := s.DB.Query(`
-		SELECT id, collection, content, tags, embedding, created_at, weight, reinforcement_count
-		FROM memories
-		WHERE deleted_at IS NULL
-		  AND `+DirectiveExclusionClause+`
-		  AND (is_long_term = 1 OR reinforcement_count > 0 OR weight > 1)
-		ORDER BY collection, created_at DESC
+		SELECT m.id, m.collection, m.content, m.tags, m.embedding, m.created_at, m.weight, m.reinforcement_count
+		FROM memories m
+		WHERE m.deleted_at IS NULL
+		  AND m.collection = 'memories'
+		  AND NOT `+protected+`
+		  AND (m.is_long_term = 1 OR m.reinforcement_count > 0 OR m.weight > 1)`+approvedClause+`
+		ORDER BY m.collection, m.created_at DESC
 		LIMIT ?
-	`, consolidationLimit)
+	`, append(approvedArgs, consolidationLimit)...)
 	if err != nil {
 		return 0, err
 	}
@@ -2073,6 +2085,9 @@ func (s *MemoryStore) ConsolidateMemories(similarityThreshold float64, maxPerTop
 			// row count ARE errors and are reported.
 			for k := 0; k < len(cluster); k++ {
 				if k == bestIdx {
+					continue
+				}
+				if guarded, gerr := IsGenericRetentionProtected(s.DB.DB, cluster[k]); gerr != nil || guarded {
 					continue
 				}
 				res, cErr := s.execTracked(`
@@ -2341,7 +2356,11 @@ type MaintenanceStats struct {
 // Before this, every failure below was discarded and the function always
 // returned nil — so `mpm ops maintain` printed "complete" and exited 0 while
 // decay, pruning or consolidation had not run at all.
-func (s *MemoryStore) RunSelfMaintenance() (*MaintenanceStats, error) {
+func (s *MemoryStore) RunSelfMaintenance(approvedIDs ...string) (*MaintenanceStats, error) {
+	skipRetention := len(approvedIDs) > 0 && approvedIDs[0] == "--skip-retention"
+	if skipRetention {
+		approvedIDs = nil
+	}
 	stats := &MaintenanceStats{}
 	var errs []error
 
@@ -2362,22 +2381,28 @@ func (s *MemoryStore) RunSelfMaintenance() (*MaintenanceStats, error) {
 		fail("decay_weights", err)
 	}
 
-	// 2. Auto-prune policy.
-	pruned, err := s.AutoPrunePolicy(AutoPruneConfig{
-		NeverAccessedMaxDays: 30, // 30 days
-		LowWeightMaxDays:     90, // 90 days
-		ExpiredEnabled:       true,
-	})
-	stats.PrunedTotal = pruned
-	if err != nil {
-		fail("auto_prune", err)
-	}
+	// 2/3. Auto-prune and consolidation are retention mutations. On the
+	// approved CLI path they are already performed authoritatively (and
+	// atomic with approval consumption) by ApplyApprovedRetention; skip
+	// them there so a refused or losing concurrent application never
+	// mutates records before validation.
+	if !skipRetention {
+		pruned, err := s.AutoPrunePolicy(AutoPruneConfig{
+			NeverAccessedMaxDays: 30, // 30 days
+			LowWeightMaxDays:     90, // 90 days
+			ExpiredEnabled:       true,
+			ApprovedIDs:          approvedIDs,
+		})
+		stats.PrunedTotal = pruned
+		if err != nil {
+			fail("auto_prune", err)
+		}
 
-	// 3. Consolidate similar LTM memories.
-	consolidated, err := s.ConsolidateMemories(0.85, 50)
-	stats.Consolidated = consolidated
-	if err != nil {
-		fail("consolidate", err)
+		consolidated, err := s.ConsolidateMemories(0.85, 50, approvedIDs...)
+		stats.Consolidated = consolidated
+		if err != nil {
+			fail("consolidate", err)
+		}
 	}
 
 	// 4. The review backlog — the CANONICAL rule and the TOTAL.

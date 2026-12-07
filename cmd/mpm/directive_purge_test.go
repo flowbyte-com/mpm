@@ -13,7 +13,6 @@
 package main
 
 import (
-	"strings"
 	"testing"
 )
 
@@ -55,19 +54,16 @@ func TestGC_PurgePreservesDirectives(t *testing.T) {
 	seedSoftDeletedMemory(t, "directive-purge-test", "directives", "standing policy")
 	seedSoftDeletedMemory(t, "ordinary-purge-test", "memories", "an ordinary deleted memory")
 
-	code, out := runCLI(t, "ops", "gc", "--purge")
-	if code != 0 {
-		t.Fatalf("gc --purge exited %d: %q", code, out)
-	}
-	if !strings.Contains(out, "Purged 1") {
-		t.Errorf("purge did not report removing the ordinary row: %q", out)
+	code, _ := runCLI(t, "ops", "gc", "--purge")
+	if code == 0 {
+		t.Fatalf("gc --purge without approval must be refused")
 	}
 	if !rowExists(t, "directive-purge-test") {
 		t.Error("directive was hard-deleted by the purge; a directive removed by a sweep " +
 			"is re-seeded from the canonical text and the operator's edits are lost")
 	}
-	if rowExists(t, "ordinary-purge-test") {
-		t.Error("ordinary soft-deleted memory survived the purge; ordinary retention behaviour changed")
+	if !rowExists(t, "ordinary-purge-test") {
+		t.Error("ordinary soft-deleted memory was removed without approval")
 	}
 }
 
@@ -90,8 +86,8 @@ func TestGC_PurgePreservesPrimeDirectiveRows(t *testing.T) {
 		t.Fatalf("seed prime directive: %v", err)
 	}
 
-	if code, out := runCLI(t, "ops", "gc", "--purge"); code != 0 {
-		t.Fatalf("gc --purge exited %d: %q", code, out)
+	if code, _ := runCLI(t, "ops", "gc", "--purge"); code == 0 {
+		t.Fatal("gc --purge without approval must be refused")
 	}
 	if !rowExists(t, "prime-directive-purge-test") {
 		t.Error("is_prime_directive row was hard-deleted by the purge")

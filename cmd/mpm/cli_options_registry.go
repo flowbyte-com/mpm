@@ -158,7 +158,7 @@ func init() {
 		"challenge": {"json", "j", "limit"},
 		"continue":  {"session-id"},
 		"decisions": cognitiveVerbOptions,
-		"gc":        {"json", "j", "dry-run", "aggressive", "review", "purge", "shred-negative", "max-age"},
+		"gc":        {"json", "j", "dry-run", "aggressive", "review", "purge", "shred-negative", "max-age", "manifest", "approval"},
 		"handoff":   {"json", "j", "session-id", "summary", "tag", "unread"},
 		// Pigeonholes 001. The vocabulary is the flag set parsed in
 		// cmd/mpm/pigeonhole_cmds.go; an unregistered option would be

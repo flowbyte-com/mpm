@@ -94,7 +94,7 @@ func TestAutoPrunePolicy_PreservesBootstrapDirectives(t *testing.T) {
 	// directive will not be pruned by it after the fix.
 
 	store := newRetentionStore(dm)
-	pruned, err := store.AutoPrunePolicy(AutoPruneConfig{
+	pruned, err := store.AutoPrunePolicy(AutoPruneConfig{ApprovedIDs: allApprovedIDs(t, store),
 		NeverAccessedMaxDays: 30,
 		LowWeightMaxDays:     90,
 	})
@@ -131,7 +131,7 @@ func TestAutoPrunePolicy_PreservesOperatorEditedDirective(t *testing.T) {
 	}
 
 	store := newRetentionStore(dm)
-	if _, err := store.AutoPrunePolicy(AutoPruneConfig{NeverAccessedMaxDays: 30}); err != nil {
+	if _, err := store.AutoPrunePolicy(AutoPruneConfig{ApprovedIDs: allApprovedIDs(t, store), NeverAccessedMaxDays: 30}); err != nil {
 		t.Fatalf("auto-prune: %v", err)
 	}
 	if !isLive(t, dm, id) {
@@ -163,7 +163,7 @@ func TestAutoPrunePolicy_DirectivePredicateCoversBothIdentifiers(t *testing.T) {
 	}
 
 	store := newRetentionStore(dm)
-	if _, err := store.AutoPrunePolicy(AutoPruneConfig{
+	if _, err := store.AutoPrunePolicy(AutoPruneConfig{ApprovedIDs: allApprovedIDs(t, store),
 		NeverAccessedMaxDays: 30,
 		LowWeightMaxDays:     90,
 	}); err != nil {
@@ -213,7 +213,7 @@ func TestDirectiveRetention_OrdinaryRowsUnaffected(t *testing.T) {
 	insertPlainMemory(t, dm, "mem-b", "second ordinary memory", 1)
 
 	store := newRetentionStore(dm)
-	pruned, err := store.AutoPrunePolicy(AutoPruneConfig{NeverAccessedMaxDays: 30})
+	pruned, err := store.AutoPrunePolicy(AutoPruneConfig{ApprovedIDs: allApprovedIDs(t, store), NeverAccessedMaxDays: 30})
 	if err != nil {
 		t.Fatalf("auto-prune: %v", err)
 	}

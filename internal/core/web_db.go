@@ -835,16 +835,13 @@ func (dm *DatabaseManager) PruneExpired() (int, error) {
 	// Directives are exempt (issue #59, Option B), exactly as they are in
 	// PruneOlderThan and PruneNeverAccessed. A directive is standing
 	// policy; MPM does not reclaim directives automatically.
-	protected := ProtectedFromAutoPruneM
-	if HasTable(dm.db, "memory_reviews") {
-		protected += ReviewKeepProtectionM
-	}
+	protected := ProtectionForDBM(dm.db)
 	result, err := dm.ExecTracked(`
 		UPDATE memories SET deleted_at = CAST(strftime('%s','now') AS INTEGER)
 		WHERE id IN (SELECT m.id FROM memories m
 			WHERE m.deleted_at IS NULL AND m.collection = 'memories'
 			  AND m.expires_at IS NOT NULL AND m.expires_at < CAST(strftime('%s','now') AS INTEGER)
-			  AND NOT `+protected+`)`, 5)
+			  AND NOT `+protected+` )`, 5)
 	if err != nil {
 		return 0, err
 	}
@@ -1843,16 +1840,13 @@ func (dm *DatabaseManager) GetMemoryStats() (map[string]interface{}, error) {
 // Deliberate removal is unaffected: `mpm skill delete` soft-shreds and
 // `mpm skill shred` hard-deletes, and both still work.
 func (dm *DatabaseManager) PruneOlderThan(beforeUnixSec int64) (int, error) {
-	protected := ProtectedFromAutoPruneM
-	if HasTable(dm.db, "memory_reviews") {
-		protected += ReviewKeepProtectionM
-	}
+	protected := ProtectionForDBM(dm.db)
 	result, err := dm.ExecTracked(`
 		UPDATE memories SET deleted_at = CAST(strftime('%s','now') AS INTEGER)
 		WHERE id IN (SELECT m.id FROM memories m
 			WHERE m.deleted_at IS NULL AND m.collection = 'memories'
 			  AND m.created_at < ?
-			  AND NOT `+protected+`)
+			  AND NOT `+protected+` )
 	`, 5, beforeUnixSec)
 	if err != nil {
 		return 0, err
@@ -1866,10 +1860,7 @@ func (dm *DatabaseManager) PruneNeverAccessed() (int, error) {
 	// Directives are exempt (issue #59): they are policy, never
 	// "accessed" through the memory-read path, and must have no implicit
 	// reclamation route. See DirectiveExclusionClause.
-	protected := ProtectedFromAutoPruneM
-	if HasTable(dm.db, "memory_reviews") {
-		protected += ReviewKeepProtectionM
-	}
+	protected := ProtectionForDBM(dm.db)
 	result, err := dm.ExecTracked(`
 		UPDATE memories SET deleted_at = CAST(strftime('%s','now') AS INTEGER)
 		WHERE id IN (SELECT m.id FROM memories m
@@ -1878,7 +1869,7 @@ func (dm *DatabaseManager) PruneNeverAccessed() (int, error) {
 			  AND m.reinforcement_count = 0
 			  AND m.weight = 1
 			  AND m.is_long_term = 0
-			  AND NOT `+protected+`)`, 5)
+			  AND NOT `+protected+` )`, 5)
 	if err != nil {
 		return 0, err
 	}
@@ -1969,13 +1960,13 @@ func (dm *DatabaseManager) GetMemoriesForExport(collection, since, until string)
 // =============================================================================
 
 // RunSelfMaintenance runs all self-improvement processes on DatabaseManager.
-func (dm *DatabaseManager) RunSelfMaintenance() (map[string]interface{}, error) {
+func (dm *DatabaseManager) RunSelfMaintenance(approvedIDs ...string) (map[string]interface{}, error) {
 	store, err := dm.getSharedStore()
 	if err != nil {
 		return nil, err
 	}
 
-	stats, err := store.RunSelfMaintenance()
+	stats, err := store.RunSelfMaintenance(approvedIDs...)
 	if stats == nil {
 		return nil, err
 	}

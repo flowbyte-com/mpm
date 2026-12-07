@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -52,13 +53,16 @@ type maintenanceApproval struct {
 }
 
 var (
-	ErrMaintenanceMissingApproval   = errors.New("maintenance: approval missing")
-	ErrMaintenanceDigestMismatch    = errors.New("maintenance: manifest digest mismatch")
-	ErrMaintenanceIdentityMismatch  = errors.New("maintenance: database identity mismatch")
-	ErrMaintenanceExpired           = errors.New("maintenance: approval expired")
-	ErrMaintenanceOperationMismatch = errors.New("maintenance: operation mismatch")
-	ErrMaintenanceNotApproved       = errors.New("maintenance: approval not in approved state")
-	ErrMaintenanceAccessDegraded    = errors.New("maintenance: access evidence degraded since approval")
+	ErrMaintenanceReleaseIdentityUnavailable = errors.New("maintenance: running release identity unavailable")
+	ErrMaintenanceReleaseMismatch            = errors.New("maintenance: release identity mismatch")
+	ErrMaintenancePolicyMismatch             = errors.New("maintenance: policy version mismatch")
+	ErrMaintenanceMissingApproval            = errors.New("maintenance: approval missing")
+	ErrMaintenanceDigestMismatch             = errors.New("maintenance: manifest digest mismatch")
+	ErrMaintenanceIdentityMismatch           = errors.New("maintenance: database identity mismatch")
+	ErrMaintenanceExpired                    = errors.New("maintenance: approval expired")
+	ErrMaintenanceOperationMismatch          = errors.New("maintenance: operation mismatch")
+	ErrMaintenanceNotApproved                = errors.New("maintenance: approval not in approved state")
+	ErrMaintenanceAccessDegraded             = errors.New("maintenance: access evidence degraded since approval")
 )
 
 func digestJSON(v interface{}) (string, error) {
@@ -120,6 +124,9 @@ func BuildMaintenanceManifest(db *sql.DB, workspace, dbPath, releaseCommit, oper
 		return nil, err
 	}
 	where := GenericRetentionEligibleSQL("m", false)
+	if operation == "hard_delete" {
+		where = GenericHardDeleteEligibleM
+	}
 	rows, err := db.Query(`SELECT m.id FROM memories m WHERE ` + where + ` ORDER BY m.created_at, m.id`)
 	if err != nil {
 		return nil, err
@@ -191,13 +198,13 @@ func candidateFingerprint(db queryRower, id string) (string, error) {
 		       COALESCE(m.synthetic,0), m.metadata, m.tags,
 		       COALESCE(r.reuse_count,0), COALESCE(r.success_count,0), r.last_retrieved_at, r.updated_at,
 		       v.decision, v.reviewed_at,
-		       CASE WHEN `+ProtectedFromAutoPruneM+` THEN 1 ELSE 0 END,
+		       CASE WHEN `+ProtectedWithKeepM+` THEN 1 ELSE 0 END,
 		       CASE WHEN EXISTS (SELECT 1 FROM retrieval_metadata rr WHERE rr.node_id=m.id AND
 		           (COALESCE(rr.success_count,0)>0 OR (COALESCE(rr.reuse_count,0)>=2 AND COALESCE(rr.last_retrieved_at,0)>=CAST(strftime('%s','now','-90 days') AS INTEGER))))
 		           OR COALESCE(m.last_accessed_at,0)>0 OR COALESCE(m.reinforcement_count,0)>0
 		           OR EXISTS (SELECT 1 FROM memory_reviews vv WHERE vv.memory_id=m.id AND vv.decision='keep')
 		       THEN 1 ELSE 0 END,
-		       CASE WHEN `+ProtectedFromAutoPruneM+` THEN 1 ELSE 0 END
+		       CASE WHEN `+ProtectedWithKeepM+` THEN 1 ELSE 0 END
 		FROM memories m
 		LEFT JOIN retrieval_metadata r ON r.node_id=m.id
 		LEFT JOIN memory_reviews v ON v.memory_id=m.id
@@ -322,20 +329,96 @@ func CreateApproval(dm *DatabaseManager, m *MaintenanceManifest, ids []string, n
 	return err
 }
 
-// ApplyApprovedRetention validates and applies an approved manifest. When
-// dryRun is true it performs all validation and revalidation but rolls back
-// without mutating anything.
-func ApplyApprovedRetention(dm *DatabaseManager, manifestPath, operation string, now time.Time, dryRun bool) (int, error) {
+// LoadApprovedIDs performs preliminary approval validation and returns the
+// explicitly approved candidate ids. Authoritative validation still happens
+// inside ApplyApprovedRetention's mutation transaction.
+func LoadApprovedIDs(dm *DatabaseManager, manifestPath, operation, expectedRelease string, now time.Time) ([]string, error) {
+	m, err := ReadManifest(manifestPath)
+	if err != nil {
+		return nil, err
+	}
+	if expectedRelease == "" || m.DatabaseID.ReleaseCommit != expectedRelease {
+		return nil, ErrMaintenanceReleaseMismatch
+	}
+	if operation != "" && operation != m.Operation {
+		return nil, ErrMaintenanceOperationMismatch
+	}
+	var raw string
+	if err := dm.db.QueryRow(`SELECT raw_json FROM system_config WHERE key=?`, MaintenanceApprovalPrefix+m.ManifestDigest).Scan(&raw); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, ErrMaintenanceMissingApproval
+		}
+		return nil, err
+	}
+	var a maintenanceApproval
+	if err := json.Unmarshal([]byte(raw), &a); err != nil {
+		return nil, err
+	}
+	if a.Status != "approved" || a.ManifestDigest != m.ManifestDigest || a.DatabaseID != m.DatabaseID || a.Operation != m.Operation {
+		return nil, ErrMaintenanceNotApproved
+	}
+	if now.Unix() > a.ExpiresAt {
+		return nil, ErrMaintenanceExpired
+	}
+	if degradedSinceApproval(dm.db, a.CreatedAt) {
+		return nil, ErrMaintenanceAccessDegraded
+	}
+	return a.ApprovedIDs, nil
+}
+
+// ApplyApprovedRetention validates and applies an approved manifest. All
+// authoritative validation happens inside BEGIN IMMEDIATE; the optional
+// skipped sink receives the number of approved ids skipped during revalidation.
+func ApplyApprovedRetention(dm *DatabaseManager, manifestPath, operation, expectedRelease string, now time.Time, dryRun bool, skipped ...*int) (int, error) {
+	recordSkipped := func() {
+		if len(skipped) > 0 && skipped[0] != nil {
+			*skipped[0]++
+		}
+	}
 	m, err := ReadManifest(manifestPath)
 	if err != nil {
 		return 0, err
 	}
+	if expectedRelease == "" {
+		return 0, ErrMaintenanceReleaseIdentityUnavailable
+	}
+	key := MaintenanceApprovalPrefix + m.ManifestDigest
+
+	// BEGIN IMMEDIATE on a pinned connection: the write lock is acquired
+	// before any validation, so concurrent appliers serialise here rather
+	// than racing a deferred read-to-write upgrade.
+	ctx := context.Background()
+	conn, err := dm.db.Conn(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
+	tx := &immediateTx{conn: conn}
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return 0, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+
+	// Authoritative validation inside the mutation transaction.
+	if err := m.VerifyDigest(); err != nil {
+		return 0, err
+	}
+	if m.PolicyVersion != RetentionPolicyVersion {
+		return 0, ErrMaintenancePolicyMismatch
+	}
+	if m.DatabaseID.ReleaseCommit != expectedRelease || m.DatabaseID.ReleaseCommit == "" {
+		return 0, ErrMaintenanceReleaseMismatch
+	}
 	if operation != "" && operation != m.Operation {
 		return 0, ErrMaintenanceOperationMismatch
 	}
-	key := MaintenanceApprovalPrefix + m.ManifestDigest
 	var raw string
-	if err := dm.db.QueryRow(`SELECT raw_json FROM system_config WHERE key = ?`, key).Scan(&raw); err != nil {
+	if err := tx.QueryRow(`SELECT raw_json FROM system_config WHERE key = ?`, key).Scan(&raw); err != nil {
 		if err == sql.ErrNoRows {
 			return 0, ErrMaintenanceMissingApproval
 		}
@@ -360,20 +443,10 @@ func ApplyApprovedRetention(dm *DatabaseManager, manifestPath, operation string,
 	if now.Unix() > approval.ExpiresAt {
 		return 0, ErrMaintenanceExpired
 	}
-	if degradedSinceApproval(dm.db, approval.CreatedAt) {
+	if degradedSinceApproval(tx, approval.CreatedAt) {
 		return 0, ErrMaintenanceAccessDegraded
 	}
 
-	tx, err := dm.db.Begin()
-	if err != nil {
-		return 0, err
-	}
-	committed := false
-	defer func() {
-		if !committed {
-			_ = tx.Rollback()
-		}
-	}()
 	if _, err := tx.Exec(`CREATE TEMP TABLE IF NOT EXISTS mh001a_approved_ids (id TEXT PRIMARY KEY)`); err != nil {
 		return 0, err
 	}
@@ -388,7 +461,12 @@ func ApplyApprovedRetention(dm *DatabaseManager, manifestPath, operation string,
 
 	applied := 0
 	for _, id := range approval.ApprovedIDs {
-		fp, err := candidateFingerprint(txDB{tx}, id)
+		fp, err := candidateFingerprint(tx, id)
+		if err == sql.ErrNoRows {
+			// A missing approved row is a revalidation skip, not a failure.
+			recordSkipped()
+			continue
+		}
 		if err != nil {
 			return 0, err
 		}
@@ -400,11 +478,13 @@ func ApplyApprovedRetention(dm *DatabaseManager, manifestPath, operation string,
 			}
 		}
 		if expected == "" || expected != fp {
+			recordSkipped()
 			continue
 		}
 		where := GenericRetentionEligibleSQL("m", true) + ` AND m.id = ?`
 		if approval.Operation == "hard_delete" {
-			res, err := tx.Exec(`DELETE FROM memories m WHERE `+where, id)
+			where = GenericHardDeleteEligibleM + ` AND EXISTS (SELECT 1 FROM mh001a_approved_ids ap WHERE ap.id = m.id) AND m.id = ?`
+			res, err := tx.Exec(`DELETE FROM memories WHERE id IN (SELECT m.id FROM memories m WHERE `+where+`)`, id)
 			if err != nil {
 				return 0, err
 			}
@@ -440,13 +520,45 @@ func ApplyApprovedRetention(dm *DatabaseManager, manifestPath, operation string,
 	return applied, nil
 }
 
+// immediateTx is a write transaction opened with BEGIN IMMEDIATE on a pinned
+// *sql.Conn. It satisfies queryRower and the Exec surface used by application.
+type immediateTx struct {
+	conn *sql.Conn
+	ctx  context.Context
+}
+
+func (t *immediateTx) context() context.Context {
+	if t.ctx == nil {
+		return context.Background()
+	}
+	return t.ctx
+}
+
+func (t *immediateTx) QueryRow(query string, args ...interface{}) *sql.Row {
+	return t.conn.QueryRowContext(t.context(), query, args...)
+}
+
+func (t *immediateTx) Exec(query string, args ...interface{}) (sql.Result, error) {
+	return t.conn.ExecContext(t.context(), query, args...)
+}
+
+func (t *immediateTx) Commit() error {
+	_, err := t.conn.ExecContext(t.context(), `COMMIT`)
+	return err
+}
+
+func (t *immediateTx) Rollback() error {
+	_, err := t.conn.ExecContext(t.context(), `ROLLBACK`)
+	return err
+}
+
 type txDB struct{ tx *sql.Tx }
 
 func (t txDB) QueryRow(query string, args ...interface{}) *sql.Row {
 	return t.tx.QueryRow(query, args...)
 }
 
-func degradedSinceApproval(db *sql.DB, approvedAt int64) bool {
+func degradedSinceApproval(db queryRower, approvedAt int64) bool {
 	var n int
 	err := db.QueryRow(`SELECT count(*) FROM system_audit_log
 		WHERE level='error' AND created_at > ? AND (message LIKE '%access_write_failed%' OR message LIKE '%degraded%')`, approvedAt).Scan(&n)

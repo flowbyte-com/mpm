@@ -698,26 +698,26 @@ func TestCallHelpers_RunGC_StaleTheorySweep(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, real.Ran)
 	require.Equal(t, 2, len(real.StaleTheories), "non-dry-run still reports the flag list")
-	assert.Equal(t, 2, real.StaleTheoriesResolved, "both theories resolved")
+	assert.Equal(t, 0, real.StaleTheoriesResolved, "age alone must not resolve a theory")
 
 	require.NoError(t, dm.QueryRowTracked(`SELECT json_extract(metadata, '$.status') FROM memories WHERE id = 'th-stale'`).Scan(&st))
-	assert.Equal(t, "disproven", st, "stale theory flipped to disproven")
+	assert.Equal(t, "pending", st, "stale theory remains pending")
 	require.NoError(t, dm.QueryRowTracked(`SELECT json_extract(metadata, '$.status') FROM memories WHERE id = 'th-fresh'`).Scan(&st))
 	assert.Equal(t, "pending", st, "fresh theory untouched")
 	require.NoError(t, dm.QueryRowTracked(`SELECT json_extract(metadata, '$.status') FROM memories WHERE id = 'th-ghost'`).Scan(&st))
-	assert.Equal(t, "disproven", st, "expired ghost resolved too")
+	assert.Equal(t, "pending", st, "expired ghost remains pending")
 	var ghostExpires sql.NullInt64
 	require.NoError(t, dm.QueryRowTracked(`SELECT expires_at FROM memories WHERE id = 'th-ghost'`).Scan(&ghostExpires))
-	assert.False(t, ghostExpires.Valid, "expired ghost had expires_at cleared")
+	assert.True(t, ghostExpires.Valid, "GC must not clear expires_at")
 
-	// Second non-dry run: idempotent — nothing left to resolve.
+	// Second non-dry run: candidates are still reported, still unresolved.
 	_, err = dm.ExecTracked(`DELETE FROM system_config WHERE key = 'last_gc_at'`, 0)
 	require.NoError(t, err)
 	again, err := dm.RunGC(GCOptions{DryRun: false, StaleTheoryDays: 30})
 	require.NoError(t, err)
 	require.True(t, again.Ran)
-	assert.Equal(t, 0, len(again.StaleTheories), "nothing stale remains")
-	assert.Equal(t, 0, again.StaleTheoriesResolved, "second run is a no-op")
+	assert.Equal(t, 2, len(again.StaleTheories), "stale candidates are still reported")
+	assert.Equal(t, 0, again.StaleTheoriesResolved, "GC never resolves stale theories")
 
 	// StaleTheoryDays=0 (or negative) disables the sweep entirely.
 	_, err = dm.ExecTracked(`DELETE FROM system_config WHERE key = 'last_gc_at'`, 0)

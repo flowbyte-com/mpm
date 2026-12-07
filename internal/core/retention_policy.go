@@ -2,6 +2,7 @@ package internal
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -103,12 +104,20 @@ func ProtectedFromAutoPruneSQL(a string) string {
 // ordinary-memory policy retention. approvedOnly restricts the candidate set
 // to explicitly approved ids when true.
 func GenericRetentionEligibleSQL(a string, approvedOnly bool) string {
+	if a == "m" {
+		predicate := ProtectedWithKeepM
+		base := `m.deleted_at IS NULL
+		AND m.collection = 'memories'
+		AND NOT ` + predicate
+		if approvedOnly {
+			base += ` AND EXISTS (SELECT 1 FROM mh001a_approved_ids ap WHERE ap.id = m.id)`
+		}
+		return base
+	}
 	base := fmt.Sprintf(`%s.deleted_at IS NULL
 		AND %s.collection = 'memories'
-		AND NOT %s`, a, a, ProtectedFromAutoPruneSQL(a))
+		AND NOT (%s OR EXISTS (SELECT 1 FROM memory_reviews rv WHERE rv.memory_id = %s.id AND rv.decision = 'keep'))`, a, a, ProtectedFromAutoPruneSQL(a), a)
 	if approvedOnly {
-		// Application passes approved IDs through a temporary table named
-		// mh001a_approved_ids; see ApplyApprovedRetention.
 		base += fmt.Sprintf(` AND EXISTS (SELECT 1 FROM mh001a_approved_ids ap WHERE ap.id = %s.id)`, a)
 	}
 	return base
@@ -118,12 +127,44 @@ func GenericRetentionEligibleSQL(a string, approvedOnly bool) string {
 // Weight representation is retained; malformed and non-finite values are
 // excluded by the typeof and comparison guards.
 func AgeingEligibleSQL(a string) string {
+	if a == "m" {
+		return AgeingEligibleWithKeepM
+	}
 	return fmt.Sprintf(`%s.deleted_at IS NULL
 		AND %s.collection = 'memories'
 		AND typeof(%s.weight) IN ('integer','real')
 		AND %s.weight > 1.0 AND %s.weight < 10.0
-		AND NOT %s`, a, a, a, a, a, ProtectedFromAutoPruneSQL(a))
+		AND NOT (%s OR EXISTS (SELECT 1 FROM memory_reviews rv WHERE rv.memory_id = %s.id AND rv.decision = 'keep'))`, a, a, a, a, a, ProtectedFromAutoPruneSQL(a), a)
 }
+
+// ProtectedWithKeepM is the grouped protection expression including the
+// operator review-keep protection. Outer eligibility must use
+// NOT (ProtectedWithKeepM), never NOT (mandatory) OR keep.
+const ProtectedWithKeepM = `(` + ProtectedFromAutoPruneM + ReviewKeepProtectionM + `)`
+
+// AgeingEligibleWithKeepM is the ageing predicate with review-keep protection.
+const AgeingEligibleWithKeepM = `m.deleted_at IS NULL
+		AND m.collection = 'memories'
+		AND typeof(m.weight) IN ('integer','real')
+		AND m.weight > 1.0 AND m.weight < 10.0
+		AND NOT ` + ProtectedWithKeepM
+
+// ProtectionForDBM returns the grouped protection expression for alias m,
+// including review-keep protection only when that table exists.
+func ProtectionForDBM(q interface {
+	QueryRow(string, ...interface{}) *sql.Row
+}) string {
+	if HasTable(q, "memory_reviews") {
+		return ProtectedWithKeepM
+	}
+	return ProtectedFromAutoPruneM
+}
+
+// GenericHardDeleteEligibleM selects previously soft-deleted ordinary rows
+// that pass mandatory protection, for approved hard-delete manifests.
+const GenericHardDeleteEligibleM = `m.deleted_at IS NOT NULL
+		AND m.collection = 'memories'
+		AND NOT ` + ProtectedWithKeepM
 
 // approvedIDClause restricts a candidate subquery to reviewed ids when a
 // non-empty approval is supplied.
@@ -169,6 +210,8 @@ func IsGenericRetentionProtected(q interface {
 
 // DomainProtectedCollections are collections whose rows must never be
 // deleted through a generic memory route.
+var ErrRequiresReviewedCandidates = errors.New("requires_reviewed_candidates")
+
 var DomainProtectedCollections = []string{"decisions", "theories", "skills", "directives"}
 
 func collectionInList(collection string, list []string) bool {

@@ -56,6 +56,14 @@ func seedAgedMemory(t *testing.T, dbPath, id string) {
 		id, old, old); err != nil {
 		t.Fatalf("seed %s: %v", id, err)
 	}
+	// A prune-only candidate so the reviewed-candidate approval has a member
+	// that does not overlap the decay fixture.
+	if _, err := db.Exec(`
+		INSERT INTO memories (id, collection, content, tags, weight, metadata, created_at, updated_at)
+		VALUES (?, 'memories', 'prune-only fixture', '[]', 1, '{}', ?, ?)`,
+		id+"-prunable", old, old); err != nil {
+		t.Fatalf("seed %s-prunable: %v", id, err)
+	}
 }
 
 // TestMaintain_SuccessExitsZero is the control: a clean workspace must still
@@ -64,10 +72,12 @@ func TestMaintain_SuccessExitsZero(t *testing.T) {
 	dbPath := maintWorkspace(t)
 	seedAgedMemory(t, dbPath, "cli-decay-a")
 
+	ws := filepath.Dir(filepath.Dir(filepath.Dir(dbPath)))
+	manifest, digest := approveAllForTest(t, ws, "soft_delete")
 	var code int
 	var out string
 	userOut := captureUserError(t, func() int {
-		code, out = runCLI(t, "ops", "maintain")
+		code, out = runCLI(t, "ops", "maintain", "--manifest="+manifest, "--approval="+digest)
 		return code
 	})
 	out += userOut
@@ -102,10 +112,12 @@ func TestMaintain_FailedDecayExitsNonZeroAndKeepsTheReport(t *testing.T) {
 	}
 	db.Close()
 
+	ws := filepath.Dir(filepath.Dir(filepath.Dir(dbPath)))
+	manifest, digest := approveIDsForTest(t, ws, "soft_delete", []string{"cli-decay-a-prunable"})
 	var code int
 	var out string
 	userOut := captureUserError(t, func() int {
-		code, out = runCLI(t, "ops", "maintain")
+		code, out = runCLI(t, "ops", "maintain", "--manifest="+manifest, "--approval="+digest)
 		return code
 	})
 	out += userOut
@@ -156,13 +168,13 @@ func seedConsolidationCluster(t *testing.T, dbPath, prefix string, n int) {
 	stmt, err := tx.Prepare(`
 		INSERT INTO memories (id, collection, content, tags, weight, metadata, embedding,
 		 is_long_term, reinforcement_count, last_accessed_at, created_at, updated_at)
-		VALUES (?, 'memories', ?, '[]', 10, '{}', ?, 0, 0, ?, ?, ?)`)
+		VALUES (?, 'memories', ?, '[]', 9, '{}', ?, 0, 0, NULL, ?, ?)`)
 	if err != nil {
 		t.Fatalf("prepare: %v", err)
 	}
 	for i := 0; i < n; i++ {
 		if _, err := stmt.Exec(fmt.Sprintf("%s-%03d", prefix, i), "cluster member "+prefix,
-			emb, now, now-int64(i), now); err != nil {
+			emb, now-int64(i), now); err != nil {
 			t.Fatalf("seed %d: %v", i, err)
 		}
 	}
@@ -194,10 +206,12 @@ func TestMaintain_ZeroRowConsolidationReportsZeroAndExitsZero(t *testing.T) {
 	}
 	db.Close()
 
+	ws := filepath.Dir(filepath.Dir(filepath.Dir(dbPath)))
+	manifest, digest := approveAllForTest(t, ws, "soft_delete")
 	var code int
 	var out string
 	userOut := captureUserError(t, func() int {
-		code, out = runCLI(t, "ops", "maintain")
+		code, out = runCLI(t, "ops", "maintain", "--manifest="+manifest, "--approval="+digest)
 		return code
 	})
 	out += userOut

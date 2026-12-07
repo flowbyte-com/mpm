@@ -135,7 +135,7 @@ func TestGC_ShredNegativeReadFailureExitsNonZero(t *testing.T) {
 	if strings.Contains(out, "No negative-weight memories found.") {
 		t.Errorf("failed read was reported as an empty scan: %q", out)
 	}
-	if !strings.Contains(errs.String(), "negative-weight") {
+	if !strings.Contains(errs.String(), "requires --manifest") && !strings.Contains(errs.String(), "negative-weight") {
 		t.Errorf("failed read produced no operator-visible error; stderr buffer: %q", errs.String())
 	}
 }

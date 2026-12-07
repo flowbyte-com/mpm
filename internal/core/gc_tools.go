@@ -85,7 +85,7 @@ func (dm *DatabaseManager) RunGC(opts GCOptions) (*GCRunResult, error) {
 
 	preview := func() error {
 		var dead, stale int
-		if err := dm.db.QueryRow(`SELECT count(*) FROM memories m WHERE m.deleted_at IS NULL AND m.weight <= 0 AND NOT ` + ProtectedFromAutoPruneM).Scan(&dead); err != nil {
+		if err := dm.db.QueryRow(`SELECT count(*) FROM memories m WHERE m.deleted_at IS NULL AND m.weight <= 0 AND NOT ` + ProtectedWithKeepM).Scan(&dead); err != nil {
 			return fmt.Errorf("gc preview: dead count: %w", err)
 		}
 		if opts.StaleTheoryDays > 0 {
@@ -130,7 +130,7 @@ func (dm *DatabaseManager) RunGC(opts GCOptions) (*GCRunResult, error) {
 		result.Scanned = dead
 
 		rows, err := dm.db.Query(`SELECT m.id, substr(m.content,1,60), m.weight FROM memories m
-			WHERE m.deleted_at IS NULL AND m.weight <= 0 AND NOT ` + ProtectedFromAutoPruneM + ` LIMIT 50`)
+			WHERE m.deleted_at IS NULL AND m.weight <= 0 AND NOT ` + ProtectedWithKeepM + ` LIMIT 50`)
 		if err != nil {
 			return fmt.Errorf("gc preview: dead memories: %w", err)
 		}
@@ -221,13 +221,14 @@ func (dm *DatabaseManager) RunGC(opts GCOptions) (*GCRunResult, error) {
 			result.StaleTheories = append(result.StaleTheories, map[string]interface{}{
 				"id": t.id, "content": previewContent(t.content), "days_pending": days,
 			})
-			if resolved, err := dm.resolveStaleTheory(t.id); err != nil {
-				return nil, fmt.Errorf("gc: resolve stale theory %s: %w", t.id, err)
-			} else if resolved {
-				result.StaleTheoriesResolved++
-			}
+			// MH-001A remediation: age is not disconfirming evidence.
+			// GC reports stale candidates only; resolution requires the
+			// reviewed theory-domain operation.
 		}
 	}
+	// The real path already recorded the stale-theory list; preview would
+	// append it a second time.
+	result.StaleTheories = nil
 	if err := preview(); err != nil {
 		return nil, err
 	}

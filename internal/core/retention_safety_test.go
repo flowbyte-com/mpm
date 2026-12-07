@@ -85,7 +85,7 @@ func TestMH001AAutoPruneProtectsDurableClasses(t *testing.T) {
 	insertRetentionFixture(t, dm, "decision", "decisions", 1, 40)
 	insertRetentionFixture(t, dm, "theory", "theories", 1, 40)
 	store := &MemoryStore{DM: dm, DB: &SQLiteConnection{DB: dm.SQLDB()}}
-	pruned, err := store.AutoPrunePolicy(AutoPruneConfig{NeverAccessedMaxDays: 30})
+	pruned, err := store.AutoPrunePolicy(AutoPruneConfig{ApprovedIDs: allApprovedIDs(t, store), NeverAccessedMaxDays: 30})
 	if err != nil {
 		t.Fatalf("auto prune: %v", err)
 	}
@@ -195,7 +195,7 @@ func TestMH001AReviewedCandidateManifestAndApproval(t *testing.T) {
 	insertRetentionFixture(t, dm, "cand-b", "memories", 1, 40)
 	dir := t.TempDir()
 	now := time.Now()
-	m, err := BuildMaintenanceManifest(dm.SQLDB(), dir, filepath.Join(dir, "db"), "", "soft_delete", now, 50)
+	m, err := BuildMaintenanceManifest(dm.SQLDB(), dir, filepath.Join(dir, "db"), "test-release", "soft_delete", now, 50)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,14 +216,14 @@ func TestMH001AReviewedCandidateManifestAndApproval(t *testing.T) {
 	if err := CreateApproval(dm, loaded, []string{"cand-a"}, now); err != nil {
 		t.Fatal(err)
 	}
-	applied, err := ApplyApprovedRetention(dm, path, "soft_delete", now, false)
+	applied, err := ApplyApprovedRetention(dm, path, "soft_delete", "test-release", now, false)
 	if err != nil || applied != 1 {
 		t.Fatalf("apply applied=%d err=%v", applied, err)
 	}
 	if activeCount(t, dm, "cand-a") != 0 || activeCount(t, dm, "cand-b") != 1 {
 		t.Error("only the approved candidate should be soft-deleted")
 	}
-	if _, err := ApplyApprovedRetention(dm, path, "soft_delete", now, false); err == nil {
+	if _, err := ApplyApprovedRetention(dm, path, "soft_delete", "test-release", now, false); err == nil {
 		t.Error("consumed approval must not be replayable")
 	}
 }
@@ -274,7 +274,7 @@ func newApprovalFixture(t *testing.T) (*DatabaseManager, string, string) {
 	insertRetentionFixture(t, dm, "ap-a", "memories", 1, 40)
 	insertRetentionFixture(t, dm, "ap-b", "memories", 1, 40)
 	insertRetentionFixture(t, dm, "ap-new", "memories", 1, 40)
-	m, err := BuildMaintenanceManifest(dm.SQLDB(), "ws-a", "db-a", "", "soft_delete", time.Now(), 50)
+	m, err := BuildMaintenanceManifest(dm.SQLDB(), "ws-a", "db-a", "test-release", "soft_delete", time.Now(), 50)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,7 +290,7 @@ func TestMH001AApprovalSubcases(t *testing.T) {
 
 	t.Run("missing approval", func(t *testing.T) {
 		dm, path, _ := newApprovalFixture(t)
-		if _, err := ApplyApprovedRetention(dm, path, "soft_delete", now, false); err == nil {
+		if _, err := ApplyApprovedRetention(dm, path, "soft_delete", "test-release", now, false); err == nil {
 			t.Error("missing approval must refuse")
 		}
 	})
@@ -304,7 +304,7 @@ func TestMH001AApprovalSubcases(t *testing.T) {
 		a := approvalRow(t, dm, digest)
 		a["manifest_digest"] = "wrong"
 		saveApprovalRow(t, dm, digest, a)
-		if _, err := ApplyApprovedRetention(dm, path, "soft_delete", now, false); err == nil {
+		if _, err := ApplyApprovedRetention(dm, path, "soft_delete", "test-release", now, false); err == nil {
 			t.Error("wrong digest must refuse")
 		}
 	})
@@ -318,7 +318,7 @@ func TestMH001AApprovalSubcases(t *testing.T) {
 		a := approvalRow(t, dm, digest)
 		a["database_id"] = map[string]interface{}{"workspace": "other"}
 		saveApprovalRow(t, dm, digest, a)
-		if _, err := ApplyApprovedRetention(dm, path, "soft_delete", now, false); err == nil {
+		if _, err := ApplyApprovedRetention(dm, path, "soft_delete", "test-release", now, false); err == nil {
 			t.Error("wrong database identity must refuse")
 		}
 	})
@@ -332,7 +332,7 @@ func TestMH001AApprovalSubcases(t *testing.T) {
 		a := approvalRow(t, dm, digest)
 		a["expires_at"] = float64(now.Add(-time.Hour).Unix())
 		saveApprovalRow(t, dm, digest, a)
-		if _, err := ApplyApprovedRetention(dm, path, "soft_delete", now, false); err == nil {
+		if _, err := ApplyApprovedRetention(dm, path, "soft_delete", "test-release", now, false); err == nil {
 			t.Error("expired approval must refuse")
 		}
 	})
@@ -343,7 +343,7 @@ func TestMH001AApprovalSubcases(t *testing.T) {
 		if err := CreateApproval(dm, m, []string{"ap-a"}, now); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := ApplyApprovedRetention(dm, path, "hard_delete", now, false); err == nil {
+		if _, err := ApplyApprovedRetention(dm, path, "hard_delete", "test-release", now, false); err == nil {
 			t.Error("soft approval must not authorise hard deletion")
 		}
 		_ = digest
@@ -355,7 +355,7 @@ func TestMH001AApprovalSubcases(t *testing.T) {
 		if err := CreateApproval(dm, m, []string{"ap-a"}, now); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := ApplyApprovedRetention(dm, path, "soft_delete", now, false); err != nil {
+		if _, err := ApplyApprovedRetention(dm, path, "soft_delete", "test-release", now, false); err != nil {
 			t.Fatal(err)
 		}
 		if activeCount(t, dm, "ap-a") != 0 || activeCount(t, dm, "ap-b") != 1 || activeCount(t, dm, "ap-new") != 1 {
@@ -375,7 +375,7 @@ func TestMH001AApprovalSubcases(t *testing.T) {
 		if err := dm.MarkMemoryAccessed("ap-b", now); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := ApplyApprovedRetention(dm, path, "soft_delete", now, false); err != nil {
+		if _, err := ApplyApprovedRetention(dm, path, "soft_delete", "test-release", now, false); err != nil {
 			t.Fatal(err)
 		}
 		if activeCount(t, dm, "ap-a") != 1 || activeCount(t, dm, "ap-b") != 1 {
@@ -392,7 +392,7 @@ func TestMH001AApprovalSubcases(t *testing.T) {
 		if _, err := dm.SQLDB().Exec(`INSERT INTO system_audit_log (id,level,component,message,created_at) VALUES ('deg-1','error','retrieval','access_write_failed',?)`, now.Add(time.Minute).Unix()); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := ApplyApprovedRetention(dm, path, "soft_delete", now, false); err == nil {
+		if _, err := ApplyApprovedRetention(dm, path, "soft_delete", "test-release", now, false); err == nil {
 			t.Error("known access degradation after approval must require fresh review")
 		}
 	})
@@ -403,13 +403,13 @@ func TestMH001AApprovalSubcases(t *testing.T) {
 		if err := CreateApproval(dm, m, []string{"ap-a"}, now); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := ApplyApprovedRetention(dm, path, "soft_delete", now, false); err != nil {
+		if _, err := ApplyApprovedRetention(dm, path, "soft_delete", "test-release", now, false); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := dm.SQLDB().Exec(`UPDATE memories SET deleted_at=NULL WHERE id='ap-a'`); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := ApplyApprovedRetention(dm, path, "soft_delete", now, false); err == nil {
+		if _, err := ApplyApprovedRetention(dm, path, "soft_delete", "test-release", now, false); err == nil {
 			t.Error("consumed approval must not be replayable after restore")
 		}
 	})
@@ -420,14 +420,14 @@ func TestMH001AApprovalSubcases(t *testing.T) {
 		if err := CreateApproval(dm, m, []string{"ap-a"}, now); err != nil {
 			t.Fatal(err)
 		}
-		n, err := ApplyApprovedRetention(dm, path, "soft_delete", now, true)
+		n, err := ApplyApprovedRetention(dm, path, "soft_delete", "test-release", now, true)
 		if err != nil || n != 1 {
 			t.Fatalf("dry run applied=%d err=%v", n, err)
 		}
 		if activeCount(t, dm, "ap-a") != 1 {
 			t.Fatal("dry run mutated the row")
 		}
-		if _, err := ApplyApprovedRetention(dm, path, "soft_delete", now, false); err != nil {
+		if _, err := ApplyApprovedRetention(dm, path, "soft_delete", "test-release", now, false); err != nil {
 			t.Fatal(err)
 		}
 		if activeCount(t, dm, "ap-a") != 0 {

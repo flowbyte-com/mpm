@@ -80,6 +80,73 @@ func isMachineMode(args []string) bool {
 	return len(args) >= 2 && args[1] == "call"
 }
 
+// previewRequiresExistingDB reports whether this invocation is a read-only
+// maintenance preview that must not create a missing database.
+func previewRequiresExistingDB(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	if args[0] == "gc" && containsArg(args, "--dry-run") {
+		return true
+	}
+	if args[0] == "prune" && containsArg(args, "--dry-run") {
+		return true
+	}
+	if len(args) >= 2 && args[0] == "ops" {
+		if args[1] == "maintain" && containsArg(args, "--dry-run") {
+			return true
+		}
+		if len(args) >= 3 && args[1] == "maintenance" && args[2] == "preview" {
+			return true
+		}
+	}
+	if len(args) >= 2 && args[0] == "call" && args[1] == "mpm_system" {
+		for i, arg := range args {
+			if arg == "--payload" && i+1 < len(args) {
+				var p struct {
+					Action string `json:"action"`
+					Params struct {
+						DryRun *bool `json:"dry_run"`
+					} `json:"params"`
+				}
+				if json.Unmarshal([]byte(args[i+1]), &p) == nil && p.Action == "gc_run" {
+					if p.Params.DryRun == nil || *p.Params.DryRun {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func containsArg(args []string, want string) bool {
+	for _, a := range args {
+		if a == want {
+			return true
+		}
+	}
+	return false
+}
+
+// refuseMissingDBForPreview runs before any database-opening path that can
+// initialise persistent state. It returns true when main must exit.
+func refuseMissingDBForPreview(args []string) bool {
+	if !previewRequiresExistingDB(args) {
+		return false
+	}
+	_, dbPath, err := config.ResolveTarget("")
+	if err != nil {
+		usererror.Error("preview unavailable: %v", err)
+		return true
+	}
+	if _, err := os.Stat(dbPath); err != nil {
+		usererror.Error("preview unavailable: database %s is missing; read-only maintenance will not create it", dbPath)
+		return true
+	}
+	return false
+}
+
 // startTime is the wall-clock timestamp of process entry — used for uptime display
 var startTime = time.Now()
 
@@ -383,6 +450,10 @@ func main() {
 			fmt.Fprintln(os.Stderr, "fatal:", err)
 			os.Exit(1)
 		}
+	}
+
+	if refuseMissingDBForPreview(os.Args[1:]) {
+		os.Exit(1)
 	}
 
 	// Initialize global mode manager
