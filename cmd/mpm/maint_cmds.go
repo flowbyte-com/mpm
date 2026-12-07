@@ -744,7 +744,7 @@ func handleMaintain(args []string) int {
 		}
 
 		fmt.Println("\n🧠 Running self-maintenance...")
-		stats, statErr := dm.RunSelfMaintenance("--skip-retention")
+		stats, statErr := dm.RunSelfMaintenance(mpminternal.ApprovedFollowupMode)
 		if stats != nil {
 			fmt.Printf("   Decayed weights:      %v\n", stats["decayed_weights"])
 			fmt.Printf("   Pruned total:        %v\n", stats["pruned_total"])

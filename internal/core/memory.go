@@ -2346,6 +2346,12 @@ type MaintenanceStats struct {
 	Errors []string `json:"errors,omitempty"`
 }
 
+// ApprovedFollowupMode requests the post-approval follow-up maintenance
+// pass. Decay and review still run; retention mutations are skipped because
+// ApplyApprovedRetention already performed them atomically with approval
+// consumption. It is an in-process API value, not a CLI option.
+const ApprovedFollowupMode = "approved-followup"
+
 // RunSelfMaintenance runs all self-improvement processes.
 //
 // It returns the statistics it managed to produce AND an error naming every
@@ -2357,7 +2363,7 @@ type MaintenanceStats struct {
 // returned nil — so `mpm ops maintain` printed "complete" and exited 0 while
 // decay, pruning or consolidation had not run at all.
 func (s *MemoryStore) RunSelfMaintenance(approvedIDs ...string) (*MaintenanceStats, error) {
-	skipRetention := len(approvedIDs) > 0 && approvedIDs[0] == "--skip-retention"
+	skipRetention := len(approvedIDs) > 0 && approvedIDs[0] == ApprovedFollowupMode
 	if skipRetention {
 		approvedIDs = nil
 	}

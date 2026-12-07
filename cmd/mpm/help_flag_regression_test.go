@@ -104,10 +104,31 @@ func TestHelpFlag_NeverMutates(t *testing.T) {
 		})
 	}
 
-	// Sanity: a REAL prune still deletes the expired row (the fix must not
-	// have neutered the operation itself).
-	if _, code := run("prune"); code != 0 {
-		t.Fatalf("real prune exited %d", code)
+	// Sanity: a REAL, reviewed prune still deletes the expired row (the fix
+	// must not have neutered the operation itself). Unreviewed prune is now
+	// refused by the reviewed-candidate gate (B1).
+	previewOut, code := run("ops", "maintenance", "preview", "soft_delete")
+	if code != 0 {
+		t.Fatalf("maintenance preview exited %d: %s", code, previewOut)
+	}
+	var manifestPath, digest string
+	for _, line := range strings.Split(previewOut, "\n") {
+		if strings.HasPrefix(line, "Manifest: ") {
+			manifestPath = strings.TrimSpace(strings.TrimPrefix(line, "Manifest: "))
+		}
+		if strings.HasPrefix(line, "Digest: ") {
+			digest = strings.TrimSpace(strings.TrimPrefix(line, "Digest: "))
+		}
+	}
+	if manifestPath == "" || digest == "" {
+		t.Fatalf("preview did not report manifest and digest: %s", previewOut)
+	}
+	probeID := strings.TrimSpace(sqliteQuery(`SELECT id FROM memories WHERE content='d5 expiry probe';`))
+	if approveOut, code := run("ops", "maintenance", "approve", "--manifest="+manifestPath, "--ids="+probeID); code != 0 {
+		t.Fatalf("approve exited %d: %s", code, approveOut)
+	}
+	if _, code := run("prune", "--manifest="+manifestPath, "--approval="+digest); code != 0 {
+		t.Fatalf("real reviewed prune exited %d", code)
 	}
 	if got := sqliteQuery(`SELECT count(*) FROM memories WHERE content='d5 expiry probe' AND deleted_at IS NULL;`); got != "0" {
 		t.Errorf("real prune did not retire expired row; active remaining = %s", got)
