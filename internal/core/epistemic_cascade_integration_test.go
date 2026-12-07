@@ -186,8 +186,8 @@ func TestIntegration_E2E_FoundationToWakeDelivery(t *testing.T) {
 	past := time.Now().Add(-1 * time.Hour)
 	for _, tid := range theoryIDs {
 		meta := map[string]interface{}{
-			"kind":             "cascade",
-			"theory_id":        tid,
+			"kind":              "cascade",
+			"theory_id":         tid,
 			"cascade_theory_id": tid,
 		}
 		_, err := dm.ScheduleWake(
@@ -347,10 +347,11 @@ func TestIntegration_GlobalRuleAsFoundationNotCascaded(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 // TestIntegration_RecursiveDepthChain verifies a chain where:
-//   depth-0: memory M is foundation
-//   depth-1: theory T1 materializes (depends on M)
-//   depth-2: theory T2 materializes (depends on T1) — M→T1→T2 chain
-//   depth-3: theory T3 materializes (depends on T2) — chain continues
+//
+//	depth-0: memory M is foundation
+//	depth-1: theory T1 materializes (depends on M)
+//	depth-2: theory T2 materializes (depends on T1) — M→T1→T2 chain
+//	depth-3: theory T3 materializes (depends on T2) — chain continues
 //
 // This exercises the recursive discovery path: T1's invalidation (when
 // M is shredded) should discover T2 as a downstream of T1, and T2's
@@ -420,7 +421,7 @@ func TestIntegration_RecursiveDepthChain(t *testing.T) {
 	// T1 itself (not the cascade theory) is now invalidated — shred T1.
 	// Note: T1 is still a valid memory (pending theory). We simulate the
 	// invalidation by shredding the original T1 memory.
-	_, err = dm.ShredMemoryWithCascade(t1ID)
+	_, err = dm.ResolveTheory(t1ID, "refuted", "disproven")
 	require.NoError(t, err)
 
 	rowsT1 := outboxRowsFor(t, dm, t1ID)
@@ -431,7 +432,7 @@ func TestIntegration_RecursiveDepthChain(t *testing.T) {
 	assert.Equal(t, 1, report2.Materialized)
 
 	// T2 shredded → T3 intent.
-	_, err = dm.ShredMemoryWithCascade(t2ID)
+	_, err = dm.ResolveTheory(t2ID, "refuted", "disproven")
 	require.NoError(t, err)
 
 	rowsT2 := outboxRowsFor(t, dm, t2ID)
@@ -442,7 +443,7 @@ func TestIntegration_RecursiveDepthChain(t *testing.T) {
 	assert.Equal(t, 1, report3.Materialized)
 
 	// T3 shredded → no downstream (leaf).
-	_, err = dm.ShredMemoryWithCascade(t3ID)
+	_, err = dm.ResolveTheory(t3ID, "refuted", "disproven")
 	require.NoError(t, err)
 
 	rowsT3 := outboxRowsFor(t, dm, t3ID)

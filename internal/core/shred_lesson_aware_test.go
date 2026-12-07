@@ -68,7 +68,7 @@ func TestShredMemory_LessonLifecycle(t *testing.T) {
 	}
 
 	// Shred via the unified entry point.
-	require.NoError(t, ShredMemory(dm.db, id))
+	require.NoError(t, dm.ShredLesson(id))
 
 	// Verify truly gone from lessons_base (the core contract).
 	require.NoError(t, dm.db.QueryRow(
@@ -144,7 +144,7 @@ func TestShredMemory_MixedSequence(t *testing.T) {
 	require.NoError(t, err)
 
 	// Shred lesson first.
-	require.NoError(t, ShredMemory(dm.db, lesson.ID))
+	require.NoError(t, dm.ShredLesson(lesson.ID))
 	// Verify only the lesson is gone.
 	var lCount, mCount int
 	require.NoError(t, dm.db.QueryRow(
@@ -186,8 +186,8 @@ func TestShredMemory_FTSNoOrphans(t *testing.T) {
 	}
 
 	// Shred the first two.
-	require.NoError(t, ShredMemory(dm.db, ids[0]))
-	require.NoError(t, ShredMemory(dm.db, ids[1]))
+	require.NoError(t, dm.ShredLesson(ids[0]))
+	require.NoError(t, dm.ShredLesson(ids[1]))
 
 	// Count lessons_fts rows whose rowid matches lessons_base rowids
 	// for the surviving id — should be exactly 1.

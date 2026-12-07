@@ -109,7 +109,7 @@ func TestHelpFlag_NeverMutates(t *testing.T) {
 	if _, code := run("prune"); code != 0 {
 		t.Fatalf("real prune exited %d", code)
 	}
-	if got := sqliteQuery(`SELECT count(*) FROM memories WHERE content='d5 expiry probe';`); got != "0" {
-		t.Errorf("real prune did not remove expired row; remaining = %s", got)
+	if got := sqliteQuery(`SELECT count(*) FROM memories WHERE content='d5 expiry probe' AND deleted_at IS NULL;`); got != "0" {
+		t.Errorf("real prune did not retire expired row; active remaining = %s", got)
 	}
 }

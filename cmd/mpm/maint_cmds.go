@@ -561,11 +561,92 @@ func handleExport(args []string) int {
 	return 0
 }
 
+// handleMaintenance exposes the reviewed-candidate manifest/approval
+// workflow. It uses existing workspace run storage and system_config; no new
+// workflow service is introduced.
+func handleMaintenance(args []string) int {
+	if len(args) == 0 {
+		fmt.Println("Usage: mpm maintenance preview|approve")
+		return 1
+	}
+	dm := getDB()
+	if dm == nil {
+		return 1
+	}
+	dmManager, ok := dm.(*mpminternal.DatabaseManager)
+	if !ok {
+		return usererror.Error("maintenance workflow requires the shared DatabaseManager")
+	}
+	workspace := os.Getenv("MPM_WORKSPACE")
+	if workspace == "" {
+		workspace = filepath.Join(os.Getenv("HOME"), ".mpm")
+	}
+	dbPath := os.Getenv("MPM_DB_PATH")
+	if dbPath == "" {
+		dbPath = filepath.Join(workspace, "src", "db", "mpm.db")
+	}
+	switch args[0] {
+	case "preview":
+		operation := "soft_delete"
+		if len(args) > 1 {
+			operation = args[1]
+		}
+		m, err := mpminternal.BuildMaintenanceManifest(dm.SQLDB(), workspace, dbPath, "", operation, time.Now(), 50)
+		if err != nil {
+			return usererror.Error("maintenance preview: %v", err)
+		}
+		path := filepath.Join(workspace, "run", "maintenance", "manifests", m.ManifestDigest+".json")
+		if err := mpminternal.WriteManifest(path, m); err != nil {
+			return usererror.Error("maintenance preview: write manifest: %v", err)
+		}
+		fmt.Printf("Manifest: %s\nDigest: %s\nCandidate count: %d (preview: %d)\n", path, m.ManifestDigest, m.CandidateCount, m.PreviewCount)
+		return 0
+	case "approve":
+		fs := flag.NewFlagSet("maintenance-approve", flag.ContinueOnError)
+		manifestPath := fs.String("manifest", "", "manifest path")
+		ids := fs.String("ids", "", "comma-separated approved candidate ids, or @file")
+		operation := fs.String("operation", "soft_delete", "operation to approve")
+		if err := fs.Parse(args[1:]); err != nil {
+			return 1
+		}
+		if *manifestPath == "" || *ids == "" {
+			return usererror.Error("approve requires --manifest and --ids")
+		}
+		m, err := mpminternal.ReadManifest(*manifestPath)
+		if err != nil {
+			return usererror.Error("approve: %v", err)
+		}
+		if m.Operation != *operation {
+			return usererror.Error("approve: operation mismatch")
+		}
+		list := strings.Split(*ids, ",")
+		if strings.HasPrefix(*ids, "@") {
+			b, err := os.ReadFile(strings.TrimPrefix(*ids, "@"))
+			if err != nil {
+				return usererror.Error("approve: read ids: %v", err)
+			}
+			list = strings.Fields(strings.ReplaceAll(string(b), ",", " "))
+		}
+		for i := range list {
+			list[i] = strings.TrimSpace(list[i])
+		}
+		if err := mpminternal.CreateApproval(dmManager, m, list, time.Now()); err != nil {
+			return usererror.Error("approve: %v", err)
+		}
+		fmt.Printf("Approved %d candidate(s) for manifest %s (24h validity)\n", len(list), m.ManifestDigest)
+		return 0
+	}
+	return usererror.Error("unknown maintenance subcommand %q", args[0])
+}
+
 // handleMaintain runs self-improvement maintenance
 func handleMaintain(args []string) int {
 	fs := flag.NewFlagSet("maintain", flag.ContinueOnError)
 	review := fs.Bool("review", false, "Show memories for spaced reinforcement review")
 	days := fs.Int("days", 14, "Days since access for spaced reinforcement review")
+	dryRun := fs.Bool("dry-run", false, "Plan only; do not write persistent state")
+	manifestPath := fs.String("manifest", "", "Reviewed-candidate manifest path")
+	approvalDigest := fs.String("approval", "", "Approved manifest digest")
 	fs.Usage = func() {
 		fmt.Println("Usage: mpm maintain [options]")
 		fmt.Println("\nSelf-improvement options:")
@@ -578,6 +659,31 @@ func handleMaintain(args []string) int {
 	dm := getDB()
 	if dm == nil {
 		return 1
+	}
+
+	if *dryRun {
+		m, err := mpminternal.BuildMaintenanceManifest(dm.SQLDB(), "", "", "", "soft_delete", time.Now(), 50)
+		if err != nil {
+			return usererror.Error("maintain dry run: %v", err)
+		}
+		fmt.Printf("Dry run: candidate_count=%d preview_count=%d would_mutate=%v\n",
+			m.CandidateCount, m.PreviewCount, m.CandidateCount > 0)
+		return 0
+	}
+	if *manifestPath != "" || *approvalDigest != "" {
+		if *manifestPath == "" || *approvalDigest == "" {
+			return usererror.Error("approved maintenance requires both --manifest and --approval")
+		}
+		dmManager, ok := dm.(*mpminternal.DatabaseManager)
+		if !ok {
+			return usererror.Error("approved maintenance requires the shared DatabaseManager")
+		}
+		applied, err := mpminternal.ApplyApprovedRetention(dmManager, *manifestPath, "soft_delete", time.Now(), false)
+		if err != nil {
+			return usererror.Error("approved maintenance failed: %v", err)
+		}
+		fmt.Printf("Applied approved soft deletion to %d reviewed candidate(s)\n", applied)
+		return 0
 	}
 
 	if *review {

@@ -603,10 +603,12 @@ func TestCallHelpers_RunGC_DryRunOnEmptyDB(t *testing.T) {
 	dm := newTestDM(t)
 	out, err := dm.RunGC(GCOptions{DryRun: true})
 	require.NoError(t, err)
-	assert.True(t, out.Ran, "fresh DB → cooldown claim succeeds → Ran=true")
+	assert.True(t, out.DryRun)
+	assert.False(t, out.Ran, "dry run never claims an execution slot")
 	assert.False(t, out.CooldownSkip)
-	assert.Equal(t, 0, out.Scanned)
 	assert.Equal(t, 0, out.Updated, "dry run must not write")
+	assert.Equal(t, 0, out.CandidateCount)
+	assert.False(t, out.WouldMutate)
 	assert.Empty(t, out.DeadMemories)
 }
 
@@ -614,60 +616,47 @@ func TestCallHelpers_RunGC_CooldownSkipOnSecondCall(t *testing.T) {
 	dm := newTestDM(t)
 	first, err := dm.RunGC(GCOptions{DryRun: true})
 	require.NoError(t, err)
-	require.True(t, first.Ran, "first call must claim")
-
-	// Second call within 24h cooldown must be skipped.
+	require.False(t, first.CooldownSkip, "dry run must not claim cooldown")
 	second, err := dm.RunGC(GCOptions{DryRun: true})
 	require.NoError(t, err)
-	assert.False(t, second.Ran, "second call within cooldown must not claim")
-	assert.True(t, second.CooldownSkip, "second call must signal cooldown_skip")
-	assert.NotNil(t, second.LastGCRan, "second call must report the last successful GC timestamp")
+	assert.False(t, second.Ran)
+	assert.False(t, second.CooldownSkip, "a second dry run must still be available")
+	assert.Nil(t, second.LastGCRan)
 }
 
 func TestCallHelpers_RunGC_DryRunIdentifiesDead(t *testing.T) {
 	dm := newTestDM(t)
-	// Memory: weight=5, last accessed 365 days ago → will decay below 0
-	_, err := dm.ExecTracked(`INSERT INTO memories (id, collection, content, tags, weight, last_accessed_at, created_at) VALUES (?, 'memories', 'old fact', '[]', 5, CAST(strftime('%s','now', '-365 days') AS INTEGER), CAST(strftime('%s','now', '-400 days') AS INTEGER))`, 0, "mem-old")
+	_, err := dm.ExecTracked(`INSERT INTO memories (id, collection, content, tags, weight, created_at) VALUES (?, 'memories', 'dead fact', '[]', 0, CAST(strftime('%s','now','-400 days') AS INTEGER))`, 0, "mem-dead")
 	require.NoError(t, err)
-	// LTM memory: immune to decay (must NOT appear as dead)
-	_, err = dm.ExecTracked(`INSERT INTO memories (id, collection, content, tags, weight, is_long_term, last_accessed_at, created_at) VALUES (?, 'memories', 'permanent', '[]', 10, 1, CAST(strftime('%s','now', '-1000 days') AS INTEGER), CAST(strftime('%s','now', '-1000 days') AS INTEGER))`, 0, "mem-ltm")
+	_, err = dm.ExecTracked(`INSERT INTO memories (id, collection, content, tags, weight, is_long_term, created_at) VALUES (?, 'memories', 'permanent', '[]', 10, 1, CAST(strftime('%s','now','-1000 days') AS INTEGER))`, 0, "mem-ltm")
 	require.NoError(t, err)
-
 	out, err := dm.RunGC(GCOptions{DryRun: true})
 	require.NoError(t, err)
-	assert.True(t, out.Ran)
-	assert.GreaterOrEqual(t, out.Scanned, 2, "must scan both rows")
 	assert.Equal(t, 0, out.Updated, "dry run writes nothing")
-
-	// Dead previews must include the old non-LTM memory but NOT the LTM.
-	foundOld, foundLTM := false, false
+	foundDead, foundLTM := false, false
 	for _, d := range out.DeadMemories {
-		if id, _ := d["id"].(string); id == "mem-old" {
-			foundOld = true
+		if id, _ := d["id"].(string); id == "mem-dead" {
+			foundDead = true
 		}
 		if id, _ := d["id"].(string); id == "mem-ltm" {
 			foundLTM = true
 		}
 	}
-	assert.True(t, foundOld, "decayed non-LTM memory should appear as dead")
+	assert.True(t, foundDead, "already-dead memory should be previewed")
 	assert.False(t, foundLTM, "LTM memory must NEVER be flagged as dead")
 }
 
 func TestCallHelpers_RunGC_AppliesUpdatesWhenNotDryRun(t *testing.T) {
 	dm := newTestDM(t)
-	// High weight, very old — should decay but not die
-	_, err := dm.ExecTracked(`INSERT INTO memories (id, collection, content, tags, weight, last_accessed_at, created_at) VALUES (?, 'memories', 'mid-weight', '[]', 7, CAST(strftime('%s','now', '-30 days') AS INTEGER), CAST(strftime('%s','now', '-30 days') AS INTEGER))`, 0, "mem-mid")
+	_, err := dm.ExecTracked(`INSERT INTO memories (id, collection, content, tags, weight, created_at) VALUES (?, 'memories', 'mid-weight', '[]', 7, CAST(strftime('%s','now','-30 days') AS INTEGER))`, 0, "mem-mid")
 	require.NoError(t, err)
-
 	out, err := dm.RunGC(GCOptions{DryRun: false})
 	require.NoError(t, err)
 	assert.True(t, out.Ran)
-	assert.GreaterOrEqual(t, out.Updated, 1, "non-dry-run must apply weight updates")
-
-	// Verify the weight actually changed in the DB.
-	var newWeight int
-	require.NoError(t, dm.QueryRowTracked(`SELECT weight FROM memories WHERE id = ?`, "mem-mid").Scan(&newWeight))
-	assert.Less(t, newWeight, 7, "weight must decrease after decay")
+	assert.Equal(t, 0, out.Updated, "normal GC must not apply runtime-derived weight ageing")
+	var weight int
+	require.NoError(t, dm.QueryRowTracked(`SELECT weight FROM memories WHERE id = ?`, "mem-mid").Scan(&weight))
+	assert.Equal(t, 7, weight, "weight must remain unchanged")
 }
 
 func TestCallHelpers_RunGC_StaleTheorySweep(t *testing.T) {
@@ -688,7 +677,7 @@ func TestCallHelpers_RunGC_StaleTheorySweep(t *testing.T) {
 	// Dry run: flag only, never write.
 	dry, err := dm.RunGC(GCOptions{DryRun: true, StaleTheoryDays: 30})
 	require.NoError(t, err)
-	require.True(t, dry.Ran)
+	require.False(t, dry.Ran, "dry run must not claim an execution slot")
 	require.Equal(t, 2, len(dry.StaleTheories), "visible stale + expired ghost both flagged")
 	flagged := map[string]bool{}
 	for _, s := range dry.StaleTheories {
@@ -766,7 +755,7 @@ func TestRunGC_ZeroDecayCollectionsExempt(t *testing.T) {
 	}
 
 	require.NoError(t, dm.QueryRowTracked(`SELECT weight FROM memories WHERE id = 'mem-1'`).Scan(&w))
-	assert.Less(t, w, 3, "decayable collections still feel the forgetting curve")
+	assert.Equal(t, 3, w, "normal GC no longer applies runtime-derived weight ageing")
 }
 
 // TestShredMemory_BroadSweepCoversPiGap is the regression test for the
@@ -998,8 +987,8 @@ func TestPruneCascadeOutbox(t *testing.T) {
 	dm := newTestDM(t)
 
 	now := time.Now().Unix()
-	old := now - 60*86400      // 60 days ago
-	fresh := now - 1*86400      // 1 day ago
+	old := now - 60*86400  // 60 days ago
+	fresh := now - 1*86400 // 1 day ago
 
 	// Seed: 4 terminal intents (2 old materialized, 1 old failed, 1 fresh materialized)
 	//       + 2 live intents (1 old pending, 1 old processing)

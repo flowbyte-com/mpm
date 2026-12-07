@@ -667,22 +667,22 @@ func (dm *DatabaseManager) ShredMemoryWithCascade(memoryID string) (map[string]i
 		return nil, fmt.Errorf("memory_id is required")
 	}
 
-	// Probe lessons_base first. If the id is a lesson, route through
-	// the lessons view (lessons_cascade test) and return lesson_id.
+	// MH-001A: generic shred must not cross domain boundaries. Lessons,
+	// decisions, theories, skills, directives, curated collections, LTM,
+	// terminal states and the synthetic cohort are protected here.
+	protected, err := IsGenericRetentionProtected(dm.db, memoryID)
+	if err != nil {
+		return nil, err
+	}
+	if protected {
+		return nil, fmt.Errorf("shred: id %s is domain-protected; use its domain-specific retention operation", memoryID)
+	}
 	var lessonCount int
 	if err := dm.db.QueryRow(`SELECT COUNT(*) FROM lessons_base WHERE id = ?`, memoryID).Scan(&lessonCount); err != nil {
 		return nil, fmt.Errorf("shred: probe lessons_base: %w", err)
 	}
 	if lessonCount > 0 {
-		if _, err := dm.db.Exec(`DELETE FROM lessons WHERE id = ?`, memoryID); err != nil {
-			return nil, fmt.Errorf("shred: delete from lessons: %w", err)
-		}
-		dm.logShredTombstone(memoryID, "lessons")
-		return map[string]interface{}{
-			"success":   true,
-			"lesson_id": memoryID,
-			"shredded":  true,
-		}, nil
+		return nil, fmt.Errorf("shred: id %s is a lesson; use mpm lesson shred", memoryID)
 	}
 
 	// Pull the challenged_theory_id out of metadata BEFORE deleting the
@@ -850,6 +850,14 @@ func (dm *DatabaseManager) logShredTombstone(memoryID, collection string) {
 func (dm *DatabaseManager) SoftDeleteMemory(memoryID string) (map[string]interface{}, error) {
 	if memoryID == "" {
 		return nil, fmt.Errorf("memory_id is required")
+	}
+
+	protected, err := IsGenericRetentionProtected(dm.db, memoryID)
+	if err != nil {
+		return nil, err
+	}
+	if protected {
+		return nil, fmt.Errorf("delete: id %s is domain-protected; use its domain-specific retention operation", memoryID)
 	}
 
 	// Defense Triad rule 3: read-back proves the mutation landed. A silent

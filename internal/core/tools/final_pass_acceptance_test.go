@@ -436,6 +436,14 @@ func TestAcceptance_C_LargeMemory_BoundedByDefault_FullOnDemand(t *testing.T) {
 	// shred surface: permanent deletion is operator-only (see
 	// operatorOnlyShredError), so the cleanup goes through the
 	// DatabaseManager primitive the CLI verb uses.
+	// MH-001A: clear access-derived protection on this disposable
+	// fixture before exercising the operator shred primitive.
+	if _, err := dm.SQLDB().Exec(`DELETE FROM retrieval_metadata WHERE node_id=?`, memID); err != nil {
+		t.Fatalf("clear retrieval metadata: %v", err)
+	}
+	if _, err := dm.SQLDB().Exec(`UPDATE memories SET last_accessed_at=NULL WHERE id=?`, memID); err != nil {
+		t.Fatalf("clear access marker: %v", err)
+	}
 	if _, err := dm.ShredMemoryWithCascade(memID); err != nil {
 		t.Fatalf("shred: %v", err)
 	}

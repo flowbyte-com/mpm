@@ -323,14 +323,6 @@ var barePoolAllowlist = []barePoolEntry{
 		SQL:   "PRAGMA wal_checkpoint(TRUNCATE)",
 		Why:   reasonPropagated,
 		Count: 1},
-	{File: "cmd/mpm/handlers_gc.go",
-		SQL:   "DELETE FROM memories WHERE deleted_at IS NOT NULL AND deleted_at < strftime('%s','now', '-30 days') AND",
-		Why:   reasonPropagated,
-		Count: 1},
-	{File: "cmd/mpm/handlers_gc.go",
-		SQL:   "INSERT INTO system_config (key, raw_json, content_hash) VALUES ('last_gc_at', ?, '') ON CONFLICT(key) DO UPDATE SET raw_json = excluded.raw_json, updated_at = CAST(strftime('%s','now') AS INTEGER) WHERE ( system_config.raw_json IS NULL OR json_extract(system_config.raw_json, '$.updated_at') IS NULL OR datetime(json_extract(system_config.raw_json, '$.updated_at')) < datetime('now', '-' || ? || ' hours') )",
-		Why:   reasonPropagated,
-		Count: 1},
 	{File: "cmd/mpm/handlers_restore.go",
 		SQL:   "UPDATE memories SET deleted_at = NULL, weight = MAX(?, 1) WHERE id = ?",
 		Why:   reasonPropagated,
@@ -590,14 +582,6 @@ var barePoolAllowlist = []barePoolEntry{
 		SQL:   "DROP TRIGGER IF EXISTS",
 		Why:   reasonStartupDDL,
 		Count: 1},
-	{File: "internal/core/gc_tools.go",
-		SQL:   "INSERT INTO system_config (key, raw_json, content_hash) VALUES ('last_gc_at', ?, '') ON CONFLICT(key) DO UPDATE SET raw_json = excluded.raw_json, updated_at = CAST(strftime('%s','now') AS INTEGER) WHERE ( system_config.raw_json IS NULL OR json_extract(system_config.raw_json, '$.updated_at') IS NULL OR datetime(json_extract(system_config.raw_json, '$.updated_at')) < datetime('now', '-' || ? || ' hours') )",
-		Why:   reasonPropagated,
-		Count: 1},
-	{File: "internal/core/gc_tools.go",
-		SQL:   "UPDATE memories SET runtime_seconds_since_access = CASE WHEN runtime_last_accrued_at IS NULL OR runtime_last_accrued_at <= 0 THEN CASE WHEN last_accessed_at IS NOT NULL AND last_accessed_at > 0 THEN MAX(0, CAST(strftime('%s','now') AS INTEGER) - last_accessed_at) WHEN created_at IS NOT NULL AND created_at > 0 THEN MAX(0, CAST(strftime('%s','now') AS INTEGER) - created_at) ELSE 0 END ELSE runtime_seconds_since_access + MIN( CAST(strftime('%s','now') AS INTEGER) - runtime_last_accrued_at, CAST(? AS INTEGER) ) END, runtime_last_accrued_at = CAST(strftime('%s','now') AS INTEGER) WHERE deleted_at IS NULL",
-		Why:   reasonPropagated,
-		Count: 1},
 	{File: "internal/core/handoff.go",
 		SQL:   "DELETE FROM session_handoffs WHERE created_at < CAST(strftime('%s','now', '-' || ? || ' days') AS INTEGER)",
 		Why:   reasonBestEffort,
@@ -659,10 +643,6 @@ var barePoolAllowlist = []barePoolEntry{
 		Func:  "BackfillLTMFlags"},
 	{File: "internal/core/memory.go",
 		SQL:   "UPDATE topics SET is_active = 0, updated_at = CAST(strftime('%s','now') AS INTEGER) WHERE id = ?",
-		Why:   reasonPropagated,
-		Count: 1},
-	{File: "internal/core/memory_tools.go",
-		SQL:   "DELETE FROM lessons WHERE id = ?",
 		Why:   reasonPropagated,
 		Count: 1},
 	{File: "internal/core/migrate_md.go",
@@ -776,18 +756,6 @@ var barePoolAllowlist = []barePoolEntry{
 	{File: "internal/core/wake_tools.go",
 		SQL:   "INSERT INTO scheduled_wakes (id, target_time, reason, theory_id, fired, created_by, metadata) VALUES (?, ?, ?, NULL, 0, ?, ?)",
 		Why:   reasonPropagated,
-		Count: 1},
-	{File: "internal/core/web_db.go",
-		SQL:   "DELETE FROM memories WHERE AND last_accessed_at IS NULL AND reinforcement_count = 0 AND weight = 1 AND is_long_term = 0 AND deleted_at IS NULL",
-		Why:   reasonBestEffort,
-		Count: 1},
-	{File: "internal/core/web_db.go",
-		SQL:   "DELETE FROM memories WHERE created_at < ? AND deleted_at IS NULL AND AND",
-		Why:   reasonBestEffort,
-		Count: 1},
-	{File: "internal/core/web_db.go",
-		SQL:   "DELETE FROM memories WHERE expires_at IS NOT NULL AND expires_at < strftime('%s','now') AND",
-		Why:   reasonBestEffort,
 		Count: 1},
 	{File: "internal/core/web_db.go",
 		SQL:   "UPDATE memories SET reinforcement_count = MAX(reinforcement_count - ?, 0), weight = MAX(weight - ?, 1), last_accessed_at = CAST(strftime('%s','now') AS INTEGER), runtime_seconds_since_access = 0, runtime_last_accrued_at = CAST(strftime('%s','now') AS INTEGER) WHERE id = ? AND deleted_at IS NULL",
@@ -1523,24 +1491,20 @@ var migrationVerbs = []string{
 //     It writes absolute values. Its name carries "promote", which the
 //     vocabulary excludes because `PromoteMemory` shares it.
 var barePoolMigrationExceptions = map[string]string{
-	"cmd/mpm/backfill_embeddings.go::updateMemoryEmbedding":
-		"the per-row update inside the operator-driven embedding backfill COMMAND; it runs only when an " +
-			"operator runs the backfill, writes an absolute embedding value, and converges on a rerun",
+	"cmd/mpm/backfill_embeddings.go::updateMemoryEmbedding": "the per-row update inside the operator-driven embedding backfill COMMAND; it runs only when an " +
+		"operator runs the backfill, writes an absolute embedding value, and converges on a rerun",
 
-	"internal/core/embedding_migration.go::markSyntheticTheories":
-		"step 3 of the sentinel-gated RunMigration, whose orchestrator short-circuits on the " +
-			"embedding_migration_log sentinel row; it writes the absolute value synthetic=1. The verb " +
-			"'mark' is shared with user paths (MarkHandoffRead), so it cannot be in the vocabulary",
+	"internal/core/embedding_migration.go::markSyntheticTheories": "step 3 of the sentinel-gated RunMigration, whose orchestrator short-circuits on the " +
+		"embedding_migration_log sentinel row; it writes the absolute value synthetic=1. The verb " +
+		"'mark' is shared with user paths (MarkHandoffRead), so it cannot be in the vocabulary",
 
-	"internal/core/embedding_migration.go::takeBackup":
-		"step 1 of the same sentinel-gated RunMigration: the pre-migration VACUUM INTO backup, which " +
-			"writes a timestamped FILE rather than a row. Its name carries 'backup', which is not a " +
-			"migration verb",
+	"internal/core/embedding_migration.go::takeBackup": "step 1 of the same sentinel-gated RunMigration: the pre-migration VACUUM INTO backup, which " +
+		"writes a timestamped FILE rather than a row. Its name carries 'backup', which is not a " +
+		"migration verb",
 
-	"internal/core/migrate_md.go::PromoteRawMemoryBatch":
-		"the operator-driven raw-memory promotion (mpm migrate); each row is promoted at most once " +
-			"because the promotion stamps status='approved', so a rerun only picks up newly pending rows. " +
-			"The verb 'promote' is shared with user paths (PromoteMemory), so it cannot be in the vocabulary",
+	"internal/core/migrate_md.go::PromoteRawMemoryBatch": "the operator-driven raw-memory promotion (mpm migrate); each row is promoted at most once " +
+		"because the promotion stamps status='approved', so a rerun only picks up newly pending rows. " +
+		"The verb 'promote' is shared with user paths (PromoteMemory), so it cannot be in the vocabulary",
 }
 
 // barePoolExceptionKey is the key form of an enumerated exception:

@@ -269,8 +269,8 @@ var simpleCommandOptions = []string{
 // maintenanceOptionNames is the vocabulary of the maintenance commands
 // (maint_cmds.go): prune, export and maintain.
 var maintenanceOptionNames = []string{
-	"collection", "days", "format", "never-accessed", "older-than", "output",
-	"review", "since", "until",
+	"approval", "collection", "days", "dry-run", "format", "ids", "manifest",
+	"never-accessed", "older-than", "operation", "output", "review", "since", "until",
 }
 
 // auditOptionNames is the vocabulary of `mpm audit`

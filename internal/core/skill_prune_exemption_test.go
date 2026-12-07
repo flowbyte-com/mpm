@@ -111,7 +111,7 @@ func p3SeedPruneFixture(t *testing.T, dm *DatabaseManager) p3PruneFixture {
 func p3RowExists(t *testing.T, dm *DatabaseManager, id string) bool {
 	t.Helper()
 	var n int
-	if err := dm.SQLDB().QueryRow(`SELECT COUNT(*) FROM memories WHERE id = ?`, id).Scan(&n); err != nil {
+	if err := dm.SQLDB().QueryRow(`SELECT COUNT(*) FROM memories WHERE id = ? AND deleted_at IS NULL`, id).Scan(&n); err != nil {
 		t.Fatalf("count %s: %v", id, err)
 	}
 	return n > 0
@@ -224,7 +224,11 @@ func TestPruneOlderThanLeavesDeliberateDeletionWorking(t *testing.T) {
 	if err := dm.ShredSkill(fx.packagedID); err != nil {
 		t.Fatalf("ShredSkill: %v", err)
 	}
-	if !p3RowExists(t, dm, fx.packagedID) {
+	var physicalRows int
+	if err := dm.SQLDB().QueryRow(`SELECT count(*) FROM memories WHERE id = ?`, fx.packagedID).Scan(&physicalRows); err != nil {
+		t.Fatalf("count skill row: %v", err)
+	}
+	if physicalRows != 1 {
 		t.Fatal("the soft shred removed the skill row; it must tombstone it")
 	}
 	var pkgRows int

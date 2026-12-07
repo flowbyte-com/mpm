@@ -835,9 +835,16 @@ func (dm *DatabaseManager) PruneExpired() (int, error) {
 	// Directives are exempt (issue #59, Option B), exactly as they are in
 	// PruneOlderThan and PruneNeverAccessed. A directive is standing
 	// policy; MPM does not reclaim directives automatically.
-	result, err := dm.db.Exec(`
-		DELETE FROM memories WHERE expires_at IS NOT NULL AND expires_at < strftime('%s','now') AND ` + DirectiveExclusionClause + `
-	`)
+	protected := ProtectedFromAutoPruneM
+	if HasTable(dm.db, "memory_reviews") {
+		protected += ReviewKeepProtectionM
+	}
+	result, err := dm.ExecTracked(`
+		UPDATE memories SET deleted_at = CAST(strftime('%s','now') AS INTEGER)
+		WHERE id IN (SELECT m.id FROM memories m
+			WHERE m.deleted_at IS NULL AND m.collection = 'memories'
+			  AND m.expires_at IS NOT NULL AND m.expires_at < CAST(strftime('%s','now') AS INTEGER)
+			  AND NOT `+protected+`)`, 5)
 	if err != nil {
 		return 0, err
 	}
@@ -945,19 +952,19 @@ func (dm *DatabaseManager) ShredMemory(id string) error {
 		return fmt.Errorf("shred: id is required")
 	}
 
-	// Probe lessons_base. Lessons path has no cascade hook (no
-	// reasoning dependents); use the existing standalone helper
-	// which already handles the lessons INSTEAD OF DELETE trigger.
+	protected, err := IsGenericRetentionProtected(dm.db, id)
+	if err != nil {
+		return err
+	}
+	if protected {
+		return fmt.Errorf("shred: id %s is domain-protected; use its domain-specific retention operation", id)
+	}
 	var lessonCount int
 	if err := dm.db.QueryRow(`SELECT COUNT(*) FROM lessons_base WHERE id = ?`, id).Scan(&lessonCount); err != nil {
 		return fmt.Errorf("shred: probe lessons_base: %w", err)
 	}
 	if lessonCount > 0 {
-		if err := ShredMemory(dm.db, id); err != nil {
-			return err
-		}
-		_, _ = dm.FireStaleFoundationWakes(id)
-		return nil
+		return fmt.Errorf("shred: id %s is a lesson; use mpm lesson shred", id)
 	}
 
 	// Memory path: DELETE + cascade intent enqueue in one tx. The
@@ -1455,11 +1462,11 @@ func (dm *DatabaseManager) GetMostUsedReferences(limit int) ([]map[string]interf
 			return nil, fmt.Errorf("scanning most-used reference row: %w", err)
 		}
 		out = append(out, map[string]interface{}{
-			"id":                id,
-			"title":             title,
-			"import_reason":     importReason,
-			"hits":              hits,
-			"distinct_queries":  distinctQueries,
+			"id":               id,
+			"title":            title,
+			"import_reason":    importReason,
+			"hits":             hits,
+			"distinct_queries": distinctQueries,
 		})
 	}
 	return out, rows.Err()
@@ -1733,32 +1740,32 @@ func (dm *DatabaseManager) GetMemoryStats() (map[string]interface{}, error) {
 			}
 			a := agent.String
 			ai, ok := agentIndex[a]
-				if !ok {
-					ai = len(agents)
-					agentIndex[a] = ai
-					agents = append(agents, isrAgent{agent: a})
+			if !ok {
+				ai = len(agents)
+				agentIndex[a] = ai
+				agents = append(agents, isrAgent{agent: a})
+			}
+			var mi int
+			found := false
+			for i, m := range agents[ai].models {
+				if m.model == model.String && m.compute == compute.String {
+					mi = i
+					found = true
+					break
 				}
-				var mi int
-				found := false
-				for i, m := range agents[ai].models {
-					if m.model == model.String && m.compute == compute.String {
-						mi = i
-						found = true
-						break
-					}
-				}
-				if !found {
-					mi = len(agents[ai].models)
-					agents[ai].models = append(agents[ai].models, isrModel{
-						model:   model.String,
-						compute: compute.String,
-					})
-				}
-				agents[ai].models[mi].personas = append(agents[ai].models[mi].personas, isrPersona{
-					persona: persona.String,
-					total:   total,
-					active:  active,
+			}
+			if !found {
+				mi = len(agents[ai].models)
+				agents[ai].models = append(agents[ai].models, isrModel{
+					model:   model.String,
+					compute: compute.String,
 				})
+			}
+			agents[ai].models[mi].personas = append(agents[ai].models[mi].personas, isrPersona{
+				persona: persona.String,
+				total:   total,
+				active:  active,
+			})
 		}
 
 		// Serialize to nested maps for JSON/display compatibility.
@@ -1836,12 +1843,17 @@ func (dm *DatabaseManager) GetMemoryStats() (map[string]interface{}, error) {
 // Deliberate removal is unaffected: `mpm skill delete` soft-shreds and
 // `mpm skill shred` hard-deletes, and both still work.
 func (dm *DatabaseManager) PruneOlderThan(beforeUnixSec int64) (int, error) {
-	result, err := dm.db.Exec(`
-		DELETE FROM memories
-		WHERE created_at < ? AND deleted_at IS NULL
-		  AND `+DirectiveExclusionClause+`
-		  AND `+SkillsExclusionClause,
-		beforeUnixSec)
+	protected := ProtectedFromAutoPruneM
+	if HasTable(dm.db, "memory_reviews") {
+		protected += ReviewKeepProtectionM
+	}
+	result, err := dm.ExecTracked(`
+		UPDATE memories SET deleted_at = CAST(strftime('%s','now') AS INTEGER)
+		WHERE id IN (SELECT m.id FROM memories m
+			WHERE m.deleted_at IS NULL AND m.collection = 'memories'
+			  AND m.created_at < ?
+			  AND NOT `+protected+`)
+	`, 5, beforeUnixSec)
 	if err != nil {
 		return 0, err
 	}
@@ -1854,15 +1866,19 @@ func (dm *DatabaseManager) PruneNeverAccessed() (int, error) {
 	// Directives are exempt (issue #59): they are policy, never
 	// "accessed" through the memory-read path, and must have no implicit
 	// reclamation route. See DirectiveExclusionClause.
-	result, err := dm.db.Exec(`
-		DELETE FROM memories
-		WHERE `+DirectiveExclusionClause+`
-		  AND last_accessed_at IS NULL
-		  AND reinforcement_count = 0
-		  AND weight = 1
-		  AND is_long_term = 0
-		  AND deleted_at IS NULL
-	`)
+	protected := ProtectedFromAutoPruneM
+	if HasTable(dm.db, "memory_reviews") {
+		protected += ReviewKeepProtectionM
+	}
+	result, err := dm.ExecTracked(`
+		UPDATE memories SET deleted_at = CAST(strftime('%s','now') AS INTEGER)
+		WHERE id IN (SELECT m.id FROM memories m
+			WHERE m.deleted_at IS NULL AND m.collection = 'memories'
+			  AND m.last_accessed_at IS NULL
+			  AND m.reinforcement_count = 0
+			  AND m.weight = 1
+			  AND m.is_long_term = 0
+			  AND NOT `+protected+`)`, 5)
 	if err != nil {
 		return 0, err
 	}

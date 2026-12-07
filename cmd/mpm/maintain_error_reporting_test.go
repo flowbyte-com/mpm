@@ -52,7 +52,7 @@ func seedAgedMemory(t *testing.T, dbPath, id string) {
 	}
 	if _, err := db.Exec(`
 		INSERT INTO memories (id, collection, content, tags, weight, metadata, created_at, updated_at)
-		VALUES (?, 'memories', 'aged maintenance fixture', '[]', 10, '{}', ?, ?)`,
+		VALUES (?, 'memories', 'aged maintenance fixture', '[]', 5, '{}', ?, ?)`,
 		id, old, old); err != nil {
 		t.Fatalf("seed %s: %v", id, err)
 	}

@@ -602,6 +602,7 @@ type CoreDB interface {
 	// fail the user-facing path.
 	RecordRetrieval(nodeID, nodeType string) error
 	RecordRetrievalSuccess(nodeID, nodeType string) error
+	MarkMemoryAccessed(id string, now time.Time) error
 	// RecordRetrievalDeferred records the retrieval WITHOUT blocking the
 	// caller.
 	//

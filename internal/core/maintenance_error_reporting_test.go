@@ -111,15 +111,15 @@ func newMaintTestStore(t *testing.T) (*DatabaseManager, *MemoryStore, *sql.DB) {
 	for i := 0; i < 20; i++ {
 		rows = append(rows, maintSeedRow{
 			id:           "decay-" + string(rune('a'+i)),
-			weight:       10,
-			lastAccessed: sql.NullInt64{Int64: old, Valid: true},
+			weight:       5,
+			lastAccessed: sql.NullInt64{},
 			createdAt:    old, updatedAt: old,
 		})
 	}
 	for i := 0; i < 10; i++ {
 		rows = append(rows, maintSeedRow{
 			id:        "prune-" + string(rune('a'+i)),
-			weight:    10,
+			weight:    1,
 			createdAt: old, updatedAt: old,
 		})
 	}
@@ -281,6 +281,9 @@ func TestRunSelfMaintenance_ConsolidateFailureIsReported(t *testing.T) {
 	// operations apart.
 	if _, err := db.Exec(`DELETE FROM memories WHERE id LIKE 'prune-%'`); err != nil {
 		t.Fatalf("clear the prunable fixture rows: %v", err)
+	}
+	if _, err := db.Exec(`DELETE FROM memories WHERE id LIKE 'decay-%'`); err != nil {
+		t.Fatalf("clear the decay fixture rows: %v", err)
 	}
 
 	injectFailure(t, db, "t_softdelete_fail", "deleted_at", "injected soft-delete failure")

@@ -99,11 +99,11 @@ func TestSetMemoryTTL_ClearWithZeroTime(t *testing.T) {
 func TestPruneExpired_RemovesExpiredRows(t *testing.T) {
 	dm := newTestDM(t)
 
-	liveID, err := dm.SaveMemory("default", "live", "", nil, nil, nil, false, 1)
+	liveID, err := dm.SaveMemory("memories", "live", "", nil, nil, nil, false, 1)
 	if err != nil {
 		t.Fatalf("SaveMemory live: %v", err)
 	}
-	deadID, err := dm.SaveMemory("default", "dead", "", nil, nil, nil, false, 1)
+	deadID, err := dm.SaveMemory("memories", "dead", "", nil, nil, nil, false, 1)
 	if err != nil {
 		t.Fatalf("SaveMemory dead: %v", err)
 	}
