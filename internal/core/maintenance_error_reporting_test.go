@@ -111,15 +111,15 @@ func newMaintTestStore(t *testing.T) (*DatabaseManager, *MemoryStore, *sql.DB) {
 	for i := 0; i < 20; i++ {
 		rows = append(rows, maintSeedRow{
 			id:           "decay-" + string(rune('a'+i)),
-			weight:       10,
-			lastAccessed: sql.NullInt64{Int64: old, Valid: true},
+			weight:       5,
+			lastAccessed: sql.NullInt64{},
 			createdAt:    old, updatedAt: old,
 		})
 	}
 	for i := 0; i < 10; i++ {
 		rows = append(rows, maintSeedRow{
 			id:        "prune-" + string(rune('a'+i)),
-			weight:    10,
+			weight:    1,
 			createdAt: old, updatedAt: old,
 		})
 	}
@@ -164,7 +164,7 @@ func failedOps(stats *MaintenanceStats) map[string]bool {
 func TestRunSelfMaintenance_SuccessReturnsNoError(t *testing.T) {
 	_, store, _ := newMaintTestStore(t)
 
-	stats, err := store.RunSelfMaintenance()
+	stats, err := store.RunSelfMaintenance(allApprovedIDs(t, store)...)
 	if err != nil {
 		t.Fatalf("a clean run returned an error: %v", err)
 	}
@@ -196,7 +196,7 @@ func TestRunSelfMaintenance_DecayFailureIsReported(t *testing.T) {
 	_, store, db := newMaintTestStore(t)
 	injectFailure(t, db, "t_decay_fail", "weight", "injected decay failure")
 
-	stats, err := store.RunSelfMaintenance()
+	stats, err := store.RunSelfMaintenance(allApprovedIDs(t, store)...)
 	if err == nil {
 		t.Fatal("a failed decay was reported as success")
 	}
@@ -231,7 +231,7 @@ func TestRunSelfMaintenance_PruneFailureIsReported(t *testing.T) {
 	_, store, db := newMaintTestStore(t)
 	injectFailure(t, db, "t_softdelete_fail", "deleted_at", "injected soft-delete failure")
 
-	stats, err := store.RunSelfMaintenance()
+	stats, err := store.RunSelfMaintenance(allApprovedIDs(t, store)...)
 	if err == nil {
 		t.Fatal("a failed prune was reported as success")
 	}
@@ -267,8 +267,8 @@ func TestRunSelfMaintenance_ConsolidateFailureIsReported(t *testing.T) {
 	for i := 0; i < 60; i++ {
 		rows = append(rows, maintSeedRow{
 			id:           "cluster-" + string(rune('A'+i%26)) + string(rune('a'+i/26)),
-			weight:       10,
-			lastAccessed: sql.NullInt64{Int64: now, Valid: true},
+			weight:       9,
+			lastAccessed: sql.NullInt64{},
 			createdAt:    now, updatedAt: now,
 			embedding: string(emb),
 		})
@@ -282,10 +282,13 @@ func TestRunSelfMaintenance_ConsolidateFailureIsReported(t *testing.T) {
 	if _, err := db.Exec(`DELETE FROM memories WHERE id LIKE 'prune-%'`); err != nil {
 		t.Fatalf("clear the prunable fixture rows: %v", err)
 	}
+	if _, err := db.Exec(`DELETE FROM memories WHERE id LIKE 'decay-%'`); err != nil {
+		t.Fatalf("clear the decay fixture rows: %v", err)
+	}
 
 	injectFailure(t, db, "t_softdelete_fail", "deleted_at", "injected soft-delete failure")
 
-	stats, err := store.RunSelfMaintenance()
+	stats, err := store.RunSelfMaintenance(allApprovedIDs(t, store)...)
 	if err == nil {
 		t.Fatal("a failed consolidation was reported as success")
 	}
@@ -313,7 +316,7 @@ func TestRunSelfMaintenance_ReviewCountFailureIsReported(t *testing.T) {
 		t.Fatalf("drop memory_reviews: %v", err)
 	}
 
-	stats, err := store.RunSelfMaintenance()
+	stats, err := store.RunSelfMaintenance(allApprovedIDs(t, store)...)
 	if err == nil {
 		t.Fatal("a failed backlog count was reported as success")
 	}
@@ -333,11 +336,12 @@ func TestRunSelfMaintenance_ReviewCountFailureIsReported(t *testing.T) {
 // operation depends on, so each one fails, and asserts the report names them.
 func TestRunSelfMaintenance_EveryFailureIsListed(t *testing.T) {
 	_, store, db := newMaintTestStore(t)
+	ids := allApprovedIDs(t, store)
 	if _, err := db.Exec(`DROP TABLE memories`); err != nil {
 		t.Fatalf("drop memories: %v", err)
 	}
 
-	stats, err := store.RunSelfMaintenance()
+	stats, err := store.RunSelfMaintenance(ids...)
 	if err == nil {
 		t.Fatal("a wholly failed maintenance was reported as success")
 	}
@@ -365,7 +369,7 @@ func TestDatabaseManagerRunSelfMaintenance_KeepsPartialStatsOnError(t *testing.T
 	dm, _, db := newMaintTestStore(t)
 	injectFailure(t, db, "t_decay_fail", "weight", "injected decay failure")
 
-	out, err := dm.RunSelfMaintenance()
+	out, err := dm.RunSelfMaintenance(allApprovedIDsForDM(t, dm)...)
 	if err == nil {
 		t.Fatal("the wrapper reported a failed maintenance as success")
 	}
@@ -389,7 +393,7 @@ func TestDatabaseManagerRunSelfMaintenance_KeepsPartialStatsOnError(t *testing.T
 func TestDatabaseManagerRunSelfMaintenance_SuccessOmitsErrorsKey(t *testing.T) {
 	dm, _, _ := newMaintTestStore(t)
 
-	out, err := dm.RunSelfMaintenance()
+	out, err := dm.RunSelfMaintenance(allApprovedIDsForDM(t, dm)...)
 	if err != nil {
 		t.Fatalf("a clean run returned an error: %v", err)
 	}
@@ -430,10 +434,13 @@ func seedConsolidationCluster(t *testing.T, db *sql.DB, prefix string, n int, we
 		if i == 0 {
 			w = weight0 // the best score, so index 0 is the survivor
 		}
+		if w >= 10 {
+			w = 9 // weight>=10 is mandatory LTM protection
+		}
 		rows = append(rows, maintSeedRow{
 			id:           id,
 			weight:       w,
-			lastAccessed: sql.NullInt64{Int64: now, Valid: true},
+			lastAccessed: sql.NullInt64{},
 			createdAt:    now - int64(i),
 			updatedAt:    now,
 			embedding:    string(emb),
@@ -479,7 +486,7 @@ func TestConsolidate_SuccessfulZeroRowUpdateIsNotCounted(t *testing.T) {
 		t.Fatalf("create trigger: %v", err)
 	}
 
-	n, err := store.ConsolidateMemories(0.85, 1)
+	n, err := store.ConsolidateMemories(0.85, 1, allApprovedIDs(t, store)...)
 	if err != nil {
 		t.Fatalf("a zero-row soft-delete returned an error (%v); it is a routine outcome, not a failure", err)
 	}
@@ -510,7 +517,7 @@ func TestConsolidate_AlreadyDeletedRowIsNotCounted(t *testing.T) {
 		t.Fatalf("create trigger: %v", err)
 	}
 
-	n, err := store.ConsolidateMemories(0.85, 1)
+	n, err := store.ConsolidateMemories(0.85, 1, allApprovedIDs(t, store)...)
 	if err != nil {
 		t.Fatalf("consolidate: %v", err)
 	}
@@ -540,7 +547,7 @@ func TestConsolidate_ConcurrentlyHardDeletedRowIsNotCounted(t *testing.T) {
 		t.Fatalf("create trigger: %v", err)
 	}
 
-	n, err := store.ConsolidateMemories(0.85, 1)
+	n, err := store.ConsolidateMemories(0.85, 1, allApprovedIDs(t, store)...)
 	if err != nil {
 		t.Fatalf("consolidate: %v", err)
 	}
@@ -558,7 +565,7 @@ func TestConsolidate_NormalConsolidationStillCounts(t *testing.T) {
 	ids := seedConsolidationCluster(t, db, "normal", members, 10, 5)
 
 	before := liveRows(t, db, "normal")
-	n, err := store.ConsolidateMemories(0.85, 1)
+	n, err := store.ConsolidateMemories(0.85, 1, allApprovedIDs(t, store)...)
 	if err != nil {
 		t.Fatalf("consolidate: %v", err)
 	}
@@ -589,7 +596,7 @@ func TestRunSelfMaintenance_ZeroRowConsolidationIsReportedAsZero(t *testing.T) {
 		t.Fatalf("create trigger: %v", err)
 	}
 
-	stats, err := store.RunSelfMaintenance()
+	stats, err := store.RunSelfMaintenance(allApprovedIDs(t, store)...)
 	if err != nil {
 		t.Fatalf("a zero-row consolidation must not fail the sweep: %v", err)
 	}

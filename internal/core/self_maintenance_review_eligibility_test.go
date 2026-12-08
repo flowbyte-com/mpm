@@ -110,7 +110,7 @@ func seedDirective(t *testing.T, dm *DatabaseManager, id string, ageDays int) {
 // review backlog it reported.
 func maintenanceForReview(t *testing.T, dm *DatabaseManager) int {
 	t.Helper()
-	stats, err := dm.RunSelfMaintenance()
+	stats, err := dm.RunSelfMaintenance(allApprovedIDsForDM(t, dm)...)
 	if err != nil {
 		t.Fatalf("RunSelfMaintenance: %v", err)
 	}

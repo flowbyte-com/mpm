@@ -186,7 +186,7 @@ type CoreDB interface {
 	PruneOlderThan(beforeUnixSec int64) (int, error)
 	PruneNeverAccessed() (int, error)
 	DecayWeights(policies map[string]DecayPolicy, intervalDays int) (int, error)
-	RunSelfMaintenance() (map[string]interface{}, error)
+	RunSelfMaintenance(approvedIDs ...string) (map[string]interface{}, error)
 
 	// ─── Topics ──────────────────────────────────────────────────────
 	CreateTopic(name, description, fromDate, toDate string) (string, error)
@@ -602,6 +602,7 @@ type CoreDB interface {
 	// fail the user-facing path.
 	RecordRetrieval(nodeID, nodeType string) error
 	RecordRetrievalSuccess(nodeID, nodeType string) error
+	MarkMemoryAccessed(id string, now time.Time) error
 	// RecordRetrievalDeferred records the retrieval WITHOUT blocking the
 	// caller.
 	//

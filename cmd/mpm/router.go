@@ -80,6 +80,7 @@ func NewRouter() *CommandRouter {
 		"export":       {Name: "export", Description: "Export memories to JSON (structured object with the package loss marker)", MinArgs: 0, Help: printExportHelp},
 		"integration":  {Name: "integration", Description: "Cross-framework config emitters (export-mcp)", MinArgs: 1},
 		"maintain":     {Name: "maintain", Description: "Run self-maintenance sweep", MinArgs: 0},
+		"maintenance":  {Name: "maintenance", Description: "Reviewed maintenance manifest workflow", MinArgs: 0},
 
 		// Review
 		"review": {Name: "review", Description: "Start spaced-repetition review", MinArgs: 0, Help: printReviewHelp},
@@ -1329,6 +1330,8 @@ func handleOps(args []string) int {
 		return 0
 	case "maintain":
 		return handleMaintain(append([]string{"maintain"}, subArgs...))
+	case "maintenance":
+		return handleMaintenance(subArgs)
 	case "lint":
 		return handleLint(subArgs)
 	case "synthesize":

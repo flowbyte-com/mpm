@@ -158,7 +158,7 @@ func init() {
 		"challenge": {"json", "j", "limit"},
 		"continue":  {"session-id"},
 		"decisions": cognitiveVerbOptions,
-		"gc":        {"json", "j", "dry-run", "aggressive", "review", "purge", "shred-negative", "max-age"},
+		"gc":        {"json", "j", "dry-run", "aggressive", "review", "purge", "shred-negative", "max-age", "manifest", "approval"},
 		"handoff":   {"json", "j", "session-id", "summary", "tag", "unread"},
 		// Pigeonholes 001. The vocabulary is the flag set parsed in
 		// cmd/mpm/pigeonhole_cmds.go; an unregistered option would be
@@ -269,8 +269,8 @@ var simpleCommandOptions = []string{
 // maintenanceOptionNames is the vocabulary of the maintenance commands
 // (maint_cmds.go): prune, export and maintain.
 var maintenanceOptionNames = []string{
-	"collection", "days", "format", "never-accessed", "older-than", "output",
-	"review", "since", "until",
+	"approval", "collection", "days", "dry-run", "format", "ids", "manifest",
+	"never-accessed", "older-than", "operation", "output", "review", "since", "until",
 }
 
 // auditOptionNames is the vocabulary of `mpm audit`

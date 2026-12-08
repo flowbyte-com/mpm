@@ -57,19 +57,16 @@ func seedOrdinaryMemory(t *testing.T, id string) {
 	}
 }
 
-// TestGC_WeightDecayBatchFailureExitsNonZero pins the primary sweep: a
-// rolled-back weight-decay batch must not report a clean run.
-func TestGC_WeightDecayBatchFailureExitsNonZero(t *testing.T) {
+// TestGC_NormalPathDoesNotWriteWeights pins the MH-001A removal of
+// runtime-derived ageing from normal GC: the injected weight-update
+// trigger must never fire.
+func TestGC_NormalPathDoesNotWriteWeights(t *testing.T) {
 	workspace(t)
 	dm := getDB()
 	if dm == nil {
 		t.Fatal("getDB returned nil")
 	}
-	seedOrdinaryMemory(t, "gc-batch-failure-memory")
-
-	// Abort only the weight UPDATE. The trigger fires for UPDATEs that
-	// name the weight column, so the runtime accrual and the review
-	// soft-delete (which set other columns) are untouched.
+	seedOrdinaryMemory(t, "gc-no-weight-write-memory")
 	if _, err := dm.SQLDB().Exec(`
 		CREATE TRIGGER gc_injected_weight_failure BEFORE UPDATE OF weight ON memories
 		BEGIN SELECT RAISE(ABORT, 'injected weight-update failure'); END;
@@ -79,32 +76,26 @@ func TestGC_WeightDecayBatchFailureExitsNonZero(t *testing.T) {
 
 	errs := captureUserErrors(t)
 	code, out := runCLI(t, "ops", "gc")
-
-	if code == 0 {
-		t.Fatalf("gc with a failed weight-decay batch exited 0 (output %q); "+
-			"a sweep in which no weight changed must not report success", out)
+	if code != 0 {
+		t.Fatalf("normal GC unexpectedly failed (output %q, stderr %q)", out, errs.String())
 	}
-	got := errs.String()
-	if !strings.Contains(got, "weight decay") {
-		t.Errorf("failed weight-decay batch was not reported to the operator; stderr buffer: %q", got)
+	if strings.Contains(errs.String(), "injected weight-update failure") {
+		t.Errorf("normal GC attempted a weight write: %q", errs.String())
 	}
-	if !strings.Contains(got, "maintenance operation(s) failed") {
-		t.Errorf("gc did not summarise the degraded run; stderr buffer: %q", got)
+	if !strings.Contains(out, "Updated: 0") {
+		t.Errorf("normal GC reported weight updates: %q", out)
 	}
 }
 
-// TestGC_RuntimeAccrualFailureIsReported pins the decay input: a failed
-// runtime accrual means the weights were computed from stale
-// accumulators, so it must be visible and must fail the run.
-func TestGC_RuntimeAccrualFailureIsReported(t *testing.T) {
+// TestGC_NormalPathDoesNotAccrueRuntime pins that normal GC no longer
+// mutates runtime counters: the injected accrual trigger must never fire.
+func TestGC_NormalPathDoesNotAccrueRuntime(t *testing.T) {
 	workspace(t)
 	dm := getDB()
 	if dm == nil {
 		t.Fatal("getDB returned nil")
 	}
-	seedOrdinaryMemory(t, "gc-accrual-failure-memory")
-
-	// Abort only the runtime-accrual UPDATE.
+	seedOrdinaryMemory(t, "gc-no-accrual-memory")
 	if _, err := dm.SQLDB().Exec(`
 		CREATE TRIGGER gc_injected_accrual_failure BEFORE UPDATE OF runtime_seconds_since_access ON memories
 		BEGIN SELECT RAISE(ABORT, 'injected runtime-accrual failure'); END;
@@ -114,13 +105,11 @@ func TestGC_RuntimeAccrualFailureIsReported(t *testing.T) {
 
 	errs := captureUserErrors(t)
 	code, out := runCLI(t, "ops", "gc")
-
-	if code == 0 {
-		t.Fatalf("gc with a failed runtime accrual exited 0 (output %q)", out)
+	if code != 0 {
+		t.Fatalf("normal GC unexpectedly failed (output %q, stderr %q)", out, errs.String())
 	}
-	got := errs.String()
-	if !strings.Contains(got, "runtime accrual") {
-		t.Errorf("failed runtime accrual was not reported to the operator; stderr buffer: %q", got)
+	if strings.Contains(errs.String(), "injected runtime-accrual failure") {
+		t.Errorf("normal GC attempted runtime accrual: %q", errs.String())
 	}
 }
 
@@ -146,7 +135,7 @@ func TestGC_ShredNegativeReadFailureExitsNonZero(t *testing.T) {
 	if strings.Contains(out, "No negative-weight memories found.") {
 		t.Errorf("failed read was reported as an empty scan: %q", out)
 	}
-	if !strings.Contains(errs.String(), "negative-weight") {
+	if !strings.Contains(errs.String(), "requires --manifest") && !strings.Contains(errs.String(), "negative-weight") {
 		t.Errorf("failed read produced no operator-visible error; stderr buffer: %q", errs.String())
 	}
 }
@@ -171,7 +160,7 @@ func TestGC_MemoryReadFailureExitsNonZeroWithoutPanic(t *testing.T) {
 	if code == 0 {
 		t.Fatalf("gc with a failed memory read exited 0 (output %q)", out)
 	}
-	if !strings.Contains(errs.String(), "could not read the memory set") {
+	if !strings.Contains(errs.String(), "could not read the dead-memory preview") {
 		t.Errorf("failed memory read produced no operator-visible error; stderr buffer: %q", errs.String())
 	}
 }

@@ -215,9 +215,8 @@ func TestHandleQueryLongTermMemory_RecordsRetrievalMetadataForEachResult(t *test
 		if metadata != "" {
 			t.Errorf("memory %s metadata = %q, want empty (MCP query must not write metadata)", id, metadata)
 		}
-		if accessed.Valid && accessed.String != "" {
-			t.Errorf("memory %s last_accessed_at = %q, want NULL (MCP query is not the CLI lexical reinforcement path)",
-				id, accessed.String)
+		if !accessed.Valid || accessed.String == "" {
+			t.Errorf("memory %s last_accessed_at = %q, want a throttled durable access timestamp", id, accessed.String)
 		}
 	}
 }
@@ -508,7 +507,7 @@ func dumpMemories(t *testing.T, dm *internal.DatabaseManager) []string {
 	t.Helper()
 	rows, err := dm.SQLDB().Query(
 		`SELECT id, collection, content, COALESCE(metadata,''), weight, COALESCE(deleted_at,''),
-		        COALESCE(last_accessed_at,''), COALESCE(updated_at,'')
+		        COALESCE(updated_at,'')
 		 FROM memories ORDER BY id`)
 	if err != nil {
 		t.Fatalf("dump memories: %v", err)
@@ -516,14 +515,14 @@ func dumpMemories(t *testing.T, dm *internal.DatabaseManager) []string {
 	defer rows.Close()
 	var out []string
 	for rows.Next() {
-		var id, coll, content, meta, deleted, accessed, updated string
+		var id, coll, content, meta, deleted, updated string
 		var weight float64
-		if err := rows.Scan(&id, &coll, &content, &meta, &weight, &deleted, &accessed, &updated); err != nil {
+		if err := rows.Scan(&id, &coll, &content, &meta, &weight, &deleted, &updated); err != nil {
 			t.Fatalf("scan: %v", err)
 		}
 		out = append(out, strings.Join([]string{
 			id, coll, content, meta, strconv.FormatFloat(weight, 'g', -1, 64),
-			deleted, accessed, updated,
+			deleted, updated,
 		}, "\x1f"))
 	}
 	return out

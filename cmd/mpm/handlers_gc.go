@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"github.com/flowbyte-com/mpm-core/usererror"
 	"log/slog"
-	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -37,6 +36,8 @@ func gcOptions() []OptionSpec {
 		{Name: "purge", Usage: "Hard-delete the reviewed memories", Kind: OptBool},
 		{Name: "shred-negative", Usage: "Hard-delete negative-weight memories", Kind: OptBool},
 		{Name: "max-age", Usage: "The age, in hours, above which a memory is dead", Kind: OptInt, ValueName: "N", ValueForm: "=N", DefaultText: "default 24"},
+		{Name: "manifest", Usage: "Reviewed-candidate manifest for hard deletion", Kind: OptString},
+		{Name: "approval", Usage: "Approved manifest digest for hard deletion", Kind: OptString},
 	}
 }
 
@@ -53,6 +54,9 @@ func handleGC(args []string) int {
 	review := false
 	purge := false
 	maxAgeHours := 24
+	manifestPath := ""
+	approvalDigest := ""
+	_ = aggressive // retained as a compatibility flag; runtime ageing is disabled
 
 	for _, arg := range args {
 		if arg == "--dry-run" {
@@ -73,6 +77,12 @@ func handleGC(args []string) int {
 		if strings.HasPrefix(arg, "--max-age=") {
 			fmt.Sscanf(arg, "--max-age=%d", &maxAgeHours)
 		}
+		if strings.HasPrefix(arg, "--manifest=") {
+			manifestPath = strings.TrimPrefix(arg, "--manifest=")
+		}
+		if strings.HasPrefix(arg, "--approval=") {
+			approvalDigest = strings.TrimPrefix(arg, "--approval=")
+		}
 	}
 
 	dm := getDB()
@@ -89,6 +99,10 @@ func handleGC(args []string) int {
 		}
 		return false
 	}(); shredNegative {
+		if !dryRun && (manifestPath == "" || approvalDigest == "") {
+			usererror.Error("gc --shred-negative requires --manifest and --approval")
+			return 1
+		}
 		negMemories, err := dm.GetNegativeWeightMemories()
 		if err != nil {
 			// Fail closed. The previous shape printed the error and then
@@ -171,7 +185,7 @@ func handleGC(args []string) int {
 		// The cooldown check is inside the DO UPDATE WHERE clause so the
 		// atomicity of the compare-and-swap is preserved across concurrent
 		// GC invocations.
-		result, err := dm.SQLDB().Exec(`
+		result, err := dm.ExecTracked(`
 			INSERT INTO system_config (key, raw_json, content_hash)
 			VALUES ('last_gc_at', ?, '')
 			ON CONFLICT(key) DO UPDATE SET
@@ -182,7 +196,7 @@ func handleGC(args []string) int {
 			  OR json_extract(system_config.raw_json, '$.updated_at') IS NULL
 			  OR datetime(json_extract(system_config.raw_json, '$.updated_at')) < datetime('now', '-' || ? || ' hours')
 			)
-		`, string(gcTimestampJSON), strconv.Itoa(maxAgeHours))
+		`, 5, string(gcTimestampJSON), strconv.Itoa(maxAgeHours))
 		if err != nil {
 			usererror.Error("gc: cooldown claim: %v", err)
 			return 1
@@ -218,26 +232,35 @@ func handleGC(args []string) int {
 	//   SET deleted_at = datetime(deleted_at, 'unixepoch')
 	//   WHERE typeof(deleted_at) = 'integer';
 	if purge && !dryRun {
-		result, err := dm.SQLDB().Exec(`
-			DELETE FROM memories
-			WHERE deleted_at IS NOT NULL
-			AND deleted_at < strftime('%s','now', '-30 days')
-			AND ` + mpminternal.DirectiveExclusionClause + `
-		`)
-		if err != nil {
-			// Fail closed. The previous shape logged the error, then
-			// called RowsAffected on the nil Result (panic) and, if that
-			// had not panicked, printed "Purged 0" and exited 0 — a
-			// failed destructive sweep reported as a successful no-op.
-			usererror.Error("gc --purge: delete failed, nothing was purged: %v", err)
+		if manifestPath == "" || approvalDigest == "" {
+			usererror.Error("gc --purge requires --manifest and --approval for hard deletion")
 			return 1
 		}
-		purged, err := result.RowsAffected()
-		if err != nil {
-			usererror.Error("gc --purge: cannot confirm the purge row count: %v", err)
+		dmManager, ok := dm.(*mpminternal.DatabaseManager)
+		if !ok {
+			usererror.Error("gc --purge requires the shared DatabaseManager")
 			return 1
 		}
-		fmt.Printf("Purged %d old deleted memories\n", purged)
+		m, err := mpminternal.ReadManifest(manifestPath)
+		if err != nil {
+			usererror.Error("gc --purge: %v", err)
+			return 1
+		}
+		if m.ManifestDigest != approvalDigest {
+			usererror.Error("gc --purge: approval digest does not match manifest")
+			return 1
+		}
+		rel, err := releaseIdentity()
+		if err != nil {
+			usererror.Error("gc --purge: %v", err)
+			return 1
+		}
+		purged, err := mpminternal.ApplyApprovedRetention(dmManager, manifestPath, "hard_delete", rel, time.Now(), false)
+		if err != nil {
+			usererror.Error("gc --purge: %v", err)
+			return 1
+		}
+		fmt.Printf("Purged %d approved candidate(s)\n", purged)
 		return 0
 	}
 	if purge && dryRun {
@@ -290,170 +313,31 @@ func handleGC(args []string) int {
 	// Capture monotonic clock offset once at start of GC run to prevent clock-rollback exploits.
 	// Using a captured "now" ensures all time calculations within this GC pass use the same
 	// reference point, even if the system clock goes backward mid-run.
-	monotonicNow := time.Now()
+	// MH-001A: normal CLI GC no longer applies or proposes runtime-derived
+	// weight ageing. Candidate reporting is based on current persisted state
+	// only; the stability-tier ageing step belongs to explicit maintenance.
 	var deadMemories []map[string]interface{}
-	var updated, scanned int
-
-	// F-D1: accrue runtime to every live memory BEFORE reading rows for
-	// decay calculation. The accrual is bounded by min(wall_delta, process
-	// uptime) — wall-clock downtime cannot inflate runtime counters.
-	// Rows with NULL runtime_last_accrued_at are seeded with the current
-	// wall-clock and zero runtime; they don't get a free decay hit on the
-	// first gc tick.
-	if !dryRun {
-		if _, err := dm.ExecTracked(`
-			UPDATE memories
-			SET runtime_seconds_since_access = CASE
-				WHEN runtime_last_accrued_at IS NULL OR runtime_last_accrued_at <= 0 THEN 0
-				ELSE runtime_seconds_since_access + MIN(
-					CAST(strftime('%s','now') AS INTEGER) - runtime_last_accrued_at,
-					CAST(? AS INTEGER)
-				)
-			END,
-			runtime_last_accrued_at = CAST(strftime('%s','now') AS INTEGER)
-			WHERE deleted_at IS NULL
-		`, 5, int64(monotonicNow.Sub(mpminternal.GCProcessStart()).Seconds())); err != nil {
-			// The runtime accrual is the INPUT to the whole decay
-			// computation. If it fails, the weights computed below are
-			// derived from stale accumulators — a maintenance sweep that
-			// did not do what it was asked. Count it like any other
-			// failed sweep rather than continuing silently.
-			pruneFailed("runtime accrual", err)
-		}
-	}
-
-	// Get all non-deleted memories
-	rows, err := dm.SQLDB().Query(`
-		SELECT id, collection, weight, runtime_seconds_since_access, created_at, is_long_term
-		FROM memories WHERE deleted_at IS NULL
-	`)
+	updated, scanned := 0, 0
+	rows, err := dm.SQLDB().Query(`SELECT m.id, SUBSTR(m.content, 1, 60), m.weight FROM memories m
+		WHERE m.deleted_at IS NULL AND m.weight <= 0 AND NOT ` + mpminternal.ProtectedWithKeepM + ` LIMIT 50`)
 	if err != nil {
-		// Fail closed. The previous shape printed the error and fell
-		// through to `defer rows.Close()` on a nil *sql.Rows — a nil
-		// pointer dereference, i.e. a panic in the middle of the
-		// maintenance pass.
-		usererror.Error("gc: could not read the memory set: %v", err)
+		usererror.Error("gc: could not read the dead-memory preview: %v", err)
 		return 1
 	}
-	defer rows.Close()
-
-	// Collect all computed weight changes for batch application (avoids N+1 SQL pattern).
-	// Structure: []struct{ id string, oldWeight int, newWeight float64, isLTM bool }
-	type weightDelta struct {
-		id        string
-		oldWeight int
-		newWeight float64
-		isLTM     bool
-	}
-	var deltas []weightDelta
-
 	for rows.Next() {
 		scanned++
-		var id, collection string
-		var weight, runtimeSec float64
-		var runtimeSecNull *float64
-		var createdAt *int64
-		var isLongTerm bool
-
-		if err := rows.Scan(&id, &collection, &weight, &runtimeSecNull, &createdAt, &isLongTerm); err != nil {
-			usererror.Warn("handleGC: scan failed for memory row, skipping: %v", err)
-			continue
+		var id, content string
+		var weight int
+		if err := rows.Scan(&id, &content, &weight); err != nil {
+			rows.Close()
+			usererror.Error("gc: could not scan the dead-memory preview: %v", err)
+			return 1
 		}
-		if runtimeSecNull != nil {
-			runtimeSec = *runtimeSecNull
-		}
-
-		// Zero-decay collections (append-only audit trails like
-		// decisions) are exempt from the forgetting curve — mirrors the
-		// RunGC exemption so the CLI and the tool agree.
-		if policy, ok := mpminternal.DefaultDecayPolicies[collection]; ok && policy.DecayPercent <= 0 {
-			continue
-		}
-
-		// F-D1: decay is now based on accumulated runtime-since-access,
-		// not wall-clock days. Runtime accrual already happened above; we
-		// just consume the resulting counter here.
-		var createdAtTime *time.Time
-		if createdAt != nil {
-			t := time.Unix(*createdAt, 0)
-			createdAtTime = &t
-		}
-		decay := computeDecay(weight, runtimeSec, isLongTerm, createdAtTime, aggressive, monotonicNow)
-		newWeight := weight - decay
-
-		// Floor
-		if newWeight < -10.0 {
-			newWeight = -10.0
-		}
-		// LTM protection: preserve memories that are explicitly marked LTM OR have weight >= 10.
-		// Applying the floor BEFORE dead detection ensures LTM memories are never flagged for deletion.
-		if (mpminternal.IsLTMMemory(isLongTerm, int(weight))) && newWeight < 1.0 {
-			newWeight = 1.0
-		}
-		// Record delta for batch update
-		deltas = append(deltas, weightDelta{id: id, oldWeight: int(weight), newWeight: newWeight, isLTM: mpminternal.IsLTMMemory(isLongTerm, int(weight))})
-
-		// Dead if <= 0 (post-clamp) and not LTM — LTM memories are never eligible for deletion.
-		// Also catches already-dead memories (weight already <= 0 from a previous GC)
-		// that were never soft-deleted — without the oldWeight > 0 guard they'd be missed.
-		isLTM := deltas[len(deltas)-1].isLTM
-		if newWeight <= 0.0 && !isLTM {
-			var deadContent string
-			if err := dm.SQLDB().QueryRow(`SELECT SUBSTR(content, 1, 60) FROM memories WHERE id = ?`, id).Scan(&deadContent); err != nil {
-				usererror.Warn("handleGC: failed to fetch dead memory content, defaulting to empty: %v", err)
-			}
-			deadMemories = append(deadMemories, map[string]interface{}{
-				"id":      id,
-				"content": deadContent,
-				"weight":  int(weight),
-				"decay":   decay,
-			})
-		}
+		deadMemories = append(deadMemories, map[string]interface{}{
+			"id": id, "content": content, "weight": weight,
+		})
 	}
-
-	// Batch-apply all weight updates to avoid N+1 SQL pattern.
-	// Uses math.Floor for consistent rounding (not int() truncation which rounds toward zero).
-	if !dryRun && len(deltas) > 0 {
-		tx, txErr := dm.SQLDB().Begin()
-		if txErr != nil {
-			usererror.Error("failed to begin transaction: %v", txErr)
-		} else {
-			defer tx.Rollback() // safe no-op after Commit; covers panic / early returns
-			var batchErr error
-			for _, d := range deltas {
-				if d.newWeight == float64(d.oldWeight) {
-					continue
-				}
-				rounded := int(math.Round(d.newWeight))
-				if d.isLTM {
-					if rounded < 1 {
-						rounded = 1
-					}
-				} else {
-					if rounded < -10 {
-						rounded = -10
-					}
-				}
-				if _, err := tx.Exec(`UPDATE memories SET weight = ? WHERE id = ?`, rounded, d.id); err != nil {
-					batchErr = err
-					break
-				}
-				updated++
-			}
-			if batchErr != nil {
-				tx.Rollback()
-				// The weight-decay batch IS the maintenance pass. A
-				// rolled-back batch means no weight changed at all, so it
-				// must be counted like any other failed sweep — the
-				// previous shape printed the error and let the command
-				// exit 0.
-				pruneFailed("weight decay batch update", batchErr)
-			} else if err := tx.Commit(); err != nil {
-				tx.Rollback()
-				pruneFailed("weight decay batch commit", err)
-			}
-		}
-	}
+	rows.Close()
 
 	// --review mode: soft-delete all dead and zombie memories (LTM already excluded above).
 	// Also catches existing zombies (weight <= 0 from previous GC runs that were never cleaned).

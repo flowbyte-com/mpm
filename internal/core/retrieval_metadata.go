@@ -18,6 +18,7 @@ package internal
 
 import (
 	"fmt"
+	"time"
 )
 
 // RecordRetrieval increments the reuse_count for the given node and
@@ -46,6 +47,23 @@ func (dm *DatabaseManager) RecordRetrieval(nodeID, nodeType string) error {
 		return fmt.Errorf("RecordRetrieval(%q, %q): %w", nodeID, nodeType, err)
 	}
 	return nil
+}
+
+// MarkMemoryAccessed writes a durable explicit-access timestamp at most once
+// per node per 24 hours. It is called only on knowledge-delivery paths, never
+// on administrative or diagnostic inspection.
+func (dm *DatabaseManager) MarkMemoryAccessed(id string, now time.Time) error {
+	if id == "" {
+		return fmt.Errorf("MarkMemoryAccessed: id is empty")
+	}
+	_, err := dm.ExecTracked(`
+		UPDATE memories
+		SET last_accessed_at = ?, runtime_seconds_since_access = 0,
+		    runtime_last_accrued_at = ?
+		WHERE id = ? AND collection = 'memories' AND deleted_at IS NULL
+		  AND (last_accessed_at IS NULL OR last_accessed_at < ?)
+	`, 5, now.Unix(), now.Unix(), id, now.Add(-24*time.Hour).Unix())
+	return err
 }
 
 // RecordRetrievalSuccess bumps success_count for a node. Separate from
@@ -121,9 +139,9 @@ func (dm *DatabaseManager) GetRetrievalMetadata(nodeID string) (RetrievalMetadat
 		return out, nil
 	}
 	var (
-		nodeType                            string
-		reuseCount, successCount            int
-		lastRetrievedAt                     *int64
+		nodeType                 string
+		reuseCount, successCount int
+		lastRetrievedAt          *int64
 	)
 	err := dm.db.QueryRow(`
 		SELECT node_type, reuse_count, last_retrieved_at, success_count

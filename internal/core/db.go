@@ -5469,6 +5469,20 @@ func ShredMemory(db *sql.DB, id string) error {
 	if id == "" {
 		return fmt.Errorf("shred: id is required")
 	}
+	protected, err := IsGenericRetentionProtected(db, id)
+	if err != nil {
+		return err
+	}
+	if protected {
+		return fmt.Errorf("shred: id %s is domain-protected; use its domain-specific retention operation", id)
+	}
+	var lessonCount int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM lessons_base WHERE id = ?`, id).Scan(&lessonCount); err != nil {
+		return fmt.Errorf("shred: probe lessons_base: %w", err)
+	}
+	if lessonCount > 0 {
+		return fmt.Errorf("shred: id %s is a lesson; use mpm lesson shred", id)
+	}
 	// Single transaction: probe lessons_base, route accordingly, fall
 	// through to memories. Done in one tx so the lessons probe and the
 	// delete are observed atomically — no race window where a row moves
@@ -5479,22 +5493,9 @@ func ShredMemory(db *sql.DB, id string) error {
 	}
 	defer tx.Rollback()
 
-	var lessonCount int
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM lessons_base WHERE id = ?`, id).Scan(&lessonCount); err != nil {
-		return fmt.Errorf("shred: probe lessons_base: %w", err)
-	}
-	if lessonCount > 0 {
-		// Route through the lessons view — its INSTEAD OF DELETE trigger
-		// removes from lessons_base AND lessons_fts atomically.
-		if _, err := tx.Exec(`DELETE FROM lessons WHERE id = ?`, id); err != nil {
-			return fmt.Errorf("shred: delete from lessons: %w", err)
-		}
-	} else {
-		// Fall through to memories. The row may not exist in either
-		// table (idempotent); DELETE on a missing row is a no-op.
-		if _, err := tx.Exec(`DELETE FROM memories WHERE id = ?`, id); err != nil {
-			return fmt.Errorf("shred: delete from memories: %w", err)
-		}
+	// The row may not exist (idempotent); DELETE on a missing row is a no-op.
+	if _, err := tx.Exec(`DELETE FROM memories WHERE id = ?`, id); err != nil {
+		return fmt.Errorf("shred: delete from memories: %w", err)
 	}
 	return tx.Commit()
 }

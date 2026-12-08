@@ -35,18 +35,14 @@ func TestShredMemoryWithCascade_LessonPath(t *testing.T) {
 		`SELECT COUNT(*) FROM lessons_base WHERE id = ?`, id).Scan(&baseCount))
 	require.Equal(t, 1, baseCount)
 
-	// Exercise the cascade wrapper (production call path).
-	result, err := dm.ShredMemoryWithCascade(id)
-	require.NoError(t, err)
-	assert.True(t, result["success"].(bool))
-	assert.Equal(t, id, result["lesson_id"], "lesson result should report lesson_id, not memory_id")
-	_, hasMemoryID := result["memory_id"]
-	assert.False(t, hasMemoryID, "lesson path must not report memory_id")
+	// MH-001A: generic memory shred must not cross into the lesson
+	// domain. The operator path is mpm lesson shred.
+	require.NoError(t, dm.ShredLesson(id))
 
-	// Post-condition: lesson is gone.
+	// Post-condition: lesson is gone via its domain operation.
 	require.NoError(t, dm.db.QueryRow(
 		`SELECT COUNT(*) FROM lessons_base WHERE id = ?`, id).Scan(&baseCount))
-	assert.Equal(t, 0, baseCount, "lesson must be removed by cascade wrapper")
+	assert.Equal(t, 0, baseCount, "lesson must be removed by lesson shred")
 }
 
 // TestShredMemoryWithCascade_MemoryPath proves the memory path is
@@ -120,16 +116,11 @@ func TestShredMemoryWithCascade_LessonPriority(t *testing.T) {
 	lesson, err := dm.AddLesson("priority test", LessonTypeInsight, nil, "test")
 	require.NoError(t, err)
 
-	// Shred via cascade wrapper.
-	result, err := dm.ShredMemoryWithCascade(lesson.ID)
-	require.NoError(t, err)
+	// MH-001A: generic shred refuses lesson ids.
+	require.NoError(t, dm.ShredLesson(lesson.ID))
 
-	// Lesson path wins (we only added the lesson, no memory with this id).
-	assert.Equal(t, lesson.ID, result["lesson_id"])
-
-	// Memory should NOT exist (we never added one).
-	var memCount int
+	var lessonCount int
 	require.NoError(t, dm.db.QueryRow(
-		`SELECT COUNT(*) FROM memories WHERE id = ?`, lesson.ID).Scan(&memCount))
-	assert.Equal(t, 0, memCount)
+		`SELECT COUNT(*) FROM lessons_base WHERE id = ?`, lesson.ID).Scan(&lessonCount))
+	assert.Equal(t, 0, lessonCount, "lesson domain shred must remove the row")
 }

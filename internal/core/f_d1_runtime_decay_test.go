@@ -127,12 +127,10 @@ func TestF_D1_BackdateAttackDoesNotDecay(t *testing.T) {
 	}
 }
 
-// TestF_D1_ActiveRuntimeDoesDecay verifies the inverse: an active
-// runtime counter (runtime_seconds_since_access set to several days)
-// DOES trigger decay. This pins the contract that decay IS still
-// real for genuinely-stale memories — vacation immunity is for
-// downtime, not for actually-forgotten content.
-func TestF_D1_ActiveRuntimeDoesDecay(t *testing.T) {
+// TestF_D1_ActiveRuntimeDoesNotDecay pins MH-001A: runtime-derived
+// weight ageing is removed from normal GC. A large accumulated runtime
+// counter must not change the weight.
+func TestF_D1_ActiveRuntimeDoesNotDecay(t *testing.T) {
 	dm := NewTestDM(t)
 	defer dm.Close()
 
@@ -155,8 +153,8 @@ func TestF_D1_ActiveRuntimeDoesDecay(t *testing.T) {
 	}
 
 	w := fD1ReadWeight(t, dm, id)
-	if w >= 1.0 {
-		t.Fatalf("active runtime should decay: weight=%v, want <1.0 (memory has 30d of accumulated runtime)", w)
+	if w < 1.0 {
+		t.Fatalf("normal GC must not apply runtime-derived ageing: weight=%v", w)
 	}
 }
 

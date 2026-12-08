@@ -388,7 +388,7 @@ func (s *MemoryStore) InitSQLite() error {
 	}
 	ftsAvailable := true
 	for _, ft := range fts {
-		if _, err := s.execTracked("CREATE VIRTUAL TABLE IF NOT EXISTS " + ft.name + " USING fts5(" + ft.cols + ", tokenize='porter unicode61')", 5); err != nil {
+		if _, err := s.execTracked("CREATE VIRTUAL TABLE IF NOT EXISTS "+ft.name+" USING fts5("+ft.cols+", tokenize='porter unicode61')", 5); err != nil {
 			slog.Warn("FTS5 not available for table; search will use LIKE fallback", "table", ft.name, "error", err.Error())
 			ftsAvailable = false
 			break
@@ -1735,59 +1735,102 @@ func (s *MemoryStore) DecayWeights(policies map[string]DecayPolicy, intervalDays
 		}
 	}
 
-	if intervalDays <= 0 {
-		intervalDays = 7
+	_ = policies
+	_ = intervalDays // accepted contract: one tier step per seven-day interval
+
+	now := time.Now().Unix()
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return 0, fmt.Errorf("weight ageing: begin: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+
+	var last int64
+	err = tx.QueryRow(`SELECT COALESCE(CAST(json_extract(raw_json, '$.value') AS INTEGER), 0)
+		FROM system_config WHERE key = ?`, MaintenanceLastWeightAgeingAtKey).Scan(&last)
+	if err != nil && err != sql.ErrNoRows {
+		return 0, fmt.Errorf("weight ageing: watermark: %w", err)
+	}
+	if last > 0 && (now <= last || now-last < AgeingIntervalDays*86400) {
+		return 0, nil
 	}
 
-	// Use default policies if none provided
-	if policies == nil {
-		policies = DefaultDecayPolicies
+	type step struct {
+		id   string
+		next float64
 	}
-
-	total := 0
-	for collection, policy := range policies {
-		if policy.DecayPercent <= 0 {
-			continue // zero decay — skip this collection entirely
-		}
-		if policy.DecayPercent >= 100 {
-			policy.DecayPercent = 1.0
-		}
-		if policy.Floor < 0 {
-			policy.Floor = 0
-		}
-
-		res, err := s.execTracked(`
-			UPDATE memories
-			SET weight = MAX(?, CAST(weight * (1 - (? / 100.0) *
-			    COALESCE(
-			        CASE json_extract(metadata, '$.provenance.compute')
-			            WHEN 'absolute' THEN 0.0
-			            WHEN 'high' THEN 0.5
-			            WHEN 'ephemeral' THEN 2.0
-			            ELSE 1.0
-			        END, 1.0)) AS INTEGER))
-			WHERE collection = ?
-			  AND deleted_at IS NULL
-			  AND is_long_term = 0
-			  AND weight > ?
-			  AND reinforcement_count = 0
-			  AND (last_accessed_at IS NULL OR last_accessed_at < CAST(strftime('%s','now', '-' || ? || ' days') AS INTEGER))
-		`, 3, policy.Floor, policy.DecayPercent, collection, policy.Floor, intervalDays)
-		if err != nil {
-			return total, fmt.Errorf("weight decay failed for collection %s: %w", collection, err)
-		}
-		r, _ := res.RowsAffected()
-		total += int(r)
+	var steps []step
+	// Literal predicates keep the SQL statically classified (sql-built=0).
+	// Review-keep protection is applied only when the review table exists.
+	var rows *sql.Rows
+	if HasTable(tx, "memory_reviews") {
+		rows, err = tx.Query(`SELECT m.id, m.weight FROM memories m WHERE ` + AgeingEligibleWithKeepM)
+	} else {
+		rows, err = tx.Query(`SELECT m.id, m.weight FROM memories m WHERE ` + AgeingEligibleM)
 	}
-	return total, nil
+	if err != nil {
+		return 0, fmt.Errorf("weight ageing: select: %w", err)
+	}
+	for rows.Next() {
+		var id string
+		var weight float64
+		if err := rows.Scan(&id, &weight); err != nil {
+			rows.Close()
+			return 0, fmt.Errorf("weight ageing: scan: %w", err)
+		}
+		if math.IsNaN(weight) || math.IsInf(weight, 0) || weight <= 1 || weight >= 10 {
+			continue
+		}
+		next := weight - 1.0
+		if next < 1.0 {
+			next = 1.0
+		}
+		steps = append(steps, step{id: id, next: next})
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, fmt.Errorf("weight ageing: iterate: %w", err)
+	}
+	rows.Close()
+	if len(steps) == 0 {
+		// Empty eligible population does not consume a step or advance the
+		// watermark.
+		return 0, nil
+	}
+	for _, st := range steps {
+		if _, err := tx.Exec(`UPDATE memories SET weight = ? WHERE id = ?`, st.next, st.id); err != nil {
+			return 0, fmt.Errorf("weight ageing: update %s: %w", st.id, err)
+		}
+	}
+	raw := fmt.Sprintf(`{"value":%d}`, now)
+	sum := sha256.Sum256([]byte(raw))
+	if _, err := tx.Exec(`INSERT INTO system_config (key, raw_json, content_hash, updated_at, config_snapshot)
+		VALUES (?, ?, ?, CAST(strftime('%s','now') AS INTEGER), '')
+		ON CONFLICT(key) DO UPDATE SET raw_json = excluded.raw_json,
+			content_hash = excluded.content_hash,
+			updated_at = CAST(strftime('%s','now') AS INTEGER)`,
+		MaintenanceLastWeightAgeingAtKey, raw, hex.EncodeToString(sum[:])); err != nil {
+		return 0, fmt.Errorf("weight ageing: watermark: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("weight ageing: commit: %w", err)
+	}
+	committed = true
+	return len(steps), nil
 }
 
 // AutoPruneConfig holds auto-pruning policy settings
 type AutoPruneConfig struct {
-	NeverAccessedMaxDays int  // Prune memories never accessed after N days (0=disabled)
-	LowWeightMaxDays     int  // Prune weight=1 memories after N days (0=disabled)
-	ExpiredEnabled       bool // Prune expired memories
-	DryRun               bool // Don't actually delete
+	NeverAccessedMaxDays int      // Prune memories never accessed after N days (0=disabled)
+	LowWeightMaxDays     int      // Prune weight=1 memories after N days (0=disabled)
+	ExpiredEnabled       bool     // Prune expired memories
+	DryRun               bool     // Don't actually delete
+	ApprovedIDs          []string // If non-empty, restrict candidates to these reviewed ids
 }
 
 // AutoPrunePolicy applies the configured pruning policy.
@@ -1812,87 +1855,71 @@ func (s *MemoryStore) AutoPrunePolicy(cfg AutoPruneConfig) (int, error) {
 			return 0, fmt.Errorf("failed to init db: %w", err)
 		}
 	}
+	if !cfg.DryRun && len(cfg.ApprovedIDs) == 0 {
+		// Refuse mutation without an approved candidate set. Public CLI and
+		// tool callers surface the explicit requires_reviewed_candidates
+		// disposition; core callers simply perform no retention mutation.
+		return 0, nil
+	}
 
 	totalPruned := 0
 	var errs []error
 
-	// Prune expired
-	//
-	// Directives are exempt (issue #59, Option B). Nothing in the
-	// substrate sets expires_at on a directive row, so this rule was
-	// dormant for the baseline — but "dormant" is not "protected": an
-	// operator who set a TTL on a directive row (via a metadata patch)
-	// would have had standing policy hard-deleted by the next
-	// maintenance cycle. A directive is policy, not a memory awaiting
-	// expiry, and MPM does not reclaim directives automatically — see
-	// the retention policy in docs/SPEC.md.
+	approvedClause, approvedArgs := approvedIDClause(cfg.ApprovedIDs)
+	protected := ProtectionForDBM(s.DB.DB)
+
+	runArm := func(name, extraWhere, mutation string, args ...interface{}) {
+		where := `m.deleted_at IS NULL AND m.collection = 'memories' AND NOT ` + protected +
+			` AND ` + extraWhere + approvedClause
+		fullArgs := append([]interface{}{}, args...)
+		fullArgs = append(fullArgs, approvedArgs...)
+		if cfg.DryRun {
+			var count int
+			q := `SELECT count(*) FROM memories m WHERE ` + where
+			if err := s.DB.QueryRow(q, fullArgs...).Scan(&count); err != nil {
+				errs = append(errs, fmt.Errorf("preview %s: %w", name, err))
+				return
+			}
+			totalPruned += count
+			return
+		}
+		stmt := mutation + ` WHERE id IN (SELECT m.id FROM memories m WHERE ` + where + ` LIMIT 100)`
+		res, err := s.DB.Exec(stmt, fullArgs...)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("prune %s: %w", name, err))
+			return
+		}
+		if changed, rerr := res.RowsAffected(); rerr == nil {
+			totalPruned += int(changed)
+		}
+	}
+
+	// Expired rows are now soft-deleted, never hard-deleted.
 	if cfg.ExpiredEnabled {
-		result, err := s.execTracked(`
-			DELETE FROM memories
-		WHERE expires_at IS NOT NULL AND expires_at < strftime('%s','now')
-		  AND `+DirectiveExclusionClause, 0)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("prune expired: %w", err))
-		} else if rows, rerr := result.RowsAffected(); rerr == nil && rows > 0 {
-			totalPruned += int(rows)
-		}
+		runArm("expired", `m.expires_at IS NOT NULL AND m.expires_at < CAST(strftime('%s','now') AS INTEGER)`,
+			`UPDATE memories SET deleted_at = CAST(strftime('%s','now') AS INTEGER)`)
 	}
-
-	// Prune never accessed older than threshold
 	if cfg.NeverAccessedMaxDays > 0 {
-		result, err := s.execTracked(`
-			UPDATE memories
-			SET deleted_at = CAST(strftime('%s','now') AS INTEGER)
-			WHERE id IN (
-				SELECT id FROM memories
-				WHERE deleted_at IS NULL
-				  AND `+DirectiveExclusionClause+`
-				  AND last_accessed_at IS NULL
-				  AND reinforcement_count = 0
-				  AND is_long_term = 0
-				  AND updated_at < CAST(strftime('%s','now', '-' || ? || ' days') AS INTEGER)
-				LIMIT 100
-			)
-		`, 0, cfg.NeverAccessedMaxDays)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("prune never-accessed: %w", err))
-		} else if rows, rerr := result.RowsAffected(); rerr == nil && rows > 0 {
-			totalPruned += int(rows)
-		}
+		runArm("never-accessed",
+			`m.last_accessed_at IS NULL AND m.reinforcement_count = 0
+			 AND m.updated_at < CAST(strftime('%s','now','-' || ? || ' days') AS INTEGER)`,
+			`UPDATE memories SET deleted_at = CAST(strftime('%s','now') AS INTEGER)`,
+			cfg.NeverAccessedMaxDays)
 	}
-
-	// Prune low weight (weight=1) older than threshold
 	if cfg.LowWeightMaxDays > 0 {
-		result, err := s.execTracked(`
-			UPDATE memories
-			SET deleted_at = CAST(strftime('%s','now') AS INTEGER)
-			WHERE id IN (
-				SELECT id FROM memories
-				WHERE deleted_at IS NULL
-				  AND `+DirectiveExclusionClause+`
-				  AND weight = 1
-				  AND reinforcement_count = 0
-				  AND is_long_term = 0
-				  AND updated_at < CAST(strftime('%s','now', '-' || ? || ' days') AS INTEGER)
-				LIMIT 100
-			)
-		`, 3, cfg.LowWeightMaxDays)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("prune low-weight: %w", err))
-		} else if rows, rerr := result.RowsAffected(); rerr == nil && rows > 0 {
-			totalPruned += int(rows)
-		}
+		runArm("low-weight",
+			`m.weight = 1 AND m.reinforcement_count = 0
+			 AND m.updated_at < CAST(strftime('%s','now','-' || ? || ' days') AS INTEGER)`,
+			`UPDATE memories SET deleted_at = CAST(strftime('%s','now') AS INTEGER)`,
+			cfg.LowWeightMaxDays)
 	}
-
-	// Every arm above runs even when an earlier one failed, so the returned
-	// count is the work that DID happen. The error names what did not.
 	return totalPruned, errors.Join(errs...)
 }
 
 // ConsolidateMemories merges similar memories about the same topic.
 // Uses hash-based similarity to find near-duplicates and merges them.
 // Returns number of memories consolidated.
-func (s *MemoryStore) ConsolidateMemories(similarityThreshold float64, maxPerTopic int) (int, error) {
+func (s *MemoryStore) ConsolidateMemories(similarityThreshold float64, maxPerTopic int, approvedIDs ...string) (int, error) {
 	if s.DB == nil {
 		if err := s.InitSQLite(); err != nil {
 			return 0, fmt.Errorf("failed to init db: %w", err)
@@ -1903,7 +1930,15 @@ func (s *MemoryStore) ConsolidateMemories(similarityThreshold float64, maxPerTop
 		similarityThreshold = 0.85
 	}
 
-	// Get all LTM and reinforced memories grouped by tag
+	// Destructive consolidation requires a reviewed candidate set. Without
+	// one this function performs no mutation.
+	if len(approvedIDs) == 0 {
+		return 0, nil
+	}
+	approvedClause, approvedArgs := approvedIDClause(approvedIDs)
+	protected := ProtectionForDBM(s.DB.DB)
+
+	// Get all eligible ordinary memories grouped by tag
 	// LIMIT prevents O(n²) CPU lock on massive databases
 	consolidationLimit := 500
 	if s.DM != nil {
@@ -1925,14 +1960,15 @@ func (s *MemoryStore) ConsolidateMemories(similarityThreshold float64, maxPerTop
 	// the protection resting on "directives have no vector" is exactly
 	// the dependency the policy forbids.
 	rows, err := s.DB.Query(`
-		SELECT id, collection, content, tags, embedding, created_at, weight, reinforcement_count
-		FROM memories
-		WHERE deleted_at IS NULL
-		  AND `+DirectiveExclusionClause+`
-		  AND (is_long_term = 1 OR reinforcement_count > 0 OR weight > 1)
-		ORDER BY collection, created_at DESC
+		SELECT m.id, m.collection, m.content, m.tags, m.embedding, m.created_at, m.weight, m.reinforcement_count
+		FROM memories m
+		WHERE m.deleted_at IS NULL
+		  AND m.collection = 'memories'
+		  AND NOT `+protected+`
+		  AND (m.is_long_term = 1 OR m.reinforcement_count > 0 OR m.weight > 1)`+approvedClause+`
+		ORDER BY m.collection, m.created_at DESC
 		LIMIT ?
-	`, consolidationLimit)
+	`, append(approvedArgs, consolidationLimit)...)
 	if err != nil {
 		return 0, err
 	}
@@ -2056,6 +2092,9 @@ func (s *MemoryStore) ConsolidateMemories(similarityThreshold float64, maxPerTop
 			// row count ARE errors and are reported.
 			for k := 0; k < len(cluster); k++ {
 				if k == bestIdx {
+					continue
+				}
+				if guarded, gerr := IsGenericRetentionProtected(s.DB.DB, cluster[k]); gerr != nil || guarded {
 					continue
 				}
 				res, cErr := s.execTracked(`
@@ -2314,6 +2353,12 @@ type MaintenanceStats struct {
 	Errors []string `json:"errors,omitempty"`
 }
 
+// ApprovedFollowupMode requests the post-approval follow-up maintenance
+// pass. Decay and review still run; retention mutations are skipped because
+// ApplyApprovedRetention already performed them atomically with approval
+// consumption. It is an in-process API value, not a CLI option.
+const ApprovedFollowupMode = "approved-followup"
+
 // RunSelfMaintenance runs all self-improvement processes.
 //
 // It returns the statistics it managed to produce AND an error naming every
@@ -2324,7 +2369,11 @@ type MaintenanceStats struct {
 // Before this, every failure below was discarded and the function always
 // returned nil — so `mpm ops maintain` printed "complete" and exited 0 while
 // decay, pruning or consolidation had not run at all.
-func (s *MemoryStore) RunSelfMaintenance() (*MaintenanceStats, error) {
+func (s *MemoryStore) RunSelfMaintenance(approvedIDs ...string) (*MaintenanceStats, error) {
+	skipRetention := len(approvedIDs) > 0 && approvedIDs[0] == ApprovedFollowupMode
+	if skipRetention {
+		approvedIDs = nil
+	}
 	stats := &MaintenanceStats{}
 	var errs []error
 
@@ -2345,22 +2394,28 @@ func (s *MemoryStore) RunSelfMaintenance() (*MaintenanceStats, error) {
 		fail("decay_weights", err)
 	}
 
-	// 2. Auto-prune policy.
-	pruned, err := s.AutoPrunePolicy(AutoPruneConfig{
-		NeverAccessedMaxDays: 30, // 30 days
-		LowWeightMaxDays:     90, // 90 days
-		ExpiredEnabled:       true,
-	})
-	stats.PrunedTotal = pruned
-	if err != nil {
-		fail("auto_prune", err)
-	}
+	// 2/3. Auto-prune and consolidation are retention mutations. On the
+	// approved CLI path they are already performed authoritatively (and
+	// atomic with approval consumption) by ApplyApprovedRetention; skip
+	// them there so a refused or losing concurrent application never
+	// mutates records before validation.
+	if !skipRetention {
+		pruned, err := s.AutoPrunePolicy(AutoPruneConfig{
+			NeverAccessedMaxDays: 30, // 30 days
+			LowWeightMaxDays:     90, // 90 days
+			ExpiredEnabled:       true,
+			ApprovedIDs:          approvedIDs,
+		})
+		stats.PrunedTotal = pruned
+		if err != nil {
+			fail("auto_prune", err)
+		}
 
-	// 3. Consolidate similar LTM memories.
-	consolidated, err := s.ConsolidateMemories(0.85, 50)
-	stats.Consolidated = consolidated
-	if err != nil {
-		fail("consolidate", err)
+		consolidated, err := s.ConsolidateMemories(0.85, 50, approvedIDs...)
+		stats.Consolidated = consolidated
+		if err != nil {
+			fail("consolidate", err)
+		}
 	}
 
 	// 4. The review backlog — the CANONICAL rule and the TOTAL.

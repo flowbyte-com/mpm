@@ -608,6 +608,7 @@ func handleQueryLongTermMemory(dm mpminternal.CoreDB, ac mpminternal.ActiveConte
 	// Observability Layer: every result in a memory search is a node
 	// the agent is about to consume. Record each. Collection name in
 	// the database is the canonical node_type — pass through.
+	accessWriteOK := true
 	for _, item := range items {
 		if id, _ := item["id"].(string); id != "" {
 			coll, _ := item["collection"].(string)
@@ -615,6 +616,9 @@ func handleQueryLongTermMemory(dm mpminternal.CoreDB, ac mpminternal.ActiveConte
 				coll = "memory"
 			}
 			_ = dm.RecordRetrieval(id, coll)
+			if err := dm.MarkMemoryAccessed(id, time.Now()); err != nil {
+				accessWriteOK = false
+			}
 		}
 	}
 
@@ -692,12 +696,13 @@ func handleQueryLongTermMemory(dm mpminternal.CoreDB, ac mpminternal.ActiveConte
 			})
 		}
 		summaryResp := map[string]interface{}{
-			"success":  true,
-			"mode":     "summary",
-			"query":    query,
-			"memories": projected,
-			"count":    len(projected),
-			"scope":    defaultScope(scope),
+			"success":         true,
+			"mode":            "summary",
+			"query":           query,
+			"memories":        projected,
+			"count":           len(projected),
+			"scope":           defaultScope(scope),
+			"access_write_ok": accessWriteOK,
 		}
 		summaryResp["retrieval"] = retrievalProvenanceFor(items)
 		attachZeroHitHint(summaryResp, query, len(projected))
@@ -720,11 +725,12 @@ func handleQueryLongTermMemory(dm mpminternal.CoreDB, ac mpminternal.ActiveConte
 		}
 	}
 	fullResp := map[string]interface{}{
-		"success":  true,
-		"mode":     "full",
-		"memories": items,
-		"count":    len(items),
-		"scope":    defaultScope(scope),
+		"success":         true,
+		"mode":            "full",
+		"memories":        items,
+		"count":           len(items),
+		"scope":           defaultScope(scope),
+		"access_write_ok": accessWriteOK,
 	}
 	fullResp["retrieval"] = retrievalProvenanceFor(items)
 	attachZeroHitHint(fullResp, query, len(items))
@@ -1933,6 +1939,8 @@ func handleGCRun(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, p map[stri
 	result := map[string]interface{}{
 		"success":                 true,
 		"dry_run":                 dryRun,
+		"would_mutate":            out.WouldMutate,
+		"candidate_count":         out.CandidateCount,
 		"cooldown_skip":           out.CooldownSkip,
 		"ran":                     out.Ran,
 		"scanned":                 out.Scanned,

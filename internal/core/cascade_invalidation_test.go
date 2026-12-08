@@ -333,8 +333,7 @@ func TestInvalidation_ShredMemoryLessonDoesNotEnqueue(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	_, err = dm.ShredMemoryWithCascade(lesson.ID)
-	require.NoError(t, err)
+	require.NoError(t, dm.ShredLesson(lesson.ID))
 
 	assert.Equal(t, 0, countOutboxRows(t, dm, ""),
 		"shredding a lesson must NOT enqueue cascade intents")

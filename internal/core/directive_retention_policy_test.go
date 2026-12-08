@@ -59,7 +59,7 @@ func TestRetentionPolicy_ExpiryDoesNotReclaimDirectives(t *testing.T) {
 	}
 
 	store := newRetentionStore(dm)
-	pruned, err := store.AutoPrunePolicy(AutoPruneConfig{ExpiredEnabled: true})
+	pruned, err := store.AutoPrunePolicy(AutoPruneConfig{ApprovedIDs: allApprovedIDs(t, store), ExpiredEnabled: true})
 	if err != nil {
 		t.Fatalf("auto-prune: %v", err)
 	}
@@ -117,14 +117,14 @@ func TestRetentionPolicy_ConsolidationDoesNotReclaimDirectives(t *testing.T) {
 			                      embedding_dimension, embedding_model,
 			                      weight, reinforcement_count, is_long_term, created_at, updated_at)
 			VALUES (?, 'memories', 'the same content', '["same"]', ?, 'provider', 3, 'fixture:hashing-v1',
-			        5, 1, 1, strftime('%s','now'), strftime('%s','now'))`,
+			        5, 0, 0, strftime('%s','now'), strftime('%s','now'))`,
 			id, vec); err != nil {
 			t.Fatalf("insert cluster member %s: %v", id, err)
 		}
 	}
 
 	store := newRetentionStore(dm)
-	consolidated, err := store.ConsolidateMemories(0.9, 2)
+	consolidated, err := store.ConsolidateMemories(0.9, 2, allApprovedIDs(t, store)...)
 	if err != nil {
 		t.Fatalf("consolidate: %v", err)
 	}
@@ -174,7 +174,7 @@ func TestRetentionPolicy_RepeatedPruningNeverSelectsADirective(t *testing.T) {
 
 	store := newRetentionStore(dm)
 	for cycle := 1; cycle <= 5; cycle++ {
-		if _, err := store.AutoPrunePolicy(AutoPruneConfig{
+		if _, err := store.AutoPrunePolicy(AutoPruneConfig{ApprovedIDs: allApprovedIDs(t, store),
 			NeverAccessedMaxDays: 30,
 			LowWeightMaxDays:     90,
 			ExpiredEnabled:       true,
@@ -219,7 +219,7 @@ func TestRetentionPolicy_InterruptedMaintenanceLeavesDirectivesIntact(t *testing
 
 	// First attempt: only the never-accessed rule runs, then the process
 	// "dies" — the remaining rules never execute.
-	if _, err := store.AutoPrunePolicy(AutoPruneConfig{NeverAccessedMaxDays: 30}); err != nil {
+	if _, err := store.AutoPrunePolicy(AutoPruneConfig{ApprovedIDs: allApprovedIDs(t, store), NeverAccessedMaxDays: 30}); err != nil {
 		t.Fatalf("first (interrupted) cycle: %v", err)
 	}
 	// At this point the ordinary memory may or may not have been pruned;
@@ -231,7 +231,7 @@ func TestRetentionPolicy_InterruptedMaintenanceLeavesDirectivesIntact(t *testing
 	}
 
 	// The restarted cycle runs the full rule set.
-	pruned, err := store.AutoPrunePolicy(AutoPruneConfig{
+	pruned, err := store.AutoPrunePolicy(AutoPruneConfig{ApprovedIDs: allApprovedIDs(t, store),
 		NeverAccessedMaxDays: 30,
 		LowWeightMaxDays:     90,
 		ExpiredEnabled:       true,
@@ -292,7 +292,7 @@ func TestRetentionPolicy_UpgradePathPreservesDirectives(t *testing.T) {
 
 	// And retention does not reclaim it.
 	store := newRetentionStore(dm)
-	if _, err := store.AutoPrunePolicy(AutoPruneConfig{
+	if _, err := store.AutoPrunePolicy(AutoPruneConfig{ApprovedIDs: allApprovedIDs(t, store),
 		NeverAccessedMaxDays: 30,
 		LowWeightMaxDays:     90,
 		ExpiredEnabled:       true,
@@ -338,7 +338,7 @@ func TestRetentionPolicy_UserAuthoredDirectiveIsNeverReclaimed(t *testing.T) {
 	}
 
 	store := newRetentionStore(dm)
-	if _, err := store.AutoPrunePolicy(AutoPruneConfig{
+	if _, err := store.AutoPrunePolicy(AutoPruneConfig{ApprovedIDs: allApprovedIDs(t, store),
 		NeverAccessedMaxDays: 30,
 		LowWeightMaxDays:     90,
 		ExpiredEnabled:       true,
@@ -420,7 +420,7 @@ func TestRetentionPolicy_BothDirectiveIdentifiersAreRecognised(t *testing.T) {
 		t.Fatalf("insert legacy directive: %v", err)
 	}
 	store := newRetentionStore(dm)
-	if _, err := store.AutoPrunePolicy(AutoPruneConfig{
+	if _, err := store.AutoPrunePolicy(AutoPruneConfig{ApprovedIDs: allApprovedIDs(t, store),
 		NeverAccessedMaxDays: 30,
 		LowWeightMaxDays:     90,
 		ExpiredEnabled:       true,
