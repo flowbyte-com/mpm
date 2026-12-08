@@ -1629,3 +1629,8 @@ help:
 	@echo ""
 	@echo "  Version: $(VERSION)"
 	@echo "  Prefix:   $(PREFIX)"
+# One-off MH-001B administrative utility. Built explicitly by
+# `make build-cohort`; never included in the installed runtime payload.
+.PHONY: build-cohort
+build-cohort:
+	CGO_CFLAGS=-DSQLITE_ENABLE_FTS5=1 CGO_LDFLAGS=-lm go build -tags fts5 $(BUILD_LDFLAGS) -o .build/bin/mpm-cohort-0031 ./cmd/mpm-cohort-0031
