@@ -322,25 +322,60 @@ func DependencyFingerprintCtx(ctx context.Context, q cohortsql.Querier, id strin
 	return hashJSON(ordered), nil
 }
 
-var ownedTables = map[string]bool{
-	"memories": true, "evidence": true, "memory_revisions": true,
-	"artifact_provenance": true, "retrieval_metadata": true,
-	"memory_settling_baselines": true, "memories_fts": true,
+// ownedRow reports whether a row is demonstrably owned by the candidate
+// under the approved DEPENDENCY-MAPPING.md. All other rows remain subject to
+// shared-reference discovery.
+func ownedRow(table string, cols []string, vals []any, id string) bool {
+	idx := map[string]int{}
+	for i, c := range cols {
+		idx[c] = i
+	}
+	str := func(column string) string {
+		i, ok := idx[column]
+		if !ok || i >= len(vals) {
+			return ""
+		}
+		v, _ := vals[i].(string)
+		return v
+	}
+	switch table {
+	case "memories":
+		return str("id") == id
+	case "evidence":
+		return str("artifact_type") == "memory" && str("artifact_id") == id
+	case "memory_revisions":
+		return str("memory_id") == id
+	case "artifact_provenance":
+		return str("artifact_type") == "memory" && str("artifact_id") == id
+	case "retrieval_metadata":
+		return str("node_type") == "memories" && str("node_id") == id
+	case "memory_settling_baselines":
+		return str("memory_id") == id
+	case "memories_fts":
+		// rowid is not projected by SELECT * on the virtual table; treat any
+		// exact-ID row as shared rather than assuming ownership.
+		return false
+	}
+	return false
 }
 
-// SharedReference reports whether any non-owned accepted table currently holds
-// an exact reference to the candidate. Owned dependencies are expected; any
-// other reference is shared and preserves the candidate.
+// SharedReference scans every accepted table for an exact cohort-ID reference
+// that is not demonstrably owned by the candidate. Only specifically
+// authorised cohort.approval.* administrative records are excluded.
 func SharedReference(ctx context.Context, q cohortsql.Querier, id string) (bool, error) {
 	for _, table := range AcceptedTables {
-		if ownedTables[table] || table == "system_config" {
-			continue
-		}
 		rows, err := referenceRows(ctx, q, table)
 		if err != nil {
 			return false, err
 		}
+		cols, err := cohortsql.TableColumns(ctx, q, table)
+		if err != nil {
+			return false, err
+		}
 		for _, row := range rows {
+			if ownedRow(table, cols, row, id) {
+				continue
+			}
 			for _, v := range row {
 				if exactIDValue(v, id) {
 					return true, nil
