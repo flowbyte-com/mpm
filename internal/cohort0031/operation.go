@@ -314,12 +314,17 @@ func Approve(workspace, supplied, operator string, utilityBuild string) (*Approv
 	if err != nil {
 		return nil, err
 	}
-	if m.UtilityBuild != utilityBuild || m.UtilityTree != ident.UtilityTree || m.UtilityDirty != ident.UtilityDirty ||
-		m.InstalledRelease != ident.InstalledRelease || m.InstalledCommit != ident.InstalledCommit ||
-		m.SourceCommit != BuildCommit() || m.SourceTree != ident.UtilityTree ||
-		m.SchemaFingerprint != ident.SchemaFingerprint || m.SchemaFullHash != ident.SchemaFullHash ||
-		m.MigrationCount != ident.MigrationCount {
-		return nil, ErrAuthority
+	if m.UtilityBuild != utilityBuild {
+		return nil, errors.New("cohort0031: utility build identity mismatch")
+	}
+	if m.UtilityTree != ident.UtilityTree || m.UtilityDirty != ident.UtilityDirty || m.SourceTree != ident.UtilityTree {
+		return nil, errors.New("cohort0031: source tree identity mismatch")
+	}
+	if m.InstalledRelease != ident.InstalledRelease || m.InstalledCommit != ident.InstalledCommit || m.SourceCommit != BuildCommit() {
+		return nil, errors.New("cohort0031: source or installed release identity mismatch")
+	}
+	if m.SchemaFingerprint != ident.SchemaFingerprint || m.SchemaFullHash != ident.SchemaFullHash || m.MigrationCount != ident.MigrationCount {
+		return nil, errors.New("cohort0031: schema identity mismatch")
 	}
 	if err := VerifyArtifacts(m, workspace); err != nil {
 		return nil, err
@@ -373,8 +378,11 @@ func Execute(workspace, supplied, utilityBuild string) (*Result, error) {
 	if _, err := IdentityReport(workspace); err != nil {
 		return nil, err
 	}
-	if m.UtilityBuild != utilityBuild || m.InstalledRelease != SupportedRelease || m.SourceCommit != SupportedReleaseCommit {
-		return nil, ErrAuthority
+	if m.UtilityBuild != utilityBuild {
+		return nil, errors.New("cohort0031: utility build identity mismatch")
+	}
+	if m.InstalledRelease != SupportedRelease || m.SourceCommit != utilityBuild {
+		return nil, errors.New("cohort0031: source or installed release identity mismatch")
 	}
 	if isRetired(workspace) {
 		return nil, errors.New("cohort0031: utility retired")

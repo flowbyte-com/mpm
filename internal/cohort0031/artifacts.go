@@ -189,7 +189,7 @@ func PrepareArtifacts(db *sql.DB, workspace, dbPath, utilityBuild string, ids []
 			b, _ := json.Marshal(list)
 			dep[d.Table] = b
 		}
-		for _, t := range ReferenceBearingTables {
+		for _, t := range AcceptedTables {
 			rows, err := cohortsql.AllRows(db, t)
 			if err != nil {
 				return nil, "", "", err
