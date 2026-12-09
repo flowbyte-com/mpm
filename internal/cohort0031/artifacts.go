@@ -28,8 +28,15 @@ type Manifest struct {
 	SchemaFullHash    string                  `json:"schema_full_hash"`
 	SourceCommit      string                  `json:"source_commit"`
 	SourceTree        string                  `json:"source_tree"`
+	SourceDirty       string                  `json:"source_dirty"`
 	InstalledRelease  string                  `json:"installed_release"`
+	InstalledCommit   string                  `json:"installed_commit"`
 	UtilityBuild      string                  `json:"utility_build"`
+	UtilityTree       string                  `json:"utility_tree"`
+	UtilityDirty      string                  `json:"utility_dirty"`
+	MigrationCount    int                     `json:"migration_count"`
+	BackupAllRows     int                     `json:"backup_all_rows"`
+	BackupActiveRows  int                     `json:"backup_active_rows"`
 	Workspace         string                  `json:"workspace"`
 	Database          string                  `json:"database"`
 	IDs               []string                `json:"ids"`
@@ -96,6 +103,21 @@ func PrepareArtifacts(db *sql.DB, workspace, dbPath, utilityBuild string, ids []
 	if _, err := EnumerateTables(db); err != nil {
 		return nil, "", "", err
 	}
+	fp, full, err := cohortsql.SchemaIdentity(db)
+	if err != nil {
+		return nil, "", "", err
+	}
+	if fp != SchemaFingerprint || full != SchemaFullHash {
+		return nil, "", "", errors.New("cohort0031: unsupported database schema identity")
+	}
+	var migrations int
+	if err := db.QueryRow(`SELECT count(*) FROM schema_migrations`).Scan(&migrations); err != nil || migrations != 26 {
+		return nil, "", "", errors.New("cohort0031: unsupported migration inventory")
+	}
+	installed, err := IdentityReport(workspace)
+	if err != nil {
+		return nil, "", "", err
+	}
 	fixed, err := CohortIDs()
 	if err != nil {
 		return nil, "", "", err
@@ -137,7 +159,7 @@ func PrepareArtifacts(db *sql.DB, workspace, dbPath, utilityBuild string, ids []
 		}
 		memJSON, _ := json.Marshal(encodeRow(memRows[0]))
 		ex.Rows[id] = memJSON
-		dep := map[string]any{}
+		dep := map[string]json.RawMessage{}
 		for _, d := range OwnedDependencies {
 			args := make([]any, d.Args)
 			for i := range args {
@@ -151,7 +173,8 @@ func PrepareArtifacts(db *sql.DB, workspace, dbPath, utilityBuild string, ids []
 			for _, r := range rows {
 				list = append(list, encodeRow(r))
 			}
-			dep[d.Table] = list
+			b, _ := json.Marshal(list)
+			dep[d.Table] = b
 		}
 		pat := "%" + id + "%"
 		for _, d := range LogicalDependencies {
@@ -163,7 +186,8 @@ func PrepareArtifacts(db *sql.DB, workspace, dbPath, utilityBuild string, ids []
 			for _, r := range rows {
 				list = append(list, encodeRow(r))
 			}
-			dep[d.Table] = list
+			b, _ := json.Marshal(list)
+			dep[d.Table] = b
 		}
 		for _, t := range ReferenceBearingTables {
 			rows, err := cohortsql.AllRows(db, t)
@@ -179,7 +203,8 @@ func PrepareArtifacts(db *sql.DB, workspace, dbPath, utilityBuild string, ids []
 					}
 				}
 			}
-			dep[t] = list
+			b, _ := json.Marshal(list)
+			dep[t] = b
 		}
 		depJSON, _ := json.Marshal(dep)
 		ex.Dependencies[id] = depJSON
@@ -209,6 +234,20 @@ func PrepareArtifacts(db *sql.DB, workspace, dbPath, utilityBuild string, ids []
 	if err := os.Chmod(backupPath, 0600); err != nil {
 		return nil, "", "", err
 	}
+	bdb, err := openReadOnlyDB(backupPath)
+	if err != nil {
+		return nil, "", "", err
+	}
+	var backupAll, backupActive int
+	if err := bdb.QueryRow(`SELECT count(*) FROM memories`).Scan(&backupAll); err != nil {
+		bdb.Close()
+		return nil, "", "", err
+	}
+	if err := bdb.QueryRow(`SELECT count(*) FROM memories WHERE deleted_at IS NULL`).Scan(&backupActive); err != nil {
+		bdb.Close()
+		return nil, "", "", err
+	}
+	bdb.Close()
 	es, err := fileSHA(exportPath)
 	if err != nil {
 		return nil, "", "", err
@@ -218,10 +257,13 @@ func PrepareArtifacts(db *sql.DB, workspace, dbPath, utilityBuild string, ids []
 		return nil, "", "", err
 	}
 	m := &Manifest{
+		BackupAllRows: backupAll, BackupActiveRows: backupActive,
 		Format: ManifestFormat, CohortID: CohortDigest, Operation: Operation,
 		PolicyVersion: PolicyVersion, SchemaFingerprint: SchemaFingerprint,
-		SchemaFullHash: SchemaFullHash, SourceCommit: SupportedReleaseCommit,
-		InstalledRelease: SupportedRelease, UtilityBuild: utilityBuild,
+		SchemaFullHash: full, SourceCommit: BuildCommit(), SourceTree: SourceTree,
+		SourceDirty: SourceDirty, InstalledRelease: installed.InstalledRelease,
+		InstalledCommit: installed.InstalledCommit, UtilityBuild: utilityBuild,
+		UtilityTree: SourceTree, UtilityDirty: SourceDirty, MigrationCount: migrations,
 		Workspace: workspace, Database: dbPath, IDs: selected, Fingerprints: fps,
 		ExportID: exportID, ExportSHA256: es, BackupID: exportID, BackupSHA256: bs,
 		CreatedAt: time.Now().Unix(),
@@ -272,6 +314,44 @@ func LoadExport(path string) (*Export, error) {
 	return &e, nil
 }
 
+// VerifyBackup checks that the backup is a valid SQLite database with the
+// approved schema, provenance counts and candidate state. A correct digest
+// over invalid bytes never establishes a valid backup.
+func VerifyBackup(m *Manifest, workspace string) error {
+	path := filepath.Join(workspace, "run", "cohort", CohortDigest, "backup-"+m.BackupID+".db")
+	db, err := openReadOnlyDB(path)
+	if err != nil {
+		return errors.New("cohort0031: backup cannot be opened: " + err.Error())
+	}
+	defer db.Close()
+	status := ""
+	if err := db.QueryRow(`PRAGMA integrity_check`).Scan(&status); err != nil || status != "ok" {
+		return errors.New("cohort0031: backup integrity check failed")
+	}
+	fp, full, err := cohortsql.SchemaIdentity(db)
+	if err != nil || fp != m.SchemaFingerprint || full != m.SchemaFullHash {
+		return errors.New("cohort0031: backup schema identity mismatch")
+	}
+	var all, active int
+	if err := db.QueryRow(`SELECT count(*) FROM memories`).Scan(&all); err != nil || all != m.BackupAllRows {
+		return errors.New("cohort0031: backup provenance count mismatch")
+	}
+	if err := db.QueryRow(`SELECT count(*) FROM memories WHERE deleted_at IS NULL`).Scan(&active); err != nil || active != m.BackupActiveRows {
+		return errors.New("cohort0031: backup provenance count mismatch")
+	}
+	var migrations int
+	if err := db.QueryRow(`SELECT count(*) FROM schema_migrations`).Scan(&migrations); err != nil || migrations != m.MigrationCount {
+		return errors.New("cohort0031: backup migration inventory mismatch")
+	}
+	for _, id := range m.IDs {
+		fp, err := MemoryFingerprint(db, id)
+		if err != nil || fp != m.Fingerprints[id].Memory {
+			return errors.New("cohort0031: backup candidate state mismatch: " + id)
+		}
+	}
+	return nil
+}
+
 // VerifyArtifacts checks artifact-level properties only. Candidate-level
 // comparison happens separately and never causes whole-operation refusal.
 func VerifyArtifacts(m *Manifest, workspace string) error {
@@ -293,10 +373,38 @@ func VerifyArtifacts(m *Manifest, workspace string) error {
 	if len(e.Rows) != len(m.IDs) || len(e.Dependencies) != len(m.IDs) {
 		return errors.New("cohort0031: incomplete export")
 	}
+	expectedDeps := map[string]bool{}
+	for _, t := range AcceptedTables {
+		expectedDeps[t] = true
+	}
 	for _, id := range m.IDs {
-		if _, ok := e.Rows[id]; !ok {
-			return errors.New("cohort0031: incomplete export")
+		row, ok := e.Rows[id]
+		if !ok {
+			return errors.New("cohort0031: incomplete export rows")
+		}
+		var cells []cell
+		if err := json.Unmarshal(row, &cells); err != nil || hashJSON(cells) != m.Fingerprints[id].Memory {
+			return errors.New("cohort0031: export memory state mismatch: " + id)
+		}
+		dep, ok := e.Dependencies[id]
+		if !ok {
+			return errors.New("cohort0031: incomplete export dependencies")
+		}
+		var depMap map[string]json.RawMessage
+		if err := json.Unmarshal(dep, &depMap); err != nil {
+			return errors.New("cohort0031: export dependency unreadable")
+		}
+		if len(depMap) != len(expectedDeps) {
+			return errors.New("cohort0031: export dependency key set mismatch")
+		}
+		for k := range depMap {
+			if !expectedDeps[k] {
+				return errors.New("cohort0031: export dependency key substitution")
+			}
+		}
+		if hashJSON(depMap) != m.Fingerprints[id].Dependency {
+			return errors.New("cohort0031: export dependency state mismatch: " + id)
 		}
 	}
-	return nil
+	return VerifyBackup(m, workspace)
 }

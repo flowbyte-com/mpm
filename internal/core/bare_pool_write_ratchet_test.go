@@ -796,7 +796,7 @@ var barePoolAllowlist = []barePoolEntry{
 		Why:   reasonPropagated,
 		Count: 1},
 	{File: "internal/cohort0031/operation.go",
-		SQL:   "UPDATE system_config SET raw_json=? WHERE key=?",
+		SQL:   "UPDATE system_config SET raw_json=?, content_hash=? WHERE key=?",
 		Why:   reasonPropagated,
 		Count: 1},
 }

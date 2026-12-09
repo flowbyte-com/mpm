@@ -7,6 +7,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+
+	"github.com/flowbyte-com/mpm/internal/buildinfo"
+	_ "github.com/mattn/go-sqlite3"
 )
 
 const (
@@ -26,7 +29,16 @@ const (
 //go:embed cohort.json
 var cohortJSON []byte
 
-var ErrAuthority = errors.New("cohort0031: fixed cohort authority mismatch")
+var (
+	ErrAuthority = errors.New("cohort0031: fixed cohort authority mismatch")
+	// SourceTree and SourceDirty are stamped by make build-cohort from the
+	// committed source checkout; they are never caller-supplied.
+	SourceTree  = ""
+	SourceDirty = "unknown"
+)
+
+// BuildCommit returns the utility's authoritative compiled commit.
+func BuildCommit() string { return buildinfo.Commit }
 
 // CohortIDs returns the embedded fixed historical inventory.
 func CohortIDs() ([]string, error) {

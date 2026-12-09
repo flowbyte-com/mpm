@@ -201,7 +201,7 @@ func DependencyFingerprint(db *sql.DB, id string) (string, error) {
 		}
 		cats[d.Table] = list
 	}
-	for _, t := range ReferenceBearingTables {
+	for _, t := range AcceptedTables {
 		rows, err := cohortsql.AllRows(db, t)
 		if err != nil {
 			return "", err
@@ -282,7 +282,7 @@ func DependencyFingerprintCtx(ctx context.Context, q cohortsql.Querier, id strin
 		}
 		cats[d.Table] = l
 	}
-	for _, t := range ReferenceBearingTables {
+	for _, t := range AcceptedTables {
 		rows, err := referenceRows(ctx, q, t)
 		if err != nil {
 			return "", err
