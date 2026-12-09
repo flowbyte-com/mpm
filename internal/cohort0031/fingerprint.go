@@ -163,7 +163,7 @@ func DependencyFingerprint(db *sql.DB, id string) (string, error) {
 	if _, err := EnumerateTables(db); err != nil {
 		return "", err
 	}
-	cats := map[string]any{}
+	cats := map[string]json.RawMessage{}
 	for _, d := range OwnedDependencies {
 		args := make([]any, d.Args)
 		for i := range args {
@@ -177,7 +177,8 @@ func DependencyFingerprint(db *sql.DB, id string) (string, error) {
 		for _, r := range rows {
 			list = append(list, encodeRow(r))
 		}
-		cats[d.Table] = list
+		b, _ := json.Marshal(list)
+		cats[d.Table] = b
 	}
 	fts, err := cohortsql.RowsWhere(db, "memories_fts", "rowid=(SELECT rowid FROM memories WHERE id=?)", id)
 	if err != nil {
@@ -187,7 +188,8 @@ func DependencyFingerprint(db *sql.DB, id string) (string, error) {
 	for _, r := range fts {
 		ftsList = append(ftsList, encodeRow(r))
 	}
-	cats["memories_fts"] = ftsList
+	ftsJSON, _ := json.Marshal(ftsList)
+	cats["memories_fts"] = ftsJSON
 
 	pat := "%" + id + "%"
 	for _, d := range LogicalDependencies {
@@ -199,7 +201,8 @@ func DependencyFingerprint(db *sql.DB, id string) (string, error) {
 		for _, r := range rows {
 			list = append(list, encodeRow(r))
 		}
-		cats[d.Table] = list
+		b, _ := json.Marshal(list)
+		cats[d.Table] = b
 	}
 	for _, t := range AcceptedTables {
 		rows, err := cohortsql.AllRows(db, t)
@@ -215,14 +218,15 @@ func DependencyFingerprint(db *sql.DB, id string) (string, error) {
 				}
 			}
 		}
-		cats[t] = list
+		b, _ := json.Marshal(list)
+		cats[t] = b
 	}
 	keys := make([]string, 0, len(cats))
 	for k := range cats {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	ordered := map[string]any{}
+	ordered := map[string]json.RawMessage{}
 	for _, k := range keys {
 		ordered[k] = cats[k]
 	}
@@ -245,7 +249,7 @@ func referenceRows(ctx context.Context, q cohortsql.Querier, table string) ([][]
 
 // DependencyFingerprintCtx is the transaction-aware dependency fingerprint.
 func DependencyFingerprintCtx(ctx context.Context, q cohortsql.Querier, id string) (string, error) {
-	cats := map[string]any{}
+	cats := map[string]json.RawMessage{}
 	for _, d := range OwnedDependencies {
 		args := make([]any, d.Args)
 		for i := range args {
@@ -259,7 +263,8 @@ func DependencyFingerprintCtx(ctx context.Context, q cohortsql.Querier, id strin
 		for _, r := range rows {
 			list = append(list, encodeRow(r))
 		}
-		cats[d.Table] = list
+		b, _ := json.Marshal(list)
+		cats[d.Table] = b
 	}
 	fts, err := cohortsql.RowsWhereCtx(ctx, q, "memories_fts", "rowid=(SELECT rowid FROM memories WHERE id=?)", id)
 	if err != nil {
@@ -269,7 +274,8 @@ func DependencyFingerprintCtx(ctx context.Context, q cohortsql.Querier, id strin
 	for _, r := range fts {
 		list = append(list, encodeRow(r))
 	}
-	cats["memories_fts"] = list
+	ftsJSON, _ := json.Marshal(list)
+	cats["memories_fts"] = ftsJSON
 	pat := "%" + id + "%"
 	for _, d := range LogicalDependencies {
 		rows, err := cohortsql.RowsWhereCtx(ctx, q, d.Table, d.Predicate, pat, pat, pat)
@@ -280,7 +286,8 @@ func DependencyFingerprintCtx(ctx context.Context, q cohortsql.Querier, id strin
 		for _, r := range rows {
 			l = append(l, encodeRow(r))
 		}
-		cats[d.Table] = l
+		b, _ := json.Marshal(l)
+		cats[d.Table] = b
 	}
 	for _, t := range AcceptedTables {
 		rows, err := referenceRows(ctx, q, t)
@@ -296,14 +303,15 @@ func DependencyFingerprintCtx(ctx context.Context, q cohortsql.Querier, id strin
 				}
 			}
 		}
-		cats[t] = l
+		b, _ := json.Marshal(l)
+		cats[t] = b
 	}
 	keys := make([]string, 0, len(cats))
 	for k := range cats {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	ordered := map[string]any{}
+	ordered := map[string]json.RawMessage{}
 	for _, k := range keys {
 		ordered[k] = cats[k]
 	}
