@@ -133,3 +133,38 @@ func ProtectedCtx(ctx context.Context, q interface {
 	}
 	return n == 1, nil
 }
+
+// TableCount reports the current row count of a validated table.
+func TableCount(ctx context.Context, q Querier, table string) (int, error) {
+	rows, err := q.QueryContext(ctx, fmt.Sprintf(`SELECT count(*) FROM "%s"`, strings.ReplaceAll(table, `"`, `""`)))
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var n int
+	if rows.Next() {
+		if err := rows.Scan(&n); err != nil {
+			return 0, err
+		}
+	}
+	return n, rows.Err()
+}
+
+// OrderedValues returns the ordered values of one column as a stable slice.
+func OrderedValues(ctx context.Context, q Querier, table, column string) ([]string, error) {
+	rows, err := q.QueryContext(ctx, fmt.Sprintf(`SELECT "%s" FROM "%s" ORDER BY "%s"`,
+		strings.ReplaceAll(column, `"`, `""`), strings.ReplaceAll(table, `"`, `""`), strings.ReplaceAll(column, `"`, `""`)))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var v sql.NullString
+		if err := rows.Scan(&v); err != nil {
+			return nil, err
+		}
+		out = append(out, v.String)
+	}
+	return out, rows.Err()
+}

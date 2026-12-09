@@ -1,6 +1,7 @@
 package cohortsql
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -48,4 +49,20 @@ func SchemaIdentity(db *sql.DB) (string, string, error) {
 	}
 	tables.Close()
 	return hex.EncodeToString(fp.Sum(nil)), hex.EncodeToString(full.Sum(nil)), nil
+}
+
+// MigrationInventoryHash computes a deterministic hash of the ordered
+// migration IDs, not merely their count.
+func MigrationInventoryHash(ctx context.Context, q interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}) (string, error) {
+	ids, err := OrderedValues(ctx, q, "schema_migrations", "id")
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	for _, id := range ids {
+		fmt.Fprintf(h, "%s\n", id)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }

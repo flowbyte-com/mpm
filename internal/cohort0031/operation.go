@@ -138,17 +138,18 @@ func enumerateTablesConn(ctx context.Context, conn *sql.Conn) error {
 
 // Identity verifies utility build identity and installed release separately.
 type Identity struct {
-	UtilityBuild      string `json:"utility_build"`
-	UtilityTree       string `json:"utility_tree"`
-	UtilityDirty      string `json:"utility_dirty"`
-	InstalledRelease  string `json:"installed_release"`
-	InstalledCommit   string `json:"installed_commit"`
-	CohortID          string `json:"cohort_id"`
-	Operation         string `json:"operation"`
-	PolicyVersion     string `json:"policy_version"`
-	SchemaFingerprint string `json:"schema_fingerprint"`
-	SchemaFullHash    string `json:"schema_full_hash"`
-	MigrationCount    int    `json:"migration_count"`
+	UtilityBuild           string `json:"utility_build"`
+	UtilityTree            string `json:"utility_tree"`
+	UtilityDirty           string `json:"utility_dirty"`
+	InstalledRelease       string `json:"installed_release"`
+	InstalledCommit        string `json:"installed_commit"`
+	CohortID               string `json:"cohort_id"`
+	Operation              string `json:"operation"`
+	PolicyVersion          string `json:"policy_version"`
+	SchemaFingerprint      string `json:"schema_fingerprint"`
+	SchemaFullHash         string `json:"schema_full_hash"`
+	MigrationCount         int    `json:"migration_count"`
+	MigrationInventoryHash string `json:"migration_inventory_hash"`
 }
 
 // IdentityReport verifies the actual installed release and database schema.
@@ -177,6 +178,10 @@ func IdentityReport(workspace string) (*Identity, error) {
 	if err != nil {
 		return nil, err
 	}
+	mih, err := cohortsql.MigrationInventoryHash(context.Background(), db)
+	if err != nil {
+		return nil, err
+	}
 	var migrations int
 	if err := db.QueryRow(`SELECT count(*) FROM schema_migrations`).Scan(&migrations); err != nil {
 		return nil, err
@@ -185,12 +190,12 @@ func IdentityReport(workspace string) (*Identity, error) {
 		UtilityBuild: BuildCommit(), UtilityTree: SourceTree, UtilityDirty: SourceDirty,
 		InstalledRelease: rel.Revision, InstalledCommit: rel.Commit,
 		CohortID: CohortDigest, Operation: Operation, PolicyVersion: PolicyVersion,
-		SchemaFingerprint: fp, SchemaFullHash: full, MigrationCount: migrations,
+		SchemaFingerprint: fp, SchemaFullHash: full, MigrationCount: migrations, MigrationInventoryHash: mih,
 	}
 	if rel.Revision != SupportedRelease || rel.Commit != SupportedReleaseCommit {
 		return out, errors.New("cohort0031: installed release identity mismatch")
 	}
-	if fp != SchemaFingerprint || full != SchemaFullHash || migrations != 26 {
+	if fp != SchemaFingerprint || full != SchemaFullHash || migrations != 26 || mih != MigrationInventoryHash {
 		return out, errors.New("cohort0031: unsupported database schema identity")
 	}
 	if BuildCommit() == "" || BuildCommit() == "unknown" || SourceTree == "" || SourceDirty == "" || SourceDirty == "unknown" {
@@ -323,7 +328,7 @@ func Approve(workspace, supplied, operator string, utilityBuild string) (*Approv
 	if m.InstalledRelease != ident.InstalledRelease || m.InstalledCommit != ident.InstalledCommit || m.SourceCommit != BuildCommit() {
 		return nil, errors.New("cohort0031: source or installed release identity mismatch")
 	}
-	if m.SchemaFingerprint != ident.SchemaFingerprint || m.SchemaFullHash != ident.SchemaFullHash || m.MigrationCount != ident.MigrationCount {
+	if m.SchemaFingerprint != ident.SchemaFingerprint || m.SchemaFullHash != ident.SchemaFullHash || m.MigrationCount != ident.MigrationCount || m.MigrationInventoryHash != ident.MigrationInventoryHash {
 		return nil, errors.New("cohort0031: schema identity mismatch")
 	}
 	if err := VerifyArtifacts(m, workspace); err != nil {
@@ -418,6 +423,10 @@ func Execute(workspace, supplied, utilityBuild string) (*Result, error) {
 	if err := enumerateTablesConn(ctx, conn); err != nil {
 		return nil, err
 	}
+	mih, err := cohortsql.MigrationInventoryHash(ctx, conn)
+	if err != nil || mih != m.MigrationInventoryHash {
+		return nil, errors.New("cohort0031: migration inventory mismatch")
+	}
 
 	// Authoritative approval revalidation inside the transaction.
 	var raw string
@@ -456,6 +465,17 @@ func Execute(workspace, supplied, utilityBuild string) (*Result, error) {
 		ApprovedIDs: a.IDs, Dispositions: map[string]string{}, Reasons: map[string]string{},
 		PerTable: map[string]int{}, ApprovalStatus: "approved", At: time.Now().Unix()}
 	predicate := IndependentProtectionPredicate()
+	accountingTables := []string{"memories", "evidence", "memory_revisions", "artifact_provenance",
+		"retrieval_metadata", "memory_settling_baselines", "memories_fts"}
+	beforeCounts := map[string]int{}
+	for _, t := range accountingTables {
+		n, err := cohortsql.TableCount(ctx, conn, t)
+		if err != nil {
+			return nil, err
+		}
+		beforeCounts[t] = n
+	}
+candidateLoop:
 	for _, id := range a.IDs {
 		if !fixed[id] {
 			return nil, ErrAuthority
@@ -516,18 +536,15 @@ func Execute(workspace, supplied, utilityBuild string) (*Result, error) {
 			result.Dispositions[id] = "skipped"
 			continue
 		}
-		for _, shared := range []struct{ table, col string }{
-			{"skill_packages", "skill_id"}, {"capabilities", "author_theory_id"}, {"memory_reviews", "memory_id"},
-		} {
-			var n int
-			if err := conn.QueryRowContext(ctx, `SELECT count(*) FROM `+shared.table+` WHERE `+shared.col+`=?`, id).Scan(&n); err != nil {
-				return nil, err
-			}
-			if n > 0 {
-				result.Skipped = append(result.Skipped, id)
-				result.Reasons[id] = "shared_dependency"
-				continue
-			}
+		shared, err := SharedReference(ctx, conn, id)
+		if err != nil {
+			return nil, err
+		}
+		if shared {
+			result.Skipped = append(result.Skipped, id)
+			result.Reasons[id] = "shared_dependency"
+			result.Dispositions[id] = "skipped"
+			continue candidateLoop
 		}
 		// Eligible: delete owned rows explicitly, then the memory row.
 		for _, stmt := range []string{
@@ -538,14 +555,19 @@ func Execute(workspace, supplied, utilityBuild string) (*Result, error) {
 			if _, err := conn.ExecContext(ctx, stmt, id); err != nil {
 				return nil, err
 			}
-			result.PerTable[stmt]++
 		}
 		if _, err := conn.ExecContext(ctx, `DELETE FROM memories WHERE id=?`, id); err != nil {
 			return nil, err
 		}
-		result.PerTable["memories"]++
 		result.Removed = append(result.Removed, id)
 		result.Dispositions[id] = "removed"
+	}
+	for _, t := range accountingTables {
+		n, err := cohortsql.TableCount(ctx, conn, t)
+		if err != nil {
+			return nil, err
+		}
+		result.PerTable[t] = beforeCounts[t] - n
 	}
 	if len(result.Removed) == 0 {
 		dg, _ := digestResult(result)

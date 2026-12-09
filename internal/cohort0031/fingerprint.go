@@ -321,3 +321,32 @@ func DependencyFingerprintCtx(ctx context.Context, q cohortsql.Querier, id strin
 	}
 	return hashJSON(ordered), nil
 }
+
+var ownedTables = map[string]bool{
+	"memories": true, "evidence": true, "memory_revisions": true,
+	"artifact_provenance": true, "retrieval_metadata": true,
+	"memory_settling_baselines": true, "memories_fts": true,
+}
+
+// SharedReference reports whether any non-owned accepted table currently holds
+// an exact reference to the candidate. Owned dependencies are expected; any
+// other reference is shared and preserves the candidate.
+func SharedReference(ctx context.Context, q cohortsql.Querier, id string) (bool, error) {
+	for _, table := range AcceptedTables {
+		if ownedTables[table] || table == "system_config" {
+			continue
+		}
+		rows, err := referenceRows(ctx, q, table)
+		if err != nil {
+			return false, err
+		}
+		for _, row := range rows {
+			for _, v := range row {
+				if exactIDValue(v, id) {
+					return true, nil
+				}
+			}
+		}
+	}
+	return false, nil
+}

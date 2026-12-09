@@ -19,6 +19,7 @@ const (
 	PolicyVersion          = "mh001a-r003-cohort0031"
 	SchemaFingerprint      = "a31876f99d62e94c6d0753081c496ce2e10bd0d9ea1acefb56fa28693c1acd54"
 	SchemaFullHash         = "08360f4720d608717c45a4cba6ca2f4ac44f1a499fda4993ae2404e60fceed85"
+	MigrationInventoryHash = "b91ab73a6197ad661011800285aaf4bec215499d4a754e26263325ef4c969429"
 	SupportedRelease       = "v0.1.0-mh001a-retention-safety"
 	SupportedReleaseCommit = "fab4d63fd23288f3f90f39be0af8eaf896838fb5"
 	ApprovalPrefix         = "cohort.approval."

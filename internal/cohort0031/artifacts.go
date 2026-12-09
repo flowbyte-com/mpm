@@ -20,33 +20,34 @@ type Fingerprints struct {
 }
 
 type Manifest struct {
-	Format            string                  `json:"format"`
-	CohortID          string                  `json:"cohort_id"`
-	Operation         string                  `json:"operation"`
-	PolicyVersion     string                  `json:"policy_version"`
-	SchemaFingerprint string                  `json:"schema_fingerprint"`
-	SchemaFullHash    string                  `json:"schema_full_hash"`
-	SourceCommit      string                  `json:"source_commit"`
-	SourceTree        string                  `json:"source_tree"`
-	SourceDirty       string                  `json:"source_dirty"`
-	InstalledRelease  string                  `json:"installed_release"`
-	InstalledCommit   string                  `json:"installed_commit"`
-	UtilityBuild      string                  `json:"utility_build"`
-	UtilityTree       string                  `json:"utility_tree"`
-	UtilityDirty      string                  `json:"utility_dirty"`
-	MigrationCount    int                     `json:"migration_count"`
-	BackupAllRows     int                     `json:"backup_all_rows"`
-	BackupActiveRows  int                     `json:"backup_active_rows"`
-	Workspace         string                  `json:"workspace"`
-	Database          string                  `json:"database"`
-	IDs               []string                `json:"ids"`
-	Fingerprints      map[string]Fingerprints `json:"fingerprints"`
-	ExportID          string                  `json:"export_id"`
-	ExportSHA256      string                  `json:"export_sha256"`
-	BackupID          string                  `json:"backup_id"`
-	BackupSHA256      string                  `json:"backup_sha256"`
-	CreatedAt         int64                   `json:"created_at"`
-	Digest            string                  `json:"digest"`
+	Format                 string                  `json:"format"`
+	CohortID               string                  `json:"cohort_id"`
+	Operation              string                  `json:"operation"`
+	PolicyVersion          string                  `json:"policy_version"`
+	SchemaFingerprint      string                  `json:"schema_fingerprint"`
+	SchemaFullHash         string                  `json:"schema_full_hash"`
+	SourceCommit           string                  `json:"source_commit"`
+	SourceTree             string                  `json:"source_tree"`
+	SourceDirty            string                  `json:"source_dirty"`
+	InstalledRelease       string                  `json:"installed_release"`
+	InstalledCommit        string                  `json:"installed_commit"`
+	UtilityBuild           string                  `json:"utility_build"`
+	UtilityTree            string                  `json:"utility_tree"`
+	UtilityDirty           string                  `json:"utility_dirty"`
+	MigrationCount         int                     `json:"migration_count"`
+	MigrationInventoryHash string                  `json:"migration_inventory_hash"`
+	BackupAllRows          int                     `json:"backup_all_rows"`
+	BackupActiveRows       int                     `json:"backup_active_rows"`
+	Workspace              string                  `json:"workspace"`
+	Database               string                  `json:"database"`
+	IDs                    []string                `json:"ids"`
+	Fingerprints           map[string]Fingerprints `json:"fingerprints"`
+	ExportID               string                  `json:"export_id"`
+	ExportSHA256           string                  `json:"export_sha256"`
+	BackupID               string                  `json:"backup_id"`
+	BackupSHA256           string                  `json:"backup_sha256"`
+	CreatedAt              int64                   `json:"created_at"`
+	Digest                 string                  `json:"digest"`
 }
 
 type Export struct {
@@ -114,6 +115,10 @@ func PrepareArtifacts(db *sql.DB, workspace, dbPath, utilityBuild string, ids []
 	if err := db.QueryRow(`SELECT count(*) FROM schema_migrations`).Scan(&migrations); err != nil || migrations != 26 {
 		return nil, "", "", errors.New("cohort0031: unsupported migration inventory")
 	}
+	mih, err := cohortsql.MigrationInventoryHash(context.Background(), db)
+	if err != nil || mih != MigrationInventoryHash {
+		return nil, "", "", errors.New("cohort0031: unsupported migration inventory")
+	}
 	installed, err := IdentityReport(workspace)
 	if err != nil {
 		return nil, "", "", err
@@ -147,8 +152,8 @@ func PrepareArtifacts(db *sql.DB, workspace, dbPath, utilityBuild string, ids []
 		}
 	}
 	ex := &Export{
-		Format: ExportFormat, CohortID: CohortDigest, SourceCommit: SupportedReleaseCommit,
-		SourceTree: "", Workspace: workspace, Database: dbPath, CreatedAt: time.Now().Unix(),
+		Format: ExportFormat, CohortID: CohortDigest, SourceCommit: BuildCommit(),
+		SourceTree: SourceTree, Workspace: workspace, Database: dbPath, CreatedAt: time.Now().Unix(),
 		Rows: map[string]json.RawMessage{}, Dependencies: map[string]json.RawMessage{},
 	}
 	fps := map[string]Fingerprints{}
@@ -267,7 +272,7 @@ func PrepareArtifacts(db *sql.DB, workspace, dbPath, utilityBuild string, ids []
 		SchemaFullHash: full, SourceCommit: BuildCommit(), SourceTree: SourceTree,
 		SourceDirty: SourceDirty, InstalledRelease: installed.InstalledRelease,
 		InstalledCommit: installed.InstalledCommit, UtilityBuild: utilityBuild,
-		UtilityTree: SourceTree, UtilityDirty: SourceDirty, MigrationCount: migrations,
+		UtilityTree: SourceTree, UtilityDirty: SourceDirty, MigrationCount: migrations, MigrationInventoryHash: mih,
 		Workspace: workspace, Database: dbPath, IDs: selected, Fingerprints: fps,
 		ExportID: exportID, ExportSHA256: es, BackupID: exportID, BackupSHA256: bs,
 		CreatedAt: time.Now().Unix(),
@@ -312,7 +317,7 @@ func LoadExport(path string) (*Export, error) {
 	if err := json.Unmarshal(b, &e); err != nil {
 		return nil, err
 	}
-	if e.Format != ExportFormat || e.CohortID != CohortDigest {
+	if e.Format != ExportFormat || e.CohortID != CohortDigest || e.SourceCommit != BuildCommit() || e.SourceTree != SourceTree {
 		return nil, ErrAuthority
 	}
 	return &e, nil
@@ -345,6 +350,10 @@ func VerifyBackup(m *Manifest, workspace string) error {
 	}
 	var migrations int
 	if err := db.QueryRow(`SELECT count(*) FROM schema_migrations`).Scan(&migrations); err != nil || migrations != m.MigrationCount {
+		return errors.New("cohort0031: backup migration inventory mismatch")
+	}
+	mih, err := cohortsql.MigrationInventoryHash(context.Background(), db)
+	if err != nil || mih != m.MigrationInventoryHash {
 		return errors.New("cohort0031: backup migration inventory mismatch")
 	}
 	for _, id := range m.IDs {
