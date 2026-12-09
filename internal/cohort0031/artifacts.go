@@ -190,7 +190,11 @@ func PrepareArtifacts(db *sql.DB, workspace, dbPath, utilityBuild string, ids []
 			dep[d.Table] = b
 		}
 		for _, t := range AcceptedTables {
-			rows, err := cohortsql.AllRows(db, t)
+			predicate := "1=1"
+			if t == "system_config" {
+				predicate = "key NOT LIKE 'cohort.approval.%'"
+			}
+			rows, err := cohortsql.RowsWhere(db, t, predicate)
 			if err != nil {
 				return nil, "", "", err
 			}

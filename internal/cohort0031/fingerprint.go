@@ -239,7 +239,11 @@ func referenceRows(ctx context.Context, q cohortsql.Querier, table string) ([][]
 	if cached, ok := referenceRowCache.Load(table); ok {
 		return cached.([][]any), nil
 	}
-	rows, err := cohortsql.RowsWhereCtx(ctx, q, table, "1=1")
+	predicate := "1=1"
+	if table == "system_config" {
+		predicate = "key NOT LIKE 'cohort.approval.%'"
+	}
+	rows, err := cohortsql.RowsWhereCtx(ctx, q, table, predicate)
 	if err != nil {
 		return nil, err
 	}
