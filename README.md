@@ -1,3 +1,5 @@
+![MPM — AI Operations Headquarters](docs/MPM.jpg)
+
 # MPM
 
 MPM (Managed Persistent Memory) is an observable substrate for long-lived
