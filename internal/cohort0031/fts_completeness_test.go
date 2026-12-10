@@ -94,3 +94,39 @@ func TestOwnedFTSExcludedFromGenericReferenceScan(t *testing.T) {
 		}
 	}
 }
+
+// TestFTSSharedReferenceUsesRowIdentity pins the row-identity correction:
+// a byte-identical FTS row belonging to another memory is a shared reference
+// even though its typed value equals the candidate's owned row.
+func TestFTSSharedReferenceUsesRowIdentity(t *testing.T) {
+	ws := t.TempDir()
+	db, err := sql.Open("sqlite3", filepath.Join(ws, "identity.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, stmt := range []string{
+		`CREATE TABLE memories (id TEXT PRIMARY KEY, content TEXT)`,
+		`CREATE TABLE memories_fts (content TEXT, collection TEXT, session_id TEXT, tags TEXT)`,
+		`INSERT INTO memories(rowid,id,content) VALUES (10,'candidate','own content candidate')`,
+		`INSERT INTO memories(rowid,id,content) VALUES (20,'organic','own content candidate')`,
+		`INSERT INTO memories_fts(rowid,content,collection,session_id,tags) VALUES (10,'own content candidate','memories',NULL,'[]')`,
+		`INSERT INTO memories_fts(rowid,content,collection,session_id,tags) VALUES (20,'own content candidate','memories',NULL,'[]')`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := context.Background()
+	shared, err := ftsSharedReference(ctx, db, "candidate")
+	if err != nil || !shared {
+		t.Fatalf("identical distinct FTS row must be a shared reference: shared=%v err=%v", shared, err)
+	}
+	if _, err := db.Exec(`DELETE FROM memories_fts WHERE rowid=20`); err != nil {
+		t.Fatal(err)
+	}
+	shared, err = ftsSharedReference(ctx, db, "candidate")
+	if err != nil || shared {
+		t.Fatalf("candidate's own row must not be shared: shared=%v err=%v", shared, err)
+	}
+}

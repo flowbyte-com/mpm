@@ -419,12 +419,66 @@ func ownedRow(table string, cols []string, vals []any, id string) bool {
 // SharedReference scans every accepted table for an exact cohort-ID reference
 // that is not demonstrably owned by the candidate. Only specifically
 // authorised cohort.approval.* administrative records are excluded.
+// ftsSharedReference examines FTS rows by physical rowid. Only the row whose
+// rowid joins to the candidate memory is owned; every other row, including a
+// byte-identical duplicate, is a shared reference. Value equality is never
+// used to decide FTS ownership.
+func ftsSharedReference(ctx context.Context, q cohortsql.Querier, id string) (bool, error) {
+	candidateRowID := int64(-1)
+	ridRows, err := q.QueryContext(ctx, `SELECT rowid FROM memories WHERE id=?`, id)
+	if err != nil {
+		return false, err
+	}
+	if ridRows.Next() {
+		if err := ridRows.Scan(&candidateRowID); err != nil {
+			ridRows.Close()
+			return false, err
+		}
+	}
+	ridRows.Close()
+
+	rows, err := q.QueryContext(ctx, `SELECT rowid, content, collection, session_id, tags FROM memories_fts`)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var rid int64
+		var content, collection, sessionID, tags any
+		if err := rows.Scan(&rid, &content, &collection, &sessionID, &tags); err != nil {
+			return false, err
+		}
+		if rid == candidateRowID {
+			continue
+		}
+		for _, v := range []any{content, collection, sessionID, tags} {
+			if exactIDValue(v, id) {
+				return true, nil
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
 func SharedReference(ctx context.Context, q cohortsql.Querier, id string) (bool, error) {
 	for _, table := range AcceptedTables {
 		// FTS implementation tables duplicate the virtual table's rows in
 		// storage form (blobs, doc sizes, blocks). The authoritative row
 		// values and their shared references are examined on memories_fts.
 		if strings.HasPrefix(table, "memories_fts_") {
+			continue
+		}
+		if table == "memories_fts" {
+			shared, err := ftsSharedReference(ctx, q, id)
+			if err != nil {
+				return false, err
+			}
+			if shared {
+				return true, nil
+			}
 			continue
 		}
 		rows, err := referenceRows(ctx, q, table)
@@ -435,24 +489,8 @@ func SharedReference(ctx context.Context, q cohortsql.Querier, id string) (bool,
 		if err != nil {
 			return false, err
 		}
-		// The candidate's own rowid-joined FTS row is owned, even if its
-		// content contains the candidate ID. Other exact-ID FTS rows remain
-		// shared references.
-		owned := map[string]bool{}
-		if excludedFromGenericFTS(table) {
-			ownedFTS, err := ftsRowsForID(ctx, q, id)
-			if err != nil {
-				return false, err
-			}
-			for _, r := range ownedFTS {
-				owned[hashJSON(r)] = true
-			}
-		}
 		for _, row := range rows {
 			if ownedRow(table, cols, row, id) {
-				continue
-			}
-			if owned[hashJSON(encodeRow(row))] {
 				continue
 			}
 			for _, v := range row {
