@@ -47,6 +47,52 @@ func encodeRow(vals []any) []cell {
 	return out
 }
 
+func encodeRows(rows [][]any) [][]cell {
+	out := make([][]cell, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, encodeRow(r))
+	}
+	return out
+}
+
+// mergeDependencyRows adds generic exact-ID reference rows to a category that
+// may already contain explicitly extracted owned rows. Explicit rows are never
+// discarded; identical encoded rows are collapsed so the result is
+// deterministic regardless of discovery order.
+func mergeDependencyRows(existing json.RawMessage, extra [][]cell) json.RawMessage {
+	all := make([][]cell, 0)
+	if len(existing) > 0 {
+		if err := json.Unmarshal(existing, &all); err != nil {
+			all = nil
+		}
+	}
+	seen := make(map[string]bool, len(all)+len(extra))
+	for _, r := range all {
+		b, _ := json.Marshal(r)
+		seen[string(b)] = true
+	}
+	for _, r := range extra {
+		b, _ := json.Marshal(r)
+		if !seen[string(b)] {
+			seen[string(b)] = true
+			all = append(all, r)
+		}
+	}
+	b, _ := json.Marshal(all)
+	return b
+}
+
+// ftsRowsForID is the independent rowid-based oracle for the approved owned
+// memories_fts dependency. It does not use the generic exact-ID scan.
+func ftsRowsForID(ctx context.Context, q cohortsql.Querier, id string) ([][]cell, error) {
+	rows, err := cohortsql.RowsWhereCtx(ctx, q, "memories_fts",
+		"rowid=(SELECT rowid FROM memories WHERE id=?)", id)
+	if err != nil {
+		return nil, err
+	}
+	return encodeRows(rows), nil
+}
+
 func hashJSON(v any) string {
 	b, _ := json.Marshal(v)
 	s := sha256.Sum256(b)
@@ -209,7 +255,7 @@ func DependencyFingerprint(db *sql.DB, id string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		list := make([]any, 0)
+		list := make([][]cell, 0)
 		for _, r := range rows {
 			for _, v := range r {
 				if exactIDValue(v, id) {
@@ -218,8 +264,7 @@ func DependencyFingerprint(db *sql.DB, id string) (string, error) {
 				}
 			}
 		}
-		b, _ := json.Marshal(list)
-		cats[t] = b
+		cats[t] = mergeDependencyRows(cats[t], list)
 	}
 	keys := make([]string, 0, len(cats))
 	for k := range cats {
@@ -298,7 +343,7 @@ func DependencyFingerprintCtx(ctx context.Context, q cohortsql.Querier, id strin
 		if err != nil {
 			return "", err
 		}
-		l := make([]any, 0)
+		l := make([][]cell, 0)
 		for _, r := range rows {
 			for _, v := range r {
 				if exactIDValue(v, id) {
@@ -307,8 +352,7 @@ func DependencyFingerprintCtx(ctx context.Context, q cohortsql.Querier, id strin
 				}
 			}
 		}
-		b, _ := json.Marshal(l)
-		cats[t] = b
+		cats[t] = mergeDependencyRows(cats[t], l)
 	}
 	keys := make([]string, 0, len(cats))
 	for k := range cats {

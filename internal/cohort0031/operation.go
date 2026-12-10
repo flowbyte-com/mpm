@@ -507,6 +507,26 @@ candidateLoop:
 			result.Dispositions[id] = "skipped"
 			continue
 		}
+		// Independent rowid-based current-state comparison: a subsequent FTS
+		// change is an individual skip, not a whole-operation refusal.
+		currentFTS, err := ftsRowsForID(ctx, conn, id)
+		if err != nil {
+			return nil, err
+		}
+		var expDepMap map[string]json.RawMessage
+		if err := json.Unmarshal(ex.Dependencies[id], &expDepMap); err != nil {
+			return nil, err
+		}
+		var expFTS [][]cell
+		if err := json.Unmarshal(expDepMap["memories_fts"], &expFTS); err != nil {
+			return nil, err
+		}
+		if hashJSON(currentFTS) != hashJSON(expFTS) {
+			result.Skipped = append(result.Skipped, id)
+			result.Reasons[id] = "state_fingerprint_changed"
+			result.Dispositions[id] = "skipped"
+			continue
+		}
 		var expRow []cell
 		if err := json.Unmarshal(ex.Rows[id], &expRow); err != nil || hashJSON(expRow) != fp.Memory {
 			result.Skipped = append(result.Skipped, id)

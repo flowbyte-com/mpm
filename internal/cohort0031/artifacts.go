@@ -203,7 +203,7 @@ func PrepareArtifacts(db *sql.DB, workspace, dbPath, utilityBuild string, ids []
 			if err != nil {
 				return nil, "", "", err
 			}
-			list := make([]any, 0)
+			list := make([][]cell, 0)
 			for _, r := range rows {
 				for _, v := range r {
 					if exactIDValue(v, id) {
@@ -212,8 +212,9 @@ func PrepareArtifacts(db *sql.DB, workspace, dbPath, utilityBuild string, ids []
 					}
 				}
 			}
-			b, _ := json.Marshal(list)
-			dep[t] = b
+			// Never discard explicitly extracted owned dependencies (notably
+			// the rowid-joined memories_fts rows) with a generic ID scan.
+			dep[t] = mergeDependencyRows(dep[t], list)
 		}
 		depJSON, _ := json.Marshal(dep)
 		ex.Dependencies[id] = depJSON
@@ -426,6 +427,40 @@ func VerifyBackup(m *Manifest, workspace string) error {
 	return nil
 }
 
+// verifyFTSCompleteness checks each candidate's owned FTS dependency against
+// an independent rowid-based query of the recovery backup. A manifest and
+// export that agree on an empty or altered FTS population are incomplete.
+func verifyFTSCompleteness(m *Manifest, e *Export, workspace string) error {
+	path := filepath.Join(workspace, "run", "cohort", CohortDigest, "backup-"+m.BackupID+".db")
+	db, err := openReadOnlyDB(path)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	for _, id := range m.IDs {
+		dep, ok := e.Dependencies[id]
+		if !ok {
+			return errors.New("cohort0031: incomplete export dependencies: " + id)
+		}
+		var depMap map[string]json.RawMessage
+		if err := json.Unmarshal(dep, &depMap); err != nil {
+			return errors.New("cohort0031: export dependency unreadable: " + id)
+		}
+		var exported [][]cell
+		if err := json.Unmarshal(depMap["memories_fts"], &exported); err != nil {
+			return errors.New("cohort0031: export FTS dependency unreadable: " + id)
+		}
+		actual, err := ftsRowsForID(context.Background(), db, id)
+		if err != nil {
+			return err
+		}
+		if hashJSON(actual) != hashJSON(exported) {
+			return errors.New("cohort0031: incomplete export FTS dependencies: " + id)
+		}
+	}
+	return nil
+}
+
 // VerifyArtifacts checks artifact-level properties only. Candidate-level
 // comparison happens separately and never causes whole-operation refusal.
 func VerifyArtifacts(m *Manifest, workspace string) error {
@@ -482,6 +517,9 @@ func VerifyArtifacts(m *Manifest, workspace string) error {
 		if hashJSON(depMap) != m.Fingerprints[id].Dependency {
 			return errors.New("cohort0031: export dependency state mismatch: " + id)
 		}
+	}
+	if err := verifyFTSCompleteness(m, e, workspace); err != nil {
+		return err
 	}
 	return VerifyBackup(m, workspace)
 }

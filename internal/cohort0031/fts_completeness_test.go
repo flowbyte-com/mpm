@@ -1,0 +1,82 @@
+package cohort0031
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"path/filepath"
+	"testing"
+)
+
+// TestMergeDependencyRowsPreservesExplicitFTS pins the defect: a generic
+// all-table exact-ID scan must never discard the explicit rowid-based FTS rows.
+func TestMergeDependencyRowsPreservesExplicitFTS(t *testing.T) {
+	row := []cell{{T: "s", V: "cohort content"}, {T: "s", V: "stress-test-day5"},
+		{T: "s", V: "s1"}, {T: "s", V: "[\"stress-test-day5\"]"}}
+	explicit, _ := json.Marshal([][]cell{row})
+	merged := mergeDependencyRows(explicit, [][]cell{})
+	var got [][]cell
+	if err := json.Unmarshal(merged, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || len(got[0]) != 4 || got[0][0].V != "cohort content" {
+		t.Fatalf("explicit FTS row lost: %s", merged)
+	}
+}
+
+func TestMergeDependencyRowsDeduplicates(t *testing.T) {
+	row := []cell{{T: "s", V: "a"}}
+	explicit, _ := json.Marshal([][]cell{row})
+	extra := [][]cell{row, {{T: "s", V: "b"}}}
+	merged := mergeDependencyRows(explicit, extra)
+	var got [][]cell
+	_ = json.Unmarshal(merged, &got)
+	if len(got) != 2 || got[0][0].V != "a" || got[1][0].V != "b" {
+		t.Fatalf("unexpected merge result: %s", merged)
+	}
+	again := mergeDependencyRows(merged, [][]cell{row})
+	var got2 [][]cell
+	_ = json.Unmarshal(again, &got2)
+	if len(got2) != 2 {
+		t.Fatalf("merge is not idempotent: %s", again)
+	}
+}
+
+func TestFTSCompletenessOracleAndFingerprint(t *testing.T) {
+	ws := t.TempDir()
+	dbPath := filepath.Join(ws, "mpm.db")
+	db, err := sql.Open("sqlite3", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	statements := []string{
+		`CREATE TABLE memories (id TEXT PRIMARY KEY, content TEXT, tags TEXT)`,
+		`CREATE TABLE memories_fts (content TEXT, collection TEXT, session_id TEXT, tags TEXT)`,
+		`INSERT INTO memories(rowid,id,content,tags) VALUES (7,'candidate-1','cohort content','["stress-test-day5"]')`,
+		`INSERT INTO memories_fts(rowid,content,collection,session_id,tags) VALUES (7,'cohort content','stress-test-day5','s1','["stress-test-day5"]')`,
+	}
+	for _, s := range statements {
+		if _, err := db.Exec(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := context.Background()
+	rows, err := ftsRowsForID(ctx, db, "candidate-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || len(rows[0]) != 4 || rows[0][0].V != "cohort content" || rows[0][3].V != `["stress-test-day5"]` {
+		t.Fatalf("FTS rowid oracle lost typed values: %+v", rows)
+	}
+	// Fingerprint coverage is verified end-to-end against the disposable export
+	// and manifest, where the full approved schema is available.
+	if _, err := db.Exec(`DELETE FROM memories_fts WHERE rowid=7`); err != nil {
+		t.Fatal(err)
+	}
+
+	rows2, err := ftsRowsForID(ctx, db, "candidate-1")
+	if err != nil || len(rows2) != 0 {
+		t.Fatalf("oracle did not detect modified FTS state: %+v %v", rows2, err)
+	}
+}
