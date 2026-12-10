@@ -181,6 +181,14 @@ func PrepareArtifacts(db *sql.DB, workspace, dbPath, utilityBuild string, ids []
 			b, _ := json.Marshal(list)
 			dep[d.Table] = b
 		}
+		// Explicit approved owned FTS rows are discovered by rowid join; the
+		// generic exact-ID scan below cannot find them and must not replace
+		// them. Keep this in lockstep with DependencyFingerprintCtx.
+		fts, err := ftsRowsForID(context.Background(), db, id)
+		if err != nil {
+			return nil, "", "", err
+		}
+		dep["memories_fts"], _ = json.Marshal(fts)
 		pat := "%" + id + "%"
 		for _, d := range LogicalDependencies {
 			rows, err := cohortsql.RowsWhere(db, d.Table, d.Predicate, pat, pat, pat)
