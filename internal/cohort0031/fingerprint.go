@@ -429,8 +429,24 @@ func SharedReference(ctx context.Context, q cohortsql.Querier, id string) (bool,
 		if err != nil {
 			return false, err
 		}
+		// The candidate's own rowid-joined FTS row is owned, even if its
+		// content contains the candidate ID. Other exact-ID FTS rows remain
+		// shared references.
+		owned := map[string]bool{}
+		if excludedFromGenericFTS(table) {
+			ownedFTS, err := ftsRowsForID(ctx, q, id)
+			if err != nil {
+				return false, err
+			}
+			for _, r := range ownedFTS {
+				owned[hashJSON(r)] = true
+			}
+		}
 		for _, row := range rows {
 			if ownedRow(table, cols, row, id) {
+				continue
+			}
+			if owned[hashJSON(encodeRow(row))] {
 				continue
 			}
 			for _, v := range row {
