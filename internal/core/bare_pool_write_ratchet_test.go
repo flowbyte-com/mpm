@@ -781,6 +781,24 @@ var barePoolAllowlist = []barePoolEntry{
 		SQL:   "VACUUM INTO '%s'",
 		Why:   reasonPropagated,
 		Count: 1},
+	// MH-001B one-off administrative utility: each write is propagated to the
+	// caller and occurs once per operation, never on the ordinary pool path.
+	{File: "cohortsql/scan.go",
+		SQL:   "VACUUM INTO '  '",
+		Why:   reasonPropagated,
+		Count: 1},
+	{File: "internal/cohort0031/operation.go",
+		SQL:   "INSERT OR REPLACE INTO system_config (key, raw_json, content_hash) VALUES (?, ?, ?)",
+		Why:   reasonPropagated,
+		Count: 1},
+	{File: "internal/cohort0031/operation.go",
+		SQL:   "DELETE FROM memories WHERE id=?",
+		Why:   reasonPropagated,
+		Count: 1},
+	{File: "internal/cohort0031/operation.go",
+		SQL:   "UPDATE system_config SET raw_json=?, content_hash=? WHERE key=?",
+		Why:   reasonPropagated,
+		Count: 1},
 }
 
 // barePoolSite is one direct Exec call the ratchet tracks.
