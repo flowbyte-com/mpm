@@ -80,3 +80,17 @@ func TestFTSCompletenessOracleAndFingerprint(t *testing.T) {
 		t.Fatalf("oracle did not detect modified FTS state: %+v %v", rows2, err)
 	}
 }
+
+// TestOwnedFTSExcludedFromGenericReferenceScan pins the shared-reference
+// correction: only the rowid-joined FTS rows belong to the owned category;
+// other tables still receive generic exact-ID reference coverage.
+func TestOwnedFTSExcludedFromGenericReferenceScan(t *testing.T) {
+	if !excludedFromGenericFTS("memories_fts") {
+		t.Fatal("memories_fts must not be merged from generic exact-ID scan")
+	}
+	for _, table := range []string{"memories", "evidence", "lessons_base", "lesson_proposals", "system_config"} {
+		if excludedFromGenericFTS(table) {
+			t.Fatalf("unexpected exclusion of %s from shared-reference discovery", table)
+		}
+	}
+}

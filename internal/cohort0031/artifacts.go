@@ -203,6 +203,9 @@ func PrepareArtifacts(db *sql.DB, workspace, dbPath, utilityBuild string, ids []
 			dep[d.Table] = b
 		}
 		for _, t := range AcceptedTables {
+			if excludedFromGenericFTS(t) {
+				continue
+			}
 			predicate := "1=1"
 			if t == "system_config" {
 				predicate = "key NOT LIKE 'cohort.approval.%'"

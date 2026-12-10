@@ -203,6 +203,13 @@ func exactIDValue(v any, id string) bool {
 	return false
 }
 
+// excludedFromGenericFTS says whether a table must not be merged by the
+// generic exact-ID scan. memories_fts is owned strictly by rowid; an exact-ID
+// match in its content is a shared reference discovered by SharedReference.
+func excludedFromGenericFTS(table string) bool {
+	return table == "memories_fts"
+}
+
 // DependencyFingerprint hashes full rows for owned and logical categories and
 // exact-ID references in known reference-bearing tables.
 func DependencyFingerprint(db *sql.DB, id string) (string, error) {
@@ -251,6 +258,9 @@ func DependencyFingerprint(db *sql.DB, id string) (string, error) {
 		cats[d.Table] = b
 	}
 	for _, t := range AcceptedTables {
+		if excludedFromGenericFTS(t) {
+			continue
+		}
 		rows, err := cohortsql.AllRows(db, t)
 		if err != nil {
 			return "", err
@@ -339,6 +349,9 @@ func DependencyFingerprintCtx(ctx context.Context, q cohortsql.Querier, id strin
 		cats[d.Table] = b
 	}
 	for _, t := range AcceptedTables {
+		if excludedFromGenericFTS(t) {
+			continue
+		}
 		rows, err := referenceRows(ctx, q, t)
 		if err != nil {
 			return "", err
