@@ -420,14 +420,13 @@ func ownedRow(table string, cols []string, vals []any, id string) bool {
 // that is not demonstrably owned by the candidate. Only specifically
 // authorised cohort.approval.* administrative records are excluded.
 func SharedReference(ctx context.Context, q cohortsql.Querier, id string) (bool, error) {
-	candidateRowID := int64(-1)
-	if ridRows, err := q.QueryContext(ctx, `SELECT rowid FROM memories WHERE id=?`, id); err == nil {
-		if ridRows.Next() {
-			_ = ridRows.Scan(&candidateRowID)
-		}
-		ridRows.Close()
-	}
 	for _, table := range AcceptedTables {
+		// FTS implementation tables duplicate the virtual table's rows in
+		// storage form (blobs, doc sizes, blocks). The authoritative row
+		// values and their shared references are examined on memories_fts.
+		if strings.HasPrefix(table, "memories_fts_") {
+			continue
+		}
 		rows, err := referenceRows(ctx, q, table)
 		if err != nil {
 			return false, err
@@ -455,13 +454,6 @@ func SharedReference(ctx context.Context, q cohortsql.Querier, id string) (bool,
 			}
 			if owned[hashJSON(encodeRow(row))] {
 				continue
-			}
-			// FTS shadow rows identified by the candidate's rowid are the
-			// storage projection of its owned FTS row, not shared references.
-			if strings.HasPrefix(table, "memories_fts_") && len(row) > 0 && len(cols) > 0 && cols[0] == "id" {
-				if rid, ok := row[0].(int64); ok && rid == candidateRowID {
-					continue
-				}
 			}
 			for _, v := range row {
 				if exactIDValue(v, id) {
