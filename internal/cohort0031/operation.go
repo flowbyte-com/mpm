@@ -455,6 +455,11 @@ func Execute(workspace, supplied, utilityBuild string) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Authoritative re-check inside the pinned transaction prevents an
+	// identity substitution between the pre-lock and in-transaction stages.
+	if err := verifyArtifactOrigin(m, ex, workspace); err != nil {
+		return nil, err
+	}
 
 	fixed := map[string]bool{}
 	all, _ := CohortIDs()

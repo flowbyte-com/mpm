@@ -323,6 +323,67 @@ func LoadExport(path string) (*Export, error) {
 	return &e, nil
 }
 
+// canonicalWorkspaceAndDB returns the executing workspace and database using
+// the same identity representation as the rest of the utility: the workspace
+// root and its canonical <workspace>/src/db/mpm.db path, compared as cleaned
+// absolute paths. An empty or unresolvable identity fails closed.
+func canonicalWorkspaceAndDB(workspace string) (string, string, error) {
+	if workspace == "" {
+		return "", "", errors.New("cohort0031: missing executing workspace identity")
+	}
+	ws, err := filepath.Abs(workspace)
+	if err != nil {
+		return "", "", errors.New("cohort0031: invalid executing workspace identity")
+	}
+	ws = filepath.Clean(ws)
+	db, err := DBPath(workspace)
+	if err != nil {
+		return "", "", err
+	}
+	db, err = filepath.Abs(db)
+	if err != nil {
+		return "", "", errors.New("cohort0031: invalid executing database identity")
+	}
+	db = filepath.Clean(db)
+	if ws == "" || db == "" {
+		return "", "", errors.New("cohort0031: incomplete executing identity")
+	}
+	return ws, db, nil
+}
+
+func sameIdentityPath(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	aa, errA := filepath.Abs(a)
+	bb, errB := filepath.Abs(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	return filepath.Clean(aa) == filepath.Clean(bb)
+}
+
+// verifyArtifactOrigin binds the recovery artifacts to the executing
+// workspace and database. This is an artifact-level check: failure refuses the
+// whole operation, while a changed candidate remains an individual skip. The
+// approval inherits the binding through the manifest digest it records.
+func verifyArtifactOrigin(m *Manifest, e *Export, workspace string) error {
+	ws, db, err := canonicalWorkspaceAndDB(workspace)
+	if err != nil {
+		return err
+	}
+	if m == nil || e == nil {
+		return errors.New("cohort0031: missing artifact identity")
+	}
+	if !sameIdentityPath(m.Workspace, ws) || !sameIdentityPath(m.Database, db) {
+		return errors.New("cohort0031: manifest database identity mismatch")
+	}
+	if !sameIdentityPath(e.Workspace, ws) || !sameIdentityPath(e.Database, db) {
+		return errors.New("cohort0031: export database identity mismatch")
+	}
+	return nil
+}
+
 // VerifyBackup checks that the backup is a valid SQLite database with the
 // approved schema, provenance counts and candidate state. A correct digest
 // over invalid bytes never establishes a valid backup.
@@ -381,6 +442,9 @@ func VerifyArtifacts(m *Manifest, workspace string) error {
 	}
 	e, err := LoadExport(ePath)
 	if err != nil {
+		return err
+	}
+	if err := verifyArtifactOrigin(m, e, workspace); err != nil {
 		return err
 	}
 	if len(e.Rows) != len(m.IDs) || len(e.Dependencies) != len(m.IDs) {
