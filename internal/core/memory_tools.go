@@ -438,6 +438,9 @@ func (dm *DatabaseManager) hybridSearchScopeAll(query, collection string, limit 
 	merged := make([]HybridResult, 0, len(localMems)+len(sharedMems))
 	merged = append(merged, localMems...)
 	merged = append(merged, sharedMems...)
+	// C1: decision expansion and authority ranking must also precede the
+	// federated re-rank and its final truncation.
+	merged, _ = c1ApplyHybridDecisionAuthority(dm, merged, localCfg)
 
 	ranked := applySharedPremium(merged, limit)
 	return hybridResultsToMaps(ranked), nil
@@ -465,6 +468,9 @@ func (dm *DatabaseManager) fallbackLocal(query, collection string, limit int, pr
 			Origin:     "local",
 		})
 	}
+	cfg := DefaultHybridConfig()
+	cfg.Limit = limit
+	out, _ = c1ApplyHybridDecisionAuthority(dm, out, cfg)
 	return out, nil
 }
 
@@ -512,6 +518,9 @@ func applySharedPremium(merged []HybridResult, targetCount int) []HybridResult {
 		out[i] = scored{r: r, final: final}
 	}
 	sort.Slice(out, func(i, j int) bool {
+		if out[i].r.Collection == "decisions" && out[j].r.Collection == "decisions" && out[i].r.C1Rank >= 0 && out[j].r.C1Rank >= 0 {
+			return out[i].r.C1Rank < out[j].r.C1Rank
+		}
 		// Primary key: relevance.
 		//
 		// FTS5-only rows rank by raw BM25 ascending, because SQLite's
@@ -592,6 +601,35 @@ func hybridResultsToMaps(mems []HybridResult) []map[string]interface{} {
 			"challenged_theory_id": m.ChallengedTheoryID,
 			"combined_score":       m.CombinedScore,
 		})
+		if m.Collection == "decisions" && m.C1Rank >= 0 {
+			status := m.C1Status
+			if status == "" {
+				status = "legacy"
+			}
+			source := m.C1StatusSource
+			if source == "" {
+				source = "absent"
+			}
+			replacement := m.C1CurrentReplacement
+			state := m.C1ReplacementState
+			if state == "" {
+				state = "none"
+			}
+			rel := m.C1RelevanceSource
+			if rel == "" {
+				rel = "lexical"
+			}
+			items[len(items)-1]["status"] = status
+			items[len(items)-1]["status_source"] = source
+			items[len(items)-1]["superseded_by"] = m.C1SupersededBy
+			items[len(items)-1]["current_replacement"] = replacement
+			items[len(items)-1]["replacement_state"] = state
+			items[len(items)-1]["relevance_source"] = rel
+			items[len(items)-1]["supersession_paths"] = m.C1SupersessionPaths
+			if m.C1TruncatedPaths {
+				items[len(items)-1]["truncated_paths"] = true
+			}
+		}
 	}
 	return items
 }

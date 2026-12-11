@@ -1103,12 +1103,13 @@ func (dm *DatabaseManager) QueryDecisions(query string, limit int) ([]map[string
 	if query == "" {
 		return nil, fmt.Errorf("query decisions: query is required")
 	}
-	// 2026-09-05 audit remediation pass 2: see ListDecisions.
-	rows, err := dm.SearchMemories(query, "decisions", false, limit, 0)
+	// C1: the status=all default delegates to the bounded supersession-aware
+	// pipeline; the legacy signature is preserved for existing CoreDB callers.
+	res, err := dm.QueryDecisionsWithStatus(query, "all", limit)
 	if err != nil {
-		return nil, fmt.Errorf("query decisions: %w", err)
+		return nil, err
 	}
-	return rows, nil
+	return res.Rows, nil
 }
 
 // extractDecisionStatus returns the decision's lifecycle status from its

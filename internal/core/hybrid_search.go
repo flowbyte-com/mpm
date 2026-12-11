@@ -157,6 +157,17 @@ type HybridResult struct {
 	IsChallenged       bool
 	IsConceptDrift     bool
 	ChallengedTheoryID string
+	// C1 decision authority projection. Set only for decision rows by
+	// c1ApplyHybridDecisionAuthority; -1 means "not a decision row".
+	C1Rank               int
+	C1Status             string
+	C1StatusSource       string
+	C1SupersededBy       string
+	C1CurrentReplacement map[string]interface{}
+	C1ReplacementState   string
+	C1RelevanceSource    string
+	C1SupersessionPaths  []string
+	C1TruncatedPaths     bool
 }
 
 // Retrieval status values for a hybrid (semantic) result set.
@@ -496,6 +507,11 @@ func HybridSearchWithOutcome(dm *DatabaseManager, query string, collection strin
 		})
 	}
 
+	// C1: decision-family expansion and authority ranking must happen before
+	// top-K truncation. Non-decision rows keep their raw scores and relative
+	// ordering; mixed-source ordering remains owned by sourceRank below.
+	combined, _ = c1ApplyHybridDecisionAuthority(dm, combined, cfg)
+
 	// Sort: rank by source-appropriate signal.
 	//   hybrid  → CombinedScore descending (higher = better blend)
 	//   fts5    → FTS5Score ascending (more negative = better match)
@@ -503,6 +519,9 @@ func HybridSearchWithOutcome(dm *DatabaseManager, query string, collection strin
 	// Mixed-source ordering keeps hybrid above FTS5-only above vector-only
 	// because vector confirmation beats text-only beats paraphrase-only.
 	sort.Slice(combined, func(i, j int) bool {
+		if combined[i].Collection == "decisions" && combined[j].Collection == "decisions" && combined[i].C1Rank >= 0 && combined[j].C1Rank >= 0 {
+			return combined[i].C1Rank < combined[j].C1Rank
+		}
 		if combined[i].Source == combined[j].Source {
 			switch combined[i].Source {
 			case "fts5":
@@ -576,7 +595,7 @@ func HybridSearchWithOutcome(dm *DatabaseManager, query string, collection strin
 		} else if combined[i].IsChallenged {
 			combined[i].Content = challengeWarning + "\n" + combined[i].Content
 		}
-		if isSupersededTagsString(combined[i].Tags) {
+		if combined[i].C1Rank < 0 && isSupersededTagsString(combined[i].Tags) {
 			combined[i].CombinedScore *= 0.25
 		}
 	}
