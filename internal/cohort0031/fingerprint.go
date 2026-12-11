@@ -47,6 +47,52 @@ func encodeRow(vals []any) []cell {
 	return out
 }
 
+func encodeRows(rows [][]any) [][]cell {
+	out := make([][]cell, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, encodeRow(r))
+	}
+	return out
+}
+
+// mergeDependencyRows adds generic exact-ID reference rows to a category that
+// may already contain explicitly extracted owned rows. Explicit rows are never
+// discarded; identical encoded rows are collapsed so the result is
+// deterministic regardless of discovery order.
+func mergeDependencyRows(existing json.RawMessage, extra [][]cell) json.RawMessage {
+	all := make([][]cell, 0)
+	if len(existing) > 0 {
+		if err := json.Unmarshal(existing, &all); err != nil {
+			all = nil
+		}
+	}
+	seen := make(map[string]bool, len(all)+len(extra))
+	for _, r := range all {
+		b, _ := json.Marshal(r)
+		seen[string(b)] = true
+	}
+	for _, r := range extra {
+		b, _ := json.Marshal(r)
+		if !seen[string(b)] {
+			seen[string(b)] = true
+			all = append(all, r)
+		}
+	}
+	b, _ := json.Marshal(all)
+	return b
+}
+
+// ftsRowsForID is the independent rowid-based oracle for the approved owned
+// memories_fts dependency. It does not use the generic exact-ID scan.
+func ftsRowsForID(ctx context.Context, q cohortsql.Querier, id string) ([][]cell, error) {
+	rows, err := cohortsql.RowsWhereCtx(ctx, q, "memories_fts",
+		"rowid=(SELECT rowid FROM memories WHERE id=?)", id)
+	if err != nil {
+		return nil, err
+	}
+	return encodeRows(rows), nil
+}
+
 func hashJSON(v any) string {
 	b, _ := json.Marshal(v)
 	s := sha256.Sum256(b)
@@ -157,6 +203,13 @@ func exactIDValue(v any, id string) bool {
 	return false
 }
 
+// excludedFromGenericFTS says whether a table must not be merged by the
+// generic exact-ID scan. memories_fts is owned strictly by rowid; an exact-ID
+// match in its content is a shared reference discovered by SharedReference.
+func excludedFromGenericFTS(table string) bool {
+	return table == "memories_fts"
+}
+
 // DependencyFingerprint hashes full rows for owned and logical categories and
 // exact-ID references in known reference-bearing tables.
 func DependencyFingerprint(db *sql.DB, id string) (string, error) {
@@ -205,11 +258,14 @@ func DependencyFingerprint(db *sql.DB, id string) (string, error) {
 		cats[d.Table] = b
 	}
 	for _, t := range AcceptedTables {
+		if excludedFromGenericFTS(t) {
+			continue
+		}
 		rows, err := cohortsql.AllRows(db, t)
 		if err != nil {
 			return "", err
 		}
-		list := make([]any, 0)
+		list := make([][]cell, 0)
 		for _, r := range rows {
 			for _, v := range r {
 				if exactIDValue(v, id) {
@@ -218,8 +274,7 @@ func DependencyFingerprint(db *sql.DB, id string) (string, error) {
 				}
 			}
 		}
-		b, _ := json.Marshal(list)
-		cats[t] = b
+		cats[t] = mergeDependencyRows(cats[t], list)
 	}
 	keys := make([]string, 0, len(cats))
 	for k := range cats {
@@ -294,11 +349,14 @@ func DependencyFingerprintCtx(ctx context.Context, q cohortsql.Querier, id strin
 		cats[d.Table] = b
 	}
 	for _, t := range AcceptedTables {
+		if excludedFromGenericFTS(t) {
+			continue
+		}
 		rows, err := referenceRows(ctx, q, t)
 		if err != nil {
 			return "", err
 		}
-		l := make([]any, 0)
+		l := make([][]cell, 0)
 		for _, r := range rows {
 			for _, v := range r {
 				if exactIDValue(v, id) {
@@ -307,8 +365,7 @@ func DependencyFingerprintCtx(ctx context.Context, q cohortsql.Querier, id strin
 				}
 			}
 		}
-		b, _ := json.Marshal(l)
-		cats[t] = b
+		cats[t] = mergeDependencyRows(cats[t], l)
 	}
 	keys := make([]string, 0, len(cats))
 	for k := range cats {
@@ -362,8 +419,68 @@ func ownedRow(table string, cols []string, vals []any, id string) bool {
 // SharedReference scans every accepted table for an exact cohort-ID reference
 // that is not demonstrably owned by the candidate. Only specifically
 // authorised cohort.approval.* administrative records are excluded.
+// ftsSharedReference examines FTS rows by physical rowid. Only the row whose
+// rowid joins to the candidate memory is owned; every other row, including a
+// byte-identical duplicate, is a shared reference. Value equality is never
+// used to decide FTS ownership.
+func ftsSharedReference(ctx context.Context, q cohortsql.Querier, id string) (bool, error) {
+	candidateRowID := int64(-1)
+	ridRows, err := q.QueryContext(ctx, `SELECT rowid FROM memories WHERE id=?`, id)
+	if err != nil {
+		return false, err
+	}
+	if ridRows.Next() {
+		if err := ridRows.Scan(&candidateRowID); err != nil {
+			ridRows.Close()
+			return false, err
+		}
+	}
+	ridRows.Close()
+
+	rows, err := q.QueryContext(ctx, `SELECT rowid, content, collection, session_id, tags FROM memories_fts`)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var rid int64
+		var content, collection, sessionID, tags any
+		if err := rows.Scan(&rid, &content, &collection, &sessionID, &tags); err != nil {
+			return false, err
+		}
+		if rid == candidateRowID {
+			continue
+		}
+		for _, v := range []any{content, collection, sessionID, tags} {
+			if exactIDValue(v, id) {
+				return true, nil
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
 func SharedReference(ctx context.Context, q cohortsql.Querier, id string) (bool, error) {
 	for _, table := range AcceptedTables {
+		// FTS implementation tables duplicate the virtual table's rows in
+		// storage form (blobs, doc sizes, blocks). The authoritative row
+		// values and their shared references are examined on memories_fts.
+		if strings.HasPrefix(table, "memories_fts_") {
+			continue
+		}
+		if table == "memories_fts" {
+			shared, err := ftsSharedReference(ctx, q, id)
+			if err != nil {
+				return false, err
+			}
+			if shared {
+				return true, nil
+			}
+			continue
+		}
 		rows, err := referenceRows(ctx, q, table)
 		if err != nil {
 			return false, err
