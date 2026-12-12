@@ -339,11 +339,6 @@ func promptConfirmation() bool {
 	return response == "y" || response == "Y"
 }
 
-// handleGatewayCommand routes gateway subcommands
-func handleGatewayCommand(args []string) {
-	printGatewayHelp()
-}
-
 // PreFlightResult holds the result of the pre-flight health check
 type PreFlightResult struct {
 	Status     string           // "Passed", "Repaired", or "Failed"
@@ -568,10 +563,10 @@ func main() {
 	// unknown command must fail visibly (nonzero exit) with a
 	// suggestion instead. See unknownCommand.
 
-	// Handle "gateway" subcommand specially
+	// Handle "gateway" subcommand specially: it is thin sibling delegation,
+	// so its exit status must be propagated exactly as the child reported it.
 	if len(args) > 0 && args[0] == "gateway" {
-		handleGatewayCommand(args[1:])
-		return
+		os.Exit(handleGatewayCommand(args[1:]))
 	}
 
 	// Parse flags
@@ -2608,16 +2603,20 @@ func printGatewayHelp() int {
 	render.BlankLine(os.Stdout)
 	gatewayCmds := []helpCmd{
 		{"help", "Show this help", false},
-		{"start", "Start or connect to gateway", false},
-		{"stop", "Stop the gateway", false},
-		{"restart", "Restart the gateway", false},
-		{"status", "Show gateway status", false},
+		{"setup", "Write an operator-owned gateway configuration", false},
+		{"config", "Show a sanitised configuration view", false},
+		{"doctor", "Verify gateway identity, mode and invariants", false},
+		{"start", "Start the managed gateway service", false},
+		{"stop", "Stop the managed gateway service", false},
+		{"restart", "Restart the service with a single-instance gap", false},
+		{"status", "Show service, MCP and tunnel readiness", false},
+		{"logs", "Show a bounded, redacted journal tail", false},
 	}
 	for _, c := range gatewayCmds {
 		render.Label(os.Stdout, c.name, c.desc)
 	}
 	render.BlankLine(os.Stdout)
-	render.Hint(os.Stdout, "mpm gateway start — start or restart the gateway.")
+	render.Hint(os.Stdout, "Every operational verb requires --config PATH. This is thin delegation to the separate mpm-gateway binary; worker-only verbs are never exposed.")
 	return 0
 }
 

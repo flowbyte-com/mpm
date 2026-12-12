@@ -993,6 +993,7 @@ var commandsWithSubcommandDispatch = map[string]bool{
 	"onboard":     true, // report|models|hosts
 	"compact":     true, // deferred|requeue-deferred|help
 	"telemetry":   true, // ping|query|cost|observe|serve|version (delegated)
+	"gateway":     true, // setup|config|doctor|start|stop|restart|status|logs (delegated)
 }
 
 // subcommandHelpOwners lists the "<family> <subcommand>" paths whose
@@ -1407,8 +1408,7 @@ func handleOps(args []string) int {
 
 	// — Gateway —
 	case "gateway":
-		handleGatewayCommand(subArgs)
-		return 0
+		return handleGatewayCommand(subArgs)
 
 		// — Status Dashboard —
 	case "stance":
