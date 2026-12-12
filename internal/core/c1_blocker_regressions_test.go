@@ -244,7 +244,15 @@ func TestC1B4_MixedHybridReal(t *testing.T) {
 		"MH-cur", "candidate has no matching terms", `{"status":"active"}`, 1001)
 	mustExec(t, dm, `INSERT INTO memories (id,collection,content,tags,metadata,created_at,weight,reinforcement_count) VALUES (?, 'memory', ?, '[]', ?, ?, 1, 0)`,
 		"MH-mem", "mhqx mhqx mhqx ordinary memory", `{}`, 1002)
-	for _, limit := range []int{1, 2, 3} {
+	// Mixed population: the more relevant ordinary memory leads at limit 1.
+	one, err := dm.HybridSearchMemories("mhqx", "", 1, "local")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(one) != 1 || one[0]["id"] != "MH-mem" {
+		t.Fatalf("C1-26 limit=1 hits=%v, want MH-mem", one)
+	}
+	for _, limit := range []int{2, 3} {
 		hits, err := dm.HybridSearchMemories("mhqx", "", limit, "local")
 		if err != nil {
 			t.Fatal(err)

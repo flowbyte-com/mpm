@@ -557,22 +557,9 @@ func c1ProjectRow(r c1Row) map[string]interface{} {
 		rel = "lexical"
 	}
 	out["relevance_source"] = rel
-	paths := r.paths
-	truncated := false
-	if len(paths) > c1MaxPaths {
-		paths = paths[:c1MaxPaths]
-		truncated = true
-	}
-	serialized, _ := json.Marshal(paths)
-	if len(serialized) > c1MaxPathsBytes {
-		for len(serialized) > c1MaxPathsBytes && len(paths) > 0 {
-			paths = paths[:len(paths)-1]
-			serialized, _ = json.Marshal(paths)
-			truncated = true
-		}
-	}
+	paths, pathTruncated := c1BoundPaths(r.paths, false)
 	out["supersession_paths"] = paths
-	if truncated {
+	if pathTruncated {
 		out["truncated_paths"] = true
 	}
 	if redactRelationship(r.replacementState) {
@@ -704,13 +691,12 @@ func c1ApplyHybridFields(dst *HybridResult, r c1Row) {
 	dst.C1SupersededBy = r.supersededBy
 	dst.C1ReplacementState = r.replacementState
 	dst.C1RelevanceSource = r.relevanceSource
-	dst.C1SupersessionPaths = r.paths
+	dst.C1FamilyID = r.familyID
+	paths, pathTruncated := c1BoundPaths(r.paths, dst.C1TruncatedPaths)
+	dst.C1SupersessionPaths = paths
+	dst.C1TruncatedPaths = pathTruncated
 	if r.replacement != "" {
 		dst.C1CurrentReplacement = map[string]interface{}{"id": r.replacement, "status": "active"}
-	}
-	if len(r.paths) > c1MaxPaths {
-		dst.C1SupersessionPaths = r.paths[:c1MaxPaths]
-		dst.C1TruncatedPaths = true
 	}
 }
 
@@ -778,10 +764,10 @@ func c1ApplyHybridDecisionAuthority(dm *DatabaseManager, rows []HybridResult, cf
 	return out, bounded
 }
 
-// c1EnsureDecisionLeads guarantees that the leading eligible result of each
-// relevant decision family is allocated before final top-K truncation. This
-// is allocation, not a comparator exception: non-decision rows keep their
-// relative order in the remaining capacity.
+// c1EnsureDecisionLeads is retained only for the Correction 001 unit
+// regressions that exercise the former allocation helper. Correction 002
+// removes it from both production sort boundaries: an unconditional family-lead
+// reservation is a cross-type bonus and is not part of the approved contract.
 func c1EnsureDecisionLeads(rows []HybridResult, limit int) []HybridResult {
 	if limit <= 0 {
 		return nil
@@ -808,6 +794,139 @@ func c1EnsureDecisionLeads(rows []HybridResult, limit int) []HybridResult {
 		used[r.ID] = true
 	}
 	return out
+}
+
+// c1BoundPaths is the single bounded supersession-path serializer shared by
+// the decision-query and generic-hybrid projections. It enforces both the
+// canonical ID cap and the serialized JSON byte cap, never truncates an ID
+// into a partial identifier, and never mutates the caller's slice. An upstream
+// truncation indication is preserved by OR-ing it into the result.
+func c1BoundPaths(paths []string, upstreamTruncated bool) ([]string, bool) {
+	if paths == nil {
+		return nil, upstreamTruncated
+	}
+	out := make([]string, len(paths))
+	copy(out, paths)
+	truncated := upstreamTruncated
+	if len(out) > c1MaxPaths {
+		out = out[:c1MaxPaths]
+		truncated = true
+	}
+	encoded, err := json.Marshal(out)
+	if err != nil {
+		// A string slice always marshals; fail closed on the bound.
+		return []string{}, true
+	}
+	for len(encoded) > c1MaxPathsBytes && len(out) > 0 {
+		out = out[:len(out)-1]
+		encoded, err = json.Marshal(out)
+		if err != nil {
+			return []string{}, true
+		}
+		truncated = true
+	}
+	return out, truncated
+}
+
+// c1ApplyFamilyAuthority reorders decision-family members among the slots they
+// already occupy in a base-ordered result slice. It is an allocation step, not
+// a pairwise comparison: no row ever moves into a slot held by another family
+// or by an ordinary memory. Consequently decision authority cannot create a
+// cross-type bonus and cannot make the ordering relation non-transitive.
+func c1ApplyFamilyAuthority(rows []HybridResult) []HybridResult {
+	slots := map[string][]int{}
+	for i, r := range rows {
+		if r.C1FamilyID == "" {
+			continue
+		}
+		slots[r.C1FamilyID] = append(slots[r.C1FamilyID], i)
+	}
+	for fid := range slots {
+		idx := slots[fid]
+		if len(idx) < 2 {
+			continue
+		}
+		members := make([]HybridResult, 0, len(idx))
+		for _, i := range idx {
+			members = append(members, rows[i])
+		}
+		sort.Slice(members, func(i, j int) bool {
+			a, b := members[i], members[j]
+			if a.C1Rank != b.C1Rank {
+				return a.C1Rank < b.C1Rank
+			}
+			return a.ID < b.ID
+		})
+		for k, i := range idx {
+			rows[i] = members[k]
+		}
+	}
+	return rows
+}
+
+// c1HybridBaseLess is the canonical hybrid_search ordering relation. It is the
+// exact pre-C1 comparator (mixed sources by sourceRank; same source by its raw
+// score) with the contract's deterministic ID tie-break added for exact ties.
+func c1HybridBaseLess(a, b HybridResult) bool {
+	if a.Source != b.Source {
+		return sourceRank(a.Source) > sourceRank(b.Source)
+	}
+	switch a.Source {
+	case "fts5":
+		if a.FTS5Score != b.FTS5Score {
+			return a.FTS5Score < b.FTS5Score
+		}
+	case "vector":
+		if a.VectorSimilarity != b.VectorSimilarity {
+			return a.VectorSimilarity > b.VectorSimilarity
+		}
+	case "hybrid":
+		if a.CombinedScore != b.CombinedScore {
+			return a.CombinedScore > b.CombinedScore
+		}
+	}
+	return a.ID < b.ID
+}
+
+// c1FederatedBaseLess is the canonical applySharedPremium ordering relation:
+// same-source FTS5 raw BM25 first, then the blended/premium score, then weight,
+// then collection. The ID tie-break only resolves otherwise identical rows.
+func c1FederatedBaseLess(a, b HybridResult) bool {
+	if a.Source == "fts5" && b.Source == "fts5" && a.FTS5Score != b.FTS5Score {
+		return a.FTS5Score < b.FTS5Score
+	}
+	if a.CombinedScore != b.CombinedScore {
+		return a.CombinedScore > b.CombinedScore
+	}
+	if a.Weight != b.Weight {
+		return a.Weight > b.Weight
+	}
+	if a.Collection != b.Collection {
+		return a.Collection < b.Collection
+	}
+	return a.ID < b.ID
+}
+
+// c1FinalizeHybridOrder sorts with the single coherent hybrid relation, applies
+// within-family authority, then truncates. There is no global reservation for
+// decision family leaders.
+func c1FinalizeHybridOrder(rows []HybridResult, limit int) []HybridResult {
+	sort.Slice(rows, func(i, j int) bool { return c1HybridBaseLess(rows[i], rows[j]) })
+	rows = c1ApplyFamilyAuthority(rows)
+	if limit > 0 && len(rows) > limit {
+		rows = rows[:limit]
+	}
+	return rows
+}
+
+// c1FinalizeFederatedOrder is the equivalent boundary for applySharedPremium.
+func c1FinalizeFederatedOrder(rows []HybridResult, limit int) []HybridResult {
+	sort.Slice(rows, func(i, j int) bool { return c1FederatedBaseLess(rows[i], rows[j]) })
+	rows = c1ApplyFamilyAuthority(rows)
+	if limit > 0 && len(rows) > limit {
+		rows = rows[:limit]
+	}
+	return rows
 }
 
 // c1HybridEffective is the deterministic total-order key. For decision rows it

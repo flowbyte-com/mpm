@@ -200,28 +200,47 @@ func TestC1AcceptanceMatrix(t *testing.T) {
 			t.Fatalf("bounds=%v", res.Boundedness)
 		}
 	})
-	// C1-17/25/26 hybrid
+	// C1-17/25: decision-only population — the inherited replacement leads at limit 1.
+	// C1-26: corrected mixed population — the more relevant ordinary memory leads at
+	// limit 1; the replacement is allocated at limit >= 2. This supersedes the
+	// Correction 001 assertion that encoded the rejected cross-type lead preference.
 	for _, name := range []string{"C1-17", "C1-25", "C1-26"} {
 		t.Run(name, func(t *testing.T) {
 			dm := NewTestDM(t)
 			c1mAdd(t, dm, "Z-old", "decisions", q+" old", `["superseded","superseded-by:Z-cur"]`, `{"superseded":true,"superseded_by":"Z-cur"}`, 1000, "")
 			c1mAdd(t, dm, "Z-cur", "decisions", "replacement no terms", "[]", `{"status":"active"}`, 1001, "")
-			c1mAdd(t, dm, "Z-mem", "memory", q+" "+q+" ordinary", "[]", `{}`, 1002, "")
+			mixed := name == "C1-26"
+			if mixed {
+				c1mAdd(t, dm, "Z-mem", "memory", q+" "+q+" ordinary", "[]", `{}`, 1002, "")
+			}
 			hits, err := dm.HybridSearchMemories(q, "", 1, "local")
 			if err != nil {
 				t.Fatal(err)
 			}
-			found := false
-			for _, h := range hits {
-				if h["id"] == "Z-cur" {
-					found = true
-					if h["status"] != "active" || h["relevance_source"] != "supersession_inherited" {
-						t.Fatalf("hybrid decision fields=%v", h)
+			wantFirst := "Z-cur"
+			if mixed {
+				wantFirst = "Z-mem"
+			}
+			if len(hits) != 1 || hits[0]["id"] != wantFirst {
+				t.Fatalf("%s limit=1 hits=%v want %s", name, hits, wantFirst)
+			}
+			if mixed {
+				hits, err = dm.HybridSearchMemories(q, "", 2, "local")
+				if err != nil {
+					t.Fatal(err)
+				}
+				found := false
+				for _, h := range hits {
+					if h["id"] == "Z-cur" {
+						found = true
+						if h["status"] != "active" || h["relevance_source"] != "supersession_inherited" {
+							t.Fatalf("hybrid decision fields=%v", h)
+						}
 					}
 				}
-			}
-			if !found {
-				t.Fatalf("hybrid hits=%v", hits)
+				if !found {
+					t.Fatalf("C1-26 limit=2 missing inherited replacement: %v", hits)
+				}
 			}
 		})
 	}

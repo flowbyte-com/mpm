@@ -16,7 +16,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -517,47 +516,22 @@ func applySharedPremium(merged []HybridResult, targetCount int) []HybridResult {
 		r.CombinedScore = final
 		out[i] = scored{r: r, final: final}
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].r.C1Status != "" || out[j].r.C1Status != "" {
-			return c1HybridLess(out[i].r, out[j].r)
-		}
-		// Primary key: relevance.
-		//
-		// FTS5-only rows rank by raw BM25 ascending, because SQLite's
-		// bm25() is negative-is-better (most negative = strongest
-		// match). This was previously an unconditional early return,
-		// which made the weight and collection tie-breaks below
-		// UNREACHABLE whenever both rows were FTS5 — precisely the
-		// local-vs-shared comparison case they existed to serve, since
-		// the shared-scope premium lands on rows that share a BM25
-		// band. It now falls through to the tie-breaks when the BM25
-		// scores are actually equal, so relevance stays primary.
-		//
-		// Everything else (hybrid, vector-only, or mixed sources) sorts
-		// on `final`, which is the normalised 0–1 blend with the
-		// shared-scope premium applied — higher is better.
-		iIsFTS := out[i].r.Source == "fts5" && out[j].r.Source == "fts5"
-		if iIsFTS && out[i].r.FTS5Score != out[j].r.FTS5Score {
-			return out[i].r.FTS5Score < out[j].r.FTS5Score
-		}
-		if out[i].final != out[j].final {
-			return out[i].final > out[j].final
-		}
-		// Tie-breaks: weight, then collection. These only run when the
-		// relevance keys above are equal.
-		if out[i].r.Weight != out[j].r.Weight {
-			return out[i].r.Weight > out[j].r.Weight
-		}
-		return out[i].r.Collection < out[j].r.Collection
-	})
-	if targetCount > 0 && len(out) > targetCount {
-		out = out[:targetCount]
-	}
+	// Canonical applySharedPremium policy (unchanged by C1): raw FTS5 BM25
+	// decides FTS5-vs-FTS5 pairs; every other pair uses the blended `final`
+	// with the shared-origin premium, then weight, then collection. The
+	// FTS5 early return used to be unconditional, which made the weight and
+	// collection tie-breaks unreachable for two FTS5 rows — the exact case
+	// the shared-scope premium serves. c1FederatedBaseLess encodes this as
+	// one coherent relation and adds only the contract's deterministic ID
+	// tie-break for otherwise identical rows.
 	ranked := make([]HybridResult, len(out))
 	for i, s := range out {
 		ranked[i] = s.r
 	}
-	return c1EnsureDecisionLeads(ranked, targetCount)
+	// N-1: the single coherent relation above is the canonical base policy;
+	// C1 authority is a within-family slot rearrangement only, so no
+	// decision row gains a cross-type priority over a better ordinary row.
+	return c1FinalizeFederatedOrder(ranked, targetCount)
 }
 
 // hybridResultsToMaps projects the HybridResult struct into the
@@ -628,8 +602,9 @@ func hybridResultsToMaps(mems []HybridResult) []map[string]interface{} {
 			items[len(items)-1]["current_replacement"] = replacement
 			items[len(items)-1]["replacement_state"] = state
 			items[len(items)-1]["relevance_source"] = rel
-			items[len(items)-1]["supersession_paths"] = m.C1SupersessionPaths
-			if m.C1TruncatedPaths {
+			boundedPaths, pathTruncated := c1BoundPaths(m.C1SupersessionPaths, m.C1TruncatedPaths)
+			items[len(items)-1]["supersession_paths"] = boundedPaths
+			if pathTruncated {
 				items[len(items)-1]["truncated_paths"] = true
 			}
 		}
