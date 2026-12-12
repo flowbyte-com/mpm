@@ -409,6 +409,7 @@ var cliOptionDeferred = map[string]bool{
 	"telemetry": true,
 	"critic":    true,
 	"scheduler": true,
+	"gateway":   true, // gateway binary owns its own flag parser
 }
 
 // cliOptionSubcommandFamilies are the commands whose FIRST token is a
