@@ -247,6 +247,86 @@ func (dm *DatabaseManager) SearchMemories(q, collection string, primeOnly bool, 
 	return mems, nil
 }
 
+// SearchDecisionSeeds returns a bounded set of decision rows that directly
+// match a query, together with their raw FTS rank. It is the C1
+// candidate-generation boundary: unlike SearchMemories it keeps the raw
+// relevance value so supersession-aware ranking can derive family relevance,
+// and it applies no caller status filter at seed time (status filters final
+// response eligibility only). The lexical MATCH construction is unchanged from
+// SearchMemories; C2 owns any future lexical-language change.
+func (dm *DatabaseManager) SearchDecisionSeeds(q string, limit int) ([]map[string]interface{}, bool, error) {
+	if strings.TrimSpace(q) == "" {
+		return []map[string]interface{}{}, false, nil
+	}
+	if limit <= 0 {
+		return []map[string]interface{}{}, false, nil
+	}
+	escaped := strings.ReplaceAll(q, "\"", "\"\"")
+	ftsQuery := "\"" + escaped + "\"*"
+
+	found := false
+	probe, probeErr := dm.db.Query(`SELECT 1 FROM memories_fts WHERE memories_fts MATCH ? LIMIT 1`, ftsQuery)
+	if probeErr == nil && probe != nil {
+		if probe.Next() {
+			found = true
+		}
+		probe.Close()
+	}
+
+	var query string
+	var args []interface{}
+	if found {
+		query = `SELECT m.id, m.collection, m.content, m.session_id, m.tags, m.metadata, m.created_at, m.source_db, m.source_id, m.promoted_at, bm25(memories_fts) FROM memories m JOIN memories_fts f ON m.rowid = f.rowid WHERE memories_fts MATCH ? AND m.deleted_at IS NULL AND m.collection = 'decisions'` + MemoryExpireClauseM + ` ORDER BY rank, m.id LIMIT ?`
+		args = []interface{}{ftsQuery, limit + 1}
+	} else {
+		query = `SELECT id, collection, content, session_id, tags, metadata, created_at, source_db, source_id, promoted_at, 0 FROM memories WHERE deleted_at IS NULL AND content LIKE ? AND collection = 'decisions'` + MemoryExpireClause + ` ORDER BY created_at DESC, id LIMIT ?`
+		args = []interface{}{"%" + q + "%", limit + 1}
+	}
+
+	rows, err := dm.db.Query(query, args...)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	out := []map[string]interface{}{}
+	for rows.Next() {
+		var id, coll, content, tagsJSON, metadataJSON, createdAt string
+		var sessionID, sourceDB, sourceID *string
+		var promotedAt *float64
+		var rawRank float64
+		if err := rows.Scan(&id, &coll, &content, &sessionID, &tagsJSON, &metadataJSON,
+			&createdAt, &sourceDB, &sourceID, &promotedAt, &rawRank); err != nil {
+			return nil, false, fmt.Errorf("scanning decision seed row: %w", err)
+		}
+		row := map[string]interface{}{
+			"id": id, "collection": coll, "content": content,
+			"tags": tagsJSON, "metadata": metadataJSON, "created_at": createdAt,
+			"_raw_fts": rawRank,
+		}
+		if sessionID != nil {
+			row["session_id"] = *sessionID
+		}
+		if sourceDB != nil {
+			row["source_db"] = *sourceDB
+		}
+		if sourceID != nil {
+			row["source_id"] = *sourceID
+		}
+		if promotedAt != nil {
+			row["promoted_at"] = *promotedAt
+		}
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	truncated := len(out) > limit
+	if truncated {
+		out = out[:limit]
+	}
+	return out, truncated, nil
+}
+
 // GetMemory returns a single memory by ID. NULL tags (which can occur
 // if a write path bypasses AddMemory's tags validation) are normalized
 // to "" so the returned map's "tags" value is always a string. Same

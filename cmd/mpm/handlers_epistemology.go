@@ -1383,6 +1383,7 @@ func handleDecisionsQuery(dm mpminternal.CoreDB, args []string) int {
 	query := args[0]
 	// 2026-09-05 audit remediation pass 2: see handleDecisionsList.
 	limit := 50
+	statusMode := ""
 	for _, a := range args[1:] {
 		if strings.HasPrefix(a, "--limit=") {
 			n, err := strconv.Atoi(strings.TrimPrefix(a, "--limit="))
@@ -1390,15 +1391,26 @@ func handleDecisionsQuery(dm mpminternal.CoreDB, args []string) int {
 				limit = n
 			}
 		}
+		if strings.HasPrefix(a, "--status=") {
+			statusMode = strings.TrimPrefix(a, "--status=")
+			if statusMode == "" {
+				return respond("", "Error: unsupported empty --status\n", 1)
+			}
+		}
 	}
-	rows, err := dm.QueryDecisions(query, limit)
+	res, err := dm.QueryDecisionsWithStatus(query, statusMode, limit)
 	if err != nil {
 		return respond("", fmt.Sprintf("Error: %v\n", err), 1)
 	}
+	if statusMode == "" {
+		statusMode = "all"
+	}
 	out, _ := json.MarshalIndent(map[string]interface{}{
-		"query":     query,
-		"count":     len(rows),
-		"decisions": rows,
+		"query":       query,
+		"status":      statusMode,
+		"count":       len(res.Rows),
+		"decisions":   res.Rows,
+		"boundedness": res.Boundedness,
 	}, "", "  ")
 	fmt.Println(string(out))
 	return 0

@@ -382,6 +382,15 @@ type ProjectedMemoryEntry struct {
 	// nearest-neighbour that happens to be unrelated — see
 	// RetrievalProvenance for the aggregate view.
 	RetrievalSource string `json:"retrieval_source"`
+	// C1 decision-only projection fields. Omitted entirely for non-decision
+	// rows so existing response shapes are unchanged.
+	Status             string          `json:"status,omitempty"`
+	StatusSource       string          `json:"status_source,omitempty"`
+	SupersededBy       json.RawMessage `json:"superseded_by,omitempty"`
+	CurrentReplacement json.RawMessage `json:"current_replacement,omitempty"`
+	ReplacementState   string          `json:"replacement_state,omitempty"`
+	RelevanceSource    string          `json:"relevance_source,omitempty"`
+	SupersessionPaths  []string        `json:"supersession_paths,omitempty"`
 }
 
 // RetrievalProvenance is the additive envelope block that makes the
@@ -677,7 +686,7 @@ func handleQueryLongTermMemory(dm mpminternal.CoreDB, ac mpminternal.ActiveConte
 			isStale := isMemoryStaleForProjection(mem)
 			retrievalSource, _ := mem["retrieval_source"].(string)
 
-			projected = append(projected, ProjectedMemoryEntry{
+			entry := ProjectedMemoryEntry{
 				ID:                 id,
 				Summary:            summary,
 				SummaryTruncated:   summaryTruncated,
@@ -693,7 +702,19 @@ func handleQueryLongTermMemory(dm mpminternal.CoreDB, ac mpminternal.ActiveConte
 				Rationale:          rationale,
 				IsStale:            isStale,
 				RetrievalSource:    retrievalSource,
-			})
+			}
+			if coll == "decisions" {
+				entry.Status, _ = mem["status"].(string)
+				entry.StatusSource, _ = mem["status_source"].(string)
+				entry.ReplacementState, _ = mem["replacement_state"].(string)
+				entry.RelevanceSource, _ = mem["relevance_source"].(string)
+				entry.SupersessionPaths, _ = mem["supersession_paths"].([]string)
+				sup, _ := json.Marshal(mem["superseded_by"])
+				entry.SupersededBy = sup
+				repl, _ := json.Marshal(mem["current_replacement"])
+				entry.CurrentReplacement = repl
+			}
+			projected = append(projected, entry)
 		}
 		summaryResp := map[string]interface{}{
 			"success":         true,
@@ -7234,18 +7255,32 @@ func handleQueryDecisions(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, p
 	if err != nil {
 		return nil, fmt.Errorf("query decisions: %w", err)
 	}
-	rows, err := dm.QueryDecisions(query, limit)
+	statusMode := ""
+	if raw, present := p["status"]; present {
+		value, ok := raw.(string)
+		if !ok || value == "" {
+			return nil, fmt.Errorf("query decisions: unsupported status %v (use active|superseded|invalidated|all)", raw)
+		}
+		statusMode = value
+	}
+	res, err := dm.QueryDecisionsWithStatus(query, statusMode, limit)
 	if err != nil {
 		return nil, fmt.Errorf("query decisions: %w", err)
 	}
+	rows := res.Rows
 	if rows == nil {
 		rows = []map[string]interface{}{}
 	}
+	if statusMode == "" {
+		statusMode = "all"
+	}
 	return map[string]interface{}{
-		"success":   true,
-		"query":     query,
-		"count":     len(rows),
-		"decisions": rows,
+		"success":     true,
+		"query":       query,
+		"status":      statusMode,
+		"count":       len(rows),
+		"decisions":   rows,
+		"boundedness": res.Boundedness,
 	}, nil
 }
 
