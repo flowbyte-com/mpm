@@ -142,13 +142,30 @@ func TestC1_23_NoCumulativeFamilyRelevance(t *testing.T) {
 // C1-13 and C1-12: legacy status and explicit invalid-status failure.
 func TestC1_13_15_StatusContract(t *testing.T) {
 	dm := NewTestDM(t)
-	c1InsertDecision(t, dm, "C1-legacy", c1FixtureToken+" legacy", c1Tags("old"), `{}`, 1000)
+	c1InsertDecision(t, dm, "C1-absent", c1FixtureToken+" absent", c1Tags("old"), `{}`, 1000)
+	c1InsertDecision(t, dm, "C1-legacy", c1FixtureToken+" legacy", c1Tags("old"), `{"status":"confirmed"}`, 1001)
 	res, err := dm.QueryDecisionsWithStatus(c1FixtureToken, "all", 2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Rows) != 1 || res.Rows[0]["status"] != "legacy" || res.Rows[0]["status_source"] != "absent" {
-		t.Fatalf("C1-13 row = %v", res.Rows)
+	byID := map[string]map[string]interface{}{}
+	for _, row := range res.Rows {
+		if id, ok := row["id"].(string); ok {
+			byID[id] = row
+		}
+	}
+	if byID["C1-absent"] == nil || byID["C1-absent"]["status"] != "active" || byID["C1-absent"]["status_source"] != "absent" {
+		t.Fatalf("C1-B1 absent status must be active/absent: %v", byID["C1-absent"])
+	}
+	if byID["C1-legacy"] == nil || byID["C1-legacy"]["status"] != "legacy" || byID["C1-legacy"]["status_source"] != "metadata" {
+		t.Fatalf("C1-13 genuine legacy row = %v", byID["C1-legacy"])
+	}
+	active, err := dm.QueryDecisionsWithStatus(c1FixtureToken, "active", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ids := c1IDs(active.Rows); len(ids) != 1 || ids[0] != "C1-absent" {
+		t.Fatalf("C1-B1 active ids = %v, want [C1-absent]", ids)
 	}
 	if _, err := dm.QueryDecisionsWithStatus(c1FixtureToken, "confirmed", 2); err == nil {
 		t.Fatal("C1-12: unsupported status must fail explicitly")

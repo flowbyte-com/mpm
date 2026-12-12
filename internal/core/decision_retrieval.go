@@ -29,8 +29,9 @@ const (
 
 // DecisionQueryResult carries the boundedness diagnostics with the result rows.
 type DecisionQueryResult struct {
-	Rows        []map[string]interface{}
-	Boundedness map[string]interface{}
+	Rows          []map[string]interface{}
+	Boundedness   map[string]interface{}
+	SeedTruncated bool
 }
 
 type c1Row struct {
@@ -52,6 +53,7 @@ type c1Row struct {
 	relevanceSource  string
 	paths            []string
 	terminal         bool
+	lead             bool
 	base             map[string]interface{}
 }
 
@@ -86,11 +88,13 @@ func c1Project(meta map[string]interface{}) string {
 	return ""
 }
 
-// c1Lifecycle derives status and status_source from persisted state only.
-// Order: invalidated > superseded (metadata or legacy tag) > explicit status >
-// legacy/absent. No authority is invented for absent status.
+// c1Lifecycle derives status and status_source from persisted state using the
+// established canonical lifecycle semantics: RecordDecision writes no status
+// key, and extractDecisionStatus / ListDecisions treat absent supersession and
+// invalidation markers as ACTIVE. An explicitly unrecognised status is a
+// genuine legacy/unknown state and is not promoted to authority.
 func c1Lifecycle(meta map[string]interface{}, tags string) (status, source, supersededBy string) {
-	if _, ok := meta["invalidated"]; ok {
+	if inv, ok := meta["invalidated"].(bool); ok && inv {
 		return "invalidated", "metadata", ""
 	}
 	if v, ok := meta["superseded_by"].(string); ok && v != "" {
@@ -109,9 +113,14 @@ func c1Lifecycle(meta map[string]interface{}, tags string) (status, source, supe
 		switch v {
 		case "active", "superseded", "invalidated":
 			return v, "metadata", ""
+		default:
+			return "legacy", "metadata", ""
 		}
 	}
-	return "legacy", "absent", ""
+	// Absent persisted status is the normal active lifecycle for decisions
+	// created through the supported public operations. status_source records
+	// that the interpretation is derived from absence, not from a stored flag.
+	return "active", "absent", ""
 }
 
 func c1CreatedAt(v interface{}) int64 {
@@ -140,9 +149,18 @@ func c1Raw(v interface{}) float64 {
 func c1FetchDecisionRow(db *sql.DB, id string, project string) (*c1Row, string, error) {
 	var content, tags, metadata, createdAt string
 	var coll string
-	var expires sql.NullString
-	err := db.QueryRow(`SELECT collection, content, COALESCE(tags,''), COALESCE(metadata,''), created_at, CAST(expires_at AS TEXT) FROM memories WHERE id=? AND deleted_at IS NULL`, id).
-		Scan(&coll, &content, &tags, &metadata, &createdAt, &expires)
+	var sessionID, sourceDB, sourceID *string
+	var promotedAt *float64
+	err := db.QueryRow(`SELECT collection, content, COALESCE(tags,''), COALESCE(metadata,''), created_at,
+		session_id, source_db, source_id, promoted_at FROM memories WHERE id=? AND deleted_at IS NULL`+MemoryExpireClause, id).
+		Scan(&coll, &content, &tags, &metadata, &createdAt, &sessionID, &sourceDB, &sourceID, &promotedAt)
+	if err == sql.ErrNoRows {
+		var exists int
+		if e := db.QueryRow(`SELECT 1 FROM memories WHERE id=? AND deleted_at IS NULL AND (expires_at IS NOT NULL AND expires_at <= strftime('%s','now'))`, id).Scan(&exists); e == nil && exists == 1 {
+			return nil, "expired", nil
+		}
+		return nil, "missing", nil
+	}
 	if err != nil {
 		return nil, "", err
 	}
@@ -158,11 +176,31 @@ func c1FetchDecisionRow(db *sql.DB, id string, project string) (*c1Row, string, 
 		id: id, collection: coll, content: content, tags: tags, metadata: metadata,
 		createdAt: c1CreatedAt(createdAt), status: status, statusSource: source,
 		supersededBy: sup,
-		base: map[string]interface{}{
-			"id": id, "collection": coll, "content": content, "tags": tags,
-			"metadata": meta, "created_at": c1CreatedAt(createdAt),
-		},
+		base:         c1BaseRow(id, coll, content, tags, meta, createdAt, sessionID, sourceDB, sourceID, promotedAt),
 	}, "", nil
+}
+
+// c1BaseRow preserves the existing field set and nullability of a memory row
+// whether it was reached directly or through supersession expansion.
+func c1BaseRow(id, coll, content, tags string, meta map[string]interface{}, createdAt string, sessionID, sourceDB, sourceID *string, promotedAt *float64) map[string]interface{} {
+	out := map[string]interface{}{
+		"id": id, "collection": coll, "content": content, "tags": tags,
+		"metadata": meta, "created_at": c1CreatedAt(createdAt),
+		"session_id": nil, "source_db": nil, "source_id": nil, "promoted_at": nil,
+	}
+	if sessionID != nil {
+		out["session_id"] = *sessionID
+	}
+	if sourceDB != nil {
+		out["source_db"] = *sourceDB
+	}
+	if sourceID != nil {
+		out["source_id"] = *sourceID
+	}
+	if promotedAt != nil {
+		out["promoted_at"] = *promotedAt
+	}
+	return out
 }
 
 // c1ExpandedRows performs stages 2–5 of the C1 pipeline: relationship
@@ -200,40 +238,59 @@ func c1ExpandedRows(db *sql.DB, seeds []c1Row, statusMode string, callerLimit in
 	expSeen := map[string]bool{}
 	familyOf := map[string]string{}
 	chainOf := map[string][]string{}
+	resolution := map[string]string{}
+	verifiedTerminal := map[string]bool{}
+	terminalStatus := map[string]string{}
 	for _, seed := range uniqueSeeds {
 		project := c1Project(c1Metadata(seed.metadata))
 		chain := []string{}
 		current := seed.id
 		visited := map[string]bool{current: true}
 		terminal := ""
+		tstatus := ""
 		blocked := ""
 		for hop := 0; hop < c1MaxChainDepth; hop++ {
 			row, state, err := c1FetchDecisionRow(db, current, project)
 			if err != nil || row == nil {
 				if state != "" {
 					blocked = state
+				} else {
+					blocked = "ineligible"
 				}
+				terminal = ""
 				break
 			}
 			chain = append(chain, row.id)
 			terminal = row.id
 			if row.supersededBy == "" || row.status == "active" || row.status == "invalidated" {
-				if row.status == "superseded" || row.status == "invalidated" {
+				switch row.status {
+				case "superseded":
+					blocked = "ineligible"
 					terminal = ""
+				case "invalidated":
+					blocked = "ineligible"
+					terminal = ""
+				case "legacy":
+					blocked = "legacy_terminal"
+				case "active":
+					tstatus = "current"
 				}
 				break
 			}
 			next := row.supersededBy
 			if visited[next] {
 				blocked = "cyclic"
-				bounded["depth_cap_applied"] = true
+				bounded["cycle_detected"] = true
+				terminal = ""
 				break
 			}
 			visited[next] = true
 			current = next
-		}
-		if len(chain) >= c1MaxChainDepth {
-			bounded["depth_cap_applied"] = true
+			if hop == c1MaxChainDepth-1 {
+				blocked = "depth_limited"
+				bounded["depth_cap_applied"] = true
+				terminal = ""
+			}
 		}
 		fid := terminal
 		if fid == "" {
@@ -241,11 +298,13 @@ func c1ExpandedRows(db *sql.DB, seeds []c1Row, statusMode string, callerLimit in
 		}
 		familyOf[seed.id] = fid
 		chainOf[seed.id] = chain
-		if terminal != "" && !seen[terminal] && !expSeen[terminal] {
+		resolution[seed.id] = blocked
+		terminalStatus[seed.id] = tstatus
+		verifiedTerminal[seed.id] = terminal != "" && blocked == "" && tstatus == "current"
+		if verifiedTerminal[seed.id] && !seen[terminal] && !expSeen[terminal] {
 			expSeen[terminal] = true
 			expansionIDs = append(expansionIDs, terminal)
 		}
-		seed.replacementState = blocked
 	}
 	if len(expansionIDs) > expCap {
 		expansionIDs = expansionIDs[:expCap]
@@ -257,6 +316,13 @@ func c1ExpandedRows(db *sql.DB, seeds []c1Row, statusMode string, callerLimit in
 	byID := map[string]*c1Row{}
 	for _, r := range uniqueSeeds {
 		cp := r
+		cp.replacementState = resolution[cp.id]
+		if redactRelationship(cp.replacementState) {
+			cp.supersededBy = ""
+			cp.replacement = ""
+			cp.paths = nil
+			cp.terminal = false
+		}
 		byID[cp.id] = &cp
 	}
 	projectFor := map[string]string{}
@@ -334,7 +400,7 @@ func c1ExpandedRows(db *sql.DB, seeds []c1Row, statusMode string, callerLimit in
 			r.raw = familyR[fid]
 		}
 		// immediate successor and terminal replacement are distinct.
-		if r.status == "superseded" {
+		if r.status == "superseded" && (r.replacementState == "" || r.replacementState == "current") {
 			if term, ok := terminalID[fid]; ok && term != r.id && term != r.supersededBy {
 				r.replacement = term
 				r.replacementState = "current"
@@ -396,6 +462,7 @@ func c1ExpandedRows(db *sql.DB, seeds []c1Row, statusMode string, callerLimit in
 		if !responseEligible(lead, statusMode) {
 			continue
 		}
+		lead.lead = true
 		selected = append(selected, lead)
 	}
 	for _, fid := range fids {
@@ -417,6 +484,17 @@ func c1ExpandedRows(db *sql.DB, seeds []c1Row, statusMode string, callerLimit in
 	return selected, bounded
 }
 
+// redactRelationship reports whether a resolution state must hide relationship
+// identities from a public response. Out-of-scope, cyclic, malformed, expired
+// and depth-limited chains were never verified to a current replacement.
+func redactRelationship(state string) bool {
+	switch state {
+	case "out_of_scope", "cross_collection", "cyclic", "malformed", "ineligible", "expired", "depth_limited":
+		return true
+	}
+	return false
+}
+
 func chainOfSeedIDs(chain map[string][]string, replacementID string) []string {
 	out := []string{}
 	for seed, ids := range chain {
@@ -428,9 +506,6 @@ func chainOfSeedIDs(chain map[string][]string, replacementID string) []string {
 		}
 	}
 	sort.Strings(out)
-	if len(out) > c1MaxPaths {
-		out = out[:c1MaxPaths]
-	}
 	return out
 }
 
@@ -483,18 +558,50 @@ func c1ProjectRow(r c1Row) map[string]interface{} {
 	}
 	out["relevance_source"] = rel
 	paths := r.paths
+	truncated := false
 	if len(paths) > c1MaxPaths {
 		paths = paths[:c1MaxPaths]
+		truncated = true
 	}
 	serialized, _ := json.Marshal(paths)
 	if len(serialized) > c1MaxPathsBytes {
 		for len(serialized) > c1MaxPathsBytes && len(paths) > 0 {
 			paths = paths[:len(paths)-1]
 			serialized, _ = json.Marshal(paths)
+			truncated = true
 		}
-		out["truncated_paths"] = true
 	}
 	out["supersession_paths"] = paths
+	if truncated {
+		out["truncated_paths"] = true
+	}
+	if redactRelationship(r.replacementState) {
+		// Work on response-only copies; persisted metadata is never mutated.
+		if tags, ok := out["tags"].(string); ok {
+			kept := []string{}
+			for _, tag := range c1StringSlice(tags) {
+				if strings.HasPrefix(tag, "superseded-by:") {
+					continue
+				}
+				kept = append(kept, tag)
+			}
+			b, _ := json.Marshal(kept)
+			out["tags"] = string(b)
+		}
+		if meta, ok := out["metadata"].(map[string]interface{}); ok {
+			clone := map[string]interface{}{}
+			for k, v := range meta {
+				if k == "superseded_by" {
+					continue
+				}
+				clone[k] = v
+			}
+			out["metadata"] = clone
+		}
+		out["superseded_by"] = nil
+		out["current_replacement"] = nil
+		out["supersession_paths"] = []string{}
+	}
 	return out
 }
 
@@ -514,10 +621,11 @@ func (dm *DatabaseManager) QueryDecisionsWithStatus(query, statusMode string, li
 		statusMode = "all"
 	}
 	seedCap := c1Cap(c1SeedCapBase, limit, c1SeedCapMax)
-	seedRows, err := dm.SearchDecisionSeeds(query, seedCap)
+	seedRows, seedTruncated, err := dm.SearchDecisionSeeds(query, seedCap)
 	if err != nil {
 		return DecisionQueryResult{}, fmt.Errorf("query decisions: %w", err)
 	}
+
 	seeds := make([]c1Row, 0, len(seedRows))
 	for _, row := range seedRows {
 		id, _ := row["id"].(string)
@@ -534,6 +642,9 @@ func (dm *DatabaseManager) QueryDecisionsWithStatus(query, statusMode string, li
 		})
 	}
 	selected, bounded := c1ExpandedRows(dm.db, seeds, statusMode, limit)
+	if seedTruncated {
+		bounded["seed_cap_applied"] = true
+	}
 	rows := make([]map[string]interface{}, 0, len(selected))
 	for _, r := range selected {
 		rows = append(rows, c1ProjectRow(r))
@@ -585,6 +696,9 @@ func c1HybridSeed(r HybridResult) c1Row {
 
 func c1ApplyHybridFields(dst *HybridResult, r c1Row) {
 	dst.C1Rank = -1
+	dst.C1Effective = r.raw
+	dst.C1Inherited = r.relevanceSource == "supersession_inherited"
+	dst.C1FamilyLead = r.lead
 	dst.C1Status = r.status
 	dst.C1StatusSource = r.statusSource
 	dst.C1SupersededBy = r.supersededBy
@@ -604,7 +718,7 @@ func c1HybridFromRow(r c1Row, cfg HybridConfig) HybridResult {
 	out := HybridResult{
 		ID: r.id, Content: r.content, Collection: "decisions", Tags: r.tags,
 		Metadata: r.metadata, CreatedAt: r.createdAt,
-		FTS5Score: 0, VectorSimilarity: 0, CombinedScore: r.raw,
+		FTS5Score: 0, VectorSimilarity: 0, CombinedScore: 0,
 		Source: "fts5", Origin: cfg.Origin,
 	}
 	c1ApplyHybridFields(&out, r)
@@ -662,4 +776,70 @@ func c1ApplyHybridDecisionAuthority(dm *DatabaseManager, rows []HybridResult, cf
 		out = append(out, decisionRows[used])
 	}
 	return out, bounded
+}
+
+// c1EnsureDecisionLeads guarantees that the leading eligible result of each
+// relevant decision family is allocated before final top-K truncation. This
+// is allocation, not a comparator exception: non-decision rows keep their
+// relative order in the remaining capacity.
+func c1EnsureDecisionLeads(rows []HybridResult, limit int) []HybridResult {
+	if limit <= 0 {
+		return nil
+	}
+	out := make([]HybridResult, 0, limit)
+	used := map[string]bool{}
+	for _, r := range rows {
+		if len(out) >= limit {
+			break
+		}
+		if r.Collection == "decisions" && r.C1Rank >= 0 && r.C1FamilyLead {
+			out = append(out, r)
+			used[r.ID] = true
+		}
+	}
+	for _, r := range rows {
+		if len(out) >= limit {
+			break
+		}
+		if used[r.ID] {
+			continue
+		}
+		out = append(out, r)
+		used[r.ID] = true
+	}
+	return out
+}
+
+// c1HybridEffective is the deterministic total-order key. For decision rows it
+// is the family relevance from the C1 ranking contract; for all other rows it
+// is the row's own channel score mapped to higher-is-better.
+func c1HybridEffective(r HybridResult) float64 {
+	if r.Collection == "decisions" && r.C1Rank >= 0 {
+		return r.C1Effective
+	}
+	switch r.Source {
+	case "fts5":
+		return normalizeBM25(r.FTS5Score)
+	case "vector":
+		return r.VectorSimilarity
+	default:
+		return r.CombinedScore
+	}
+}
+
+// c1HybridLess is the single transitive total-order comparator used by every
+// result construction path. It is a lexicographic tuple comparison, so it
+// cannot form an ordering cycle.
+func c1HybridLess(a, b HybridResult) bool {
+	ae, be := c1HybridEffective(a), c1HybridEffective(b)
+	if ae != be {
+		return ae > be
+	}
+	if sourceRank(a.Source) != sourceRank(b.Source) {
+		return sourceRank(a.Source) > sourceRank(b.Source)
+	}
+	if a.Collection == "decisions" && b.Collection == "decisions" && a.C1Rank >= 0 && b.C1Rank >= 0 && a.C1Rank != b.C1Rank {
+		return a.C1Rank < b.C1Rank
+	}
+	return a.ID < b.ID
 }

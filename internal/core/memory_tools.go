@@ -518,8 +518,8 @@ func applySharedPremium(merged []HybridResult, targetCount int) []HybridResult {
 		out[i] = scored{r: r, final: final}
 	}
 	sort.Slice(out, func(i, j int) bool {
-		if out[i].r.Collection == "decisions" && out[j].r.Collection == "decisions" && out[i].r.C1Rank >= 0 && out[j].r.C1Rank >= 0 {
-			return out[i].r.C1Rank < out[j].r.C1Rank
+		if out[i].r.C1Status != "" || out[j].r.C1Status != "" {
+			return c1HybridLess(out[i].r, out[j].r)
 		}
 		// Primary key: relevance.
 		//
@@ -557,7 +557,7 @@ func applySharedPremium(merged []HybridResult, targetCount int) []HybridResult {
 	for i, s := range out {
 		ranked[i] = s.r
 	}
-	return ranked
+	return c1EnsureDecisionLeads(ranked, targetCount)
 }
 
 // hybridResultsToMaps projects the HybridResult struct into the
@@ -585,7 +585,7 @@ func hybridResultsToMaps(mems []HybridResult) []map[string]interface{} {
 			// rows come from FullTextSearch, i.e. lexical by definition.
 			source = "lexical"
 		}
-		items = append(items, map[string]interface{}{
+		item := map[string]interface{}{
 			"id":                   m.ID,
 			"content":              m.Content,
 			"weight":               m.Weight,
@@ -599,8 +599,11 @@ func hybridResultsToMaps(mems []HybridResult) []map[string]interface{} {
 			"is_concept_drift":     m.IsConceptDrift,
 			"is_challenged":        m.IsChallenged,
 			"challenged_theory_id": m.ChallengedTheoryID,
-			"combined_score":       m.CombinedScore,
-		})
+		}
+		if !m.C1Inherited {
+			item["combined_score"] = m.CombinedScore
+		}
+		items = append(items, item)
 		if m.Collection == "decisions" && m.C1Rank >= 0 {
 			status := m.C1Status
 			if status == "" {

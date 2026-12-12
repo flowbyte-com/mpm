@@ -160,6 +160,9 @@ type HybridResult struct {
 	// C1 decision authority projection. Set only for decision rows by
 	// c1ApplyHybridDecisionAuthority; -1 means "not a decision row".
 	C1Rank               int
+	C1Effective          float64
+	C1Inherited          bool
+	C1FamilyLead         bool
 	C1Status             string
 	C1StatusSource       string
 	C1SupersededBy       string
@@ -518,9 +521,13 @@ func HybridSearchWithOutcome(dm *DatabaseManager, query string, collection strin
 	//   vector  → VectorSimilarity descending (higher = more similar)
 	// Mixed-source ordering keeps hybrid above FTS5-only above vector-only
 	// because vector confirmation beats text-only beats paraphrase-only.
+	// Deterministic total order: effective relevance, existing source
+	// priority, decision-family authority rank, stable ID. This is
+	// transitive for every row type and keeps non-decision relative scores
+	// and ordering semantics unchanged.
 	sort.Slice(combined, func(i, j int) bool {
-		if combined[i].Collection == "decisions" && combined[j].Collection == "decisions" && combined[i].C1Rank >= 0 && combined[j].C1Rank >= 0 {
-			return combined[i].C1Rank < combined[j].C1Rank
+		if combined[i].C1Status != "" || combined[j].C1Status != "" {
+			return c1HybridLess(combined[i], combined[j])
 		}
 		if combined[i].Source == combined[j].Source {
 			switch combined[i].Source {
@@ -532,12 +539,9 @@ func HybridSearchWithOutcome(dm *DatabaseManager, query string, collection strin
 				return combined[i].CombinedScore > combined[j].CombinedScore
 			}
 		}
-		// Mixed sources: prefer hybrid, then fts5, then vector.
 		return sourceRank(combined[i].Source) > sourceRank(combined[j].Source)
 	})
-	if len(combined) > cfg.Limit {
-		combined = combined[:cfg.Limit]
-	}
+	combined = c1EnsureDecisionLeads(combined, cfg.Limit)
 
 	// ── Phase 4: REMOVED — similarity candidates are no longer discovered here ──
 	//

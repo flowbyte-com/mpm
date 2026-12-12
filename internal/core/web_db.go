@@ -254,12 +254,12 @@ func (dm *DatabaseManager) SearchMemories(q, collection string, primeOnly bool, 
 // and it applies no caller status filter at seed time (status filters final
 // response eligibility only). The lexical MATCH construction is unchanged from
 // SearchMemories; C2 owns any future lexical-language change.
-func (dm *DatabaseManager) SearchDecisionSeeds(q string, limit int) ([]map[string]interface{}, error) {
+func (dm *DatabaseManager) SearchDecisionSeeds(q string, limit int) ([]map[string]interface{}, bool, error) {
 	if strings.TrimSpace(q) == "" {
-		return []map[string]interface{}{}, nil
+		return []map[string]interface{}{}, false, nil
 	}
 	if limit <= 0 {
-		return []map[string]interface{}{}, nil
+		return []map[string]interface{}{}, false, nil
 	}
 	escaped := strings.ReplaceAll(q, "\"", "\"\"")
 	ftsQuery := "\"" + escaped + "\"*"
@@ -276,16 +276,16 @@ func (dm *DatabaseManager) SearchDecisionSeeds(q string, limit int) ([]map[strin
 	var query string
 	var args []interface{}
 	if found {
-		query = `SELECT m.id, m.collection, m.content, m.session_id, m.tags, m.metadata, m.created_at, m.source_db, m.source_id, m.promoted_at, bm25(memories_fts) FROM memories m JOIN memories_fts f ON m.rowid = f.rowid WHERE memories_fts MATCH ? AND m.deleted_at IS NULL AND m.collection = 'decisions'` + MemoryExpireClauseM + ` ORDER BY rank LIMIT ?`
-		args = []interface{}{ftsQuery, limit}
+		query = `SELECT m.id, m.collection, m.content, m.session_id, m.tags, m.metadata, m.created_at, m.source_db, m.source_id, m.promoted_at, bm25(memories_fts) FROM memories m JOIN memories_fts f ON m.rowid = f.rowid WHERE memories_fts MATCH ? AND m.deleted_at IS NULL AND m.collection = 'decisions'` + MemoryExpireClauseM + ` ORDER BY rank, m.id LIMIT ?`
+		args = []interface{}{ftsQuery, limit + 1}
 	} else {
-		query = `SELECT id, collection, content, session_id, tags, metadata, created_at, source_db, source_id, promoted_at, 0 FROM memories WHERE deleted_at IS NULL AND content LIKE ? AND collection = 'decisions'` + MemoryExpireClause + ` ORDER BY created_at DESC LIMIT ?`
-		args = []interface{}{"%" + q + "%", limit}
+		query = `SELECT id, collection, content, session_id, tags, metadata, created_at, source_db, source_id, promoted_at, 0 FROM memories WHERE deleted_at IS NULL AND content LIKE ? AND collection = 'decisions'` + MemoryExpireClause + ` ORDER BY created_at DESC, id LIMIT ?`
+		args = []interface{}{"%" + q + "%", limit + 1}
 	}
 
 	rows, err := dm.db.Query(query, args...)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer rows.Close()
 	out := []map[string]interface{}{}
@@ -296,7 +296,7 @@ func (dm *DatabaseManager) SearchDecisionSeeds(q string, limit int) ([]map[strin
 		var rawRank float64
 		if err := rows.Scan(&id, &coll, &content, &sessionID, &tagsJSON, &metadataJSON,
 			&createdAt, &sourceDB, &sourceID, &promotedAt, &rawRank); err != nil {
-			return nil, fmt.Errorf("scanning decision seed row: %w", err)
+			return nil, false, fmt.Errorf("scanning decision seed row: %w", err)
 		}
 		row := map[string]interface{}{
 			"id": id, "collection": coll, "content": content,
@@ -317,7 +317,14 @@ func (dm *DatabaseManager) SearchDecisionSeeds(q string, limit int) ([]map[strin
 		}
 		out = append(out, row)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	truncated := len(out) > limit
+	if truncated {
+		out = out[:limit]
+	}
+	return out, truncated, nil
 }
 
 // GetMemory returns a single memory by ID. NULL tags (which can occur
