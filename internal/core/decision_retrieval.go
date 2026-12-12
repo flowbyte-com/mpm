@@ -828,38 +828,37 @@ func c1BoundPaths(paths []string, upstreamTruncated bool) ([]string, bool) {
 	return out, truncated
 }
 
-// c1ApplyFamilyAuthority reorders decision-family members among the slots they
-// already occupy in a base-ordered result slice. It is an allocation step, not
-// a pairwise comparison: no row ever moves into a slot held by another family
-// or by an ordinary memory. Consequently decision authority cannot create a
-// cross-type bonus and cannot make the ordering relation non-transitive.
-func c1ApplyFamilyAuthority(rows []HybridResult) []HybridResult {
-	slots := map[string][]int{}
+// c1AllocateDecisionSlots reorders decision rows among the slots they already
+// occupy in a base-ordered result slice. The C1 rank encodes the contract's
+// two-pass allocation (family leads in R(F) order, then one additional member
+// per family), so this applies authority within and between verified decision
+// families while leaving every non-decision slot untouched. It is allocation,
+// not a pairwise comparison: no row moves into a slot held by an ordinary
+// memory, so decision authority cannot create a cross-type bonus and cannot
+// make the sort relation non-transitive.
+func c1AllocateDecisionSlots(rows []HybridResult) []HybridResult {
+	slots := []int{}
 	for i, r := range rows {
-		if r.C1FamilyID == "" {
-			continue
+		if r.Collection == "decisions" && r.C1Rank >= 0 {
+			slots = append(slots, i)
 		}
-		slots[r.C1FamilyID] = append(slots[r.C1FamilyID], i)
 	}
-	for fid := range slots {
-		idx := slots[fid]
-		if len(idx) < 2 {
-			continue
+	if len(slots) < 2 {
+		return rows
+	}
+	members := make([]HybridResult, 0, len(slots))
+	for _, i := range slots {
+		members = append(members, rows[i])
+	}
+	sort.Slice(members, func(i, j int) bool {
+		a, b := members[i], members[j]
+		if a.C1Rank != b.C1Rank {
+			return a.C1Rank < b.C1Rank
 		}
-		members := make([]HybridResult, 0, len(idx))
-		for _, i := range idx {
-			members = append(members, rows[i])
-		}
-		sort.Slice(members, func(i, j int) bool {
-			a, b := members[i], members[j]
-			if a.C1Rank != b.C1Rank {
-				return a.C1Rank < b.C1Rank
-			}
-			return a.ID < b.ID
-		})
-		for k, i := range idx {
-			rows[i] = members[k]
-		}
+		return a.ID < b.ID
+	})
+	for k, i := range slots {
+		rows[i] = members[k]
 	}
 	return rows
 }
@@ -912,7 +911,7 @@ func c1FederatedBaseLess(a, b HybridResult) bool {
 // decision family leaders.
 func c1FinalizeHybridOrder(rows []HybridResult, limit int) []HybridResult {
 	sort.Slice(rows, func(i, j int) bool { return c1HybridBaseLess(rows[i], rows[j]) })
-	rows = c1ApplyFamilyAuthority(rows)
+	rows = c1AllocateDecisionSlots(rows)
 	if limit > 0 && len(rows) > limit {
 		rows = rows[:limit]
 	}
@@ -922,7 +921,7 @@ func c1FinalizeHybridOrder(rows []HybridResult, limit int) []HybridResult {
 // c1FinalizeFederatedOrder is the equivalent boundary for applySharedPremium.
 func c1FinalizeFederatedOrder(rows []HybridResult, limit int) []HybridResult {
 	sort.Slice(rows, func(i, j int) bool { return c1FederatedBaseLess(rows[i], rows[j]) })
-	rows = c1ApplyFamilyAuthority(rows)
+	rows = c1AllocateDecisionSlots(rows)
 	if limit > 0 && len(rows) > limit {
 		rows = rows[:limit]
 	}
