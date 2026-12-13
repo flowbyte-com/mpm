@@ -16,20 +16,21 @@ import (
 // Empty optional fields are resolved from trusted installation metadata, the
 // stable per-user state directory, the environment or a private prompt.
 type GuidedOptions struct {
-	ConfigPath     string // empty: stable per-user default outside release dirs
-	StateDir       string // empty: install.DefaultStateDir()
-	Mode           string // empty: authorised_live
-	TunnelID       string // empty: prompt in live mode
-	CredentialRef  string // file:/env: reference, or empty to use env or private prompt
-	PilotRoot      string // required for synthetic_pilot mode
-	DBPath         string // must equal the authoritative database
-	ExposeAllTools bool   // required backend invariant; false is refused in live mode
-	SessionID      string
-	UnitName       string
-	AdoptFrom      string // explicit migration of an existing valid config
-	Exe            string // empty: os.Executable()
-	Prompt         PromptFunc
-	Env            func(string) string
+	ConfigPath        string   // empty: stable per-user default outside release dirs
+	StateDir          string   // empty: install.DefaultStateDir()
+	Mode              string   // empty: authorised_live
+	TunnelID          string   // empty: prompt in live mode
+	CredentialRef     string   // file:/env: reference, or empty to use env or private prompt
+	AllowedRecipients []string // operator-registered correspondence recipients
+	PilotRoot         string   // required for synthetic_pilot mode
+	DBPath            string   // must equal the authoritative database
+	ExposeAllTools    bool     // required backend invariant; false is refused in live mode
+	SessionID         string
+	UnitName          string
+	AdoptFrom         string // explicit migration of an existing valid config
+	Exe               string // empty: os.Executable()
+	Prompt            PromptFunc
+	Env               func(string) string
 
 	// Explicit-path overrides retain the original workflow. They never
 	// bypass approval: approved binaries must still match the compiled pins.
@@ -473,6 +474,7 @@ func GuidedSetup(o GuidedOptions) (result *GuidedResult, retErr error) {
 		TunnelClientSHA: l.TunnelClientSHA256, CredentialRef: credRef,
 		ManifestPath: p.manifest, LauncherPath: l.Launcher, UnitName: unit,
 		RuntimeDir: p.runtimeDir, LogPath: p.logPath, AuditPath: p.auditPath, AuditRoot: p.auditRoot,
+		AllowedRecipients: o.AllowedRecipients,
 	}
 	if err := ensureArtifacts(p, root, l); err != nil {
 		return nil, err

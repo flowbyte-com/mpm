@@ -36,26 +36,27 @@ import (
 
 // SetupOptions carries the operator-supplied inputs for `setup`.
 type SetupOptions struct {
-	ConfigPath      string
-	Mode            string
-	PilotRoot       string
-	BackendBinary   string
-	BackendSHA256   string
-	BackendDBPath   string
-	BackendSession  string
-	ExposeAllTools  bool
-	TunnelID        string
-	TunnelClient    string
-	TunnelClientSHA string
-	CredentialRef   string
-	ManifestPath    string
-	SandboxConfig   string
-	LauncherPath    string
-	UnitName        string
-	RuntimeDir      string
-	LogPath         string
-	AuditPath       string
-	AuditRoot       string
+	ConfigPath        string
+	Mode              string
+	PilotRoot         string
+	BackendBinary     string
+	BackendSHA256     string
+	BackendDBPath     string
+	BackendSession    string
+	ExposeAllTools    bool
+	TunnelID          string
+	TunnelClient      string
+	TunnelClientSHA   string
+	CredentialRef     string
+	ManifestPath      string
+	SandboxConfig     string
+	LauncherPath      string
+	UnitName          string
+	RuntimeDir        string
+	LogPath           string
+	AuditPath         string
+	AuditRoot         string
+	AllowedRecipients []string
 	// ReplaceExisting must be set explicitly to overwrite a config at an
 	// existing path. GuidedSetup gates this; low-level callers opt in.
 	ReplaceExisting bool
@@ -112,8 +113,9 @@ func Setup(o SetupOptions) error {
 			MaxRequestBytes: 8192, MaxResponseBytes: 32768,
 			BackendTimeoutMs: 30000, MaxConcurrency: 8,
 		},
-		Audit:     config.Audit{Path: o.AuditPath, Root: o.AuditRoot},
-		Isolation: config.Isolation{Backend: "bubblewrap"},
+		Audit:          config.Audit{Path: o.AuditPath, Root: o.AuditRoot},
+		Correspondence: config.Correspondence{AllowedRecipients: o.AllowedRecipients},
+		Isolation:      config.Isolation{Backend: "bubblewrap"},
 	}
 	if o.Mode == config.ModeSyntheticPilot && o.PilotRoot != "" {
 		cfg.Tunnel.ProfilePath = filepath.Join(o.RuntimeDir, "tunnel-profile.yaml")
@@ -149,11 +151,12 @@ func View(cfg *config.Config) map[string]interface{} {
 			"id": cfg.Tunnel.ID, "client_executable": cfg.Tunnel.ClientExecutable,
 			"client_sha256": cfg.Tunnel.ClientSHA256, "credential_ref": cfg.Tunnel.CredentialRef,
 		},
-		"identity":   cfg.Identity,
-		"operations": cfg.Operations,
-		"audit":      map[string]interface{}{"path": cfg.Audit.Path, "root": cfg.Audit.Root},
-		"isolation":  cfg.Isolation.Backend,
-		"config":     configPathOf(cfg),
+		"identity":       cfg.Identity,
+		"operations":     cfg.Operations,
+		"correspondence": map[string]interface{}{"allowed_recipients": cfg.Correspondence.AllowedRecipients},
+		"audit":          map[string]interface{}{"path": cfg.Audit.Path, "root": cfg.Audit.Root},
+		"isolation":      cfg.Isolation.Backend,
+		"config":         configPathOf(cfg),
 	}
 }
 

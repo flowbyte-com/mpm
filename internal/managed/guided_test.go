@@ -116,7 +116,7 @@ func TestGuidedSetupCreatesPrivateConfigAndArtifacts(t *testing.T) {
 	if cfg.Tunnel.CredentialRef != "file:"+filepath.Join(f.state, "runtime.key") {
 		t.Fatalf("unexpected credential reference: %s", cfg.Tunnel.CredentialRef)
 	}
-	if len(cfg.Operations) != 18 || cfg.Identity.AgentID != "omega" {
+	if len(cfg.Operations) != 23 || cfg.Identity.AgentID != "omega" {
 		t.Fatalf("authority drifted: ops=%d identity=%s", len(cfg.Operations), cfg.Identity.AgentID)
 	}
 	for _, p := range []string{
@@ -279,7 +279,7 @@ func TestGuidedSetupLiveModeUsesAuthoritativeRoot(t *testing.T) {
 	if cfg.Mode != config.ModeAuthorisedLive || cfg.Backend.DBPath != "/home/v/.mpm/src/db/mpm.db" {
 		t.Fatalf("live config not bound to authoritative root: %+v", cfg.Backend)
 	}
-	if cfg.Identity.Address != "omega" || len(cfg.Operations) != 18 {
+	if cfg.Identity.Address != "omega" || len(cfg.Operations) != 23 {
 		t.Fatal("fixed identity or allowlist drifted")
 	}
 	if cfg.Audit.Root == "" || cfg.Audit.Path == "" {

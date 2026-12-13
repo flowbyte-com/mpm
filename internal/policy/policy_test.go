@@ -23,6 +23,8 @@ func TestOpsExactlyApprovedReadSurface(t *testing.T) {
 		"omega_search_references", "omega_get_reference", "omega_list_work",
 		"omega_get_work", "omega_assignment_inbox", "omega_assignment_show",
 		"omega_handoff_list", "omega_handoff_read", "omega_resolve_pointer",
+		"omega_pigeonhole_address", "omega_pigeonhole_check", "omega_pigeonhole_read",
+		"omega_pigeonhole_send", "omega_pigeonhole_reply",
 	}
 	if len(Ops) != len(want) {
 		t.Fatalf("public surface must be exactly %d ops, got %d", len(want), len(Ops))
