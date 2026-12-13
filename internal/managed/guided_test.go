@@ -261,6 +261,9 @@ func TestGuidedSetupRefusesChangedApprovalAndLiteralCredential(t *testing.T) {
 }
 
 func TestGuidedSetupLiveModeUsesAuthoritativeRoot(t *testing.T) {
+	if _, err := os.Stat(config.ProductionWorkspace); err != nil {
+		t.Skip("authoritative root absent outside the operator host")
+	}
 	f := newGuidedFixture(t)
 	o := f.options()
 	o.Mode = config.ModeAuthorisedLive
