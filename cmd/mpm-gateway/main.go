@@ -35,7 +35,9 @@ import (
 	"github.com/flowbyte-com/mpm-gateway/internal/version"
 )
 
-const defaultConfig = "./mpm-gateway.json"
+// defaultConfig is the stable per-user configuration path. An explicit
+// --config PATH remains available and is used by the original workflow.
+var defaultConfig = managed.DefaultConfigPath()
 
 func main() {
 	if len(os.Args) < 2 {
@@ -83,22 +85,25 @@ func main() {
 func usage() {
 	fmt.Fprintf(os.Stderr, `mpm-gateway %s — isolated MCP gateway for a pilot MPM workspace.
 
-Commands:
-  setup --config PATH       create an operator-owned 0600 configuration
-  config --config PATH      sanitised configuration view [--json]
-  doctor --config PATH      verify identity, mode, boundary and invariants
-  tools --config PATH       show the effective read allowlist
-  start|stop|restart --config PATH
-                            manage the operator-installed user service
-  status --config PATH      sanitised service/health view [--json]
-  logs --config PATH        bounded, redacted journal tail [--limit N]
-  version [--config PATH]   build + backend identity
-  serve --config PATH       sealed-token stdio worker (launcher only)
+Commands (all use the per-user default config unless --config PATH is given):
+  setup                     guided setup; discovers approved installed
+                            components and writes a 0600 configuration.
+                            --tunnel-id, --credential-ref, --mode and
+                            --adopt-from PATH are optional. Never starts gateway.
+  config                    sanitised configuration view [--json]
+  doctor                    verify identity, mode, boundary and invariants
+  tools                     show the effective read allowlist
+  start|stop|restart        manage the operator-installed user service
+  status                    sanitised service/health view [--json]
+  logs                      bounded, redacted journal tail [--limit N]
+  version                   build + backend identity
+  serve --config PATH       sealed-token stdio worker (explicit config only)
 
+Default config: %s
 OpenAI Secure MCP Tunnel is the only supported transport. Native HTTP and
 direct unconfined serving are refused. Live institutional mode is never
 activated by setup, install, update or synthetic testing.
-`, version.Version)
+`, version.Version, defaultConfig)
 }
 
 func flagSet(cmd string) *flag.FlagSet {
@@ -115,24 +120,27 @@ func flagSet(cmd string) *flag.FlagSet {
 		fs.Bool("follow", false, "follow journal (explicit operator termination)")
 	}
 	if cmd == "setup" {
-		fs.String("mode", config.ModeSyntheticPilot, "synthetic_pilot or authorised_live")
-		fs.String("pilot-root", "", "authoritative workspace root")
-		fs.String("backend", "", "pinned mpm-mcp executable")
-		fs.String("backend-sha256", "", "pinned mpm-mcp digest")
-		fs.String("db-path", "", "authoritative database path")
-		fs.String("session-id", "gw-pilot-001", "backend session identity")
+		fs.String("mode", config.ModeAuthorisedLive, "synthetic_pilot or authorised_live")
+		fs.String("pilot-root", "", "authoritative workspace root (synthetic mode)")
+		fs.String("tunnel-id", "", "OpenAI tunnel identifier (prompted if omitted in live mode)")
+		fs.String("credential-ref", "", "file: or env: reference; env var or private prompt if omitted")
+		fs.String("adopt-from", "", "adopt an existing valid config without changing its values")
+		// Explicit-path overrides retain the original workflow. Approved
+		// identities are still checked against compiled pins.
+		fs.String("backend", "", "pinned mpm-mcp executable (override discovery)")
+		fs.String("backend-sha256", "", "pinned mpm-mcp digest (must equal approved pin)")
+		fs.String("db-path", "", "authoritative database path (override)")
+		fs.String("session-id", "", "backend session identity")
 		fs.Bool("expose-all-tools", true, "required backend tool-exposure invariant")
-		fs.String("tunnel-id", "", "OpenAI tunnel identifier")
-		fs.String("tunnel-client", "", "official tunnel-client executable")
-		fs.String("tunnel-client-sha256", "", "pinned tunnel-client digest")
-		fs.String("credential-ref", "", "file: or env: credential reference (never a literal)")
-		fs.String("manifest", "", "launcher manifest path")
-		fs.String("launcher", "", "trusted launch-sandbox.py path")
+		fs.String("tunnel-client", "", "official tunnel-client executable (override)")
+		fs.String("tunnel-client-sha256", "", "pinned tunnel-client digest (must equal approved pin)")
+		fs.String("manifest", "", "launcher manifest path (override)")
+		fs.String("launcher", "", "trusted launch-sandbox.py path (override)")
 		fs.String("unit", "mpm-gateway.service", "systemd user unit name")
-		fs.String("runtime-dir", "", "private runtime directory")
-		fs.String("log-path", "", "bounded operational log path")
-		fs.String("audit-path", "", "metadata-only audit path")
-		fs.String("audit-root", "", "live-mode separate audit root")
+		fs.String("runtime-dir", "", "private runtime directory (override)")
+		fs.String("log-path", "", "bounded operational log path (override)")
+		fs.String("audit-path", "", "metadata-only audit path (override)")
+		fs.String("audit-root", "", "live-mode separate audit root (override)")
 	}
 	if err := fs.Parse(os.Args[2:]); err != nil {
 		os.Exit(2)
@@ -394,23 +402,36 @@ func cmdServe(fs *flag.FlagSet) {
 }
 
 func cmdSetup(fs *flag.FlagSet) {
-	val := func(name string) string { return fs.Lookup(name).Value.String() }
-	b := lookupBool(fs, "expose-all-tools")
-	err := managed.Setup(managed.SetupOptions{
-		ConfigPath: val("config"), Mode: val("mode"), PilotRoot: val("pilot-root"),
-		BackendBinary: val("backend"), BackendSHA256: val("backend-sha256"),
-		BackendDBPath: val("db-path"), BackendSession: val("session-id"),
-		ExposeAllTools: b, TunnelID: val("tunnel-id"), TunnelClient: val("tunnel-client"),
-		TunnelClientSHA: val("tunnel-client-sha256"), CredentialRef: val("credential-ref"),
-		ManifestPath: val("manifest"), SandboxConfig: val("config"), LauncherPath: val("launcher"),
-		UnitName: val("unit"), RuntimeDir: val("runtime-dir"), LogPath: val("log-path"),
-		AuditPath: val("audit-path"), AuditRoot: val("audit-root"),
+	val := func(name string) string {
+		f := fs.Lookup(name)
+		if f == nil {
+			return ""
+		}
+		return f.Value.String()
+	}
+	// An explicitly provided --config overrides the per-user default; leaving
+	// it unset selects the stable default and remains safe on retry.
+	cfgArg := val("config")
+	if cfgArg == defaultConfig {
+		cfgArg = ""
+	}
+	res, err := managed.GuidedSetup(managed.GuidedOptions{
+		ConfigPath: cfgArg, Mode: val("mode"), TunnelID: val("tunnel-id"),
+		CredentialRef: val("credential-ref"), PilotRoot: val("pilot-root"),
+		DBPath: val("db-path"), ExposeAllTools: lookupBool(fs, "expose-all-tools"),
+		SessionID: val("session-id"), UnitName: val("unit"), AdoptFrom: val("adopt-from"),
+		OverrideBackend: val("backend"), OverrideBackendSHA: val("backend-sha256"),
+		OverrideTunnelClient: val("tunnel-client"), OverrideTunnelClientSHA: val("tunnel-client-sha256"),
+		OverrideLauncher: val("launcher"), OverrideManifest: val("manifest"),
+		OverrideRuntimeDir: val("runtime-dir"), OverrideLogPath: val("log-path"),
+		OverrideAuditPath: val("audit-path"), OverrideAuditRoot: val("audit-root"),
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "setup: %v\n", err)
 		os.Exit(1)
 	}
-	fmt.Printf("setup: wrote %s (0600); no credential value stored\n", val("config"))
+	fmt.Printf("setup: %s %s (0600, %s); %s\n",
+		res.Action, res.ConfigPath, res.Mode, res.Detail)
 }
 
 func cmdConfig(fs *flag.FlagSet) {

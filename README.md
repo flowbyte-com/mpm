@@ -206,6 +206,50 @@ Target flow once implemented: `mpm gateway setup`, then
 `mpm gateway doctor`, then `mpm gateway start` — with `mode: synthetic_pilot`
 throughout. [IMPLEMENTED — RCN-003B1-O]
 
+## Guided setup and daily CLI `[IMPLEMENTED — RCN-003B1-UX1]`
+
+For an installed, approved gateway the whole local preparation is:
+
+```sh
+mpm gateway setup          # discovers approved components; never starts the gateway
+mpm gateway doctor
+mpm gateway start          # explicit operator action
+mpm gateway status
+mpm gateway stop
+```
+
+Every management verb uses the stable per-user default
+`<user-config-dir>/mpm/gateway/gateway.json` when `--config` is omitted; help
+works without any config. An explicit `--config PATH` still selects the original
+workflow, and `--backend`, `--backend-sha256`, `--tunnel-client`,
+`--tunnel-client-sha256`, `--launcher`, `--manifest`, `--runtime-dir`,
+`--log-path`, `--audit-path` and `--audit-root` remain as identity overrides —
+but an override is accepted only when the binary still matches the compiled
+approval pin.
+
+`setup` accepts `--tunnel-id` (or prompts) and a secure `--credential-ref
+file:…|env:…`. With neither it uses `OPENAI_TUNNEL_API_KEY` (or the documented
+`CONTROL_PLANE_API_KEY` compatibility) to create a private 0600 reference file,
+or offers a non-echoed terminal prompt. No literal secret is ever accepted in
+argv, written to config, echoed, or placed in logs or audit. OpenAI tunnel
+creation and restricted key issuance remain operator-controlled Platform steps.
+
+Approved components are discovered from the running executable's versioned
+release layout (`bin/`, `trusted/`), and the backend and tunnel-client are
+accepted only against the compiled-in pins. Hashing an arbitrary discovered
+binary never grants approval; a changed identity is refused. The derived launch
+manifest, private directories and pre-existing metadata-only audit file are
+created automatically from the verified layout. Setup is idempotent: a retry
+keeps an existing valid config, credential and audit history unchanged.
+`--adopt-from PATH` explicitly migrates an existing approved config into the
+stable default location without replacing its secrets, audit history or
+approvals. A corrupt or untrusted existing config is never overwritten.
+
+Setup never starts or enables the service. `doctor` checks the full preflight,
+and `status` reports process, local MCP readiness and remote tunnel
+connectivity separately. `stop` remains available with invalid credentials or
+backend because it performs no preflight.
+
 ## Gates (run before any change)
 
 ```bash
