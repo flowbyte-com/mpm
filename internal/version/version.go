@@ -18,3 +18,12 @@ const BackendPinnedSHA256 = "7305012058aeaaeb891944b1060fd4aa725f1792b2c583475ce
 // re-pinned to an mpm-mcp built from approved MPM head 4fb716b after joint
 // integration found that the older 9f16bfc9 backend lost reference FTS hits.
 const BackendPinnedVersion = "0.1.0-dev+4fb716b15f00"
+
+// TunnelClientPinnedSHA256 is the independently accepted official OpenAI
+// tunnel-client executable digest (Linux amd64, v0.0.23). Guided setup uses
+// this compiled-in pin to approve a discovered client; it never approves an
+// arbitrary discovered binary merely because it can be hashed.
+const TunnelClientPinnedSHA256 = "6e70d8b256390aa4b7382a5a621eb48450e96606700c43e1afa438539c8dd906"
+
+// TunnelClientPinnedVersion is the human-readable official client version.
+const TunnelClientPinnedVersion = "0.0.23"

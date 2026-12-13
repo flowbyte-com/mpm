@@ -30,6 +30,7 @@ import (
 
 	"github.com/flowbyte-com/mpm-gateway/internal/backend"
 	"github.com/flowbyte-com/mpm-gateway/internal/config"
+	"github.com/flowbyte-com/mpm-gateway/internal/install"
 	"github.com/flowbyte-com/mpm-gateway/internal/policy"
 )
 
@@ -55,6 +56,9 @@ type SetupOptions struct {
 	LogPath         string
 	AuditPath       string
 	AuditRoot       string
+	// ReplaceExisting must be set explicitly to overwrite a config at an
+	// existing path. GuidedSetup gates this; low-level callers opt in.
+	ReplaceExisting bool
 }
 
 // allowedOperationNames derives the configured allowlist from the single
@@ -118,13 +122,14 @@ func Setup(o SetupOptions) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
-		return err
+	if !o.ReplaceExisting {
+		if _, err := os.Lstat(p); err == nil {
+			return fmt.Errorf("setup: config %s already exists; use --adopt-from or a different --config path", p)
+		} else if !os.IsNotExist(err) {
+			return err
+		}
 	}
-	if err := os.WriteFile(p, append(raw, '\n'), 0600); err != nil {
-		return err
-	}
-	return os.Chmod(p, 0600)
+	return install.AtomicWrite(p, append(raw, '\n'))
 }
 
 // View returns a sanitised configuration view: references only, never values.

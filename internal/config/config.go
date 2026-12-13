@@ -142,6 +142,10 @@ func Load(path string) (*Config, error) {
 // production root.
 func allowedLiveRoot() string { return liveRootDefault() }
 
+// LiveRootOverride exposes the build-class-gated live root to guided setup.
+// It is empty for release binaries, which remain bound to ProductionWorkspace.
+func LiveRootOverride() string { return allowedLiveRoot() }
+
 var (
 	tunnelIDPattern = regexp.MustCompile(`^tunnel_([a-z0-9]{4}_)?[a-z0-9]{32}$`)
 	envNamePattern  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
