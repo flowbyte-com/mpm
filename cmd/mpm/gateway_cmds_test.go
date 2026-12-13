@@ -47,6 +47,14 @@ func TestGatewayDelegatesVerbsAndFlags(t *testing.T) {
 		{[]string{"config", "--config=/x/gateway.json", "--json"}, "config\n--config=/x/gateway.json\n--json\n"},
 		{[]string{"logs", "--config", "/x/gateway.json", "--limit", "20"}, "logs\n--config\n/x/gateway.json\n--limit\n20\n"},
 		{[]string{"setup", "--config", "/x/gateway.json", "--credential-ref", "file:/x/key"}, "setup\n--config\n/x/gateway.json\n--credential-ref\nfile:/x/key\n"},
+		// The gateway sibling resolves its own default when --config is absent.
+		{[]string{"setup"}, "setup\n"},
+		{[]string{"doctor"}, "doctor\n"},
+		{[]string{"start"}, "start\n"},
+		{[]string{"status", "--json"}, "status\n--json\n"},
+		{[]string{"stop"}, "stop\n"},
+		{[]string{"setup", "--tunnel-id", "tunnel_0123456789abcdef0123456789abcdef", "--mode", "synthetic_pilot"}, "setup\n--tunnel-id\ntunnel_0123456789abcdef0123456789abcdef\n--mode\nsynthetic_pilot\n"},
+		{[]string{"setup", "--adopt-from", "/x/gateway.json"}, "setup\n--adopt-from\n/x/gateway.json\n"},
 	}
 	for _, c := range cases {
 		if code := gatewayCommand(exe, c.args); code != 0 {
@@ -71,7 +79,6 @@ func TestGatewayRefusesUnsupportedInput(t *testing.T) {
 		{"_tunnel-run", "--config", "/x"},
 		{"_tunnel-mcp", "--config", "/x"},
 		{"unknown", "--config", "/x"},
-		{"status"},
 		{"status", "--config", "/x", "--bogus"},
 		{"status", "--config", "/x", "positional"},
 	}
@@ -106,5 +113,27 @@ func TestGatewayContractSurface(t *testing.T) {
 	}
 	if !gatewayFlags["config"] {
 		t.Fatal("config flag must be part of the delegated contract")
+	}
+	if !gatewayFlags["adopt-from"] {
+		t.Fatal("adopt-from must be delegated to the guided setup")
+	}
+	for _, verb := range want {
+		if err := validateGatewayArgs(verb, nil); err != nil {
+			t.Fatalf("%s without --config must be delegated: %v", verb, err)
+		}
+	}
+}
+
+func TestGatewayPreservesSiblingExitCodeWithoutConfig(t *testing.T) {
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "mpm")
+	if err := os.WriteFile(exe, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "mpm-gateway"), []byte("#!/bin/sh\nexit 7\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if code := gatewayCommand(exe, []string{"status"}); code != 7 {
+		t.Fatalf("exit code = %d, want sibling's 7", code)
 	}
 }

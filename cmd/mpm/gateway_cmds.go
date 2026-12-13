@@ -32,7 +32,8 @@ var gatewayFlags = map[string]bool{
 	"credential-ref": true, "manifest": true, "launcher": true,
 	"unit": true, "runtime-dir": true, "log-path": true,
 	"audit-path": true, "audit-root": true,
-	"help": true,
+	"adopt-from": true,
+	"help":       true,
 }
 
 func handleGatewayCommand(args []string) int {
@@ -70,8 +71,10 @@ var gatewayBoolFlags = map[string]bool{
 	"json": true, "follow": true, "expose-all-tools": true, "help": true,
 }
 
+// validateGatewayArgs checks only the flag surface. --config is deliberately
+// optional: the gateway sibling resolves its own stable per-user default from
+// the trusted installation, so this delegation layer never selects a config.
 func validateGatewayArgs(verb string, args []string) error {
-	hasConfig := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if !strings.HasPrefix(a, "-") {
@@ -87,18 +90,12 @@ func validateGatewayArgs(verb string, args []string) error {
 		if !gatewayFlags[name] {
 			return fmt.Errorf("unknown flag %q for %s", a, verb)
 		}
-		if name == "config" {
-			hasConfig = true
-		}
 		if hasValue && !gatewayBoolFlags[name] {
 			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
 				return fmt.Errorf("%s requires a value", a)
 			}
 			i++
 		}
-	}
-	if !hasConfig {
-		return fmt.Errorf("%s requires --config PATH", verb)
 	}
 	return nil
 }

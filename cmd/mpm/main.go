@@ -2616,7 +2616,7 @@ func printGatewayHelp() int {
 		render.Label(os.Stdout, c.name, c.desc)
 	}
 	render.BlankLine(os.Stdout)
-	render.Hint(os.Stdout, "Every operational verb requires --config PATH. This is thin delegation to the separate mpm-gateway binary; worker-only verbs are never exposed.")
+	render.Hint(os.Stdout, "Operational verbs use the gateway's stable per-user default when --config is omitted; an explicit --config PATH still selects a config. Thin delegation to the separate mpm-gateway binary; worker-only verbs are never exposed.")
 	return 0
 }
 
