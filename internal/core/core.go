@@ -411,6 +411,7 @@ type CoreDB interface {
 	GetDecision(id string) (map[string]interface{}, error)
 	ListDecisions(filter DecisionFilter) ([]map[string]interface{}, error)
 	QueryDecisions(query string, limit int) ([]map[string]interface{}, error)
+	QueryDecisionsWithStatus(query, statusMode string, limit int) (DecisionQueryResult, error)
 	ReviewMemories(daysSinceAccess, limit int) (map[string]interface{}, error)
 
 	// ─── Cascade provenance (Task 2) ──────────────────────────────────

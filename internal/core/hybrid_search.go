@@ -157,6 +157,21 @@ type HybridResult struct {
 	IsChallenged       bool
 	IsConceptDrift     bool
 	ChallengedTheoryID string
+	// C1 decision authority projection. Set only for decision rows by
+	// c1ApplyHybridDecisionAuthority; -1 means "not a decision row".
+	C1Rank               int
+	C1FamilyID           string
+	C1Effective          float64
+	C1Inherited          bool
+	C1FamilyLead         bool
+	C1Status             string
+	C1StatusSource       string
+	C1SupersededBy       string
+	C1CurrentReplacement map[string]interface{}
+	C1ReplacementState   string
+	C1RelevanceSource    string
+	C1SupersessionPaths  []string
+	C1TruncatedPaths     bool
 }
 
 // Retrieval status values for a hybrid (semantic) result set.
@@ -496,29 +511,22 @@ func HybridSearchWithOutcome(dm *DatabaseManager, query string, collection strin
 		})
 	}
 
+	// C1: decision-family expansion and authority ranking must happen before
+	// top-K truncation. Non-decision rows keep their raw scores and relative
+	// ordering; mixed-source ordering remains owned by sourceRank below.
+	combined, _ = c1ApplyHybridDecisionAuthority(dm, combined, cfg)
+
 	// Sort: rank by source-appropriate signal.
 	//   hybrid  → CombinedScore descending (higher = better blend)
 	//   fts5    → FTS5Score ascending (more negative = better match)
 	//   vector  → VectorSimilarity descending (higher = more similar)
 	// Mixed-source ordering keeps hybrid above FTS5-only above vector-only
 	// because vector confirmation beats text-only beats paraphrase-only.
-	sort.Slice(combined, func(i, j int) bool {
-		if combined[i].Source == combined[j].Source {
-			switch combined[i].Source {
-			case "fts5":
-				return combined[i].FTS5Score < combined[j].FTS5Score
-			case "vector":
-				return combined[i].VectorSimilarity > combined[j].VectorSimilarity
-			case "hybrid":
-				return combined[i].CombinedScore > combined[j].CombinedScore
-			}
-		}
-		// Mixed sources: prefer hybrid, then fts5, then vector.
-		return sourceRank(combined[i].Source) > sourceRank(combined[j].Source)
-	})
-	if len(combined) > cfg.Limit {
-		combined = combined[:cfg.Limit]
-	}
+	// N-1: one coherent ordering relation at this boundary. The pre-C1
+	// comparator is applied to every row, including decisions; decision
+	// authority is applied afterwards as a within-family slot permutation
+	// (c1FinalizeHybridOrder), never as a cross-type pairwise preference.
+	combined = c1FinalizeHybridOrder(combined, cfg.Limit)
 
 	// ── Phase 4: REMOVED — similarity candidates are no longer discovered here ──
 	//
@@ -576,7 +584,7 @@ func HybridSearchWithOutcome(dm *DatabaseManager, query string, collection strin
 		} else if combined[i].IsChallenged {
 			combined[i].Content = challengeWarning + "\n" + combined[i].Content
 		}
-		if isSupersededTagsString(combined[i].Tags) {
+		if combined[i].C1Rank < 0 && isSupersededTagsString(combined[i].Tags) {
 			combined[i].CombinedScore *= 0.25
 		}
 	}
