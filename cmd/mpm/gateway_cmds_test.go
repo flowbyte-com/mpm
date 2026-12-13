@@ -55,6 +55,7 @@ func TestGatewayDelegatesVerbsAndFlags(t *testing.T) {
 		{[]string{"stop"}, "stop\n"},
 		{[]string{"setup", "--tunnel-id", "tunnel_0123456789abcdef0123456789abcdef", "--mode", "synthetic_pilot"}, "setup\n--tunnel-id\ntunnel_0123456789abcdef0123456789abcdef\n--mode\nsynthetic_pilot\n"},
 		{[]string{"setup", "--adopt-from", "/x/gateway.json"}, "setup\n--adopt-from\n/x/gateway.json\n"},
+		{[]string{"setup", "--allowed-recipients", "charlie,bravo"}, "setup\n--allowed-recipients\ncharlie,bravo\n"},
 	}
 	for _, c := range cases {
 		if code := gatewayCommand(exe, c.args); code != 0 {
@@ -114,8 +115,8 @@ func TestGatewayContractSurface(t *testing.T) {
 	if !gatewayFlags["config"] {
 		t.Fatal("config flag must be part of the delegated contract")
 	}
-	if !gatewayFlags["adopt-from"] {
-		t.Fatal("adopt-from must be delegated to the guided setup")
+	if !gatewayFlags["adopt-from"] || !gatewayFlags["allowed-recipients"] {
+		t.Fatal("guided setup flags must be delegated")
 	}
 	for _, verb := range want {
 		if err := validateGatewayArgs(verb, nil); err != nil {
