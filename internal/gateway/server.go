@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -134,35 +135,43 @@ func (s *Server) handle(op string) server.ToolHandlerFunc {
 		rawArgs, _ := json.Marshal(req.Params.Arguments)
 		if len(rawArgs) > s.cfg.Limits.MaxRequestBytes {
 			return s.finish(transport, reqID, op, "", "", audit.CategoryRequestTooLarge,
-				false, start, len(rawArgs), 0, "", "request too large")
+				false, start, len(rawArgs), 0, "", "request too large", "")
 		}
 		args, ok := req.Params.Arguments.(map[string]interface{})
 		if req.Params.Arguments != nil && !ok {
 			return s.finish(transport, reqID, op, "", "", audit.CategoryValidationFailed,
-				false, start, len(rawArgs), 0, "", "arguments must be an object")
+				false, start, len(rawArgs), 0, "", "arguments must be an object", "")
 		}
 		if args == nil {
 			args = map[string]interface{}{}
 		}
 		if err := policy.CheckQueryLength(args, s.cfg.Limits.MaxQueryChars); err != nil {
 			return s.finish(transport, reqID, op, "", "", audit.CategoryValidationFailed,
-				false, start, len(rawArgs), 0, "", err.Error())
+				false, start, len(rawArgs), 0, "", err.Error(), "")
 		}
 		call, err := policy.ValidateAndTranslate(op, args, s.cfg)
 		if err != nil {
 			return s.finish(transport, reqID, op, "", "", audit.CategoryValidationFailed,
-				false, start, len(rawArgs), 0, "", err.Error())
+				false, start, len(rawArgs), 0, "", err.Error(), "")
 		}
 		res, err := s.be.Call(ctx, call)
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			// Cancellation recognised at any point wins over a late backend
 			// result: no knowledge is delivered.
 			return s.finish(transport, reqID, op, call.Tool, call.Action,
-				audit.CategoryRefused, false, start, len(rawArgs), 0, "", "request cancelled")
+				audit.CategoryRefused, false, start, len(rawArgs), 0, "", "request cancelled", "")
 		}
 		if err != nil {
 			return s.finish(transport, reqID, op, call.Tool, call.Action, audit.CategoryBackendUnavailable,
-				false, start, len(rawArgs), 0, "", "backend unavailable: request refused")
+				false, start, len(rawArgs), 0, "", "backend unavailable: request refused", "")
+		}
+		if backendEnvelopeFailed(res) {
+			return s.finish(transport, reqID, op, call.Tool, call.Action, audit.CategoryRefused,
+				false, start, len(rawArgs), 0, "", "backend refused: no durable delivery recorded", "")
+		}
+		messageID := ""
+		if op == "omega_pigeonhole_send" || op == "omega_pigeonhole_reply" {
+			messageID = correspondenceMessageID(res)
 		}
 		out, err := json.Marshal(map[string]interface{}{
 			"success": true, "operation": op,
@@ -171,26 +180,92 @@ func (s *Server) handle(op string) server.ToolHandlerFunc {
 		})
 		if err != nil {
 			return s.finish(transport, reqID, op, call.Tool, call.Action, audit.CategoryEncodeFailed,
-				false, start, len(rawArgs), 0, "", "result encoding failed")
+				false, start, len(rawArgs), 0, "", "result encoding failed", "")
 		}
 		if len(out) > s.cfg.Limits.MaxResponseBytes {
 			return s.finish(transport, reqID, op, call.Tool, call.Action, audit.CategoryResponseTooLarge,
-				false, start, len(rawArgs), len(out), "", "response too large: refused (narrow the query)")
+				false, start, len(rawArgs), len(out), "", "response too large: refused (narrow the query)", "")
 		}
 		return s.finish(transport, reqID, op, call.Tool, call.Action, "",
-			true, start, len(rawArgs), len(out), string(out), "")
+			true, start, len(rawArgs), len(out), string(out), "", messageID)
 	}
+}
+
+var correspondenceMessageIDPattern = regexp.MustCompile(`^msg-[0-9a-f]{16}$`)
+
+// backendEnvelopeFailed detects a backend tool that returned a structured
+// success:false envelope. A mutation must never be reported as delivered when
+// the backend recorded no durable write. No backend text is echoed.
+func backendEnvelopeFailed(res interface{}) bool {
+	r, ok := res.(*mcp.CallToolResult)
+	if !ok || r == nil {
+		return false
+	}
+	for _, c := range r.Content {
+		t, ok := c.(mcp.TextContent)
+		if !ok {
+			continue
+		}
+		var v struct {
+			Success *bool `json:"success"`
+		}
+		if json.Unmarshal([]byte(t.Text), &v) == nil && v.Success != nil && !*v.Success {
+			return true
+		}
+	}
+	return false
+}
+
+// correspondenceMessageID extracts only the durable backend-issued ID. It
+// never reads message bodies, references or caller-supplied fields.
+func correspondenceMessageID(res interface{}) string {
+	r, ok := res.(*mcp.CallToolResult)
+	if !ok || r == nil {
+		return ""
+	}
+	for _, c := range r.Content {
+		t, ok := c.(mcp.TextContent)
+		if !ok {
+			continue
+		}
+		var v struct {
+			MessageID string `json:"message_id"`
+		}
+		if json.Unmarshal([]byte(t.Text), &v) == nil && correspondenceMessageIDPattern.MatchString(v.MessageID) {
+			return v.MessageID
+		}
+	}
+	return ""
+}
+
+func outcomeFor(op string, ok bool) string {
+	if !ok {
+		return ""
+	}
+	switch op {
+	case "omega_pigeonhole_send":
+		return audit.OutcomeCorrespondenceSent
+	case "omega_pigeonhole_reply":
+		return audit.OutcomeCorrespondenceReplied
+	case "omega_pigeonhole_read":
+		return audit.OutcomeCorrespondenceRead
+	case "omega_pigeonhole_check":
+		return audit.OutcomeCorrespondenceChecked
+	case "omega_pigeonhole_address":
+		return audit.OutcomeCorrespondenceAddress
+	}
+	return ""
 }
 
 // finish is the single exit path for every request. It writes the audit
 // record first; a success result is only possible when that write succeeded.
 // category is an allowlisted audit category, never an error string — raw
 // backend text and caller-controlled names/queries never reach the log.
-func (s *Server) finish(transport, req, op, tool, action, category string, ok bool, start time.Time, in, out int, success, refusal string) (*mcp.CallToolResult, error) {
-	if err := s.record(transport, req, op, tool, action, category, ok, start, in, out); err != nil {
+func (s *Server) finish(transport, req, op, tool, action, category string, ok bool, start time.Time, in, out int, success, refusal, messageID string) (*mcp.CallToolResult, error) {
+	if err := s.record(transport, req, op, tool, action, category, ok, start, in, out, messageID); err != nil {
 		// Best effort: leave an audit_failed trace if the first write was
 		// transiently broken. The request is refused either way.
-		_ = s.record(transport, req, op, tool, action, audit.CategoryAuditFailed, false, start, in, out)
+		_ = s.record(transport, req, op, tool, action, audit.CategoryAuditFailed, false, start, in, out, "")
 		return auditFailureResult()
 	}
 	if ok {
@@ -199,7 +274,7 @@ func (s *Server) finish(transport, req, op, tool, action, category string, ok bo
 	return mcp.NewToolResultError(refusal), nil
 }
 
-func (s *Server) record(transport, req, op, tool, action, category string, ok bool, start time.Time, in, out int) error {
+func (s *Server) record(transport, req, op, tool, action, category string, ok bool, start time.Time, in, out int, messageID string) error {
 	if s.auditRefused || s.audit == nil {
 		return fmt.Errorf("audit unavailable for request %s", req)
 	}
@@ -208,6 +283,7 @@ func (s *Server) record(transport, req, op, tool, action, category string, ok bo
 		BackendTool: tool, BackendAct: action,
 		OK: ok, Ms: time.Since(start).Milliseconds(),
 		InBytes: in, OutBytes: out, Error: category,
+		Outcome: outcomeFor(op, ok), MessageID: messageID,
 	})
 }
 

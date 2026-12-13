@@ -91,6 +91,13 @@ type Limits struct {
 	MaxConcurrency   int `json:"max_concurrency"`
 }
 
+// Correspondence is the operator-controlled recipient boundary. It is part
+// of the trusted launch configuration; the gateway never discovers or infers
+// recipients from message contents, credentials or caller input.
+type Correspondence struct {
+	AllowedRecipients []string `json:"allowed_recipients,omitempty"`
+}
+
 // Audit selects the append-only access log. In live mode Root is the separate
 // authorised log boundary outside the institutional data directory.
 type Audit struct {
@@ -104,16 +111,17 @@ type Isolation struct {
 
 // Config is the full gateway configuration.
 type Config struct {
-	Mode       string     `json:"mode"`
-	Backend    Backend    `json:"backend"`
-	Tunnel     Tunnel     `json:"tunnel,omitempty"`
-	Identity   Identity   `json:"identity,omitempty"`
-	Managed    Managed    `json:"managed,omitempty"`
-	Operations []string   `json:"permitted_operations,omitempty"`
-	Transports Transports `json:"transports"`
-	Limits     Limits     `json:"limits"`
-	Audit      Audit      `json:"audit"`
-	Isolation  Isolation  `json:"isolation"`
+	Mode           string         `json:"mode"`
+	Backend        Backend        `json:"backend"`
+	Tunnel         Tunnel         `json:"tunnel,omitempty"`
+	Identity       Identity       `json:"identity,omitempty"`
+	Managed        Managed        `json:"managed,omitempty"`
+	Operations     []string       `json:"permitted_operations,omitempty"`
+	Correspondence Correspondence `json:"correspondence,omitempty"`
+	Transports     Transports     `json:"transports"`
+	Limits         Limits         `json:"limits"`
+	Audit          Audit          `json:"audit"`
+	Isolation      Isolation      `json:"isolation"`
 }
 
 // IsLive reports whether this configuration selects authorised live mode.
@@ -169,6 +177,22 @@ func ValidateCredentialRef(ref string) error {
 		return fmt.Errorf("config: credential_ref must be a file: or env: reference (no literals)")
 	}
 	return nil
+}
+
+// ValidCorrespondenceAddress applies the existing pigeonhole address bounds
+// without creating a new identity system. Addresses are operator-registered
+// labels in the institutional project; no remote caller may invent one.
+func ValidCorrespondenceAddress(s string) bool {
+	n := len([]byte(s))
+	if n < 1 || n > 64 || strings.TrimSpace(s) == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 // ValidateTunnelID enforces the official tunnel identifier grammar and blocks
@@ -344,6 +368,14 @@ func (c *Config) Validate() error {
 				return fmt.Errorf("config: canonical config %s is not readable: %w", c.Managed.ConfigPath, err)
 			}
 		}
+	}
+
+	seen := map[string]bool{}
+	for _, recipient := range c.Correspondence.AllowedRecipients {
+		if !ValidCorrespondenceAddress(recipient) || seen[recipient] {
+			return fmt.Errorf("config: correspondence recipient must be a unique 1..64-byte registered address")
+		}
+		seen[recipient] = true
 	}
 
 	l := c.Limits

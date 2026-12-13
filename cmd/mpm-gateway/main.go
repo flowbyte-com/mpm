@@ -124,6 +124,7 @@ func flagSet(cmd string) *flag.FlagSet {
 		fs.String("pilot-root", "", "authoritative workspace root (synthetic mode)")
 		fs.String("tunnel-id", "", "OpenAI tunnel identifier (prompted if omitted in live mode)")
 		fs.String("credential-ref", "", "file: or env: reference; env var or private prompt if omitted")
+		fs.String("allowed-recipients", "", "comma-separated registered correspondence recipients (none until set)")
 		fs.String("adopt-from", "", "adopt an existing valid config without changing its values")
 		// Explicit-path overrides retain the original workflow. Approved
 		// identities are still checked against compiled pins.
@@ -418,7 +419,8 @@ func cmdSetup(fs *flag.FlagSet) {
 	res, err := managed.GuidedSetup(managed.GuidedOptions{
 		ConfigPath: cfgArg, Mode: val("mode"), TunnelID: val("tunnel-id"),
 		CredentialRef: val("credential-ref"), PilotRoot: val("pilot-root"),
-		DBPath: val("db-path"), ExposeAllTools: lookupBool(fs, "expose-all-tools"),
+		AllowedRecipients: splitRecipients(val("allowed-recipients")),
+		DBPath:            val("db-path"), ExposeAllTools: lookupBool(fs, "expose-all-tools"),
 		SessionID: val("session-id"), UnitName: val("unit"), AdoptFrom: val("adopt-from"),
 		OverrideBackend: val("backend"), OverrideBackendSHA: val("backend-sha256"),
 		OverrideTunnelClient: val("tunnel-client"), OverrideTunnelClientSHA: val("tunnel-client-sha256"),
@@ -563,6 +565,21 @@ func cmdTunnelMCP(args []string) {
 		fmt.Fprintf(os.Stderr, "_tunnel-mcp: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+func splitRecipients(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func lookupBool(fs *flag.FlagSet, name string) bool {

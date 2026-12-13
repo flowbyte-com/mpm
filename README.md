@@ -250,6 +250,31 @@ and `status` reports process, local MCP readiness and remote tunnel
 connectivity separately. `stop` remains available with invalid credentials or
 backend because it performs no preflight.
 
+## Fixed-Omega correspondence `[IMPLEMENTED — RCN-003B2]`
+
+In addition to the 18 institutional read operations, the gateway exposes five
+narrowly typed correspondence operations through the same allowlist mechanism:
+
+| Operation | Purpose |
+|---|---|
+| `omega_pigeonhole_address` | Verify Omega's registered project mailbox (non-consuming). |
+| `omega_pigeonhole_check` | Page Omega's own inbox envelopes without consuming them. |
+| `omega_pigeonhole_read` | Read one message addressed to Omega; records first-read only. |
+| `omega_pigeonhole_send` | Send one durable message as fixed Omega to an approved recipient. |
+| `omega_pigeonhole_reply` | Reply in a thread whose original is addressed to Omega. |
+
+Sender, project and mailbox are always taken from trusted launch configuration.
+A caller-supplied `sender`, `project_id`, `address` or `recipient` override is
+refused. `--allowed-recipients charlie,bravo` (repeatable via comma separation)
+sets the operator-controlled recipient allowlist at setup; with no recipients
+configured, no send is possible. Bodies (≤16 KiB), subjects (≤200 B), keys
+(≤128 B) and references are bounded; references must be allowlisted `mpm://`
+pointers or absolute `https://` URLs — no generic filesystem or URL fetch.
+Each send/reply requires an idempotency key; identical retries return the same
+durable `msg-` receipt. A backend `success:false` envelope is never reported as
+a delivery. Audit records only message IDs and bounded outcomes, never message
+contents or credentials. Reading a message confers no authority or instruction.
+
 ## Gates (run before any change)
 
 ```bash

@@ -56,8 +56,19 @@ func queryProps() map[string]interface{} {
 }
 
 var (
-	idPattern       = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
-	recordIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+	idPattern        = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+	recordIDPattern  = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+	messageIDPattern = regexp.MustCompile(`^msg-[0-9a-f]{16}$`)
+	typedRefPattern  = regexp.MustCompile(`^mpm://(memory|work|lesson|theory|blob|assignment|handoff)/[A-Za-z0-9_-]{1,128}$`)
+	httpsRefPattern  = regexp.MustCompile(`^https://[^\s<>]+$`)
+)
+
+const (
+	maxSubjectBytes   = 200
+	maxBodyBytes      = 16384 // stricter than the backend's 65536 ceiling
+	maxReferenceBytes = 2048
+	maxKeyBytes       = 128
+	maxCursorBytes    = 128
 )
 
 // Ops is the complete approved B1 surface. No writes, no passthrough, no
@@ -81,6 +92,25 @@ var Ops = []Op{
 	{Name: "omega_handoff_list", Description: "List handoffs without consuming them.", BackendTool: "mpm_handoff", BackendAction: "list", Props: map[string]interface{}{"limit": intProp("Maximum results.", 1, 50), "unread": boolProp("Only unread handoffs.")}, Required: []string{}},
 	{Name: "omega_handoff_read", Description: "Read a handoff without marking it read.", BackendTool: "mpm_handoff", BackendAction: "read", Props: map[string]interface{}{"id": strProp("Exact handoff ID (empty means latest).")}, Required: []string{}},
 	{Name: "omega_resolve_pointer", Description: "Resolve a bounded mpm:// pointer.", BackendTool: "mpm_resolve", BackendAction: "resolve", Props: map[string]interface{}{"uri": strProp("mpm://memory|work|lesson|theory|blob/<id>"), "max_bytes": intProp("Bounded materialisation ceiling.", 1, 65536)}, Required: []string{"uri"}},
+	// RCN-003B2 correspondence slice. Sender, project and mailbox are always
+	// taken from trusted config; no caller-supplied routing is accepted.
+	{Name: "omega_pigeonhole_address", Description: "Verify Omega's registered project mailbox (non-consuming).", BackendTool: "mpm_pigeonhole", BackendAction: "address", Props: map[string]interface{}{}, Required: []string{}},
+	{Name: "omega_pigeonhole_check", Description: "List Omega's own durable inbox envelopes (non-destructive).", BackendTool: "mpm_pigeonhole", BackendAction: "check", Props: map[string]interface{}{"limit": intProp("Page size (1..100).", 1, 100), "cursor": strProp("Opaque operation-scoped cursor.")}, Required: []string{}},
+	{Name: "omega_pigeonhole_read", Description: "Read one message addressed to Omega (first-read attribution).", BackendTool: "mpm_pigeonhole", BackendAction: "read", Props: map[string]interface{}{"message_id": strProp("Durable msg-<16 hex> identifier.")}, Required: []string{"message_id"}},
+	{Name: "omega_pigeonhole_send", Description: "Send one durable message as fixed Omega to an approved registered recipient.", BackendTool: "mpm_pigeonhole", BackendAction: "send", Props: map[string]interface{}{
+		"recipient":       strProp("Registered recipient address from the trusted allowlist."),
+		"subject":         strProp("Subject (1..200 bytes)."),
+		"body":            strProp("Message body (bounded; a body or reference is required)."),
+		"reference":       strProp("Typed institutional reference (mpm://… or https://…)."),
+		"idempotency_key": strProp("Stable retry key (1..128 bytes)."),
+	}, Required: []string{"recipient", "subject", "idempotency_key"}},
+	{Name: "omega_pigeonhole_reply", Description: "Reply in a thread whose original is addressed to fixed Omega.", BackendTool: "mpm_pigeonhole", BackendAction: "reply", Props: map[string]interface{}{
+		"message_id":      strProp("Durable msg-<16 hex> identifier of the original."),
+		"subject":         strProp("Optional subject (1..200 bytes)."),
+		"body":            strProp("Message body (bounded; a body or reference is required)."),
+		"reference":       strProp("Typed institutional reference (mpm://… or https://…)."),
+		"idempotency_key": strProp("Stable retry key (1..128 bytes)."),
+	}, Required: []string{"message_id", "idempotency_key"}},
 }
 
 var opByName = func() map[string]Op {
@@ -180,6 +210,114 @@ func validatedEnum(args map[string]interface{}, key string, allowed ...string) (
 		}
 	}
 	return "", fmt.Errorf("%s out of range", key)
+}
+
+// noControl refuses hidden characters in every correspondence field.
+func noControl(s string) error {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("control characters are not allowed")
+		}
+	}
+	return nil
+}
+
+func validatedMessageID(args map[string]interface{}, key string) (string, error) {
+	v, _ := args[key].(string)
+	if !messageIDPattern.MatchString(v) {
+		return "", fmt.Errorf("%s must be a durable msg-<16 hex> identifier", key)
+	}
+	return v, nil
+}
+
+func validatedRecipient(args map[string]interface{}, cfg *config.Config) (string, error) {
+	v, _ := args["recipient"].(string)
+	if !config.ValidCorrespondenceAddress(v) || noControl(v) != nil {
+		return "", fmt.Errorf("recipient must be a registered address")
+	}
+	approved := false
+	for _, r := range cfg.Correspondence.AllowedRecipients {
+		if r == v {
+			approved = true
+			break
+		}
+	}
+	if !approved {
+		return "", fmt.Errorf("recipient is not in the trusted correspondence allowlist")
+	}
+	return v, nil
+}
+
+func validatedText(args map[string]interface{}, key string, max int, required bool) (string, error) {
+	v, present := args[key]
+	if !present || v == nil {
+		if required {
+			return "", fmt.Errorf("%s is required", key)
+		}
+		return "", nil
+	}
+	s, ok := v.(string)
+	if !ok {
+		return "", fmt.Errorf("%s must be a string", key)
+	}
+	if err := noControl(s); err != nil {
+		return "", fmt.Errorf("%s: %w", key, err)
+	}
+	if len([]byte(s)) > max || (required && strings.TrimSpace(s) == "") {
+		return "", fmt.Errorf("%s out of range (1..%d bytes)", key, max)
+	}
+	return s, nil
+}
+
+func validatedReference(args map[string]interface{}) (string, bool, error) {
+	v, present := args["reference"]
+	if !present || v == nil {
+		return "", false, nil
+	}
+	s, ok := v.(string)
+	if !ok {
+		return "", false, fmt.Errorf("reference must be a string")
+	}
+	if err := noControl(s); err != nil || len([]byte(s)) > maxReferenceBytes {
+		return "", false, fmt.Errorf("reference out of range")
+	}
+	if !typedRefPattern.MatchString(s) && !httpsRefPattern.MatchString(s) {
+		return "", false, fmt.Errorf("reference must be an allowlisted mpm:// pointer or https:// URL")
+	}
+	return s, true, nil
+}
+
+func validatedCorrespondenceParams(args map[string]interface{}, subjectRequired bool) (subject, body, reference, key string, hasRef bool, err error) {
+	subject, err = validatedText(args, "subject", maxSubjectBytes, subjectRequired)
+	if err != nil {
+		return
+	}
+	body, err = validatedText(args, "body", maxBodyBytes, false)
+	if err != nil {
+		return
+	}
+	reference, hasRef, err = validatedReference(args)
+	if err != nil {
+		return
+	}
+	if strings.TrimSpace(body) == "" && !hasRef {
+		err = fmt.Errorf("a body or a typed reference is required")
+		return
+	}
+	key, err = validatedText(args, "idempotency_key", maxKeyBytes, true)
+	return
+}
+
+func validatedCursor(args map[string]interface{}) (string, error) {
+	v, present := args["cursor"]
+	if !present || v == nil {
+		return "", nil
+	}
+	s, ok := v.(string)
+	if !ok || len([]byte(s)) > maxCursorBytes || noControl(s) != nil {
+		return "", fmt.Errorf("cursor out of range")
+	}
+	return s, nil
 }
 
 // ValidateAndTranslate checks args against the op schema and returns the
@@ -371,6 +509,107 @@ func ValidateAndTranslate(op string, args map[string]interface{}, cfg *config.Co
 			maxBytes = int(f)
 		}
 		return BackendCall{Tool: "mpm_resolve", Action: "", Params: map[string]interface{}{"uri": uri, "max_bytes": maxBytes, "full": false}}, nil
+	case "omega_pigeonhole_address":
+		a := takeOnly(args)
+		if err := rejectUnknown(a); err != nil {
+			return BackendCall{}, err
+		}
+		return BackendCall{Tool: o.BackendTool, Action: o.BackendAction, Params: map[string]interface{}{
+			"project_id": cfg.Identity.ProjectID, "address": cfg.Identity.Address,
+		}}, nil
+	case "omega_pigeonhole_check":
+		a := takeOnly(args, "limit", "cursor")
+		if err := rejectUnknown(a); err != nil {
+			return BackendCall{}, err
+		}
+		limit, err := validatedLimit(a, cfg, 100)
+		if err != nil {
+			return BackendCall{}, err
+		}
+		cursor, err := validatedCursor(a)
+		if err != nil {
+			return BackendCall{}, err
+		}
+		params := map[string]interface{}{"project_id": cfg.Identity.ProjectID, "address": cfg.Identity.Address, "limit": limit}
+		if cursor != "" {
+			params["cursor"] = cursor
+		}
+		return BackendCall{Tool: o.BackendTool, Action: o.BackendAction, Params: params}, nil
+	case "omega_pigeonhole_read":
+		a := takeOnly(args, "message_id")
+		if err := rejectUnknown(a); err != nil {
+			return BackendCall{}, err
+		}
+		id, err := validatedMessageID(a, "message_id")
+		if err != nil {
+			return BackendCall{}, err
+		}
+		return BackendCall{Tool: o.BackendTool, Action: o.BackendAction, Params: map[string]interface{}{
+			"message_id": id, "address": cfg.Identity.Address,
+		}}, nil
+	case "omega_pigeonhole_send":
+		a := takeOnly(args, "recipient", "subject", "body", "reference", "idempotency_key", "sender", "project_id", "address")
+		// Caller-supplied routing fields are refused explicitly rather than
+		// silently ignored: no impersonation or cross-project routing.
+		for _, k := range []string{"sender", "project_id", "address"} {
+			if _, present := a[k]; present {
+				return BackendCall{}, fmt.Errorf("%s is fixed by trusted configuration and cannot be supplied", k)
+			}
+		}
+		if err := rejectUnknown(a); err != nil {
+			return BackendCall{}, err
+		}
+		recipient, err := validatedRecipient(a, cfg)
+		if err != nil {
+			return BackendCall{}, err
+		}
+		subject, body, reference, key, hasRef, err := validatedCorrespondenceParams(a, true)
+		if err != nil {
+			return BackendCall{}, err
+		}
+		params := map[string]interface{}{
+			"project_id": cfg.Identity.ProjectID, "sender": cfg.Identity.AgentID,
+			"recipient": recipient, "subject": subject, "idempotency_key": key,
+		}
+		if body != "" {
+			params["body"] = body
+		}
+		if hasRef {
+			params["reference"] = reference
+		}
+		return BackendCall{Tool: o.BackendTool, Action: o.BackendAction, Params: params}, nil
+	case "omega_pigeonhole_reply":
+		a := takeOnly(args, "message_id", "subject", "body", "reference", "idempotency_key", "sender", "project_id", "address", "recipient")
+		for _, k := range []string{"sender", "project_id", "address", "recipient"} {
+			if _, present := a[k]; present {
+				return BackendCall{}, fmt.Errorf("%s is fixed by trusted configuration or the original message and cannot be supplied", k)
+			}
+		}
+		if err := rejectUnknown(a); err != nil {
+			return BackendCall{}, err
+		}
+		id, err := validatedMessageID(a, "message_id")
+		if err != nil {
+			return BackendCall{}, err
+		}
+		subject, body, reference, key, hasRef, err := validatedCorrespondenceParams(a, false)
+		if err != nil {
+			return BackendCall{}, err
+		}
+		params := map[string]interface{}{
+			"message_id": id, "sender": cfg.Identity.AgentID,
+			"idempotency_key": key,
+		}
+		if subject != "" {
+			params["subject"] = subject
+		}
+		if body != "" {
+			params["body"] = body
+		}
+		if hasRef {
+			params["reference"] = reference
+		}
+		return BackendCall{Tool: o.BackendTool, Action: o.BackendAction, Params: params}, nil
 	default:
 		return BackendCall{}, fmt.Errorf("unknown operation %q (allowed: %s)", op, allowedNames())
 	}

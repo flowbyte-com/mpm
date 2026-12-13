@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"syscall"
@@ -31,6 +32,15 @@ const (
 	CategoryRefused            = "refused"
 	CategoryRequestTooLarge    = "request_too_large"
 	CategoryEncodeFailed       = "encode_failed"
+)
+
+// Correspondence outcomes are allowlisted metadata, never message content.
+const (
+	OutcomeCorrespondenceSent    = "correspondence_sent"
+	OutcomeCorrespondenceReplied = "correspondence_replied"
+	OutcomeCorrespondenceRead    = "correspondence_read"
+	OutcomeCorrespondenceChecked = "correspondence_checked"
+	OutcomeCorrespondenceAddress = "correspondence_address"
 )
 
 var categories = map[string]struct{}{
@@ -63,6 +73,8 @@ const (
 	maxLineBytes  = 1024
 )
 
+var messageIDPattern = regexp.MustCompile(`^msg-[0-9a-f]{16}$`)
+
 func bounded(s string) string {
 	if utf8.RuneCountInString(s) <= maxFieldRunes {
 		return s
@@ -83,6 +95,8 @@ type Entry struct {
 	InBytes     int    `json:"in_bytes"`
 	OutBytes    int    `json:"out_bytes"`
 	Error       string `json:"error,omitempty"`
+	Outcome     string `json:"outcome,omitempty"`
+	MessageID   string `json:"message_id,omitempty"`
 }
 
 // Logger is a concurrency-safe append-only log.
@@ -189,6 +203,16 @@ func (l *Logger) Record(e Entry) error {
 		return fmt.Errorf("audit: logger not open")
 	}
 	e.Error = category(e.Error)
+	if _, ok := map[string]bool{
+		OutcomeCorrespondenceSent: true, OutcomeCorrespondenceReplied: true,
+		OutcomeCorrespondenceRead: true, OutcomeCorrespondenceChecked: true,
+		OutcomeCorrespondenceAddress: true,
+	}[e.Outcome]; !ok {
+		e.Outcome = ""
+	}
+	if !messageIDPattern.MatchString(e.MessageID) {
+		e.MessageID = ""
+	}
 	if e.TS == "" {
 		e.TS = time.Now().UTC().Format(time.RFC3339Nano)
 	}
