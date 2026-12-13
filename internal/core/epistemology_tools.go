@@ -1248,6 +1248,22 @@ func (dm *DatabaseManager) ListTheories(filter TheoryFilter) ([]map[string]inter
 		return nil, fmt.Errorf("list theories: unknown status filter %q (use pending|all|proven|disproven|resolved)", status)
 	}
 
+	// C2: TheoryFilter.Tags is an advertised filter and must be honoured.
+	// Reuse the canonical decision tag semantics: OR of json_each matches,
+	// a NULL/empty tags array cannot match, and an empty filter is a no-op.
+	if len(filter.Tags) > 0 {
+		tagClauses := make([]string, 0, len(filter.Tags))
+		for _, tag := range filter.Tags {
+			if tag == "" {
+				continue
+			}
+			tagClauses = append(tagClauses, "EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)")
+		}
+		if len(tagClauses) > 0 {
+			whereExtra += " AND (" + strings.Join(tagClauses, " OR ") + ")"
+		}
+	}
+
 	query := `
 		SELECT id, content, tags, metadata, created_at, updated_at, weight,
 		       COALESCE(reinforcement_count, 0)
@@ -1257,7 +1273,14 @@ func (dm *DatabaseManager) ListTheories(filter TheoryFilter) ([]map[string]inter
 		ORDER BY created_at DESC
 		LIMIT ?
 	`
-	rows, err := dm.db.Query(query, limit)
+	args := []interface{}{}
+	for _, tag := range filter.Tags {
+		if tag != "" {
+			args = append(args, tag)
+		}
+	}
+	args = append(args, limit)
+	rows, err := dm.db.Query(query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list theories: %w", err)
 	}
@@ -1318,10 +1341,26 @@ func (dm *DatabaseManager) QueryTheories(query string, limit int) ([]map[string]
 	if query == "" {
 		return nil, fmt.Errorf("query theories: query is required")
 	}
-	// 2026-09-05 audit remediation pass 2: see ListDecisions.
-	rows, err := dm.SearchMemories(query, "theories", false, limit, 0)
+	// C2: theory free-text query uses the canonical BuildFTS5Query token-AND
+	// language, not the legacy whole-query phrase matcher. The shared SQL
+	// boundary preserves scope, collection and expiry handling.
+	ftsQuery := BuildFTS5Query(query)
+	if ftsQuery == "" {
+		return []map[string]interface{}{}, nil
+	}
+	rows, err := dm.searchMemoriesWithQuery(query, "theories", false, limit, 0, ftsQuery)
 	if err != nil {
 		return nil, fmt.Errorf("query theories: %w", err)
+	}
+	// Canonical lifecycle state must be visible in retrieval responses, not
+	// only in ListTheories. extractTheoryStatus is the authority for absent
+	// markers and uses the persisted status verbatim when present.
+	for _, row := range rows {
+		meta := map[string]interface{}{}
+		if raw, ok := row["metadata"].(string); ok && raw != "" {
+			_ = json.Unmarshal([]byte(raw), &meta)
+		}
+		row["status"] = extractTheoryStatus(meta)
 	}
 	return rows, nil
 }

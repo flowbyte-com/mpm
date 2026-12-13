@@ -147,7 +147,9 @@ func (dm *DatabaseManager) QueryMemories(collection string, primeOnly bool, limi
 	return mems, nil
 }
 
-// SearchMemories searches memories using FTS5 or LIKE fallback
+// SearchMemories searches memories using FTS5 or LIKE fallback. It keeps the
+// established whole-query phrase MATCH semantics used by legacy callers; C2
+// does not change that surface.
 func (dm *DatabaseManager) SearchMemories(q, collection string, primeOnly bool, limit, offset int) ([]map[string]interface{}, error) {
 	// 2026-09-05 audit remediation pass 2: the previous shape coerced
 	// `limit <= 0` to 50. The public handlers now validate limit via
@@ -155,9 +157,22 @@ func (dm *DatabaseManager) SearchMemories(q, collection string, primeOnly bool, 
 	// reaching here is intentional (0 → 0, negative was already
 	// rejected upstream). Internal callers must pass an explicit
 	// limit.
+	return dm.searchMemoriesWithQuery(q, collection, primeOnly, limit, offset, phraseFTSQuery(q))
+}
 
+// phraseFTSQuery is the canonical deliberate-phrase matcher: the whole query
+// is one quoted token with a trailing prefix wildcard. It is retained for the
+// legacy SearchMemories surface and is deliberately not used by the C2
+// decision/theory retrieval paths.
+func phraseFTSQuery(q string) string {
 	escaped := strings.ReplaceAll(q, "\"", "\"\"")
-	ftsQuery := "\"" + escaped + "\"*"
+	return "\"" + escaped + "\"*"
+}
+
+// searchMemoriesWithQuery is the shared SQL boundary. Callers choose the FTS5
+// MATCH expression; scope, collection, expiry, LIKE fallback, ordering and
+// projection are identical for every caller.
+func (dm *DatabaseManager) searchMemoriesWithQuery(q, collection string, primeOnly bool, limit, offset int, ftsQuery string) ([]map[string]interface{}, error) {
 
 	// Try FTS5 first
 	mems := []map[string]interface{}{}
@@ -261,8 +276,13 @@ func (dm *DatabaseManager) SearchDecisionSeeds(q string, limit int) ([]map[strin
 	if limit <= 0 {
 		return []map[string]interface{}{}, false, nil
 	}
-	escaped := strings.ReplaceAll(q, "\"", "\"\"")
-	ftsQuery := "\"" + escaped + "\"*"
+	// C2: decision retrieval uses the canonical BuildFTS5Query token-AND
+	// language, the same constructor used by hybrid memory search. A query
+	// that tokenises to nothing is refused before any MATCH is issued.
+	ftsQuery := BuildFTS5Query(q)
+	if ftsQuery == "" {
+		return []map[string]interface{}{}, false, nil
+	}
 
 	found := false
 	probe, probeErr := dm.db.Query(`SELECT 1 FROM memories_fts WHERE memories_fts MATCH ? LIMIT 1`, ftsQuery)
