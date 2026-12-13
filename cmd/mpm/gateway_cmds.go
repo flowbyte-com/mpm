@@ -32,8 +32,8 @@ var gatewayFlags = map[string]bool{
 	"credential-ref": true, "manifest": true, "launcher": true,
 	"unit": true, "runtime-dir": true, "log-path": true,
 	"audit-path": true, "audit-root": true,
-	"adopt-from": true,
-	"help":       true,
+	"adopt-from": true, "allowed-recipients": true,
+	"help": true,
 }
 
 func handleGatewayCommand(args []string) int {
