@@ -547,7 +547,7 @@ STATUS: pending"
 mpm theories                    # List all theories with status chips
 mpm theories pending            # Pending only
 
-mpm resolve_theory abc123 "confirmed: flag order matters, --json consumed before positional processing"
+mpm resolve_theory abc123 "proven: flag order matters, --json consumed before positional processing"
 ```
 
 ### 4.5 Cognitive Immune System (Challenge Lifecycle)
@@ -563,7 +563,7 @@ Theory
     ↓
 Evidence Collection
     ↓
-Confirmed / Disproven
+Proven / Disproven
 ```
 
 When new evidence appears, a memory is challenged, a theory is created, evidence is gathered, the theory is resolved, and knowledge is updated. This is the mechanism by which the agent actively questions and overturns its own outdated knowledge.
@@ -708,7 +708,7 @@ Six canonical failure modes and the mechanism that handles each:
 
 **Bad evidence corrupting a decision.** A memory was anchored to evidence that turned out to be misread, fabricated, or context-dependent; the decision now rests on a false foundation. *Recovery:* `mpm challenge <id> "<why this is wrong>"` atomically creates a back-linked theory in pending status and preserves the original artifact; the tool surface (`mpm_memory action=challenge`) also weakens the stored weight by 2, recording the pre-challenge value for exact restoration. The memory is not deleted — the original artifact is preserved. A future operator can audit *why* the memory was believed, *when* it was challenged, and *what* eventually resolved the dispute.
 
-**Premature theory confirmation.** A theory was marked confirmed with thin evidence, or new evidence has since emerged that contradicts it. *Recovery:* the challenge lifecycle is non-monotonic. A confirmed theory can be challenged again, re-entering the evidence-collection state with a fresh back-link. There is no "settled science" path — theories are revisable for the lifetime of the database.
+**Premature theory confirmation.** A theory was marked proven with thin evidence, or new evidence has since emerged that contradicts it. *Recovery:* the challenge lifecycle is non-monotonic. A proven theory can be challenged again, re-entering the evidence-collection state with a fresh back-link. There is no "settled science" path — theories are revisable for the lifetime of the database.
 
 **Conflicting shared rules.** Agent A writes `Always use snake_case for DB columns`; Agent B writes `Always use camelCase for DB columns`. *Recovery:* an explicit `mpm ops resolve-contradictions --propose` scan produces near-miss candidates against existing rules via `shared.contradiction_log` — **not** automatically on every write or query, because cosine similarity cannot distinguish a contradiction from a near-duplicate. Candidates carry a protobuf-shape score combining confidence, freshness, and reinforcement. The operator is presented with both rules and chooses via `ResolveArbitrationTheory`; MPM does not silently overwrite either side.
 
