@@ -102,16 +102,16 @@ def _job_block(text: str, job_name: str) -> str:
 
 
 class TestReleaseGateBootstrap(unittest.TestCase):
-    """Pin that the release-gate job installs mpm-opencode
-    devDependencies before invoking the gate.
+    """Pin that the release-acceptance job installs mpm-opencode
+    devDependencies before invoking the adapter/release gate.
     """
 
     def setUp(self):
         self.text = _read_workflow()
-        self.job = _job_block(self.text, "release-gate")
+        self.job = _job_block(self.text, "release-acceptance")
         self.assertTrue(
             self.job,
-            "release-gate job is absent from .github/workflows/build-test.yml",
+            "release-acceptance job is absent from .github/workflows/build-test.yml",
         )
 
     def test_release_gate_uses_setup_node(self):
@@ -163,14 +163,14 @@ class TestReleaseGateBootstrap(unittest.TestCase):
         inside the release-gate job.
         """
         npm_ci_match = re.search(r"run:\s*npm\s+ci\b", self.job)
-        gate_match = re.search(r"run:\s*make\s+release-gate", self.job)
+        gate_match = re.search(r"run:\s*make\s+test-release", self.job)
         self.assertIsNotNone(
             npm_ci_match,
             "release-gate must contain an `npm ci` step.",
         )
         self.assertIsNotNone(
             gate_match,
-            "release-gate must contain a `make release-gate` step.",
+            "release-acceptance must contain a `make test-release` step.",
         )
         self.assertLess(
             npm_ci_match.start(),

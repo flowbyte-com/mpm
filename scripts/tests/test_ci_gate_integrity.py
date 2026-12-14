@@ -10,7 +10,7 @@ make the workflow's jobs real:
     the command that was actually being verified;
   * a workflow that runs the same verification for many commits must
     cancel the runs that a newer commit has superseded;
-  * the three gating jobs, and the checks each is responsible for, must
+  * the gating jobs, and the checks each is responsible for, must
     still exist, and no job or step may be marked `continue-on-error`.
 
 The `tee` case is not hypothetical. GitHub Actions runs a `run:` step with
@@ -262,8 +262,8 @@ class TestGatingJobsStillExist(unittest.TestCase):
         # between a step and a comment about a step pins nothing.
         self.assertIn(
             "make test-continuity-controls",
-            _strip_comments(_job_block(_workflow_text(), "gate")),
-            "the negative-control harness is no longer run by the gate job",
+            _strip_comments(_job_block(_workflow_text(), "scripts-bench")),
+            "the negative-control harness is no longer run by the scripts-bench job",
         )
 
     def test_the_gate_job_cannot_swallow_the_harness_exit_status(self):
@@ -283,7 +283,7 @@ class TestGatingJobsStillExist(unittest.TestCase):
         """
         block = ""
         for step_name, step_text in _step_blocks(
-                _job_block(_workflow_text(), "gate")):
+                _job_block(_workflow_text(), "scripts-bench")):
             if step_name == "Negative-control harness (Continuity 001 PR 2)":
                 block = step_text
                 break
@@ -335,17 +335,21 @@ class TestGatingJobsStillExist(unittest.TestCase):
         )
 
     def test_the_gate_job_still_runs_the_race_sweep_with_coverage(self):
-        block = _job_block(_workflow_text(), "gate")
+        block = _job_block(_workflow_text(), "race-root")
         self.assertIn("-race", block,
-                      "the gate job no longer runs a race-detector sweep")
+                      "the race-root job no longer runs a race-detector sweep")
         self.assertIn("-coverprofile=coverage.out", block,
-                      "the gate job no longer produces a coverage profile")
+                      "the race-root job no longer produces a coverage profile")
 
     def test_the_release_gate_job_still_runs_the_release_gate(self):
-        self.assertIn(
-            "make release-gate", _job_block(_workflow_text(), "release-gate"),
-            "the release gate is no longer run",
-        )
+        aggregate = _job_block(_workflow_text(), "release-gate")
+        self.assertIn("ci_aggregate_check.py", aggregate,
+                      "the release-gate aggregate no longer fails closed")
+        self.assertIn("always()", aggregate,
+                      "the aggregate must also run when a prerequisite fails")
+        acceptance = _job_block(_workflow_text(), "release-acceptance")
+        self.assertIn("make test-release", acceptance,
+                      "release acceptance is no longer run")
 
     def test_no_job_or_step_is_marked_continue_on_error(self):
         """`continue-on-error` hides a red job behind a green conclusion.
