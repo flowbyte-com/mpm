@@ -83,6 +83,29 @@ func handleMpmActivation(dm mpminternal.CoreDB, _ mpminternal.ActiveContext, pay
 	}
 }
 
+// existingActivationReceipt returns the durable receipt bound to a retry key.
+// found=true means a matching binding; conflict=true means the same key was
+// used for a different message/target/reason. Eligibility is deliberately not
+// re-checked here: the first accepted request is the authoritative decision.
+func existingActivationReceipt(dm mpminternal.CoreDB, projectID, key, target, messageID, reason string) (id string, epoch int64, found, conflict bool, err error) {
+	var storedTarget, storedMessage, storedReason string
+	err = dm.QueryRowTracked(
+		`SELECT id, target, message_id, reason, epoch FROM activation_requests
+		  WHERE project_id = ? AND requester = ? AND idempotency_key = ?`,
+		projectID, activationRequester, key,
+	).Scan(&id, &storedTarget, &storedMessage, &storedReason, &epoch)
+	if err == sql.ErrNoRows {
+		return "", 0, false, false, nil
+	}
+	if err != nil {
+		return "", 0, false, false, err
+	}
+	if storedTarget != target || storedMessage != messageID || storedReason != reason {
+		return "", 0, false, true, nil
+	}
+	return id, epoch, true, false, nil
+}
+
 func activationRequest(dm mpminternal.CoreDB, params map[string]interface{}) (interface{}, error) {
 	projectID, _ := params["project_id"].(string)
 	target, _ := params["target"].(string)
@@ -102,6 +125,24 @@ func activationRequest(dm mpminternal.CoreDB, params map[string]interface{}) (in
 	key, err := activationBoundedText(params, "idempotency_key", 128)
 	if err != nil {
 		return activationRefusal("invalid_input", err.Error())
+	}
+
+	// A retry is bound to the first accepted request. Look up the durable
+	// receipt BEFORE re-validating eligibility: a later read or orientation
+	// change must not turn an idempotent retry into a false refusal.
+	storedID, storedEpoch, found, conflict, err := existingActivationReceipt(dm, projectID, key, target, messageID, reason)
+	if err != nil {
+		return nil, fmt.Errorf("activation retry lookup: %w", err)
+	}
+	if conflict {
+		return activationRefusal("idempotency_conflict", "retry key is bound to a different request")
+	}
+	if found {
+		return map[string]interface{}{
+			"success": true, "receipt": storedID, "message_id": messageID,
+			"target": target, "project_id": projectID, "epoch": storedEpoch,
+			"state": "accepted", "duplicate": true,
+		}, nil
 	}
 
 	// Resolve the exact recipient through the canonical orientation resolver

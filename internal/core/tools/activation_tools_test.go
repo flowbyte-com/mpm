@@ -263,3 +263,46 @@ func seedActivationFixture(t *testing.T, dm mpminternal.CoreDB, project string) 
 		t.Fatal(err)
 	}
 }
+
+func TestActivationRetryAfterEligibilityChange(t *testing.T) {
+	dm, messageID := activationFixture(t)
+	params := activationParams(messageID, "stable-retry-key")
+	first := activationCall(t, dm, "request", params)
+	if first["success"] != true || first["duplicate"] != false {
+		t.Fatalf("first request = %+v", first)
+	}
+	receipt, _ := first["receipt"].(string)
+	epoch, _ := first["epoch"].(int64)
+
+	// The triggering message is read, so pending eligibility no longer holds.
+	read := pigeonToolCall(t, dm, "read", map[string]interface{}{"message_id": messageID, "address": "charlie"})
+	if read["success"] != true {
+		t.Fatalf("read = %+v", read)
+	}
+	retry := activationCall(t, dm, "request", params)
+	if retry["success"] != true || retry["duplicate"] != true || retry["receipt"] != receipt || retry["epoch"] != epoch {
+		t.Fatalf("retry after read = %+v", retry)
+	}
+
+	// The target's orientation is withdrawn, so resolution no longer succeeds.
+	now := time.Now().Unix()
+	if _, err := dm.SQLDB().Exec(
+		`UPDATE agent_orientations SET withdrawn_at = ?, withdrawn_by = 'operator'
+		  WHERE agent_id = 'charlie' AND project_id = ?`,
+		now, activationToolProject,
+	); err != nil {
+		t.Fatal(err)
+	}
+	retry = activationCall(t, dm, "request", params)
+	if retry["success"] != true || retry["duplicate"] != true || retry["receipt"] != receipt {
+		t.Fatalf("retry after orientation change = %+v", retry)
+	}
+
+	// A genuinely different binding on the same key is still refused.
+	conflict := activationParams(messageID, "stable-retry-key")
+	conflict["message_id"] = "msg-0000000000000abc"
+	bad := activationCall(t, dm, "request", conflict)
+	if bad["success"] != false || bad["reason"] != "idempotency_conflict" {
+		t.Fatalf("conflicting retry = %+v", bad)
+	}
+}
