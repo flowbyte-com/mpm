@@ -55,7 +55,7 @@ func TestRegistry_mpm_challenge_Retired(t *testing.T) {
 // generator/docs that hard-code the count (e.g. specification tool listing,
 // agent_installation/INSTALL.md).
 func TestRegistry_CurrentToolCount(t *testing.T) {
-	const want = 24
+	const want = 25
 	if got := len(Registry); got != want {
 		t.Fatalf("Registry has %d tools, want %d. If you added or removed a tool, "+
 			"update this test deliberately and re-run "+

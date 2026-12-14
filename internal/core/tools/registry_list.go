@@ -1167,6 +1167,30 @@ Use when: you need to leave an addressed message for another stable agent addres
 		}`),
 		Handler: handleMpmOrientation,
 	},
+	{
+		Name:        "mpm_activation",
+		Description: `RCN-003B3 S1 assignment-independent activation ledger. request creates a durable, retry-stable activation request ONLY after transactionally verifying an existing Omega-sent message in the fixed project, addressed to the orientation-resolved target and still pending; it returns a req- receipt and a durable epoch. status is a bounded read-only projection. No assignment FK, no lease mutation, no scheduler handler, no runtime launch and no gateway expansion. Claiming and completion are scheduler-owned primitives and are NOT exposed as actions. A request never confers execution authority.`,
+		Schema: json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"action": {"type": "string", "enum": ["request","status"]},
+				"params": {
+					"type": "object",
+					"properties": {
+						"project_id":      {"type": "string", "description": "Exact cpj- project id; must equal the fixed institutional project."},
+						"target":          {"type": "string", "description": "Operator-registered logical agent label."},
+						"message_id":      {"type": "string", "description": "Existing durable msg- id, Omega-sent and pending."},
+						"reason":          {"type": "string", "description": "Bounded request reason."},
+						"idempotency_key": {"type": "string", "description": "Stable 1..128 byte retry key."},
+						"receipt":         {"type": "string", "description": "req- receipt for status."}
+					},
+					"additionalProperties": false
+				}
+			},
+			"required": ["action"]
+		}`),
+		Handler: handleMpmActivation,
+	},
 }
 
 // ByName returns the tool with the given name, or false.

@@ -67,7 +67,7 @@ func TestCompactSurface_DefaultCoreHasThreeTools(t *testing.T) {
 func TestCompactSurface_FullRegistryPreserved(t *testing.T) {
 	// Registry entries (mpm_help is registered via closure, not Registry).
 	// 24 as of Pigeonholes 003, which added mpm_orientation.
-	const want = 24
+	const want = 25
 	if len(Registry) != want {
 		t.Errorf("tools.Registry has %d entries; expected %d (the full internal surface)",
 			len(Registry), want)

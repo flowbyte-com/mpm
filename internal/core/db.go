@@ -3356,6 +3356,15 @@ func (dm *DatabaseManager) initUnifiedSchema() error {
 		return fmt.Errorf("agent task sessions migration failed: %w", err)
 	}
 
+	// RCN-003B3 S1: assignment-independent activation ledger. Local-only,
+	// created after pigeonhole/orientation storage, idempotent via the
+	// activation_v1 sentinel written last inside this transaction. There is
+	// deliberately no FK to agent_tasks and no assignment lease authority.
+	if err := MigrateActivation(tx); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("activation ledger migration failed: %w", err)
+	}
+
 	// Continuity 001 recovery: the immutable supersession lineage.
 	//
 	// Same reasoning again: local-only, created here rather than in
