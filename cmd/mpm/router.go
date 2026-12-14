@@ -1130,6 +1130,9 @@ var subcommandHelpOwners = map[string]bool{
 	"ops active-sessions": true, "ops confidence": true,
 	"ops resolve-contradictions": true,
 	"ops review":                 true,
+	// amend-seed is operator-only and short-circuits on a help token before
+	// opening any database; its own page documents the exact guards.
+	"ops amend-seed": true,
 
 	// telemetry — the namespace forwards the trailing help token to the
 	// sidecar, whose own parser treats a literal "help" as a help
@@ -1429,6 +1432,9 @@ func handleOps(args []string) int {
 	case "init":
 		return handleOpsInit(subArgs)
 
+	case "amend-seed":
+		return handleOpsAmendSeed(subArgs)
+
 	case "self-heal":
 		return handleSelfHeal(subArgs)
 
@@ -1499,6 +1505,7 @@ var opsSubcommandDescs = []struct {
 	{"confidence show|recompute", "Confidence/evidence engine: snapshot or trigger recompute"},
 	{"changelog build [--since/--until/--version/--legacy/--dry-run]", "Generate CHANGELOG.md + changelog.json from git log"},
 	{"milestones [--flavor/--days/--limit]", "List recent narrative milestones (memories tagged type:milestone-*)"},
+	{"amend-seed [--dry-run/--json]", "Amend one pristine seeded prime directive in place (operator only)"},
 	{"init directives", "Seed the Baseline Cognitive Bootstrap (idempotent)"},
 	{"init skills", "Seed the Baseline Skill Library (idempotent)"},
 	{"init tasks", "Seed the Baseline Cognitive Bootstrap for scheduled tasks (idempotent)"},
