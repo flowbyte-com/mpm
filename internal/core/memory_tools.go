@@ -330,9 +330,17 @@ type VectorChannelOutcome struct {
 
 // MemorySearchOutcome carries the public rows together with retrieval-execution
 // facts. No score, ranking, eligibility or result content is changed by it.
+// FederatedArmOutcomes reports the semantic execution outcome of each
+// federated arm independently. It is present only for scope=all.
+type FederatedArmOutcomes struct {
+	Local  VectorChannelOutcome `json:"local"`
+	Shared VectorChannelOutcome `json:"shared"`
+}
+
 type MemorySearchOutcome struct {
 	Rows          []map[string]interface{}
 	VectorChannel VectorChannelOutcome
+	Arms          *FederatedArmOutcomes
 }
 
 func vectorChannelFromOutcome(cfg HybridConfig, outcome HybridSearchOutcome, scope string) VectorChannelOutcome {
@@ -353,6 +361,39 @@ func vectorChannelFromOutcome(cfg HybridConfig, outcome HybridSearchOutcome, sco
 		return VectorChannelOutcome{Status: "no_candidates"}
 	}
 	return VectorChannelOutcome{Status: "executed"}
+}
+
+// aggregateFederatedChannel reduces two observed arm outcomes to one public
+// status. Attempted failures dominate; intentionally skipped or unavailable
+// arms are never failures. Per-arm details remain available for full truth.
+func aggregateFederatedChannel(local, shared VectorChannelOutcome) VectorChannelOutcome {
+	failures := []VectorChannelOutcome{}
+	for _, arm := range []VectorChannelOutcome{local, shared} {
+		if arm.Status == "failed" {
+			failures = append(failures, arm)
+		}
+	}
+	if len(failures) > 0 {
+		return VectorChannelOutcome{Status: "failed", Reason: failures[0].Reason}
+	}
+	for _, arm := range []VectorChannelOutcome{local, shared} {
+		if arm.Status == "executed" {
+			return VectorChannelOutcome{Status: "executed"}
+		}
+	}
+	for _, arm := range []VectorChannelOutcome{local, shared} {
+		if arm.Status == "no_candidates" {
+			return VectorChannelOutcome{Status: "no_candidates"}
+		}
+	}
+	// No arm executed or failed: at least one was attempted with an
+	// unavailable/unconfigured channel; otherwise nothing was requested.
+	for _, arm := range []VectorChannelOutcome{local, shared} {
+		if arm.Status == "unavailable" {
+			return arm
+		}
+	}
+	return local
 }
 
 // HybridSearchMemories runs hybrid (BM25 + semantic) search with FTS fallback.
@@ -540,8 +581,11 @@ func (dm *DatabaseManager) hybridSearchScopeAllOutcome(query, collection string,
 	sharedCfg.SchemaPrefix = "shared."
 	sharedCfg.Origin = "shared"
 	sharedCfg.Limit = fetch
-	sharedMems, errShared := HybridSearch(dm, query, collection, sharedCfg)
-	if errShared != nil {
+	sharedOutcome, errShared := HybridSearchWithOutcome(dm, query, collection, sharedCfg)
+	var sharedMems []HybridResult
+	if errShared == nil {
+		sharedMems = sharedOutcome.Rows
+	} else {
 		sharedMems = nil
 	}
 
@@ -550,11 +594,17 @@ func (dm *DatabaseManager) hybridSearchScopeAllOutcome(query, collection string,
 	merged = append(merged, sharedMems...)
 	merged, _ = c1ApplyHybridDecisionAuthority(dm, merged, localCfg)
 	ranked := applySharedPremium(merged, limit)
-	channel := vectorChannelFromOutcome(localCfg, localOutcome, "all")
+	localChannel := vectorChannelFromOutcome(localCfg, localOutcome, "all")
 	if errLocal != nil {
-		channel = VectorChannelOutcome{Status: "unavailable", Reason: "lexical_fallback"}
+		localChannel = VectorChannelOutcome{Status: "unavailable", Reason: "lexical_fallback"}
 	}
-	return MemorySearchOutcome{Rows: hybridResultsToMaps(ranked), VectorChannel: channel}, nil
+	sharedChannel := vectorChannelFromOutcome(sharedCfg, sharedOutcome, "all")
+	if errShared != nil {
+		sharedChannel = VectorChannelOutcome{Status: "unavailable", Reason: "shared_retrieval_unavailable"}
+	}
+	arms := &FederatedArmOutcomes{Local: localChannel, Shared: sharedChannel}
+	channel := aggregateFederatedChannel(localChannel, sharedChannel)
+	return MemorySearchOutcome{Rows: hybridResultsToMaps(ranked), VectorChannel: channel, Arms: arms}, nil
 }
 
 // fallbackLocal: FTS-only path used when hybrid vector side can't be

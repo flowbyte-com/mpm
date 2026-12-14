@@ -429,6 +429,9 @@ type RetrievalProvenance struct {
 	// VectorChannel reports the sanitized execution outcome of the
 	// semantic arm. It says what ran, never whether evidence was relevant.
 	VectorChannel mpminternal.VectorChannelOutcome `json:"vector_channel"`
+	// VectorChannelArms is present only for the federated (all) scope and
+	// reports each arm's observed execution outcome.
+	VectorChannelArms *mpminternal.FederatedArmOutcomes `json:"vector_channel_arms,omitempty"`
 }
 
 // ProjectedLessonEntry is the Phase 2D pointer-native lesson output shape.
@@ -730,7 +733,9 @@ func handleQueryLongTermMemory(dm mpminternal.CoreDB, ac mpminternal.ActiveConte
 			"scope":           defaultScope(scope),
 			"access_write_ok": accessWriteOK,
 		}
-		summaryResp["retrieval"] = retrievalProvenanceFor(items, searchOutcome.VectorChannel)
+		prov := retrievalProvenanceFor(items, searchOutcome.VectorChannel)
+		prov.VectorChannelArms = searchOutcome.Arms
+		summaryResp["retrieval"] = prov
 		attachZeroHitHint(summaryResp, query, len(projected))
 		return summaryResp, nil
 	}
@@ -758,7 +763,9 @@ func handleQueryLongTermMemory(dm mpminternal.CoreDB, ac mpminternal.ActiveConte
 		"scope":           defaultScope(scope),
 		"access_write_ok": accessWriteOK,
 	}
-	fullResp["retrieval"] = retrievalProvenanceFor(items, searchOutcome.VectorChannel)
+	prov := retrievalProvenanceFor(items, searchOutcome.VectorChannel)
+	prov.VectorChannelArms = searchOutcome.Arms
+	fullResp["retrieval"] = prov
 	attachZeroHitHint(fullResp, query, len(items))
 	return fullResp, nil
 }
@@ -1023,6 +1030,18 @@ func attachZeroHitHint(resp map[string]interface{}, query string, count int) {
 // rows: a lexical-only result set is ambiguous on its own (embeddings
 // may be off, or on and matching nothing), and those two situations call
 // for opposite responses from the caller.
+// sanitizeVectorChannel constrains the public status to the closed
+// vocabulary. A call without execution evidence is reported as
+// not_requested, never as an executed or no-candidate outcome.
+func sanitizeVectorChannel(in mpminternal.VectorChannelOutcome) mpminternal.VectorChannelOutcome {
+	switch in.Status {
+	case "executed", "no_candidates", "failed", "not_requested", "unavailable":
+		return in
+	default:
+		return mpminternal.VectorChannelOutcome{Status: "not_requested"}
+	}
+}
+
 func retrievalProvenanceFor(items []map[string]interface{}, channel ...mpminternal.VectorChannelOutcome) RetrievalProvenance {
 	sources := map[string]int{}
 	for _, mem := range items {
@@ -1055,9 +1074,9 @@ func retrievalProvenanceFor(items []map[string]interface{}, channel ...mpmintern
 	}
 
 	hybridCfg := internal.DefaultHybridConfig()
-	status := mpminternal.VectorChannelOutcome{Status: mode}
+	status := sanitizeVectorChannel(mpminternal.VectorChannelOutcome{Status: "not_requested"})
 	if len(channel) > 0 {
-		status = channel[0]
+		status = sanitizeVectorChannel(channel[0])
 	}
 	return RetrievalProvenance{
 		Mode:               mode,
