@@ -37,27 +37,24 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-# Three-job split is intentional. The "gate" job must pass for merge; it
-# covers the build, the migration-relevant test subset, the renderer
-# parity tests, the scripts/tests/ installer-contract suite, the
-# root-module race-detector sweep with coverage, and the nested
-# `internal/core/tools` race-detector sweep. The "full-suite" job
-# sweeps the entire test tree without the race detector and is also
-# gating. The "release-gate" job runs `make release-gate`, which is
-# `test-release` (the cross-agent continuity / public-CLI subprocess
-# suite that `go test ./...` from the root cannot reach because
-# release_acceptance is a separate Go module) chained with `test-race`
-# (so it also exercises the race-detector sweep, the scripts/tests
-# suite, and the per-adapter test suites including the mpm-opencode
-# TypeScript gate). That intentional duplication is contractually
-# pinned by `scripts/tests/test_makefile_agent_adapter_wiring.py`
-# TestGateReachability; the job's npm-bootstrap step is therefore
-# scoped to release-gate alone, because the `gate` and `full-suite`
-# jobs do not reach `test-agent-installation`.
-# release_acceptance itself is intentionally NOT folded into the
-# gate job — its cases spawn real subprocesses of $(BUILD_DIR)/mpm,
-# so the cost is one full e2e sweep per case, and pre-merge-in-
-# every-save is the wrong place for it.
+# Phase 1 fan-out (work 663343c6bde9949f). The Makefile target graph is
+# UNCHANGED: `test`, `test-race` and `release-gate` still reach
+# `test-agent-installation`/`test-agent-adapters`, as pinned by
+# scripts/tests/test_makefile_agent_adapter_wiring.py::TestGateReachability.
+# CI now invokes the same leaves once each, in parallel jobs:
+#   gate                build/vet/lint/focused core/containment/renderer/docs
+#   full-suite          distinct non-race `./...` sweep + `make test-tools`
+#   race-root           root race + coverage (one execution, one profile)
+#   race-tools          `make test-tools-race`
+#   scripts-bench       installer contract, bench, negative controls
+#   release-acceptance  adapter suites + `make test-release`
+#   release-gate        fail-closed aggregate (unchanged required-check name)
+# The duplicated race/tools/scripts/bench leaves that used to run in both
+# `gate` and `make release-gate` now run exactly once. release_acceptance
+# stays out of the everyday gate because its cases spawn real CLI
+# subprocesses. The aggregate always runs and fails on any failed,
+# cancelled, skipped or missing required job; see
+# scripts/tests/ci_aggregate_check.py and test_ci_aggregate_check.py.
 #
 # It used to be `continue-on-error: true`, on the stated grounds that it was
 # tracking "pre-existing test-pollution failures (see TestLessonStoreListLessons,
@@ -312,94 +309,6 @@ jobs:
           # The gate itself. Non-zero here fails the job.
           python3 scripts/docs_check --base "$DOCS_CHECK_BASE"
 
-      # scripts/tests/ (24 files, ~139 cases) pins the installer contract
-      # (binary transaction ordering, systemd umask, deploy path resolution,
-      # runtime asset provisioning). It used to be reachable only via
-      # `make test`/`make test-race` locally — `make test-scripts` is
-      # already wired into both — and was completely absent from CI, so
-      # an installer-contract regression could land via a green PR. This
-      # step closes that gap. Non-vacuity floor (SCRIPTS_TEST_MIN_TESTS)
-      # is enforced inside the Makefile target itself, not here.
-      - name: Installer contract (scripts/tests)
-        run: make test-scripts
-
-      # bench/tests/ (Issue #16 — embedding benchmark harness). 75
-      # hermetic tests covering workspace isolation, env scrubbing,
-      # corpus provenance, regeneration verification, per-query
-      # participation, raw-cosine ranking, labelled-relevance scoring,
-      # provider-aware query embedding, and adversarial regression
-      # shapes. Pure Python; no mpm binary, no live DB, no real
-      # network. Reachable from CI for the first time via this step;
-      # `make test-bench` is also wired into `make test` and
-      # `make test-race` so the local gates reach it. Non-vacuity
-      # floor (BENCH_TEST_MIN_TESTS) is enforced inside the Makefile
-      # target itself, not here.
-      - name: Embedding benchmark harness (bench/tests)
-        run: make test-bench
-
-      - name: Run full test suite with coverage
-        run: |
-          # Run tests and write atomic coverage profile
-          #
-          # -timeout 20m: Go's default per-test-binary budget is 10m, and
-          # cmd/mpm is the largest package in the tree. Measured under the
-          # race detector on a two-core runner it takes 530-600s, so the
-          # default leaves no headroom and turns the gate into a
-          # coin flip on which runner the job lands on. This matches
-          # CMD_TEST_TIMEOUT in the Makefile (see the comment there); it is
-          # a harness budget only and weakens no assertion.
-          go test -tags fts5 -race -timeout 20m -count=1 -covermode=atomic -coverprofile=coverage.out ./...
-
-          # Print per-function and total coverage percentage to workflow logs
-          go tool cover -func=coverage.out
-
-      # internal/core/tools is a separate Go module, so `./...` from the repo
-      # root never descends into it. Until this step the whole MCP tool layer —
-      # ~50s of tests including the output-policy, registry/dispatcher parity,
-      # and adapter schema guards — was invisible to a green CI result. Race
-      # coverage matches the step above; the module builds and passes clean
-      # under -race locally.
-      - name: Nested tools module (internal/core/tools)
-        run: make test-tools-race
-
-      # The negative-control harness for Continuity 001 PR 2.
-      #
-      # It removes one invariant from the service's SOURCE at a time
-      # and requires the acceptance suite to notice. The harness's exit
-      # code is the gate, and it can fail.
-      #
-      # Until this step the harness ran in NO CI job at all. The only
-      # invocation was the Go pinning test's --selftest, which returns
-      # before main() is ever called — so a green CI result said
-      # nothing about the harness's own gate, and a mutation of the
-      # gate's verdict path left every test in the tree green.
-      #
-      # It MUTATES the working tree in place and restores it, so it
-      # runs after the Go steps that depend on a pristine tree. The
-      # cost is one full acceptance-suite run per control.
-      - name: Negative-control harness (Continuity 001 PR 2)
-        run: make test-continuity-controls
-
-      - name: Generate Workflow Step Summary
-        # shell: bash for the same reason as the full-suite sweep: this
-        # step pipes `go tool cover` into `tail`, and without pipefail a
-        # failure of `go tool cover` would be swallowed. This step does
-        # not gate anything by itself, but a step whose failure is
-        # invisible is the habit that hides the ones that do.
-        shell: bash
-        run: |
-          echo "### 🧪 Go Test Coverage Summary" >> $GITHUB_STEP_SUMMARY
-          echo '```text' >> $GITHUB_STEP_SUMMARY
-          go tool cover -func=coverage.out | tail -n 15 >> $GITHUB_STEP_SUMMARY
-          echo '```' >> $GITHUB_STEP_SUMMARY
-
-      - name: Upload coverage profile
-        uses: actions/upload-artifact@v7
-        with:
-          name: mpm-coverage-report
-          path: coverage.out
-          retention-days: 14
-
   full-suite:
     name: Full test suite
     runs-on: ubuntu-latest
@@ -451,65 +360,100 @@ jobs:
           go test -tags fts5 -timeout 20m -count=1 ./... 2>&1 | tee test-output.log
           make test-tools 2>&1 | tee tools-output.log
 
-  release-gate:
-    name: Release gate (cross-agent continuity + public-CLI subprocess suite)
+  race-root:
+    name: Race + coverage (root module)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-
       - uses: actions/setup-go@v7
         with:
-          # See the gate job above for the bump rationale (2026-08-17).
           go-version: '1.26.6'
           cache: true
+      - name: Build
+        run: make build
+      - name: Run full test suite with coverage
+        shell: bash
+        run: |
+          go test -tags fts5 -race -timeout 20m -count=1 -covermode=atomic -coverprofile=coverage.out ./...
+          go tool cover -func=coverage.out
+      - name: Generate Workflow Step Summary
+        shell: bash
+        run: |
+          echo "### 🧪 Go Test Coverage Summary" >> $GITHUB_STEP_SUMMARY
+          echo '```text' >> $GITHUB_STEP_SUMMARY
+          go tool cover -func=coverage.out | tail -n 15 >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+      - name: Upload coverage profile
+        uses: actions/upload-artifact@v7
+        with:
+          name: mpm-coverage-report
+          path: coverage.out
+          retention-days: 14
 
-      # Node 20 LTS. The mpm-opencode TypeScript suite (17 .test.ts
-      # files compiled to .test.js via the adapter-local tsc, run by
-      # `make test-agent-adapters`) requires `engines.node: ">=20"`
-      # per agent_installation/mpm-opencode/package.json. Node 20 is
-      # the LTS that satisfies the package.json floor and matches the
-      # version the project has been validated against on the
-      # ubuntu-24.04 GitHub Actions runner. Caching is keyed to the
-      # lockfile path so a clean-checkout rebuild under `npm ci`
-      # reuses the warm cache.
+  race-tools:
+    name: Nested tools race
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26.6'
+          cache: true
+      - name: Build
+        run: make build
+      - name: Nested tools module
+        run: make test-tools-race
+
+  scripts-bench:
+    name: Installer contract, bench and negative controls
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26.6'
+          cache: true
+      - name: Build
+        run: make build
+      - name: Installer contract (scripts/tests)
+        run: make test-scripts
+      - name: Embedding benchmark harness (bench/tests)
+        run: make test-bench
+      - name: Negative-control harness (Continuity 001 PR 2)
+        run: make test-continuity-controls
+
+  release-acceptance:
+    name: Adapter and release acceptance
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26.6'
+          cache: true
       - uses: actions/setup-node@v7
         with:
           node-version: '20'
           cache: 'npm'
           cache-dependency-path: 'agent_installation/mpm-opencode/package-lock.json'
-
-      # `make release-gate` -> `test-race` -> `test-agent-installation`
-      # -> `test-agent-adapters` reaches the mpm-opencode TypeScript
-      # suite, which compiles its `.test.ts` via the adapter-local
-      # `node_modules/.bin/tsc`. The Makefile gate fails closed if
-      # that binary is missing (it deliberately does NOT fall back to
-      # a globally installed tsc). `npm ci` populates devDependencies
-      # from the tracked lockfile (added in commit 0ec2810 alongside
-      # the V2 integration) and is idempotent. This step is scoped to
-      # the release-gate job because the `gate` and `full-suite` jobs
-      # do not reach `test-agent-installation`; adding it there would
-      # be a redundant download.
       - name: Bootstrap OpenCode TypeScript devDependencies
         run: npm ci
         working-directory: agent_installation/mpm-opencode
+      - name: Build
+        run: make build
+      - name: Adapter suites
+        run: make test-agent-installation
+      - name: Release acceptance
+        run: make test-release
 
-      # release_acceptance is a separate Go module (its own go.mod), so
-      # `go test ./...` from the repo root cannot descend into it.
-      # `make release-gate` runs `test-release` (the cross-agent
-      # continuity / public-CLI subprocess suite) AND `test-race` (the
-      # race-detector suite with `test-scripts` and
-      # `test-agent-installation` chained in). The `gate` job already
-      # runs `test-scripts` and a race-detector sweep; the deliberate
-      # duplication here exists because the release-gate target was
-      # contractually pinned as a comprehensive sweep that reaches
-      # `test-agent-installation` and `test-agent-adapters` (see
-      # scripts/tests/test_makefile_agent_adapter_wiring.py
-      # TestGateReachability, added in 467d520). The non-vacuity
-      # floors (AGENT_INSTALL_TEST_MIN_TESTS, RELEASE_TEST_MIN_TESTS)
-      # are enforced inside the recipes themselves, not here, so a
-      # sabotaged module cannot be reported as a green run. `make
-      # release-gate` depends on `build`, so the subprocess tests get
-      # a fresh $(BUILD_DIR)/mpm without a separate `make build`
-      # step.
-      - name: Release gate
-        run: make release-gate
+  release-gate:
+    name: Release gate (cross-agent continuity + public-CLI subprocess suite)
+    runs-on: ubuntu-latest
+    if: always()
+    needs: [gate, full-suite, race-root, race-tools, scripts-bench, release-acceptance]
+    steps:
+      - name: Fail-closed aggregate
+        shell: bash
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/tests/ci_aggregate_check.py "$NEEDS"
