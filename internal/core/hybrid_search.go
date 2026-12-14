@@ -225,6 +225,16 @@ type HybridSearchOutcome struct {
 	// that is a configuration state, not a failure, and the lexical
 	// channel's result set is the complete answer for that run.
 	VectorChannelError error
+
+	// VectorCandidateCount is the number of candidates returned by the
+	// semantic arm before lexical/semantic fusion and final top-K. It is
+	// an execution fact, not a relevance judgement.
+	VectorCandidateCount int
+
+	// VectorChannelCode is a bounded, sanitized reason code for the
+	// semantic arm's execution outcome. Raw provider error text is
+	// deliberately not carried here.
+	VectorChannelCode string
 }
 
 // HybridSearch performs a combined FTS5 + vector search.
@@ -304,21 +314,30 @@ func HybridSearchWithOutcome(dm *DatabaseManager, query string, collection strin
 	// not run — see HybridSearchOutcome.VectorChannelError.
 	var vecResults []VectorMatch
 	var vectorChannelErr error
+	hybrid := HybridSearchOutcome{}
 	provider := DefaultEmbeddingConfig().Provider
 	if provider.Name() != "null" {
 		vec, embedErr := provider.Embed(query)
 		switch {
 		case embedErr != nil:
 			vectorChannelErr = fmt.Errorf("embedding provider %q failed: %w", provider.Name(), embedErr)
+			hybrid.VectorChannelCode = "provider_error"
 		case len(vec) == 0:
 			vectorChannelErr = fmt.Errorf("embedding provider %q returned an empty vector", provider.Name())
+			hybrid.VectorChannelCode = "empty_vector"
 		default:
 			matched, matchErr := dm.VectorMatch(collection, vec, cfg.Limit*2, cfg.SchemaPrefix)
 			if matchErr != nil {
 				vectorChannelErr = fmt.Errorf("vector channel failed: %w", matchErr)
+				hybrid.VectorChannelCode = "vector_scan_error"
 			} else {
 				// VecResults already sorted by similarity.
 				vecResults = matched
+				hybrid.VectorCandidateCount = len(matched)
+				hybrid.VectorChannelCode = "no_candidates"
+				if len(matched) > 0 {
+					hybrid.VectorChannelCode = "executed"
+				}
 			}
 		}
 	}
@@ -589,7 +608,9 @@ func HybridSearchWithOutcome(dm *DatabaseManager, query string, collection strin
 		}
 	}
 
-	return HybridSearchOutcome{Rows: combined, VectorChannelError: vectorChannelErr}, nil
+	hybrid.Rows = combined
+	hybrid.VectorChannelError = vectorChannelErr
+	return hybrid, nil
 }
 
 // normalizeBM25 maps an FTS5 bm25() score onto a 0–1 scale where

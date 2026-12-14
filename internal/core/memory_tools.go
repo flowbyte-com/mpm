@@ -320,6 +320,41 @@ func (dm *DatabaseManager) applyTheoryResolutions(content string, tags []string)
 	return applied, nil
 }
 
+// VectorChannelOutcome is the sanitized, structured execution status of the
+// semantic arm of a memory search. It reports what the retrieval machinery
+// actually did; it makes no relevance, sufficiency or correctness claim.
+type VectorChannelOutcome struct {
+	Status string `json:"status"`           // executed|no_candidates|failed|not_requested|unavailable
+	Reason string `json:"reason,omitempty"` // bounded code; never raw provider text
+}
+
+// MemorySearchOutcome carries the public rows together with retrieval-execution
+// facts. No score, ranking, eligibility or result content is changed by it.
+type MemorySearchOutcome struct {
+	Rows          []map[string]interface{}
+	VectorChannel VectorChannelOutcome
+}
+
+func vectorChannelFromOutcome(cfg HybridConfig, outcome HybridSearchOutcome, scope string) VectorChannelOutcome {
+	if scope == "shared" {
+		return VectorChannelOutcome{Status: "not_requested", Reason: "keyword_only_scope"}
+	}
+	ecfg := DefaultEmbeddingConfig()
+	if ecfg == nil || ecfg.Provider == nil || ecfg.Provider.Name() == "null" {
+		if ecfg != nil && ecfg.IntentionallyDisabled {
+			return VectorChannelOutcome{Status: "not_requested", Reason: "intentionally_disabled"}
+		}
+		return VectorChannelOutcome{Status: "unavailable", Reason: "no_provider"}
+	}
+	if outcome.VectorChannelCode != "" && outcome.VectorChannelCode != "executed" && outcome.VectorChannelCode != "no_candidates" {
+		return VectorChannelOutcome{Status: "failed", Reason: outcome.VectorChannelCode}
+	}
+	if outcome.VectorCandidateCount == 0 {
+		return VectorChannelOutcome{Status: "no_candidates"}
+	}
+	return VectorChannelOutcome{Status: "executed"}
+}
+
 // HybridSearchMemories runs hybrid (BM25 + semantic) search with FTS fallback.
 // Named to avoid collision with dm.SearchMemories in web_db.go.
 //
@@ -348,15 +383,29 @@ func (dm *DatabaseManager) HybridSearchMemories(query, collection string, limit 
 		scope = "all"
 	}
 
+	outcome, err := dm.HybridSearchMemoriesOutcome(query, collection, limit, scope)
+	if err != nil {
+		return nil, err
+	}
+	return outcome.Rows, nil
+}
+
+// HybridSearchMemoriesOutcome is the outcome-bearing companion to
+// HybridSearchMemories. It is additive: rows are produced by the same code
+// paths in the same order with the same scores and provenance.
+func (dm *DatabaseManager) HybridSearchMemoriesOutcome(query, collection string, limit int, scope string) (MemorySearchOutcome, error) {
+	if scope == "" {
+		scope = "all"
+	}
 	switch scope {
 	case "local":
-		return dm.hybridSearchScopeLocal(query, collection, limit)
+		return dm.hybridSearchScopeLocalOutcome(query, collection, limit)
 	case "shared":
-		return dm.hybridSearchScopeShared(query, limit)
+		return dm.hybridSearchScopeSharedOutcome(query, limit)
 	case "all":
-		return dm.hybridSearchScopeAll(query, collection, limit)
+		return dm.hybridSearchScopeAllOutcome(query, collection, limit)
 	default:
-		return nil, fmt.Errorf("invalid scope %q (want all|local|shared)", scope)
+		return MemorySearchOutcome{}, fmt.Errorf("invalid scope %q (want all|local|shared)", scope)
 	}
 }
 
@@ -374,6 +423,24 @@ func (dm *DatabaseManager) hybridSearchScopeLocal(query, collection string, limi
 		return hybridResultsToMaps(fb), nil
 	}
 	return hybridResultsToMaps(mems), nil
+}
+
+// hybridSearchScopeLocalOutcome is the outcome-bearing local path.
+func (dm *DatabaseManager) hybridSearchScopeLocalOutcome(query, collection string, limit int) (MemorySearchOutcome, error) {
+	cfg := DefaultHybridConfig()
+	cfg.Limit = limit
+	outcome, err := HybridSearchWithOutcome(dm, query, collection, cfg)
+	if err != nil {
+		fb, fbErr := dm.fallbackLocal(query, collection, limit, err)
+		if fbErr != nil {
+			return MemorySearchOutcome{}, fbErr
+		}
+		return MemorySearchOutcome{Rows: hybridResultsToMaps(fb), VectorChannel: VectorChannelOutcome{Status: "unavailable", Reason: "lexical_fallback"}}, nil
+	}
+	return MemorySearchOutcome{
+		Rows:          hybridResultsToMaps(outcome.Rows),
+		VectorChannel: vectorChannelFromOutcome(cfg, outcome, "local"),
+	}, nil
 }
 
 // hybridSearchScopeShared: keyword-only retrieval against shared.memories
@@ -394,6 +461,15 @@ func (dm *DatabaseManager) hybridSearchScopeShared(query string, limit int) ([]m
 		})
 	}
 	return items, nil
+}
+
+// hybridSearchScopeSharedOutcome is keyword-only by contract.
+func (dm *DatabaseManager) hybridSearchScopeSharedOutcome(query string, limit int) (MemorySearchOutcome, error) {
+	items, err := dm.hybridSearchScopeShared(query, limit)
+	if err != nil {
+		return MemorySearchOutcome{}, err
+	}
+	return MemorySearchOutcome{Rows: items, VectorChannel: VectorChannelOutcome{Status: "not_requested", Reason: "keyword_only_scope"}}, nil
 }
 
 // hybridSearchScopeAll: federated local + shared.
@@ -443,6 +519,42 @@ func (dm *DatabaseManager) hybridSearchScopeAll(query, collection string, limit 
 
 	ranked := applySharedPremium(merged, limit)
 	return hybridResultsToMaps(ranked), nil
+}
+
+// hybridSearchScopeAllOutcome is the outcome-bearing federated path. It
+// preserves the fetch-buffer, premium and C1 authority steps verbatim.
+func (dm *DatabaseManager) hybridSearchScopeAllOutcome(query, collection string, limit int) (MemorySearchOutcome, error) {
+	fetch := limit * 2
+	localCfg := DefaultHybridConfig()
+	localCfg.Limit = fetch
+	localOutcome, errLocal := HybridSearchWithOutcome(dm, query, collection, localCfg)
+	var localMems []HybridResult
+	if errLocal == nil {
+		localMems = localOutcome.Rows
+	} else {
+		localMems, errLocal = dm.fallbackLocal(query, collection, fetch, errLocal)
+		_ = errLocal
+	}
+
+	sharedCfg := DefaultHybridConfig()
+	sharedCfg.SchemaPrefix = "shared."
+	sharedCfg.Origin = "shared"
+	sharedCfg.Limit = fetch
+	sharedMems, errShared := HybridSearch(dm, query, collection, sharedCfg)
+	if errShared != nil {
+		sharedMems = nil
+	}
+
+	merged := make([]HybridResult, 0, len(localMems)+len(sharedMems))
+	merged = append(merged, localMems...)
+	merged = append(merged, sharedMems...)
+	merged, _ = c1ApplyHybridDecisionAuthority(dm, merged, localCfg)
+	ranked := applySharedPremium(merged, limit)
+	channel := vectorChannelFromOutcome(localCfg, localOutcome, "all")
+	if errLocal != nil {
+		channel = VectorChannelOutcome{Status: "unavailable", Reason: "lexical_fallback"}
+	}
+	return MemorySearchOutcome{Rows: hybridResultsToMaps(ranked), VectorChannel: channel}, nil
 }
 
 // fallbackLocal: FTS-only path used when hybrid vector side can't be

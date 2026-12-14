@@ -425,6 +425,10 @@ type RetrievalProvenance struct {
 	// ranking choice from a data problem.
 	VectorWeight       float64 `json:"vector_weight"`
 	RetrievalThreshold float64 `json:"retrieval_threshold"`
+
+	// VectorChannel reports the sanitized execution outcome of the
+	// semantic arm. It says what ran, never whether evidence was relevant.
+	VectorChannel mpminternal.VectorChannelOutcome `json:"vector_channel"`
 }
 
 // ProjectedLessonEntry is the Phase 2D pointer-native lesson output shape.
@@ -610,10 +614,11 @@ func handleQueryLongTermMemory(dm mpminternal.CoreDB, ac mpminternal.ActiveConte
 	// defaults to "all" inside the DM method.
 	scope, _ := p["scope"].(string)
 
-	items, err := dm.HybridSearchMemories(query, collection, limit, scope)
+	searchOutcome, err := dm.HybridSearchMemoriesOutcome(query, collection, limit, scope)
 	if err != nil {
 		return nil, err
 	}
+	items := searchOutcome.Rows
 	// Observability Layer: every result in a memory search is a node
 	// the agent is about to consume. Record each. Collection name in
 	// the database is the canonical node_type — pass through.
@@ -725,7 +730,7 @@ func handleQueryLongTermMemory(dm mpminternal.CoreDB, ac mpminternal.ActiveConte
 			"scope":           defaultScope(scope),
 			"access_write_ok": accessWriteOK,
 		}
-		summaryResp["retrieval"] = retrievalProvenanceFor(items)
+		summaryResp["retrieval"] = retrievalProvenanceFor(items, searchOutcome.VectorChannel)
 		attachZeroHitHint(summaryResp, query, len(projected))
 		return summaryResp, nil
 	}
@@ -753,7 +758,7 @@ func handleQueryLongTermMemory(dm mpminternal.CoreDB, ac mpminternal.ActiveConte
 		"scope":           defaultScope(scope),
 		"access_write_ok": accessWriteOK,
 	}
-	fullResp["retrieval"] = retrievalProvenanceFor(items)
+	fullResp["retrieval"] = retrievalProvenanceFor(items, searchOutcome.VectorChannel)
 	attachZeroHitHint(fullResp, query, len(items))
 	return fullResp, nil
 }
@@ -1018,7 +1023,7 @@ func attachZeroHitHint(resp map[string]interface{}, query string, count int) {
 // rows: a lexical-only result set is ambiguous on its own (embeddings
 // may be off, or on and matching nothing), and those two situations call
 // for opposite responses from the caller.
-func retrievalProvenanceFor(items []map[string]interface{}) RetrievalProvenance {
+func retrievalProvenanceFor(items []map[string]interface{}, channel ...mpminternal.VectorChannelOutcome) RetrievalProvenance {
 	sources := map[string]int{}
 	for _, mem := range items {
 		src, _ := mem["retrieval_source"].(string)
@@ -1050,12 +1055,17 @@ func retrievalProvenanceFor(items []map[string]interface{}) RetrievalProvenance 
 	}
 
 	hybridCfg := internal.DefaultHybridConfig()
+	status := mpminternal.VectorChannelOutcome{Status: mode}
+	if len(channel) > 0 {
+		status = channel[0]
+	}
 	return RetrievalProvenance{
 		Mode:               mode,
 		Sources:            sources,
 		SemanticOnly:       semanticOnly,
 		VectorWeight:       hybridCfg.VectorWeight,
 		RetrievalThreshold: hybridCfg.RetrievalThreshold,
+		VectorChannel:      status,
 	}
 }
 
