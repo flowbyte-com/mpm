@@ -116,6 +116,7 @@ type CoreDB interface {
 	QueryMemories(collection string, primeOnly bool, limit, offset int) ([]map[string]interface{}, error)
 	SearchMemories(q, collection string, primeOnly bool, limit, offset int) ([]map[string]interface{}, error)
 	HybridSearchMemories(query, collection string, limit int, scope string) ([]map[string]interface{}, error)
+	HybridSearchMemoriesOutcome(query, collection string, limit int, scope string) (MemorySearchOutcome, error)
 	GetMemoryStats() (map[string]interface{}, error)
 	GetMemoriesForExport(collection, since, until string) ([]map[string]interface{}, error)
 	GetNegativeWeightMemories() ([]map[string]interface{}, error)
