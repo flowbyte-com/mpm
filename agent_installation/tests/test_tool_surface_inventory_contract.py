@@ -53,7 +53,7 @@ class ToolSurfaceInventory(unittest.TestCase):
     def test_source_counts_match_documented_baseline(self):
         registry_names = re.findall(r'Name:\s*"(mpm_[a-z_]+)"', REGISTRY.read_text())
         native_names = re.findall(r'\bname:\s*"(mpm_[a-z_]+)"', PLUGIN.read_text())
-        self.assertEqual(len(registry_names), 24, registry_names)
+        self.assertEqual(len(registry_names), 25, registry_names)
         self.assertEqual(len(native_names), 17, native_names)
 
     def test_preamble_is_not_stale(self):
@@ -74,10 +74,10 @@ class ToolSurfaceInventory(unittest.TestCase):
                                   '{"action":"list"}'], env=env, text=True,
                                  capture_output=True, timeout=60)
             self.assertEqual(out.returncode, 0, out.stderr)
-            self.assertEqual(len(json.loads(out.stdout)["tools"]), 24)
+            self.assertEqual(len(json.loads(out.stdout)["tools"]), 25)
         if MCP.is_file():
             self.assertEqual(mcp_tools(MCP, False), 3)
-            self.assertEqual(mcp_tools(MCP, True), 26)
+            self.assertEqual(mcp_tools(MCP, True), 27)
 
 
 if __name__ == "__main__":
