@@ -1002,7 +1002,8 @@ func TestAgentAssignmentAT8RestoreAllowList(t *testing.T) {
 	for _, name := range CanonicalMPMSchema {
 		if name == "agent_tasks" || name == "agent_task_events" || name == "agent_task_sessions" ||
 			name == "agent_task_supersessions" || name == "pigeonhole_messages" ||
-			name == "agent_orientations" {
+			name == "agent_orientations" || name == "activation_attempts" ||
+			name == "activation_epochs" || name == "activation_requests" {
 			continue
 		}
 		without = append(without, name)
