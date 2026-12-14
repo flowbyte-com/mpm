@@ -165,6 +165,12 @@ var CanonicalMPMSchema = []string{
 	"agent_task_sessions",
 	"agent_task_supersessions",
 	"agent_tasks",
+	// RCN-003B3 S1 — assignment-independent activation ledger. Like the
+	// pigeonhole and assignment tables these are local-only, created by a
+	// migration (not BaseTables), and a dump declaring them is legitimate.
+	"activation_attempts",
+	"activation_epochs",
+	"activation_requests",
 	"admission_log",
 	"artifact_provenance",
 	"audit_cluster_proposals",
