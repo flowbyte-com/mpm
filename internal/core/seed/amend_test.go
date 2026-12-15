@@ -290,7 +290,9 @@ func TestAmendSeed_ReadbackForOpenCodeAndHermes(t *testing.T) {
 }
 
 func TestSeedV2_OtherSeedsUnchanged(t *testing.T) {
-	require.Len(t, seed.SeedDirectives, 5)
+	// Rationalisation (work 009e032913105199) added one engineering seed;
+	// #297's wake-context seed and the other four ids are preserved.
+	require.Len(t, seed.SeedDirectives, 6)
 	for _, sd := range seed.SeedDirectives {
 		if sd.StableID == seed.ReadWakeContextSeedID {
 			continue

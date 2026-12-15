@@ -66,6 +66,8 @@ EXPECTED_SEED_IDS = frozenset({
     "mpm-seed-wake-triage-policy",
     "mpm-seed-daemon-health",
     "mpm-seed-epistemic-compaction-policy",
+    # Rationalisation work 009e032913105199 added the engineering seed.
+    "mpm-seed-engineering-discipline",
 })
 
 
@@ -111,7 +113,7 @@ def _init_fresh_workspace(snap: Path, mpm: str) -> None:
 
     Note: the subprocess may exit non-zero because the
     configured provider (a non-routable URL) is unreachable.
-    The schema and the 5 seed rows ARE created regardless;
+    The schema and the registered seed rows ARE created regardless;
     `NewDatabaseManager` is called BEFORE the embedding step.
     We assert on the resulting DB state, not on rc.
     """
@@ -130,7 +132,7 @@ def _init_fresh_workspace(snap: Path, mpm: str) -> None:
     # `mpm remember bootstrap` triggers NewDatabaseManager and
     # therefore seedBaselineDirectives on a fresh workspace. We
     # do not care about its return code; the load-bearing
-    # assertion is on the resulting DB state (5 seed rows in
+    # assertion is on the resulting DB state (registered seed rows in
     # `directives`). `scrubbed_env` is used to ensure no
     # MPM_SHARED_DB or other env overrides from the operator's
     # environment leak into the disposable workspace.
@@ -164,11 +166,11 @@ class TestPhaseA3SeedInjection(unittest.TestCase):
                 "canonical mpm binary not built; skipping live V1 test"
             )
 
-    def test_fresh_workspace_seeds_5_directives(self) -> None:
-        """A fresh workspace contains exactly 5 seed rows in the
+    def test_fresh_workspace_seeds_all_registered_directives(self) -> None:
+        """A fresh workspace contains all registered seed rows in the
         `directives` collection, with the 5 expected stable IDs.
 
-        This is the load-bearing V1 finding: the 5 rows are NOT
+        This is the load-bearing V1 finding: the 6 rows are NOT
         part of the bench's corpus; they are MPM-internal data
         that lives in a different collection.
         """
@@ -189,8 +191,8 @@ class TestPhaseA3SeedInjection(unittest.TestCase):
             finally:
                 con.close()
             self.assertEqual(
-                len(rows), 5,
-                f"expected exactly 5 seed rows; got {len(rows)}: {rows!r}"
+                len(rows), len(EXPECTED_SEED_IDS),
+                f"expected exactly {len(EXPECTED_SEED_IDS)} seed rows; got {len(rows)}: {rows!r}"
             )
             actual_ids = {r[0] for r in rows}
             self.assertEqual(
@@ -200,7 +202,7 @@ class TestPhaseA3SeedInjection(unittest.TestCase):
                 f"missing={EXPECTED_SEED_IDS - actual_ids}, "
                 f"unexpected={actual_ids - EXPECTED_SEED_IDS}"
             )
-            # All 5 must be in the `directives` collection, NOT
+            # All rows must be in the `directives` collection, NOT
             # in the bench's default `memories` collection. This
             # is the row that proves the Layer 2 isolation works.
             for _id, collection in rows:
@@ -275,7 +277,7 @@ class TestPhaseA3CorpusPurity(unittest.TestCase):
 
             # The new collection-scoped verification MUST pass:
             #   - 1 row in the bench's collection, 1 expected doc_id
-            #   - 5 seed rows in `directives`, NOT in the bench's
+            #   - registered seed rows in `directives`, NOT in the bench's
             #     collection, so they do NOT trigger the
             #     "extra_doc_ids" failure.
             result = verify_regeneration_complete(
@@ -293,7 +295,7 @@ class TestPhaseA3CorpusPurity(unittest.TestCase):
 
     def test_unscoped_verification_flags_seed_rows_as_extra(self) -> None:
         """Counter-test for the above: WITHOUT `expected_collection`,
-        the verification's "extra rows" check flags the 5 seed rows
+        the verification's "extra rows" check flags the seed rows
         as defects in the unfiltered `memories` set. This is the
         sanity check that the new extra-doc_ids check is working.
 
@@ -338,7 +340,7 @@ class TestPhaseA3CorpusPurity(unittest.TestCase):
                 con.close()
 
             # Without expected_collection, the verification sees
-            # all rows in the global `memories` table. The 5 seed
+            # all rows in the global `memories` table. The seed
             # rows are NOT in the expected_doc_ids set, so the
             # extra-doc_ids check must fail.
             result = verify_regeneration_complete(
@@ -352,7 +354,7 @@ class TestPhaseA3CorpusPurity(unittest.TestCase):
             self.assertFalse(
                 result.ok,
                 "unscoped verification should have failed because "
-                "the 5 seed rows are 'extra' relative to the "
+                "the seed rows are 'extra' relative to the "
                 "expected_doc_ids set, but it passed"
             )
             extra_failure_present = any(
