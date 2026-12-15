@@ -48,6 +48,8 @@ func TestWakeContext_EmptyListsAreNotOmitted(t *testing.T) {
 		OverdueWakes:     make([]OverdueWake, 0),
 		GlobalRules:      make([]WakeContextRule, 0),
 		AvailableSkills:  make([]SkillSummary, 0),
+		ActiveDirectives: make([]WakeContextDirective, 0),
+		ReadFailures:     make([]WakeContextReadFailure, 0),
 	}
 
 	b, err := json.Marshal(data)
@@ -66,6 +68,8 @@ func TestWakeContext_EmptyListsAreNotOmitted(t *testing.T) {
 		`"overdue_wakes":[]`,
 		`"global_rules":[]`,
 		`"available_skills":[]`,
+		`"active_directives":[]`,
+		`"read_failures":[]`,
 	}
 	for _, req := range requiredEmptyArrays {
 		if !strings.Contains(jsonStr, req) {

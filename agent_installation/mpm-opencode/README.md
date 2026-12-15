@@ -233,18 +233,33 @@ process-level fallback is the right shape here; a server that serves
 several clients must pass the agent explicitly instead.
 
 **The operator's chosen workflow needs none of these variables.** At
-session start the operator says "You are Charlie"; the agent calls
-`mpm_orientation` with `action=resolve` and `agent_id=charlie` (or
-`mpm orientation resolve --agent charlie --json` on the CLI), keeps the
-resolved project and address for the session, and uses the returned
-retrieval parameters when the operator asks to "Check". The label is
-explicit operator-supplied context, never an inference by the substrate
-from the prompt, the model, `ctx.sessionID` or an earlier assignment.
+session start the operator says "You are Charlie"; the agent resolves the
+label against the registered workspace with `mpm orientation resolve
+--agent charlie --project-dir . --json` on the CLI (or `mpm_orientation`
+action `resolve` with `agent_id` and `project_dir` where exposed), keeps
+the resolved project and address for the session, and uses the returned
+retrieval parameters with the paginated `mpm pigeonhole check` when the
+operator asks to "Check". An unregistered directory is refused
+`unbound_workspace`; the working directory is never an identity source.
+The label is explicit operator-supplied context, never an inference by the
+substrate from the prompt, the model, `ctx.sessionID` or an earlier
+assignment.
 
 This plugin's tool surface does not currently register `mpm_orientation`
 or `mpm_pigeonhole`. The always-on managed block therefore names the CLI
-fallbacks (`mpm orientation resolve ...` and `mpm pigeonhole check ...`),
-which work on the CLI-only surface without a plugin change.
+fallbacks (`mpm orientation resolve --agent <name> --project-dir . --json`
+and `mpm pigeonhole check --project ... --address ... --limit 100 --json`
+with `next_cursor` pagination), which work on the CLI-only surface without
+a plugin change.
+
+**Wake-context elements.** The injected block carries the typed orientation
+(or explicit `REFUSED`/`FAILED` status with its reason), the latest unread
+handoff, overdue wakes, the active directive set in headline form with an
+instruction to fetch full text via `read_directives`, and an explicit
+`read_failures` report whenever any wake-context read failed. When the
+launch has no explicit label the block truthfully reports
+`missing_agent_context` instead of inventing identity; the agent then
+follows the operator-provided resolver path above.
 
 ### Semantic Contract: Session End ≠ Claimed Complete
 

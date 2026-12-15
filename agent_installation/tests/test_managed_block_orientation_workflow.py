@@ -140,42 +140,71 @@ class ConversationalWorkflowAssertion:
             f"{where}: the block must name the canonical example",
         )
 
-        # 2. Resolver action and the operator-supplied label.
-        self.assertRegex(
-            flat,
-            r"`mpm_orientation` action `resolve` with `agent_id` set to that "
-            r"label",
-            f"{where}: the block must name the resolver action and agent_id",
-        )
-
-        # 3. Orientation CLI fallback for hosts without the tool.
+        # 2. Resolver action and the operator-supplied label. The
+        # workspace-aware route passes project_dir explicitly; no native
+        # tool is required.
         self.assertIn(
-            "`mpm orientation resolve --agent charlie --json`", flat,
-            f"{where}: the block must give the orientation CLI fallback",
+            "`mpm_orientation` action `resolve` with `agent_id` and "
+            "`project_dir`",
+            flat,
+            f"{where}: the block must name the resolver action and inputs",
+        )
+        self.assertIn(
+            "`mpm orientation resolve --agent <name> --project-dir . --json`",
+            flat,
+            f"{where}: the block must give the workspace-aware CLI resolver",
+        )
+        self.assertIn(
+            "`--project-dir .` consults only the operator-registered workspace "
+            "binding",
+            flat,
+            f"{where}: the block must state that the workspace binding is the "
+            f"only project source",
+        )
+        self.assertIn(
+            "refused `unbound_workspace`", flat,
+            f"{where}: the block must name the unbound-workspace refusal",
         )
 
-        # 4. Correspondence "Check" CLI fallback.
+        # 3. Correspondence "Check" CLI route, with complete pagination.
         self.assertIn(
             "`mpm pigeonhole check --project <resolved-project-id> "
-            "--address <resolved-address> --json`",
+            "--address <resolved-address> --limit 100 --json`",
             flat,
-            f"{where}: the block must give the correspondence check CLI "
-            f"fallback",
+            f"{where}: the block must give the paginated correspondence check",
+        )
+        self.assertIn(
+            "follow each `next_cursor` with the same command until "
+            "`truncated` is false",
+            flat,
+            f"{where}: the block must require exhausting pagination",
+        )
+        self.assertIn(
+            "`mpm pigeonhole read --id <msg-id> --address "
+            "<resolved-address> --json`",
+            flat,
+            f"{where}: the block must name the exact read route",
+        )
+        self.assertIn(
+            "`mpm pigeonhole ack --id <msg-id> --address "
+            "<resolved-address> --json`",
+            flat,
+            f"{where}: the block must name the exact ack route",
         )
 
-        # 5. Session retention of the resolved project and address.
+        # 4. Session retention of the resolved project and address.
         self.assertIn(
             "Keep the resolved project and address for the session", flat,
             f"{where}: the block must require session retention",
         )
 
-        # 6. A combined request is answered in one turn.
+        # 5. A combined request is answered in one turn.
         self.assertIn(
             'A combined "You are Charlie. Check." is one request', flat,
             f"{where}: the combined request must not need two turns",
         )
 
-        # 7. Typed refusal and ambiguity handling; no guessing, no config.
+        # 6. Typed refusal and ambiguity handling; no guessing, no config.
         self.assertIn(
             "If resolution is ambiguous or refused, report the typed status "
             "and ask",
@@ -188,12 +217,41 @@ class ConversationalWorkflowAssertion:
             f"{where}: the block must forbid guessing and configuration",
         )
 
-        # 8. Existing discovery path for the remaining correspondence verbs.
+        # 7. Active directive full text and the explicit wake fallback.
         self.assertIn(
-            "Discover the remaining correspondence verbs with `mpm_help` "
-            "action `list`, then `show` with `tool`",
+            "Read the active directives in full with `mpm_context` action "
+            "`read_directives`",
             flat,
-            f"{where}: the block must point at the executable discovery path",
+            f"{where}: the block must name the directive full-text route",
+        )
+        self.assertIn(
+            "`mpm call mpm_context --payload '{\"action\":\"read_directives\"}'`",
+            flat,
+            f"{where}: the block must give the directive CLI route",
+        )
+        self.assertIn(
+            "`mpm call mpm_context --payload '{\"action\":\"read_wake_context\"}'`",
+            flat,
+            f"{where}: the block must give the explicit wake-context CLI route",
+        )
+        self.assertIn(
+            "orientation, handoff, overdue wakes, directive headlines or a "
+            "read failure report",
+            flat,
+            f"{where}: the block must state the five-element fallback trigger",
+        )
+
+        # 8. No tool-catalogue/help discovery in the startup path; the
+        # exact routes above replace it.
+        self.assertNotIn(
+            "Discover the remaining correspondence verbs with `mpm_help`",
+            flat,
+            f"{where}: the startup path must not require mpm_help discovery",
+        )
+        self.assertNotIn(
+            "Discover unfamiliar operations with `mpm_help`",
+            flat,
+            f"{where}: the startup path must not require mpm_help discovery",
         )
 
 

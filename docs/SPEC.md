@@ -3596,6 +3596,35 @@ of the 32 KB wake budget, because it is entirely recoverable through the
 resolver; a shed field says so and names the recovery path. Orientation
 introduces no new handoff consumption.
 
+The wake payload also carries two always-present, non-nil arrays:
+
+- `active_directives` — the active directive set (scope-filtered by the
+  framework) in headline form: `{id, headline}` rows, bounded per headline.
+  The system-prompt projection renders them with the instruction to fetch
+  full text via `mpm_context` action `read_directives`. Headlines are
+  independent of the Recent Memories window, so a crowded memory stream
+  cannot hide the active directive set.
+- `read_failures` — one `{read, detail}` row for each non-fatal wake-context
+  read that failed during the gather (`orientation`, `handoff`,
+  `active_directives`, `overdue_wakes`, `epistemic_pressure`, etc.). The
+  system-prompt projection renders a `Read Failures` section whenever the
+  array is non-empty; a healthy gather emits an explicit empty array.
+
+In the system-prompt projection, orientation refusals render as explicit
+`REFUSED <status> — <reason>` (and operational failures as `FAILED
+resolution_failed — <reason>`) rather than an ambiguous `<none>`, so all
+five elements of the host-native delivery contract can be verified from the
+injected block itself: orientation (or a typed refusal with reason), the
+latest unread handoff with commitments and open questions, any overdue
+wakes, active directive headlines with the fetch-full-text instruction, and
+the per-read failure report. A missing launch label still truthfully
+produces `missing_agent_context`; identity is never invented from the
+prompt, the working directory or host metadata. The explicit fallback
+resolves the operator-provided label against the registered workspace with
+`mpm orientation resolve --agent <name> --project-dir . --json` and uses
+the paginated `mpm pigeonhole check` retrieval parameters with `next_cursor`
+until `truncated` is false.
+
 The launch environment is a **process-level** fact. A server that serves
 several clients shares one process environment, so the environment fallback
 describes that process, not the connected client. Where per-client context
@@ -3604,13 +3633,18 @@ with the correct variables for that one logical agent.
 
 The operator's chosen workflow is the simple **opt-in** form and needs no
 environment variables: at session start the operator says "You are
-Charlie", and the agent calls `mpm_orientation` with `action=resolve` and
-`agent_id=charlie` (or `mpm orientation resolve --agent charlie --json`).
-It retains the resolved project and address for the current session and
-uses the returned retrieval parameters when asked to "Check". A refusal is
-reported and clarified; the agent never configures, revokes or infers an
-identity from unrelated conversation. The operator's statement is explicit
-context, not automatic identity inference by the substrate.
+Charlie", and the agent calls `mpm_orientation` with `action=resolve`,
+`agent_id=charlie` and `project_dir=.` (or `mpm orientation resolve --agent
+charlie --project-dir . --json`). The registered workspace binding supplies
+the exact project; the working directory is never an identity source and an
+unregistered directory is refused `unbound_workspace`. It retains the
+resolved project and address for the current session and uses the returned
+retrieval parameters when asked to "Check", following `next_cursor` until
+`truncated` is false and reading/acknowledging each new actionable message
+explicitly. A refusal is reported and clarified; the agent never
+configures, revokes or infers an identity from unrelated conversation. The
+operator's statement is explicit context, not automatic identity inference
+by the substrate.
 
 ### 6.20 Workspace-derived project addressing
 

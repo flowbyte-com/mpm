@@ -1069,9 +1069,11 @@ COMMITMENT_ANCHORS = {
         "Unverified hypothesis — never a fact or lesson",
         "Never silently promote speculation into certainty.",
     ),
-    # 5. Discovery before use.
+    # 5. Discovery before use. The startup path names its exact routes;
+    # mpm_help remains the explicit last resort for operations not named.
     "discovery_first": (
-        "Discover unfamiliar operations with `mpm_help` action",
+        "`mpm_help` action `list` then `show` discovers any operation not "
+        "named here",
         "Do not mistake an undiscovered capability for a nonexistent one.",
     ),
     # 6. Event-driven maintenance of inherited knowledge.
@@ -1138,18 +1140,20 @@ COMMITMENT_ANCHORS = {
 #
 # Pigeonholes 003 conversational integration (2026-12-03) added the
 # operator opt-in orientation workflow to the block — the resolver call,
-# both CLI fallbacks, session retention and the refusal rule. The
-# measured block is 3597 bytes / 527 words; the ceiling is 4350
-# bytes / 640 words, again about 21% headroom. The instruction is the
-# minimum that carries the workflow into every host's always-on text,
-# including hosts whose tool surface lacks `mpm_orientation` and
-# `mpm_pigeonhole`.
+# both CLI fallbacks, session retention and the refusal rule.
+#
+# Issue #299 bootstrap/wake correction (2026-12-15) made that workflow
+# workspace-aware (--project-dir .), replaced help-catalogue discovery in
+# the startup path with exact CLI routes and cursor pagination, and named
+# the directive full-text and explicit wake-context fallback commands. The
+# measured block is 4592 bytes / 647 words; the ceiling is 4800 bytes / 680
+# words.
 #
 # The ceiling remains a backstop against runaway growth. If a future
 # genuinely essential instruction would exceed it, raise the ceiling
 # rather than mutilating the instruction.
-COMPACT_BLOCK_BYTE_CEILING = 4350
-COMPACT_BLOCK_WORD_CEILING = 640
+COMPACT_BLOCK_BYTE_CEILING = 4800
+COMPACT_BLOCK_WORD_CEILING = 680
 
 
 class CompactBlockSizeCeiling(unittest.TestCase):

@@ -3080,6 +3080,10 @@ func handleReadWakeContext(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, 
 		// resolution, a typed refusal, an operational failure and a
 		// budget-induced omission.
 		"orientation": data.Orientation,
+		// Active directive set in headline form and any per-read failures
+		// (issue #299): always present, non-nil arrays.
+		"active_directives": data.ActiveDirectives,
+		"read_failures":     data.ReadFailures,
 		// System health.
 		"audit_summary":      data.AuditSummary,
 		"epistemic_pressure": data.EpistemicPressure,
