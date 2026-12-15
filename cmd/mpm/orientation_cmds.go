@@ -47,6 +47,7 @@ import (
 	mpminternal "github.com/flowbyte-com/mpm-core"
 	"github.com/flowbyte-com/mpm-core/assignment"
 	"github.com/flowbyte-com/mpm-core/orientation"
+	"github.com/flowbyte-com/mpm-core/projectbinding"
 	"github.com/flowbyte-com/mpm-core/usererror"
 )
 
@@ -88,6 +89,9 @@ type orientationFlags struct {
 	addressSet bool
 	sessionID  string
 	sessionSet bool
+
+	projectDir    string
+	projectDirSet bool
 
 	current    bool
 	currentSet bool
@@ -202,6 +206,12 @@ func parseOrientationFlags(args []string) (*orientationFlags, error) {
 				return nil, err
 			}
 			f.sessionID, f.sessionSet = v, true
+		case "--project-dir":
+			v, err := take()
+			if err != nil {
+				return nil, err
+			}
+			f.projectDir, f.projectDirSet = v, true
 		case "--limit":
 			v, err := take()
 			if err != nil {
@@ -303,7 +313,7 @@ func orientationRevokeVerb(svc *orientation.Service, f *orientationFlags) (inter
 // session.
 func orientationResolveVerb(svc *orientation.Service, f *orientationFlags) (interface{}, error) {
 	params := orientationResolveParams(f)
-	res, err := svc.Resolve(params)
+	res, err := projectbinding.ResolveOrientation(svc.DB(), params, f.projectDir, f.projectDirSet)
 	if err != nil {
 		return nil, err
 	}
@@ -402,7 +412,15 @@ lease, no claim, no attempt, no merge and no execution.
                --agent <label> --project <cpj-id> [--json]
   resolve    resolve this agent's orientation (read-only)
                [--agent <label>] [--project <cpj-id>] [--address <addr>]
-               [--session-id <id>] [--json]
+               [--session-id <id>] [--project-dir <dir>] [--json]
+
+Workspace-aware resolve: --project-dir looks up an operator registration
+made with ` + "`mpm assignment bind-project`" + `. The registered cpj id is then
+supplied as the explicit project to this resolver. A git remote, a
+.mpm-project-id file, a path basename and an unregistered cwd never
+select a project; an unbound, ambiguous or conflicting binding is a typed
+refusal, never a fallback to the current orientation. Without
+--project-dir the legacy explicit / current behaviour is unchanged.
 
 Argument precedence: an explicit flag wins over the launch environment,
 and the environment wins over absent. The environment variables are

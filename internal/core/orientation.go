@@ -120,6 +120,26 @@ const (
 	// orientation field to stay inside the 32 KB budget. The field is
 	// recoverable through the resolver.
 	OrientationBudgetOmitted OrientationStatus = "budget_omitted"
+
+	// OrientationInvalidProjectDir: a workspace-aware resolve was asked
+	// for a project directory that is empty, missing or not a directory.
+	// It is distinct from an unbound workspace, which is a valid
+	// directory with no registration.
+	OrientationInvalidProjectDir OrientationStatus = "invalid_project_dir"
+
+	// OrientationUnboundWorkspace: the project directory has no operator
+	// registration. The workspace-aware path NEVER falls back to the
+	// agent's current orientation.
+	OrientationUnboundWorkspace OrientationStatus = "unbound_workspace"
+
+	// OrientationAmbiguousBinding: matching registrations point at
+	// several projects. The caller must select one explicitly.
+	OrientationAmbiguousBinding OrientationStatus = "ambiguous_binding"
+
+	// OrientationConflictingBinding: an explicit project was supplied and
+	// the workspace binding resolves to a different project. The
+	// workspace-aware path never silently changes mailbox scope.
+	OrientationConflictingBinding OrientationStatus = "conflicting_binding"
 )
 
 // Orientation bounds. The label and address bounds are the same ones the

@@ -192,6 +192,11 @@ func (s *Service) Resolve(params internal.OrientationResolveParams) (*internal.O
 	return internal.ResolveAgentOrientation(s.db, params)
 }
 
+// DB exposes the service's narrow substrate surface to a surface that
+// must compose this resolver with another READ-ONLY lookup in the same
+// snapshot (workspace-aware resolution). It grants no write capability.
+func (s *Service) DB() DB { return s.db }
+
 // ConfigureParams is one operator configuration request.
 type ConfigureParams struct {
 	// AgentID is the logical agent label. It is compared EXACTLY and is
