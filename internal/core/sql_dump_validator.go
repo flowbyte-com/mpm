@@ -221,6 +221,7 @@ var CanonicalMPMSchema = []string{
 	// migration in internal/core/migration_pigeonholes.go. Local-only,
 	// project-scoped correspondence; a dump declaring it is legitimate.
 	"pigeonhole_messages",
+	"project_bindings",
 	"project_names",
 	"projects",
 	"raw_memories",

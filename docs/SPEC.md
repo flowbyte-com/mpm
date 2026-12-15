@@ -3569,8 +3569,11 @@ select another one. The typed outcomes are `ok`,
 `missing_project_context`, `ambiguous_project`, `unknown_project`,
 `withdrawn_project`, `conflicting_configuration`,
 `stale_session_binding`, `invalid_project_context`,
-`invalid_address_context` and `invalid_session_context`. A refusal carries
-no project, no address and no retrieval instruction.
+`invalid_address_context`, `invalid_session_context`,
+`invalid_project_dir`, `unbound_workspace`, `ambiguous_binding` and
+`conflicting_binding` (the last four belong to the workspace-aware path
+of §6.20). A refusal carries no project, no address and no retrieval
+instruction.
 
 The session id is an **assertion**, never an identity selector: it is
 compared with the read-only `CurrentMPMSessionID()` and a mismatch is
@@ -3608,6 +3611,64 @@ uses the returned retrieval parameters when asked to "Check". A refusal is
 reported and clarified; the agent never configures, revokes or infers an
 identity from unrelated conversation. The operator's statement is explicit
 context, not automatic identity inference by the substrate.
+
+### 6.20 Workspace-derived project addressing
+
+This slice supplies an **explicit per-session project** to the orientation
+resolver. It does not derive a project from a path and does not add a
+second project registry, a name resolver, an access-control model or a
+gateway capability.
+
+An operator registers a local identity to an **existing live** `cpj-`
+project using the operator-only `mpm assignment` verbs:
+
+```
+mpm assignment bind-project --project-id <cpj-id> --dir <path> [--rebind] [--json]
+mpm assignment unbind-project --dir <path> [--json]
+mpm assignment list-bindings [--project-id <cpj-id>] [--json]
+mpm assignment resolve-binding --dir <path> [--json]
+```
+
+A Git repository is keyed by its **common Git directory** (so every
+linked worktree of that repository shares one registration); a non-Git
+directory is keyed by its canonical path with symlinks resolved. Several
+directories or repositories may be registered to one project. Moving a
+key to another project requires `--rebind`: the old row is withdrawn with
+attribution in the same transaction and is retained in `list-bindings`.
+No project is minted from a path.
+
+The ordinary session-facing flow reuses the existing resolver:
+
+```
+mpm orientation resolve --agent alpha --project-dir <dir> [--json]
+mpm call mpm_orientation --payload '{"action":"resolve","params":{"agent_id":"alpha","project_dir":"<dir>"}}'
+```
+
+The registered `cpj-` id is supplied as the **explicit project** to
+`ResolveAgentOrientation`; all other resolver rules (address assertion,
+session assertion, outstanding-count-only retrieval instruction, typed
+refusals) are unchanged. Without `--project-dir`/`project_dir` the legacy
+explicit and current-orientation behaviour is exactly as before, including
+`missing_agent_context`.
+
+A Git remote, an arbitrary `.mpm-project-id` file, a lifecycle `pj_` id,
+a directory basename and an unregistered cwd **never** select a project.
+They are not corroboration sources for selection. Binding outcomes are
+typed and visible:
+
+| Status | Meaning |
+|---|---|
+| `bound` | exactly one live registration matches (`resolve-binding`) |
+| `unbound_workspace` | no live registration matches; no fallback |
+| `ambiguous_binding` | matching registrations point at different projects |
+| `conflicting_binding` | an explicit project conflicts with the registration |
+| `invalid_project_dir` | the directory is empty, missing or not a directory |
+
+A refusal never carries a project id, address or retrieval instruction;
+an ambiguity carries a bounded candidate list. The same logical label in
+two registered projects resolves to two distinct project-qualified mailbox
+contexts. Reply scope is unchanged: replies inherit the original message's
+project and a cross-project mismatch is refused by storage.
 
 ## 7. Core Stability
 

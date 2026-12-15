@@ -3285,6 +3285,17 @@ func (dm *DatabaseManager) initUnifiedSchema() error {
 		return fmt.Errorf("continuity project model migration failed: %w", err)
 	}
 
+	// Workspace-derived project addressing: operator-registered bindings
+	// from a canonical local directory / git-repository identity to an
+	// existing project. Local-only (never in BaseTables) because it
+	// carries a foreign key to projects and must not leak across
+	// workspaces. Idempotent via the project_bindings_v1 sentinel,
+	// written last inside this same transaction.
+	if err := MigrateProjectBindings(tx); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("project bindings migration failed: %w", err)
+	}
+
 	// Pigeonholes 001: durable, project-scoped addressed correspondence.
 	//
 	// Same reasoning as the Continuity migrations above: local-only

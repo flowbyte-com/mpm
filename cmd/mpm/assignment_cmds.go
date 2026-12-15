@@ -44,6 +44,7 @@ import (
 
 	"github.com/flowbyte-com/mpm-core/assignment"
 	"github.com/flowbyte-com/mpm-core/dispatch"
+	"github.com/flowbyte-com/mpm-core/projectbinding"
 	"github.com/flowbyte-com/mpm-core/usererror"
 )
 
@@ -54,6 +55,10 @@ type assignmentFlags struct {
 	rootID    string
 	parentID  string
 	projectID string
+
+	// project bindings
+	dir    string
+	rebind bool
 
 	// addressing
 	recipient string
@@ -185,6 +190,14 @@ func handleAssignment(args []string) int {
 		return assignmentVerb(rest, assignmentVerbHandoff)
 	case "create-project":
 		return assignmentVerb(rest, assignmentVerbCreateProject)
+	case "bind-project":
+		return assignmentVerb(rest, assignmentVerbBindProject)
+	case "unbind-project":
+		return assignmentVerb(rest, assignmentVerbUnbindProject)
+	case "list-bindings":
+		return assignmentVerb(rest, assignmentVerbListBindings)
+	case "resolve-binding":
+		return assignmentVerb(rest, assignmentVerbResolveBinding)
 	case "create-root":
 		return assignmentVerb(rest, assignmentVerbCreateRoot)
 	case "record-approval":
@@ -210,7 +223,8 @@ func handleAssignment(args []string) int {
 		usererror.Error("mpm assignment: unknown verb %q\n"+
 			"available verbs: inbox, show, history, tree, lineage, deliver, acknowledge, accept,\n"+
 			"  refuse, claim, renew, start, complete, delegate, cancel, note,\n"+
-			"  record-review, handoff, create-project, create-root, record-approval,\n"+
+			"  record-review, handoff, create-project, bind-project, unbind-project,\n"+
+			"  list-bindings, resolve-binding, create-root, record-approval,\n"+
 			"  supersede,\n"+
 			"  execute, execute-review, capture-review-evidence,\n"+
 			"  dispatch, dispatch-status", sub)
@@ -291,7 +305,9 @@ func assignmentParseFlags(args []string) (*assignmentFlags, error) {
 	id := fs.String("id", "", "the assignment id")
 	rootID := fs.String("root-id", "", "the root of the delegation tree")
 	parentID := fs.String("parent-id", "", "the assignment being delegated from")
-	projectID := fs.String("project-id", "", "the project the work belongs to")
+	projectID := fs.String("project-id", "", "the project the work belongs to; for bind-project, the cpj being registered")
+	dir := fs.String("dir", "", "project binding: a local project directory or repository path")
+	rebind := fs.Bool("rebind", false, "project binding: explicitly move a registered key to another project")
 	recipient := fs.String("recipient", "", "the address the work is addressed to")
 	actor := fs.String("actor", "", "who is writing the row (attribution, not identity)")
 	actorKind := fs.String("actor-kind", "", "the kind of the writer (agent, operator, runtime)")
@@ -365,6 +381,8 @@ func assignmentParseFlags(args []string) (*assignmentFlags, error) {
 		rootID:               *rootID,
 		parentID:             *parentID,
 		projectID:            *projectID,
+		dir:                  *dir,
+		rebind:               *rebind,
 		recipient:            *recipient,
 		actor:                *actor,
 		actorKind:            *actorKind,
@@ -541,6 +559,23 @@ func assignmentRender(out interface{}, asJSON bool) int {
 			fmt.Printf("  %s  %-18s %-18s %s\n", a.ID, a.State, a.EffectiveState, a.Title)
 		}
 		fmt.Printf("\n%d assignment(s)  %d lineage(s)\n", len(v.Assignments), len(v.Lineages))
+	case *projectBindingCreation:
+		state := "already registered"
+		if v.Created {
+			state = "registered"
+		}
+		fmt.Printf("%s -> %s  %s\n", v.Binding.BindingKey, v.Binding.ProjectID, state)
+	case *projectbinding.Resolved:
+		fmt.Printf("%s  %s\n", v.Status, v.BindingKey)
+		if v.ProjectID != "" {
+			fmt.Printf("  project   : %s\n", v.ProjectID)
+		}
+		if len(v.Candidates) > 0 {
+			fmt.Printf("  candidates: %s\n", strings.Join(v.Candidates, ", "))
+		}
+		if v.Reason != "" {
+			fmt.Printf("  reason    : %s\n", v.Reason)
+		}
 	case *assignment.Supersession:
 		fmt.Printf("%s\n", v.ID)
 		fmt.Printf("  superseded : %s (attempt %s)\n", v.SupersededTaskID, v.AttemptID)
@@ -743,6 +778,78 @@ func assignmentVerbCreateProject(store *assignment.Store, f *assignmentFlags) (i
 	return &projectCreation{Project: project, Created: created}, nil
 }
 
+// projectBindingCreation is the operator-visible result of a binding
+// registration. Created=false means the same key was already registered
+// to the same project (idempotent).
+type projectBindingCreation struct {
+	Binding *projectbinding.Binding `json:"binding"`
+	Created bool                    `json:"created"`
+}
+
+func bindingStore() (*projectbinding.Store, error) {
+	dm := getDBConcrete()
+	if dm == nil {
+		return nil, fmt.Errorf("database unavailable")
+	}
+	return projectbinding.NewStore(dm), nil
+}
+
+// assignmentVerbBindProject registers a canonical directory / repository
+// identity to an existing live project. It is an OPERATOR verb and is
+// absent from the agent-facing tool registry.
+func assignmentVerbBindProject(_ *assignment.Store, f *assignmentFlags) (interface{}, error) {
+	store, err := bindingStore()
+	if err != nil {
+		return nil, err
+	}
+	binding, created, err := store.Bind(
+		assignment.NewLocalOperatorAuthority(assignmentOperatorName(f)),
+		f.projectID, f.dir, f.rebind)
+	if err != nil {
+		return nil, err
+	}
+	return &projectBindingCreation{Binding: binding, Created: created}, nil
+}
+
+// assignmentVerbUnbindProject withdraws the exact live registration for
+// a directory. Withdrawn rows are retained, so the change is visible.
+func assignmentVerbUnbindProject(_ *assignment.Store, f *assignmentFlags) (interface{}, error) {
+	store, err := bindingStore()
+	if err != nil {
+		return nil, err
+	}
+	withdrawn, err := store.Unbind(
+		assignment.NewLocalOperatorAuthority(assignmentOperatorName(f)), f.dir)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]interface{}{"withdrawn": withdrawn, "directory": f.dir}, nil
+}
+
+// assignmentVerbListBindings lists registrations including withdrawn
+// rows, so a rebind can be audited.
+func assignmentVerbListBindings(_ *assignment.Store, f *assignmentFlags) (interface{}, error) {
+	store, err := bindingStore()
+	if err != nil {
+		return nil, err
+	}
+	bindings, err := store.List(f.projectID)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]interface{}{"bindings": bindings}, nil
+}
+
+// assignmentVerbResolveBinding is a read-only lookup, not a project
+// selector: it never creates a project or an orientation.
+func assignmentVerbResolveBinding(_ *assignment.Store, f *assignmentFlags) (interface{}, error) {
+	store, err := bindingStore()
+	if err != nil {
+		return nil, err
+	}
+	return store.Resolve(f.dir)
+}
+
 // assignmentVerbCreateRoot is the OPERATOR's verb.
 //
 // It is here and not in the registry: the agent-facing surface has no
@@ -906,6 +1013,15 @@ EXECUTION (PR 3, explicit invocation only)
 
 OPERATOR ONLY
   create-project    create a project identity (cpj- + 16 lowercase hex)
+  bind-project      register a local directory / repository identity to an
+                    existing live project (--project-id <cpj> --dir <path>,
+                    [--rebind]); several directories/repos may bind to one
+                    project; a git worktree shares its repository's binding
+  unbind-project    withdraw the exact registration for --dir (retained,
+                    visible in list-bindings)
+  list-bindings     list registrations, including withdrawn ones
+  resolve-binding   read-only: bound | unbound_workspace | ambiguous_binding
+                    for --dir
   create-root       create the top-level work order
   record-approval   record an externally verified approval
   supersede         record an operator-authorised recovery lineage and
@@ -921,6 +1037,13 @@ DISPATCH (PR 4, OFF unless the operator enables it)
 Common flags:
   --id, --root-id, --parent-id, --project-id, --recipient, --actor
   --epoch, --owner, --lease-seconds, --note, --json
+
+Project-addressing flags:
+  --dir, --rebind, --project-id
+  ` + "`mpm orientation resolve --project-dir <dir>`" + ` uses the registration
+  made by bind-project to supply the exact cpj id to the orientation
+  resolver. A git remote, a .mpm-project-id file, a path basename and an
+  unregistered cwd never select a project.
 
 List-valued flags:
   --permitted-operation, --eligible-recipient, --state

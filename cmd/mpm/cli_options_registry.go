@@ -169,7 +169,7 @@ func init() {
 		// cmd/mpm/orientation_cmds.go; an unregistered option would be
 		// refused by the router before the verb ran.
 		"orientation": {"json", "j", "agent", "project", "address", "session-id",
-			"current", "limit"},
+			"current", "limit", "project-dir"},
 		// Continuity 001 PR 2. The vocabulary is the flag registrations
 		// in cmd/mpm/assignment_cmds.go; the drift test derives it
 		// from that source, so the two cannot disagree.
@@ -184,14 +184,14 @@ func init() {
 			// operator's explicit switch. A MISSING file means the
 			// dispatcher is off.
 			"action", "actor", "actor-kind", "agent", "attempt", "awaiting-action", "base-sha",
-			"dispatch-config",
+			"dir", "dispatch-config",
 			"eligible-recipient", "epoch", "evidence", "evidence-ref",
 			"findings-sha256", "head-sha", "id", "idempotency-key",
 			"brief", "issue-ref", "json", "justification", "lease-seconds", "limit", "max-concurrency",
 			"max-depth", "max-resource-units", "max-tasks", "model", "note",
 			"objective", "owner", "parent-id", "payload",
 			"permitted-operation",
-			"pr-ref", "project-id", "recipient", "reference",
+			"pr-ref", "project-id", "recipient", "reference", "rebind",
 			"replacement-objective", "replacement-recipient", "replacement-title", "replacement-units",
 			"require-quiescence", "resource-units",
 			"reviewed-sha", "reviewer-objective", "reviewer-recipient", "reviewer-title", "reviewer-units",
