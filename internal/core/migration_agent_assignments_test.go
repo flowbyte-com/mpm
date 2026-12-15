@@ -1003,7 +1003,8 @@ func TestAgentAssignmentAT8RestoreAllowList(t *testing.T) {
 		if name == "agent_tasks" || name == "agent_task_events" || name == "agent_task_sessions" ||
 			name == "agent_task_supersessions" || name == "pigeonhole_messages" ||
 			name == "agent_orientations" || name == "activation_attempts" ||
-			name == "activation_epochs" || name == "activation_requests" ||
+			name == "activation_epochs" || name == "activation_occupancy" ||
+			name == "activation_requests" ||
 			// Workspace-derived project addressing (baseline 7027421e) adds
 			// project_bindings later; reproduce the pre-Continuity baseline
 			// by removing it too. The assertion's purpose is unchanged.

@@ -1170,20 +1170,23 @@ Use when: you need to leave an addressed message for another stable agent addres
 	},
 	{
 		Name:        "mpm_activation",
-		Description: `RCN-003B3 S1 assignment-independent activation ledger. request creates a durable, retry-stable activation request ONLY after transactionally verifying an existing Omega-sent message in the fixed project, addressed to the orientation-resolved target and still pending; it returns a req- receipt and a durable epoch. status is a bounded read-only projection. No assignment FK, no lease mutation, no scheduler handler, no runtime launch and no gateway expansion. Claiming and completion are scheduler-owned primitives and are NOT exposed as actions. A request never confers execution authority.`,
+		Description: `RCN-003B3 activation ledger (S1) plus the S2 occupancy prerequisite. request creates a durable, retry-stable activation request ONLY after transactionally verifying an existing Omega-sent message in the fixed project, addressed to the orientation-resolved target and still pending; status is a bounded read-only projection. occupancy_register/occupancy_release/occupancy_status manage the exact-owner, project-qualified runtime occupancy record; occupancy_reconcile fails closed because no runtime evidence probe is wired at this slice. No assignment FK, no lease mutation, no scheduler handler, no runtime launch and no gateway expansion. Claiming, completion and automatic activation remain scheduler-owned and disabled by default. A request or occupancy record never confers execution authority.`,
 		Schema: json.RawMessage(`{
 			"type": "object",
 			"properties": {
-				"action": {"type": "string", "enum": ["request","status"]},
+				"action": {"type": "string", "enum": ["request","status","occupancy_register","occupancy_release","occupancy_reconcile","occupancy_status"]},
 				"params": {
 					"type": "object",
 					"properties": {
 						"project_id":      {"type": "string", "description": "Exact cpj- project id; must equal the fixed institutional project."},
 						"target":          {"type": "string", "description": "Operator-registered logical agent label."},
 						"message_id":      {"type": "string", "description": "Existing durable msg- id, Omega-sent and pending."},
-						"reason":          {"type": "string", "description": "Bounded request reason."},
+						"reason":          {"type": "string", "description": "Bounded request, release or reconciliation reason."},
 						"idempotency_key": {"type": "string", "description": "Stable 1..128 byte retry key."},
-						"receipt":         {"type": "string", "description": "req- receipt for status."}
+						"receipt":         {"type": "string", "description": "req- receipt for status, occ- receipt for occupancy actions."},
+						"owner":           {"type": "string", "description": "Exact registering owner identity; no inferred authority."},
+						"native_session_id": {"type": "string", "description": "Explicit native session identity for occupancy."},
+						"epoch":           {"type": "integer", "description": "Fencing epoch from activation_epochs for fenced release."}
 					},
 					"additionalProperties": false
 				}

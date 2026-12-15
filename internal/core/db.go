@@ -3376,6 +3376,16 @@ func (dm *DatabaseManager) initUnifiedSchema() error {
 		return fmt.Errorf("activation ledger migration failed: %w", err)
 	}
 
+	// RCN-003B3 S2: the occupancy prerequisite. Local-only, created after
+	// the activation ledger (its epoch counter is the sole fence source),
+	// idempotent via the activation_occupancy_v1 sentinel written last in
+	// this transaction. It carries no assignment, lease, process or
+	// time-derived authority; liveness is an injected evidence probe.
+	if err := MigrateActivationOccupancy(tx); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("activation occupancy migration failed: %w", err)
+	}
+
 	// Continuity 001 recovery: the immutable supersession lineage.
 	//
 	// Same reasoning again: local-only, created here rather than in
