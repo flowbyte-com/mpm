@@ -170,6 +170,7 @@ var CanonicalMPMSchema = []string{
 	// migration (not BaseTables), and a dump declaring them is legitimate.
 	"activation_attempts",
 	"activation_epochs",
+	"activation_occupancy",
 	"activation_requests",
 	"admission_log",
 	"artifact_provenance",

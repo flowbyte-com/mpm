@@ -11,6 +11,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -78,9 +79,38 @@ func handleMpmActivation(dm mpminternal.CoreDB, _ mpminternal.ActiveContext, pay
 		return activationRequest(dm, params)
 	case "status":
 		return activationStatus(dm, params)
+	case "occupancy_register":
+		return activationOccupancyCall(dm, params, mpminternal.RegisterActivationOccupancy)
+	case "occupancy_release":
+		return activationOccupancyCall(dm, params, mpminternal.ReleaseActivationOccupancy)
+	case "occupancy_reconcile":
+		// No runtime evidence probe is wired at this slice: reconciliation
+		// fails closed until the scheduler-owned handler supplies one.
+		return activationOccupancyCall(dm, params, func(d mpminternal.CoreDB, p map[string]interface{}) (map[string]interface{}, error) {
+			return mpminternal.ReconcileActivationOccupancy(d, p, nil)
+		})
+	case "occupancy_status":
+		return activationOccupancyCall(dm, params, mpminternal.ActivationOccupancyStatus)
 	default:
-		return nil, fmt.Errorf("unknown action %q for mpm_activation. Valid actions include request, status", action)
+		return nil, fmt.Errorf("unknown action %q for mpm_activation. Valid actions include request, status, occupancy_register, occupancy_release, occupancy_reconcile, occupancy_status", action)
 	}
+}
+
+// activationOccupancyCall converts a typed core refusal into the same
+// typed shape used by the rest of mpm_activation. Unexpected errors remain
+// errors; a refusal is a successful tool response with success=false.
+func activationOccupancyCall(dm mpminternal.CoreDB, params map[string]interface{}, fn func(mpminternal.CoreDB, map[string]interface{}) (map[string]interface{}, error)) (interface{}, error) {
+	out, err := fn(dm, params)
+	if err == nil {
+		return out, nil
+	}
+	var oe *mpminternal.OccupancyError
+	if errors.As(err, &oe) {
+		return map[string]interface{}{
+			"success": false, "status": oe.Code, "reason": oe.Code, "detail": oe.Detail,
+		}, nil
+	}
+	return nil, err
 }
 
 // existingActivationReceipt returns the durable receipt bound to a retry key.
