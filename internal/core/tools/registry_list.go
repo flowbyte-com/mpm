@@ -1181,13 +1181,12 @@ Use when: you need to leave an addressed message for another stable agent addres
 						"project_id":      {"type": "string", "description": "Exact cpj- project id; must equal the fixed institutional project."},
 						"target":          {"type": "string", "description": "Operator-registered logical agent label."},
 						"message_id":      {"type": "string", "description": "Existing durable msg- id, Omega-sent and pending."},
-						"reason":          {"type": "string", "description": "Bounded request reason."},
+						"reason":          {"type": "string", "description": "Bounded request, release or reconciliation reason."},
 						"idempotency_key": {"type": "string", "description": "Stable 1..128 byte retry key."},
 						"receipt":         {"type": "string", "description": "req- receipt for status, occ- receipt for occupancy actions."},
-					"owner":           {"type": "string", "description": "Exact registering owner identity; no inferred authority."},
-					"native_session_id": {"type": "string", "description": "Explicit native session identity for occupancy."},
-					"epoch":           {"type": "integer", "description": "Fencing epoch from activation_epochs for fenced release."},
-					"reason":          {"type": "string", "description": "Bounded release/reconciliation reason."}
+						"owner":           {"type": "string", "description": "Exact registering owner identity; no inferred authority."},
+						"native_session_id": {"type": "string", "description": "Explicit native session identity for occupancy."},
+						"epoch":           {"type": "integer", "description": "Fencing epoch from activation_epochs for fenced release."}
 					},
 					"additionalProperties": false
 				}

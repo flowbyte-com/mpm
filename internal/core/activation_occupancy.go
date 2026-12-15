@@ -12,6 +12,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -58,6 +59,48 @@ const (
 // OccupancySessionProbe is supplied by the owning runtime. A nil probe, an
 // error, or an unknown result all mean "cannot verify" and fail closed.
 type OccupancySessionProbe func(projectID, owner, nativeSessionID string) (OccupancySessionState, error)
+
+// occupancyEpochParam accepts the integral numeric shapes that actually
+// reach a tool handler: Go integers from internal callers and float64 /
+// json.Number from the CLI and MCP JSON boundaries. A bare .(int64)
+// assertion made release unreachable for every legitimate JSON caller.
+func occupancyEpochParam(v interface{}) (int64, error) {
+	refuse := func() (int64, error) {
+		return 0, occupancyRefuse("invalid_input", "epoch must be a positive integer")
+	}
+	var n int64
+	switch x := v.(type) {
+	case int:
+		n = int64(x)
+	case int32:
+		n = int64(x)
+	case int64:
+		n = x
+	case float32:
+		f := float64(x)
+		if f != float64(int64(f)) {
+			return refuse()
+		}
+		n = int64(f)
+	case float64:
+		if x != float64(int64(x)) {
+			return refuse()
+		}
+		n = int64(x)
+	case json.Number:
+		i, err := x.Int64()
+		if err != nil {
+			return refuse()
+		}
+		n = i
+	default:
+		return refuse()
+	}
+	if n < 1 {
+		return refuse()
+	}
+	return n, nil
+}
 
 func occupancyText(params map[string]interface{}, key string, max int) (string, error) {
 	v, _ := params[key].(string)
@@ -263,9 +306,9 @@ func ReleaseActivationOccupancy(dm CoreDB, params map[string]interface{}) (map[s
 	if len([]byte(reason)) > 128 {
 		return nil, occupancyRefuse("invalid_input", "reason must be at most 128 bytes")
 	}
-	epoch, ok := params["epoch"].(int64)
-	if !ok || epoch < 1 {
-		return nil, occupancyRefuse("invalid_input", "epoch must be a positive integer")
+	epoch, err := occupancyEpochParam(params["epoch"])
+	if err != nil {
+		return nil, err
 	}
 
 	_, _, _, curOwner, curSession, curState, _, curEpoch, found, err := occupancyRow(dm, projectID, receipt)
