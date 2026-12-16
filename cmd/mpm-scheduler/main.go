@@ -229,9 +229,11 @@ func main() {
 	s.RegisterTickHandler("dispatch",
 		scheduler.NewDispatchTickHandler(dm, logger).TickHandler())
 	// agent_activation → RCN-003B3 scheduler-owned activation handler.
-	// Inert by default (activation.enabled=0) and no production launcher is
-	// wired in this slice; enabling without a later controlled-launch slice
-	// fails closed without claiming. See internal/scheduler/activation_handler.go.
+	// Inert by default (activation.enabled=0). When enabled, the production
+	// OpenCode launcher is built from the fixed operator configuration
+	// (MPM_ACTIVATION_LAUNCH_CONFIG / activation-launch.json); missing or
+	// invalid configuration fails closed without claiming.
+	// See internal/scheduler/activation_handler.go and package activationlaunch.
 	s.RegisterTickHandler("agent_activation",
 		scheduler.NewActivationTickHandler(dm, logger).TickHandler())
 

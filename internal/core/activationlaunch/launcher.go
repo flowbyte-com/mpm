@@ -1,0 +1,258 @@
+// activationlaunch/launcher.go — RCN-003B3 production OpenCode launcher.
+//
+// This is the narrow production implementation of core.ActivationLauncher.
+// It uses the existing supported opencode.Runtime (caller-minted session
+// id, allow-listed agent definition, exact workspace) and fixed operator
+// configuration. It never accepts commands, paths, models, environment,
+// credentials or prompts from correspondence/request fields.
+//
+// The launcher proves its preconditions BEFORE spawning:
+//   - configured target/agent/workspace/model/timeout are exact and bounded;
+//   - the workspace is operator-registered to the exact request project and
+//     the canonical orientation address matches the request;
+//   - the exact-owner occupancy fence is active (`occupied`, matching id,
+//     project, address, owner, native session id and epoch);
+//   - the configured OpenCode agent definition exists before any session
+//     is created.
+//
+// After the runtime returns, it verifies the native session's OWN report:
+// exact requested session id, configured agent, exact workspace directory,
+// model (when configured), and terminal outcome. A spawned process or exit
+// code is never treated as proof of a successful agent session. Wrong or
+// missing identity/outcome is an AMBIGUOUS error (not ErrActivationLaunchNotStarted)
+// so the scheduler records a hard barrier and keeps occupancy occupied.
+package activationlaunch
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+
+	core "github.com/flowbyte-com/mpm-core"
+	"github.com/flowbyte-com/mpm-core/config"
+	oc "github.com/flowbyte-com/mpm-core/opencode"
+	"github.com/flowbyte-com/mpm-core/projectbinding"
+)
+
+// Launcher is the production OpenCode ActivationLauncher.
+type Launcher struct {
+	dm        core.CoreDB
+	cfg       Config
+	opencode  string
+	stateBase string
+}
+
+// New validates the configuration, resolves the OpenCode binary and builds
+// the production launcher. Errors here are pre-launch configuration faults.
+func New(dm core.CoreDB, cfg Config) (*Launcher, error) {
+	if dm == nil {
+		return nil, errors.New("activation launcher: database is required")
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("activation launcher config invalid: %w", err)
+	}
+	bin := cfg.OpenCodeBin
+	if bin == "" {
+		bin = os.Getenv(oc.EnvOpenCodeBin)
+	}
+	if bin == "" {
+		bin = "opencode"
+	}
+	resolved, err := resolveExecutable(bin)
+	if err != nil {
+		return nil, fmt.Errorf("activation launcher: %w", err)
+	}
+	base := filepath.Join(config.GetMPMDir(), "opencode", "activations")
+	return &Launcher{
+		dm:        dm,
+		cfg:       cfg,
+		opencode:  resolved,
+		stateBase: base,
+	}, nil
+}
+
+func resolveExecutable(name string) (string, error) {
+	if filepath.IsAbs(name) {
+		info, err := os.Stat(name)
+		if err != nil {
+			return "", fmt.Errorf("runtime binary is not usable: %w", err)
+		}
+		if info.IsDir() || info.Mode()&0o111 == 0 {
+			return "", errors.New("runtime binary is not an executable file")
+		}
+		return name, nil
+	}
+	p, err := exec.LookPath(name)
+	if err != nil {
+		return "", fmt.Errorf("runtime binary was not found on PATH: %w", err)
+	}
+	return p, nil
+}
+
+// LaunchActivation implements core.ActivationLauncher.
+func (l *Launcher) LaunchActivation(ctx context.Context, req core.ActivationLaunchRequest) (core.ActivationLaunchResult, error) {
+	if l == nil || l.dm == nil {
+		return core.ActivationLaunchResult{}, notStarted("launcher is not configured")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tcfg, ok := l.cfg.Targets[req.Target]
+	if !ok {
+		return core.ActivationLaunchResult{}, notStarted("target is not in the operator launch allowlist")
+	}
+	if !core.ValidOrientationProjectID(req.ProjectID) {
+		return core.ActivationLaunchResult{}, notStarted("project id is not an exact cpj- identifier")
+	}
+	if req.Address == "" || hasControl(req.Address) || len(req.Address) > core.OrientationMaxAddressBytes {
+		return core.ActivationLaunchResult{}, notStarted("canonical address identity is invalid")
+	}
+	if req.Owner != core.ActivationSchedulerOwner {
+		return core.ActivationLaunchResult{}, notStarted("owner is not the exact scheduler owner")
+	}
+	if req.NativeSessionID == "" || hasControl(req.NativeSessionID) || len(req.NativeSessionID) > core.OrientationMaxSessionIDBytes {
+		return core.ActivationLaunchResult{}, notStarted("native session id is invalid")
+	}
+	if req.OccupancyID == "" || req.OccupancyEpoch < 1 {
+		return core.ActivationLaunchResult{}, notStarted("exact-owner occupancy fence is required")
+	}
+
+	// Re-verify the workspace is the exact canonical directory now (the
+	// filesystem may have changed since config load).
+	canonical, err := core.CanonicalizeLocalPath(tcfg.Workspace)
+	if err != nil || canonical != tcfg.Workspace {
+		return core.ActivationLaunchResult{}, notStarted("configured workspace is no longer the exact canonical directory")
+	}
+	info, err := os.Stat(canonical)
+	if err != nil || !info.IsDir() {
+		return core.ActivationLaunchResult{}, notStarted("configured workspace is not an existing directory")
+	}
+
+	// Workspace must be operator-registered to this exact project, and the
+	// canonical target orientation must resolve to the exact request address.
+	orientation, err := projectbinding.ResolveOrientation(l.dm, core.OrientationResolveParams{
+		AgentID: req.Target, AgentIDSet: true,
+		ProjectID: req.ProjectID, ProjectIDSet: true,
+	}, tcfg.Workspace, true)
+	if err != nil {
+		return core.ActivationLaunchResult{}, notStarted("workspace binding/orientation resolution failed")
+	}
+	if orientation == nil || !orientation.Success || !orientation.ProjectLive ||
+		orientation.ProjectID != req.ProjectID || orientation.Address != req.Address ||
+		orientation.AgentID != req.Target {
+		return core.ActivationLaunchResult{}, notStarted("workspace is not registered to the exact project/target/address")
+	}
+
+	if err := l.verifyOccupancyFence(req); err != nil {
+		return core.ActivationLaunchResult{}, err
+	}
+
+	root := filepath.Join(l.stateBase, req.ProjectID, req.Target)
+	rt, err := oc.NewRuntime(oc.Config{
+		Root:          root,
+		OpenCodeBin:   l.opencode,
+		Model:         tcfg.Model,
+		AllowedAgents: []string{tcfg.Agent},
+		Timeout:       tcfg.Timeout(),
+	})
+	if err != nil {
+		return core.ActivationLaunchResult{}, notStarted("runtime state initialization failed")
+	}
+	if err := rt.VerifyAgent(ctx, tcfg.Agent); err != nil {
+		return core.ActivationLaunchResult{}, notStarted("configured runtime agent is not available")
+	}
+	if ctx.Err() != nil {
+		return core.ActivationLaunchResult{}, notStarted("context cancelled before runtime spawn")
+	}
+	// Re-check immediately before spawn after the bounded agent verification
+	// command. If the occupancy fence was released/changed concurrently, do
+	// not launch blind.
+	if err := l.verifyOccupancyFence(req); err != nil {
+		return core.ActivationLaunchResult{}, err
+	}
+
+	prompt := tcfg.Prompt(req.Target)
+	title := "MPM activation " + req.Target
+	res, launchErr := rt.Launch(ctx, oc.LaunchRequest{
+		SessionID: req.NativeSessionID,
+		Agent:     tcfg.Agent,
+		Workspace: tcfg.Workspace,
+		Title:     title,
+		Prompt:    prompt,
+	})
+	if launchErr != nil {
+		var le *oc.LaunchError
+		if errors.As(launchErr, &le) {
+			if le.RunFailure == oc.LaunchStartFailed && !le.StateObserved {
+				return core.ActivationLaunchResult{}, notStarted("runtime command could not start")
+			}
+			// Timeout, cancellation, exit failure or unreadable session
+			// report after the command started is ambiguous: preserve the
+			// hard barrier and never claim success from a spawned process.
+			return core.ActivationLaunchResult{}, fmt.Errorf("activation launch outcome is ambiguous: %s", le.Error())
+		}
+		// Launch returns a non-LaunchError only for pre-run verification
+		// failures (the run itself failed before spawning did not happen).
+		return core.ActivationLaunchResult{}, notStarted("runtime pre-launch verification failed")
+	}
+	if res == nil || res.State == nil {
+		return core.ActivationLaunchResult{}, errors.New("activation launch outcome is ambiguous: runtime produced no session state")
+	}
+	state := res.State
+	if res.SessionID != req.NativeSessionID || state.ID != req.NativeSessionID {
+		return core.ActivationLaunchResult{}, errors.New("activation launch outcome is ambiguous: native session id binding mismatch")
+	}
+	if state.Agent != tcfg.Agent {
+		return core.ActivationLaunchResult{}, errors.New("activation launch outcome is ambiguous: runtime reported a different agent definition")
+	}
+	if filepath.Clean(state.Location.Directory) != tcfg.Workspace {
+		return core.ActivationLaunchResult{}, errors.New("activation launch outcome is ambiguous: runtime reported a different workspace directory")
+	}
+	if tcfg.Model != "" && !modelMatches(tcfg.Model, state.Model) {
+		return core.ActivationLaunchResult{}, errors.New("activation launch outcome is ambiguous: runtime reported a different model")
+	}
+	switch state.Outcome {
+	case "succeeded":
+		return core.ActivationLaunchResult{State: core.ActivationLaunchSucceeded}, nil
+	case "failed", "interrupted":
+		return core.ActivationLaunchResult{State: core.ActivationLaunchFailed}, nil
+	case "":
+		return core.ActivationLaunchResult{}, errors.New("activation launch outcome is ambiguous: runtime reported no terminal session outcome")
+	default:
+		return core.ActivationLaunchResult{}, errors.New("activation launch outcome is ambiguous: unrecognised runtime session outcome")
+	}
+}
+
+func (l *Launcher) verifyOccupancyFence(req core.ActivationLaunchRequest) error {
+	var n int
+	err := l.dm.QueryRowTracked(
+		`SELECT COUNT(*) FROM activation_occupancy
+		  WHERE id = ? AND project_id = ? AND address = ? AND owner = ?
+		    AND native_session_id = ? AND state = 'occupied' AND epoch = ?`,
+		req.OccupancyID, req.ProjectID, req.Address, req.Owner,
+		req.NativeSessionID, req.OccupancyEpoch,
+	).Scan(&n)
+	if err != nil || n != 1 {
+		return notStarted("exact-owner occupancy fence is not active")
+	}
+	return nil
+}
+
+func modelMatches(want string, got oc.SessionModel) bool {
+	if got.ID == "" {
+		return false
+	}
+	if i := strings.Index(want, "/"); i > 0 {
+		provider, id := want[:i], want[i+1:]
+		return got.ProviderID == provider && got.ID == id
+	}
+	return got.ID == want
+}
+
+func notStarted(detail string) error {
+	return fmt.Errorf("%w: %s", core.ErrActivationLaunchNotStarted, detail)
+}

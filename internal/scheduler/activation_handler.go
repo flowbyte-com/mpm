@@ -5,19 +5,22 @@
 //
 //	activation.enabled = 0 (default/absent -> off)
 //
-// Even when enabled, this slice ships NO production launcher: a missing
-// launcher is a fail-closed fault and the handler claims nothing. Controlled
-// launch and end-to-end enablement are subsequent slices. The handler reads
-// its bounded limits from system_config on every tick (with env fallback via
-// GetConfigInt):
+// When enabled, the production OpenCode launcher is built from the fixed
+// operator configuration file (MPM_ACTIVATION_LAUNCH_CONFIG or
+// <MPM data root>/activation-launch.json, see core/activationlaunch). A
+// missing or invalid config is a fail-closed fault and the handler claims
+// nothing. The handler reads its bounded limits from system_config on every
+// tick (with env fallback via GetConfigInt):
 //
 //	activation.enabled                 0 = off (DEFAULT)
 //	activation.max_inflight            default 1
 //	activation.min_interval_seconds    default 60
 //	activation.max_queue               default 50
 //
-// A fault is logged and swallowed like the other scheduler tick handlers;
-// one broken activation configuration cannot stop the scheduler's other work.
+// The configured target keys are the narrow activation allowlist; absent or
+// invalid config means no target is allowed. A fault is logged and
+// swallowed like the other scheduler tick handlers; one broken activation
+// configuration cannot stop the scheduler's other work.
 package scheduler
 
 import (
@@ -26,6 +29,7 @@ import (
 	"time"
 
 	core "github.com/flowbyte-com/mpm-core"
+	"github.com/flowbyte-com/mpm-core/activationlaunch"
 )
 
 const (
@@ -49,9 +53,10 @@ type ActivationTickHandler struct {
 	allowlist []string
 }
 
-// NewActivationTickHandler constructs the activation handler. It has no
-// launcher in this slice, so enabling the config without a subsequent
-// controlled-launch slice still fails closed.
+// NewActivationTickHandler constructs the activation handler. Tests may
+// inject a controlled launcher; production leaves launcher nil so each
+// enabled tick builds the production OpenCode launcher from fixed operator
+// configuration and fails closed if that configuration is unavailable.
 func NewActivationTickHandler(dm *core.DatabaseManager, logger *slog.Logger) *ActivationTickHandler {
 	if logger == nil {
 		logger = slog.Default()
@@ -76,10 +81,25 @@ func (h *ActivationTickHandler) TickHandler() func(ctx context.Context) error {
 			// occupancy/launcher state.
 			return nil
 		}
-		if h.launcher == nil {
-			h.logger.Error("activation handler is enabled but no launcher is configured; refusing to claim",
-				"reason", "controlled launch is not wired in this slice")
-			return nil
+		launcher := h.launcher
+		allowlist := h.allowlist
+		if launcher == nil {
+			cfgPath := activationlaunch.DefaultConfigPath()
+			cfg, cfgErr := activationlaunch.LoadConfig(cfgPath)
+			if cfgErr != nil {
+				h.logger.Error("activation handler is enabled but its launcher configuration is unavailable; refusing to claim",
+					"config_path", cfgPath, "err", cfgErr)
+				return nil
+			}
+			prodLauncher, newErr := activationlaunch.New(h.dm, cfg)
+			if newErr != nil {
+				h.logger.Error("activation handler could not initialize its production launcher; refusing to claim",
+					"config_path", cfgPath, "err", newErr)
+				return nil
+			}
+			launcher = prodLauncher
+			// The narrow configured target keys are the production allowlist.
+			allowlist = cfg.TargetNames()
 		}
 		maxInflight := h.dm.GetConfigInt(ActivationMaxInflightKey, defaultActivationMaxInflight)
 		if maxInflight < 1 {
@@ -101,7 +121,6 @@ func (h *ActivationTickHandler) TickHandler() func(ctx context.Context) error {
 		if probe == nil {
 			probe = core.DefaultOccupancySessionProbe()
 		}
-		allowlist := h.allowlist
 		if len(allowlist) == 0 {
 			allowlist = []string{"alpha", "charlie"}
 		}
@@ -113,7 +132,7 @@ func (h *ActivationTickHandler) TickHandler() func(ctx context.Context) error {
 			TargetAllowlist:   allowlist,
 			Now:               nowFn,
 			Probe:             probe,
-			Launcher:          h.launcher,
+			Launcher:          launcher,
 		}
 		report, err := core.RunActivationScheduler(ctx, h.dm, opts)
 		if err != nil {

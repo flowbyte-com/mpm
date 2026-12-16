@@ -5,6 +5,13 @@
 `3af9bb74aa7f383de9e6b17e32b767afabea1f91` (canonical integration of PR
 #311; installed runtime remains `de9039e9`).
 
+> **Update — controlled agent launch slice:** the production OpenCode
+> launcher is now wired through the fixed operator configuration described
+> in [`rcn-003b3-controlled-agent-launch.md`](rcn-003b3-controlled-agent-launch.md).
+> Activation remains disabled by default; missing/invalid config fails
+> closed and claims nothing. The sections below record the preceding
+> handler slice and the seam that launcher implements.
+
 This slice wires the existing activation ledger/request/attempt handling
 and the real runtime occupancy evidence into the scheduler as the
 scheduler-owned `agent_activation` tick handler. It does **not** wire a
@@ -16,11 +23,11 @@ occupancy or request mutation.
 
 - `activation.enabled = 0` (absent) means the handler returns before reading
   requests, occupancy or launcher state. Off is the default.
-- The scheduler registers `agent_activation` (in `cmd/mpm-scheduler/main.go`)
-  but this slice has **no production launcher**. If an operator enables the
-  config while no launcher is configured, the handler logs the fault and
-  claims nothing (fail-closed). Controlled real launch and end-to-end
-  enablement remain subsequent slices.
+- The scheduler registers `agent_activation` (in `cmd/mpm-scheduler/main.go`).
+  The original handler slice had no production launcher; the follow-up
+  controlled-launch slice now builds the production launcher from the fixed
+  operator configuration when enabled. Missing/invalid config or binary
+  still logs the fault and claims nothing (fail-closed).
 - Bounded limits are read from `system_config` per tick (env fallback via
   `GetConfigInt`): `activation.max_inflight` (default 1),
   `activation.min_interval_seconds` (default 60), `activation.max_queue`
@@ -94,13 +101,16 @@ occupancy or request mutation.
    closed without launch.
 6. **Controlled launcher seam.** `ActivationLauncher.LaunchActivation(ctx,
    ActivationLaunchRequest)` receives only project/target/address/owner/
-   session id/request IDs — never message bodies, references, commands,
-   models, env or credentials. Outcome mapping:
+   session id/request IDs plus the scheduler occupancy id/epoch fence —
+   never message bodies, references, commands, models, env or credentials.
+   Outcome mapping:
    - `succeeded` → request/attempt `succeeded`, exact-owner occupancy
      released in the same transaction;
    - `failed` → request/attempt `failed`, exact-owner occupancy released;
    - `running` → stay `running`/`occupied`, later ticks reconcile via probe;
-   - error/panic/unknown result → ambiguous attempt hard barrier
+   - `ErrActivationLaunchNotStarted` (definitive pre-spawn refusal) →
+     request/attempt `failed`, exact-owner occupancy released, no retry;
+   - any other error/panic/unknown result → ambiguous attempt hard barrier
      (`stale`/`stale`), occupancy left occupied; no retry.
 
 ## Schema representation (no new schema)
@@ -131,9 +141,10 @@ running through a real `Scheduler.Tick` with a controlled fake launcher.
 
 ## Out of scope
 
-No controlled real launch, production launcher wiring, end-to-end
-activation enablement, gateway change, live occupancy/request mutation,
-installation, merge, restart, `#306`/`#310` or unrelated maintenance.
+No live activation enablement, gateway change, live occupancy/request
+mutation in this slice, installation, merge, restart, `#306`/`#310` or
+unrelated maintenance. The production launcher itself is documented in
+[`rcn-003b3-controlled-agent-launch.md`](rcn-003b3-controlled-agent-launch.md).
 Fail-closed crash/open-epoch limitation from the runtime evidence probe is
 preserved (`active`/`unknown` never releases; exact-owner operator release
 remains the explicit path).
