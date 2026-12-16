@@ -59,6 +59,9 @@ import (
 	"time"
 )
 
+// EnvOpenCodeBin names the OpenCode binary the runtime drives.
+const EnvOpenCodeBin = "MPM_OPENCODE_BIN"
+
 // Config is one OpenCode integration's fixed configuration.
 type Config struct {
 	// Root is MPM's own directory for this runtime: the review snapshot
@@ -437,18 +440,83 @@ func (r *Runtime) Inspect(ctx context.Context, sessionID string) (*SessionState,
 	if err != nil {
 		return nil, err
 	}
+	return parseSessionList(out, sessionID)
+}
+
+// Inspector is a READ-ONLY session observer. It has no launch or review
+// path: only the runtime's own session.list report can be read. This is the
+// narrow observation path occupancy reconciliation uses.
+type Inspector struct {
+	bin     string
+	dir     string
+	timeout time.Duration
+}
+
+// NewInspector builds a read-only inspector bound to an explicit binary and
+// an EXISTING working directory. It never creates the directory and cannot
+// launch, verify or review an agent.
+func NewInspector(bin, dir string, timeout time.Duration) (*Inspector, error) {
+	if bin == "" {
+		return nil, errors.New("opencode: an inspector needs a binary")
+	}
+	if dir == "" {
+		return nil, errors.New("opencode: an inspector needs a working directory")
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return nil, fmt.Errorf("opencode: inspector directory %q: %w", dir, err)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("opencode: inspector directory %q is not a directory", dir)
+	}
+	if timeout <= 0 {
+		timeout = defaultReadTimeout
+	}
+	return &Inspector{bin: bin, dir: dir, timeout: timeout}, nil
+}
+
+// Inspect reads one session's own report from the runtime.
+func (i *Inspector) Inspect(ctx context.Context, sessionID string) (*SessionState, error) {
+	out, err := runReadChild(ctx, i.bin, i.dir, i.timeout,
+		"--standalone", "api", "session.list")
+	if err != nil {
+		return nil, err
+	}
+	return parseSessionList(out, sessionID)
+}
+
+// parseSessionList reads the runtime's own session report. A response that
+// does not explicitly carry a data array is NOT evidence that a session is
+// absent: missing metadata is an observation failure, never a deletion
+// signal. Duplicate entries for one id are likewise ambiguous and refused.
+func parseSessionList(out, sessionID string) (*SessionState, error) {
+	if strings.TrimSpace(sessionID) == "" {
+		return nil, errors.New("opencode: an inspection needs a session id")
+	}
 	var env struct {
-		Data []SessionState `json:"data"`
+		Data *[]SessionState `json:"data"`
 	}
 	if err := json.Unmarshal([]byte(out), &env); err != nil {
 		return nil, fmt.Errorf("opencode: parse the session list: %w", err)
 	}
-	for i := range env.Data {
-		if env.Data[i].ID == sessionID {
-			return &env.Data[i], nil
-		}
+	if env.Data == nil {
+		return nil, errors.New("opencode: parse the session list: response has no data array")
 	}
-	return nil, fmt.Errorf("%w: %q", ErrSessionNotFound, sessionID)
+	var found *SessionState
+	for i := range *env.Data {
+		if (*env.Data)[i].ID != sessionID {
+			continue
+		}
+		if found != nil {
+			return nil, fmt.Errorf("opencode: session %q appears more than once in the session list; observation ambiguous", sessionID)
+		}
+		state := (*env.Data)[i]
+		found = &state
+	}
+	if found == nil {
+		return nil, fmt.Errorf("%w: %q", ErrSessionNotFound, sessionID)
+	}
+	return found, nil
 }
 
 // readTimeout is the bounded deadline for one read command.
@@ -467,11 +535,17 @@ func (r *Runtime) readTimeout() time.Duration {
 // status and a digest — never the captured text, which may contain
 // anything the framework printed, including credentials.
 func (r *Runtime) runRead(ctx context.Context, bin string, args ...string) (string, error) {
+	return runReadChild(ctx, bin, r.cfg.Root, r.readTimeout(), args...)
+}
+
+// runReadChild is the shared bounded read command used by both the full
+// Runtime and the read-only Inspector.
+func runReadChild(ctx context.Context, bin, dir string, timeout time.Duration, args ...string) (string, error) {
 	cr, cerr := runChild(ctx, childConfig{
 		bin:     bin,
 		args:    args,
-		dir:     r.cfg.Root,
-		timeout: r.readTimeout(),
+		dir:     dir,
+		timeout: timeout,
 	})
 	if cerr != nil {
 		return "", cerr

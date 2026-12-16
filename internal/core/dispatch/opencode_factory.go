@@ -22,7 +22,7 @@ import (
 // not build a sandbox.
 const (
 	// EnvOpenCodeBin is the OpenCode binary the runtime drives.
-	EnvOpenCodeBin = "MPM_OPENCODE_BIN"
+	EnvOpenCodeBin = oc.EnvOpenCodeBin
 )
 
 // The default models.

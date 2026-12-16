@@ -34,7 +34,14 @@ The occupancy key is the **operator-registered, project-qualified orientation ad
 - `unknown` or a probe error → `occupancy_unknown`, no release (hard barrier, fail closed);
 - `absent` → fenced write of `stale_released`, after which a new registration may occupy the address.
 
-No probe is wired by this slice, so `mpm_activation action=occupancy_reconcile` returns `occupancy_unknown` in production. The scheduler-owned handler in a later slice supplies the real evidence probe. Heartbeat/elapsed-time telemetry is deliberately not used as stale evidence.
+No probe is wired by this slice itself. **Update:** the follow-up slice
+[`rcn-003b3-runtime-evidence-probe.md`](rcn-003b3-runtime-evidence-probe.md)
+supplies the real `OccupancySessionProbe` (using the runtime's own
+`session.list` report: verified `active` blocks, verified `absent`/`ended`
+may release, `unknown`/error is a hard barrier) and wires it into the
+existing `mpm_activation action=occupancy_reconcile`. The scheduler-owned
+handler remains a later slice. Heartbeat/elapsed-time telemetry is
+deliberately not used as stale evidence.
 
 ## Verified properties
 
