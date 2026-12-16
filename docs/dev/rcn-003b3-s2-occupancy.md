@@ -36,12 +36,14 @@ The occupancy key is the **operator-registered, project-qualified orientation ad
 
 No probe is wired by this slice itself. **Update:** the follow-up slice
 [`rcn-003b3-runtime-evidence-probe.md`](rcn-003b3-runtime-evidence-probe.md)
-supplies the real `OccupancySessionProbe` (using the runtime's own
-`session.list` report: verified `active` blocks, verified `absent`/`ended`
-may release, `unknown`/error is a hard barrier) and wires it into the
-existing `mpm_activation action=occupancy_reconcile`. The scheduler-owned
-handler remains a later slice. Heartbeat/elapsed-time telemetry is
-deliberately not used as stale evidence.
+supplies the real `OccupancySessionProbe` (using the runtime's exact
+`session.get` report plus persisted busy/idle transition state: verified
+`active` blocks, verified `absent`/`ended` may release, `unknown`/error is
+a hard barrier; a persisted historical terminal outcome alone is never
+ended evidence) and wires it into the existing
+`mpm_activation action=occupancy_reconcile`. The scheduler-owned handler
+remains a later slice. Heartbeat/elapsed-time telemetry is deliberately not
+used as stale evidence.
 
 ## Verified properties
 

@@ -12,12 +12,12 @@ import (
 
 // writeOccupancyProbeScript installs a controlled subprocess that stands in
 // for the OpenCode runtime. The production Inspector and subprocess path are
-// still exercised: only the runtime's session.list output is controlled.
-func writeOccupancyProbeScript(t *testing.T, sessionListAction string) string {
+// still exercised: only the runtime's session.get response is controlled.
+func writeOccupancyProbeScript(t *testing.T, sessionGetAction string) string {
 	t.Helper()
 	bin := filepath.Join(t.TempDir(), "fake-opencode")
-	script := "#!/bin/sh\ncase \"$*\" in\n  *\"session.list\"*) " +
-		sessionListAction + " ;;\nesac\nexit 2\n"
+	script := "#!/bin/sh\ncase \"$*\" in\n  *\"session.get\"*) " +
+		sessionGetAction + " ;;\nesac\nexit 2\n"
 	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -43,38 +43,52 @@ func occupancyReconcileWithProbe(t *testing.T, dm CoreDB, receipt string, probe 
 func TestOpenCodeOccupancyProbeVerifiedEvidence(t *testing.T) {
 	cases := []struct {
 		name        string
-		sessionList string
+		sessionGet  string
 		wantCode    string
 		wantState   string
 		wantRelease bool
 	}{
 		{
-			name:        "active_empty_outcome",
-			sessionList: `echo '{"data":[{"id":"ses_probe_1","outcome":""}]}'; exit 0`,
-			wantCode:    "occupancy_active",
-			wantState:   "occupied",
+			// A persisted historical terminal outcome is NOT ended while an
+			// open busy epoch (busy > idle) exists: active/resumed session.
+			name:       "active_busy_gt_idle_with_historical_terminal",
+			sessionGet: `echo '{"data":{"id":"ses_probe_1","outcome":"succeeded","time":{"created":100,"updated":200,"busy":150,"idle":120}}}'; exit 0`,
+			wantCode:   "occupancy_active",
+			wantState:  "occupied",
 		},
 		{
-			name:        "active_missing_outcome_field",
-			sessionList: `echo '{"data":[{"id":"ses_probe_1"}]}'; exit 0`,
-			wantCode:    "occupancy_active",
-			wantState:   "occupied",
+			name:       "active_busy_without_idle",
+			sessionGet: `echo '{"data":{"id":"ses_probe_1","outcome":"succeeded","time":{"created":100,"updated":200,"busy":150}}}'; exit 0`,
+			wantCode:   "occupancy_active",
+			wantState:  "occupied",
 		},
 		{
 			name:        "ended_succeeded",
-			sessionList: `echo '{"data":[{"id":"ses_probe_1","outcome":"succeeded"}]}'; exit 0`,
+			sessionGet:  `echo '{"data":{"id":"ses_probe_1","outcome":"succeeded","time":{"created":100,"updated":200,"busy":120,"idle":150}}}'; exit 0`,
 			wantState:   "stale_released",
 			wantRelease: true,
 		},
 		{
 			name:        "ended_failed",
-			sessionList: `echo '{"data":[{"id":"ses_probe_1","outcome":"failed"}]}'; exit 0`,
+			sessionGet:  `echo '{"data":{"id":"ses_probe_1","outcome":"failed","time":{"created":100,"updated":200,"busy":120,"idle":150}}}'; exit 0`,
 			wantState:   "stale_released",
 			wantRelease: true,
 		},
 		{
-			name:        "absent_explicit_empty_data",
-			sessionList: `echo '{"data":[]}'; exit 0`,
+			name:        "ended_interrupted",
+			sessionGet:  `echo '{"data":{"id":"ses_probe_1","outcome":"interrupted","time":{"created":100,"updated":200,"busy":120,"idle":150}}}'; exit 0`,
+			wantState:   "stale_released",
+			wantRelease: true,
+		},
+		{
+			name:        "ended_legacy_no_busy",
+			sessionGet:  `echo '{"data":{"id":"ses_probe_1","outcome":"succeeded","time":{"created":100,"updated":200,"idle":150}}}'; exit 0`,
+			wantState:   "stale_released",
+			wantRelease: true,
+		},
+		{
+			name:        "absent_exact_session_not_found",
+			sessionGet:  `echo '{"_tag":"SessionNotFoundError","sessionID":"ses_probe_1","message":"Session not found: ses_probe_1"}'; exit 1`,
 			wantState:   "stale_released",
 			wantRelease: true,
 		},
@@ -84,7 +98,7 @@ func TestOpenCodeOccupancyProbeVerifiedEvidence(t *testing.T) {
 			_, dm := occFixture(t)
 			reg := occMustRegister(t, dm, occParams(orientProjA, "alpha", "runtime", "ses_probe_1", "probe-key-"+tc.name))
 			receipt, _ := reg["receipt"].(string)
-			bin := writeOccupancyProbeScript(t, tc.sessionList)
+			bin := writeOccupancyProbeScript(t, tc.sessionGet)
 			probe := OpenCodeOccupancySessionProbe(occupancyProbeInspector(t, bin, time.Second))
 
 			out, err := occupancyReconcileWithProbe(t, dm, receipt, probe)
@@ -108,27 +122,68 @@ func TestOpenCodeOccupancyProbeVerifiedEvidence(t *testing.T) {
 
 func TestOpenCodeOccupancyProbeAmbiguousAndFailureEvidence(t *testing.T) {
 	cases := []struct {
-		name        string
-		sessionList string
-		timeout     time.Duration
+		name       string
+		sessionGet string
+		timeout    time.Duration
 	}{
-		{name: "malformed_json", sessionList: `echo 'not-json'; exit 0`},
-		{name: "missing_data_field", sessionList: `echo '{}'; exit 0`},
-		{name: "null_data_field", sessionList: `echo '{"data":null}'; exit 0`},
-		{name: "wrong_data_shape", sessionList: `echo '{"data":{}}'; exit 0`},
+		{name: "malformed_json", sessionGet: `echo 'not-json'; exit 0`},
+		{name: "missing_data_field", sessionGet: `echo '{}'; exit 0`},
+		{name: "null_data_field", sessionGet: `echo '{"data":null}'; exit 0`},
+		{name: "wrong_data_shape", sessionGet: `echo '{"data":[]}'; exit 0`},
 		{
-			name:        "duplicate_matching_entry",
-			sessionList: `echo '{"data":[{"id":"ses_probe_1","outcome":"succeeded"},{"id":"ses_probe_1","outcome":"failed"}]}'; exit 0`,
+			name:       "mismatched_session_id",
+			sessionGet: `echo '{"data":{"id":"ses_other","outcome":"succeeded","time":{"created":100,"updated":200,"busy":120,"idle":150}}}'; exit 0`,
 		},
 		{
-			name:        "unrecognised_outcome",
-			sessionList: `echo '{"data":[{"id":"ses_probe_1","outcome":"cancelled"}]}'; exit 0`,
+			name:       "missing_time_metadata",
+			sessionGet: `echo '{"data":{"id":"ses_probe_1","outcome":"succeeded"}}'; exit 0`,
 		},
-		{name: "command_failure", sessionList: `echo 'runtime down' >&2; exit 1`},
 		{
-			name:        "read_timeout",
-			sessionList: `sleep 2; echo '{"data":[]}'; exit 0`,
-			timeout:     150 * time.Millisecond,
+			name:       "incomplete_time_metadata",
+			sessionGet: `echo '{"data":{"id":"ses_probe_1","outcome":"succeeded","time":{"created":0,"updated":0,"idle":150}}}'; exit 0`,
+		},
+		{
+			name:       "missing_outcome_with_closed_idle",
+			sessionGet: `echo '{"data":{"id":"ses_probe_1","time":{"created":100,"updated":200,"busy":120,"idle":150}}}'; exit 0`,
+		},
+		{
+			name:       "unrecognised_outcome",
+			sessionGet: `echo '{"data":{"id":"ses_probe_1","outcome":"cancelled","time":{"created":100,"updated":200,"busy":120,"idle":150}}}'; exit 0`,
+		},
+		{
+			name:       "no_idle_transition",
+			sessionGet: `echo '{"data":{"id":"ses_probe_1","outcome":"succeeded","time":{"created":100,"updated":200}}}'; exit 0`,
+		},
+		{
+			name:       "not_found_wrong_session_id",
+			sessionGet: `echo '{"_tag":"SessionNotFoundError","sessionID":"ses_other","message":"Session not found: ses_other"}'; exit 1`,
+		},
+		{
+			name:       "not_found_missing_message",
+			sessionGet: `echo '{"_tag":"SessionNotFoundError","sessionID":"ses_probe_1","message":""}'; exit 1`,
+		},
+		{
+			name:       "not_found_wrong_tag",
+			sessionGet: `echo '{"_tag":"InvalidRequestError","sessionID":"ses_probe_1","message":"bad"}'; exit 1`,
+		},
+		{
+			name:       "not_found_trailing_data",
+			sessionGet: `echo '{"_tag":"SessionNotFoundError","sessionID":"ses_probe_1","message":"Session not found"}{"extra":1}'; exit 1`,
+		},
+		{
+			name:       "not_found_extra_field",
+			sessionGet: `echo '{"_tag":"SessionNotFoundError","sessionID":"ses_probe_1","message":"Session not found","extra":true}'; exit 1`,
+		},
+		{name: "command_failure", sessionGet: `echo 'runtime down' >&2; exit 1`},
+		{
+			name:       "read_timeout",
+			sessionGet: `sleep 2; echo '{"data":{"id":"ses_probe_1","outcome":"succeeded","time":{"created":100,"updated":200,"busy":120,"idle":150}}}'; exit 0`,
+			timeout:    150 * time.Millisecond,
+		},
+		{
+			name:       "not_found_then_timeout",
+			sessionGet: `echo '{"_tag":"SessionNotFoundError","sessionID":"ses_probe_1","message":"Session not found: ses_probe_1"}'; sleep 2; exit 1`,
+			timeout:    150 * time.Millisecond,
 		},
 	}
 	for _, tc := range cases {
@@ -140,7 +195,7 @@ func TestOpenCodeOccupancyProbeAmbiguousAndFailureEvidence(t *testing.T) {
 			if timeout <= 0 {
 				timeout = time.Second
 			}
-			bin := writeOccupancyProbeScript(t, tc.sessionList)
+			bin := writeOccupancyProbeScript(t, tc.sessionGet)
 			probe := OpenCodeOccupancySessionProbe(occupancyProbeInspector(t, bin, timeout))
 
 			_, err := occupancyReconcileWithProbe(t, dm, receipt, probe)
@@ -163,6 +218,40 @@ func TestOpenCodeOccupancyProbeAmbiguousAndFailureEvidence(t *testing.T) {
 		probe := OpenCodeOccupancySessionProbe(occupancyProbeInspector(t, bin, time.Second))
 		_, err := occupancyReconcileWithProbe(t, dm, receipt, probe)
 		occRefusalCode(t, err, "occupancy_unknown")
+	})
+
+	// Reproduce the old false-absence failure: session.list's first page
+	// omits the target (it is on a later page), while the exact session.get
+	// reports the target as actively busy. The corrected probe must use the
+	// exact lookup and preserve occupancy instead of releasing as absent.
+	t.Run("old_false_absence_target_on_later_page", func(t *testing.T) {
+		_, dm := occFixture(t)
+		reg := occMustRegister(t, dm, occParams(orientProjA, "alpha", "runtime", "ses_probe_1", "probe-key-later-page"))
+		receipt, _ := reg["receipt"].(string)
+		bin := filepath.Join(t.TempDir(), "fake-opencode")
+		script := `#!/bin/sh
+case "$*" in
+  *"session.list"*)
+    echo '{"data":[{"id":"ses_other","outcome":"succeeded","time":{"created":100,"updated":200,"busy":120,"idle":150}}],"cursor":{"previous":null,"next":null}}'
+    exit 0;;
+  *"session.get"*)
+    echo '{"data":{"id":"ses_probe_1","outcome":"succeeded","time":{"created":100,"updated":200,"busy":150,"idle":120}}}'
+    exit 0;;
+esac
+exit 2
+`
+		if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		probe := OpenCodeOccupancySessionProbe(occupancyProbeInspector(t, bin, time.Second))
+		_, err := occupancyReconcileWithProbe(t, dm, receipt, probe)
+		occRefusalCode(t, err, "occupancy_active")
+		status, serr := ActivationOccupancyStatus(dm, map[string]interface{}{
+			"project_id": orientProjA, "receipt": receipt,
+		})
+		if serr != nil || status["state"] != "occupied" {
+			t.Fatalf("old false-absence failure: status=%+v err=%v", status, serr)
+		}
 	})
 }
 
@@ -199,7 +288,8 @@ func TestOpenCodeOccupancyProbeExactIdentityAndReuse(t *testing.T) {
 		oldReceipt, _ := first["receipt"].(string)
 		oldEpoch, _ := first["epoch"].(int64)
 
-		bin := writeOccupancyProbeScript(t, `cat "`+writeTempResponse(t, `{"data":[{"id":"ses_reuse","outcome":"succeeded"}]}`)+`"; exit 0`)
+		response := writeTempResponse(t, `{"data":{"id":"ses_reuse","outcome":"succeeded","time":{"created":100,"updated":200,"busy":120,"idle":150}}}`)
+		bin := writeOccupancyProbeScript(t, `cat "`+response+`"; exit 0`)
 		probe := OpenCodeOccupancySessionProbe(occupancyProbeInspector(t, bin, time.Second))
 		out, err := occupancyReconcileWithProbe(t, dm, oldReceipt, probe)
 		if err != nil || out["state"] != "stale_released" {
@@ -216,11 +306,13 @@ func TestOpenCodeOccupancyProbeExactIdentityAndReuse(t *testing.T) {
 				oldReceipt, oldEpoch, newReceipt, newEpoch)
 		}
 
-		// The reused session is now actively running: the new occupancy must
+		// The reused session is active again: persisted historical terminal
+		// outcome remains, but busy > idle proves an open busy epoch. It must
 		// block rather than release.
-		activeBin := writeOccupancyProbeScript(t, `echo '{"data":[{"id":"ses_reuse","outcome":""}]}'; exit 0`)
-		activeProbe := OpenCodeOccupancySessionProbe(occupancyProbeInspector(t, activeBin, time.Second))
-		_, err = occupancyReconcileWithProbe(t, dm, newReceipt, activeProbe)
+		if err := os.WriteFile(response, []byte(`{"data":{"id":"ses_reuse","outcome":"succeeded","time":{"created":100,"updated":300,"busy":250,"idle":150}}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err = occupancyReconcileWithProbe(t, dm, newReceipt, probe)
 		occRefusalCode(t, err, "occupancy_active")
 
 		// Reconciling the old receipt is an idempotent replay: the probe is
@@ -263,8 +355,12 @@ func TestOpenCodeOccupancyProbeRefusesMissingIdentity(t *testing.T) {
 
 	// A mismatched state id from a custom inspector is not identity-verified
 	// evidence and must not release.
-	bad := probeInspectorFunc(func(context.Context, string) (*oc.SessionState, error) {
-		return &oc.SessionState{ID: "ses_other", Outcome: "succeeded"}, nil
+	bad := probeGetSessionFunc(func(context.Context, string) (*oc.SessionState, error) {
+		return &oc.SessionState{
+			ID:      "ses_other",
+			Outcome: "succeeded",
+			Time:    &oc.SessionTime{Created: 100, Updated: 200, Idle: int64Ptr(150)},
+		}, nil
 	})
 	got, err := OpenCodeOccupancySessionProbe(bad)("cpj-bbbbbbbbbbbbbbbb", "runtime", "ses_x")
 	if err == nil || got != OccupancySessionUnknown {
@@ -272,15 +368,17 @@ func TestOpenCodeOccupancyProbeRefusesMissingIdentity(t *testing.T) {
 	}
 }
 
-type probeInspectorFunc func(context.Context, string) (*oc.SessionState, error)
+type probeGetSessionFunc func(context.Context, string) (*oc.SessionState, error)
 
-func (f probeInspectorFunc) Inspect(ctx context.Context, sessionID string) (*oc.SessionState, error) {
+func (f probeGetSessionFunc) GetSession(ctx context.Context, sessionID string) (*oc.SessionState, error) {
 	return f(ctx, sessionID)
 }
 
+func int64Ptr(v int64) *int64 { return &v }
+
 func writeTempResponse(t *testing.T, body string) string {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "session-list.json")
+	path := filepath.Join(t.TempDir(), "session-get.json")
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}

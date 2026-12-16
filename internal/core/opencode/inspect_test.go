@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -40,38 +41,104 @@ func TestParseSessionListDistinguishesAbsentFromMissingMetadata(t *testing.T) {
 	}
 }
 
-func TestInspectorIsReadOnlyAndUsesRealSubprocessPath(t *testing.T) {
+func TestParseSessionGetAndNotFound(t *testing.T) {
+	state, err := parseSessionGet(`{"data":{"id":"ses_one","outcome":"succeeded","time":{"created":100,"updated":200,"busy":150,"idle":120}}}`, "ses_one")
+	if err != nil || state == nil || state.ID != "ses_one" || state.Time == nil {
+		t.Fatalf("parsed session = %+v err=%v", state, err)
+	}
+	if state.Time.Busy == nil || *state.Time.Busy != 150 || state.Time.Idle == nil || *state.Time.Idle != 120 {
+		t.Fatalf("parsed time = %+v", state.Time)
+	}
+	for name, body := range map[string]string{
+		"missing_data": `{}`,
+		"null_data":    `{"data":null}`,
+		"wrong_shape":  `{"data":[]}`,
+		"mismatch_id":  `{"data":{"id":"ses_other","outcome":"succeeded","time":{"created":100,"updated":200,"idle":150}}}`,
+		"missing_id":   `{"data":{"outcome":"succeeded","time":{"created":100,"updated":200,"idle":150}}}`,
+		"malformed":    `not-json`,
+	} {
+		t.Run("get_"+name, func(t *testing.T) {
+			if _, err := parseSessionGet(body, "ses_one"); err == nil || errors.Is(err, ErrSessionNotFound) {
+				t.Fatalf("body %q => err %v, want non-not-found failure", body, err)
+			}
+		})
+	}
+
+	exact := `{"_tag":"SessionNotFoundError","sessionID":"ses_one","message":"Session not found: ses_one"}`
+	if !parseSessionNotFound(exact, "ses_one") {
+		t.Fatal("exact SessionNotFoundError was not accepted")
+	}
+	for name, body := range map[string]string{
+		"wrong_id":      `{"_tag":"SessionNotFoundError","sessionID":"ses_other","message":"Session not found: ses_other"}`,
+		"wrong_tag":     `{"_tag":"InvalidRequestError","sessionID":"ses_one","message":"bad"}`,
+		"empty_message": `{"_tag":"SessionNotFoundError","sessionID":"ses_one","message":""}`,
+		"missing_tag":   `{"sessionID":"ses_one","message":"Session not found"}`,
+		"extra_field":   `{"_tag":"SessionNotFoundError","sessionID":"ses_one","message":"Session not found","extra":true}`,
+		"trailing":      `{"_tag":"SessionNotFoundError","sessionID":"ses_one","message":"Session not found"}{"extra":1}`,
+		"malformed":     `not-json`,
+	} {
+		t.Run("not_found_"+name, func(t *testing.T) {
+			if parseSessionNotFound(body, "ses_one") {
+				t.Fatalf("body %q wrongly accepted as not-found", body)
+			}
+		})
+	}
+}
+
+func TestInspectorGetSessionUsesExactLookupSubprocessPath(t *testing.T) {
 	dir := t.TempDir()
+	response := filepath.Join(dir, "response.json")
 	bin := filepath.Join(dir, "fake-opencode")
 	script := `#!/bin/sh
 case "$*" in
-  *"session.list"*) echo '{"data":[{"id":"ses_inspected","outcome":"succeeded"}]}'; exit 0;;
+  *"session.get"*) cat "` + response + `"; exit "$FAKE_EXIT";;
 esac
-exit 2
+exit 9
 `
 	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FAKE_EXIT", "0")
+	if err := os.WriteFile(response, []byte(`{"data":{"id":"ses_inspected","outcome":"succeeded","time":{"created":100,"updated":200,"busy":150,"idle":120}}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	inspector, err := NewInspector(bin, dir, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	state, err := inspector.Inspect(context.Background(), "ses_inspected")
-	if err != nil || state == nil || state.ID != "ses_inspected" || state.Outcome != "succeeded" {
-		t.Fatalf("Inspect = %+v err=%v", state, err)
+	state, err := inspector.GetSession(context.Background(), "ses_inspected")
+	if err != nil || state == nil || state.ID != "ses_inspected" || state.Time == nil || *state.Time.Busy != 150 {
+		t.Fatalf("GetSession = %+v err=%v", state, err)
 	}
 
-	// Missing data through the real subprocess path is not absence.
-	failBin := filepath.Join(t.TempDir(), "fake-opencode")
-	if err := os.WriteFile(failBin, []byte("#!/bin/sh\necho '{}'; exit 0\n"), 0o700); err != nil {
+	// Exact documented 404 body is the only not-found path.
+	t.Setenv("FAKE_EXIT", "1")
+	if err := os.WriteFile(response, []byte(`{"_tag":"SessionNotFoundError","sessionID":"ses_inspected","message":"Session not found: ses_inspected"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	failInspector, err := NewInspector(failBin, t.TempDir(), time.Second)
-	if err != nil {
-		t.Fatal(err)
+	if _, err := inspector.GetSession(context.Background(), "ses_inspected"); !errors.Is(err, ErrSessionNotFound) {
+		t.Fatalf("exact 404 error = %v, want ErrSessionNotFound", err)
 	}
-	if _, err := failInspector.Inspect(context.Background(), "ses_inspected"); err == nil || errors.Is(err, ErrSessionNotFound) {
-		t.Fatalf("missing data Inspect err = %v, want non-not-found failure", err)
+
+	// Incomplete/wrong not-found output is an inspection failure, and no
+	// captured output is leaked through the diagnostic.
+	const secret = "SYNTHETIC-SECRET-MARKER"
+	for name, body := range map[string]string{
+		"missing_id":    `{"_tag":"SessionNotFoundError","message":"Session not found"}`,
+		"wrong_tag":     `{"_tag":"InvalidRequestError","sessionID":"ses_inspected","message":"bad"}`,
+		"garbage":       secret,
+		"missing_field": `{"data":{}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := os.WriteFile(response, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := inspector.GetSession(context.Background(), "ses_inspected"); err == nil || errors.Is(err, ErrSessionNotFound) {
+				t.Fatalf("body %q => err %v, want non-not-found failure", body, err)
+			} else if strings.Contains(err.Error(), secret) {
+				t.Fatalf("GetSession leaked captured output: %v", err)
+			}
+		})
 	}
 
 	if _, err := NewInspector(bin, filepath.Join(dir, "missing"), time.Second); err == nil {

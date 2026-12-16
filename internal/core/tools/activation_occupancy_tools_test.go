@@ -120,9 +120,9 @@ func TestActivationOccupancyToolActions(t *testing.T) {
 // authoritative evidence releases stale occupancy.
 func TestActivationOccupancyToolReconcileRuntimeEvidence(t *testing.T) {
 	dm, _ := activationFixture(t)
-	response := filepath.Join(t.TempDir(), "session-list.json")
+	response := filepath.Join(t.TempDir(), "session-get.json")
 	bin := writeFakeOpenCodeScript(t,
-		`case "$*" in *session.list*) cat "`+response+`"; exit 0;; esac; exit 2`+"\n")
+		`case "$*" in *"session.get"*) cat "`+response+`"; exit 0;; esac; exit 2`+"\n")
 	t.Setenv("MPM_OPENCODE_BIN", bin)
 
 	first := activationCall(t, dm, "occupancy_register", jsonParams(t, map[string]interface{}{
@@ -152,8 +152,9 @@ func TestActivationOccupancyToolReconcileRuntimeEvidence(t *testing.T) {
 		}
 	}
 
-	// Session exists, no terminal outcome -> active blocker.
-	writeResponse(`{"data":[{"id":"ses_tool_probe","outcome":""}]}`)
+	// An open busy epoch with a persisted historical terminal outcome ->
+	// active blocker, never ended.
+	writeResponse(`{"data":{"id":"ses_tool_probe","outcome":"succeeded","time":{"created":100,"updated":200,"busy":150,"idle":120}}}`)
 	if out := reconcile(); out["success"] != false || out["status"] != "occupancy_active" {
 		t.Fatalf("active reconcile = %+v", out)
 	}
@@ -170,8 +171,9 @@ func TestActivationOccupancyToolReconcileRuntimeEvidence(t *testing.T) {
 		t.Fatalf("missing-data reconcile changed state: %q", got)
 	}
 
-	// A terminal outcome is verified ended evidence -> stale release.
-	writeResponse(`{"data":[{"id":"ses_tool_probe","outcome":"succeeded"}]}`)
+	// Closed idle transition plus terminal outcome is verified ended
+	// evidence -> stale release.
+	writeResponse(`{"data":{"id":"ses_tool_probe","outcome":"succeeded","time":{"created":100,"updated":200,"busy":120,"idle":150}}}`)
 	if out := reconcile(); out["success"] != true || out["state"] != "stale_released" || out["duplicate"] != false {
 		t.Fatalf("ended reconcile = %+v", out)
 	}

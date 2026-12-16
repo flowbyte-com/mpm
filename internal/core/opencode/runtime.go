@@ -53,6 +53,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -109,6 +110,19 @@ type SessionState struct {
 	Outcome     string          `json:"outcome"`
 	Location    SessionLocation `json:"location"`
 	Permissions []SessionPerm   `json:"permissions"`
+	Time        *SessionTime    `json:"time,omitempty"`
+}
+
+// SessionTime is the runtime's own persisted session timing report. Busy is
+// set when a run starts and Idle when a run reaches a terminal transition;
+// outcome alone is historical and never proves the current run ended.
+type SessionTime struct {
+	Created  int64  `json:"created"`
+	Updated  int64  `json:"updated"`
+	Busy     *int64 `json:"busy,omitempty"`
+	Idle     *int64 `json:"idle,omitempty"`
+	Viewed   *int64 `json:"viewed,omitempty"`
+	Archived *int64 `json:"archived,omitempty"`
 }
 
 // SessionModel is the model the session actually used.
@@ -443,9 +457,10 @@ func (r *Runtime) Inspect(ctx context.Context, sessionID string) (*SessionState,
 	return parseSessionList(out, sessionID)
 }
 
-// Inspector is a READ-ONLY session observer. It has no launch or review
-// path: only the runtime's own session.list report can be read. This is the
-// narrow observation path occupancy reconciliation uses.
+// Inspector is a READ-ONLY exact-session observer. It has no launch or
+// review path: only the runtime's session.get report for one exact session
+// id can be read. This is the narrow observation path occupancy
+// reconciliation uses; it does not enumerate or paginate session lists.
 type Inspector struct {
 	bin     string
 	dir     string
@@ -475,14 +490,80 @@ func NewInspector(bin, dir string, timeout time.Duration) (*Inspector, error) {
 	return &Inspector{bin: bin, dir: dir, timeout: timeout}, nil
 }
 
-// Inspect reads one session's own report from the runtime.
-func (i *Inspector) Inspect(ctx context.Context, sessionID string) (*SessionState, error) {
-	out, err := runReadChild(ctx, i.bin, i.dir, i.timeout,
-		"--standalone", "api", "session.list")
-	if err != nil {
-		return nil, err
+// GetSession reads the runtime's exact report for one session id through
+// session.get. Absence is reported ONLY when the runtime returns the
+// documented SessionNotFoundError for the exact requested id. Every other
+// non-success or malformed response is an inspection failure (unknown),
+// never absence.
+func (i *Inspector) GetSession(ctx context.Context, sessionID string) (*SessionState, error) {
+	if strings.TrimSpace(sessionID) == "" {
+		return nil, errors.New("opencode: an inspection needs a session id")
 	}
-	return parseSessionList(out, sessionID)
+	cr, cerr := runChild(ctx, childConfig{
+		bin:     i.bin,
+		args:    []string{"--standalone", "api", "session.get", "--param", "sessionID=" + sessionID},
+		dir:     i.dir,
+		timeout: i.timeout,
+	})
+	if cerr != nil {
+		return nil, cerr
+	}
+	if cr.waitErr != nil {
+		// A classified API response is only usable when the read command ran
+		// to a normal exit; a terminated/timed-out child is an observation
+		// failure even if it printed a not-found body first.
+		if cr.started && !cr.terminated && parseSessionNotFound(cr.stdout, sessionID) {
+			return nil, fmt.Errorf("%w: %q", ErrSessionNotFound, sessionID)
+		}
+		return nil, &readCommandError{bin: readBinShort(i.bin), wait: cr.waitErr}
+	}
+	return parseSessionGet(cr.stdout, sessionID)
+}
+
+// parseSessionGet reads {"data": Session.Info} from the exact-session
+// endpoint. A missing/ambiguous envelope or a mismatched id is an
+// observation failure, never absence.
+func parseSessionGet(out, sessionID string) (*SessionState, error) {
+	if strings.TrimSpace(sessionID) == "" {
+		return nil, errors.New("opencode: an inspection needs a session id")
+	}
+	var env struct {
+		Data *SessionState `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(out), &env); err != nil {
+		return nil, fmt.Errorf("opencode: parse session report: %w", err)
+	}
+	if env.Data == nil {
+		return nil, errors.New("opencode: parse session report: response has no data object")
+	}
+	if env.Data.ID != sessionID {
+		return nil, fmt.Errorf("opencode: session report id %q does not match requested %q", env.Data.ID, sessionID)
+	}
+	return env.Data, nil
+}
+
+// parseSessionNotFound accepts only the documented 404 SessionNotFoundError
+// body for the exact requested id. Missing metadata, a different tag/id, or
+// trailing data is not absence evidence.
+func parseSessionNotFound(out, sessionID string) bool {
+	if strings.TrimSpace(sessionID) == "" {
+		return false
+	}
+	var doc struct {
+		Tag       string `json:"_tag"`
+		SessionID string `json:"sessionID"`
+		Message   string `json:"message"`
+	}
+	dec := json.NewDecoder(strings.NewReader(out))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&doc); err != nil {
+		return false
+	}
+	var trailing interface{}
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return false
+	}
+	return doc.Tag == "SessionNotFoundError" && doc.SessionID == sessionID && doc.Message != ""
 }
 
 // parseSessionList reads the runtime's own session report. A response that
