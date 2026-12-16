@@ -199,3 +199,73 @@ func TestWakeOrientationExplicitProjectEnvDisambiguatesSameLabel(t *testing.T) {
 		t.Fatalf("rendered orientation = %s", rendered)
 	}
 }
+
+// TestWakeContextEarlyReadFailuresSurviveInitialization is the regression
+// for Charlie's blocking finding on the #299 re-review: ReadFailures was
+// initialized only after the session and previous-session lookups, so an
+// early append was overwritten. Both early paths must survive in the typed
+// JSON array and in the rendered system-prompt section.
+func TestWakeContextEarlyReadFailuresSurviveInitialization(t *testing.T) {
+	assertEarlyFailure := func(t *testing.T, dm *DatabaseManager, read string) {
+		t.Helper()
+		data, err := dm.GatherWakeContextReadOnly()
+		if err != nil {
+			t.Fatalf("GatherWakeContextReadOnly: %v", err)
+		}
+		if data.ReadFailures == nil {
+			t.Fatal("read_failures must be a non-nil array")
+		}
+		found := false
+		for _, f := range data.ReadFailures {
+			if f.Read == read {
+				found = true
+				if strings.TrimSpace(f.Detail) == "" {
+					t.Fatalf("failure %q has an empty detail", read)
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("typed failure %q missing: %+v", read, data.ReadFailures)
+		}
+		raw, err := json.Marshal(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var decoded struct {
+			ReadFailures []WakeContextReadFailure `json:"read_failures"`
+		}
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			t.Fatal(err)
+		}
+		found = false
+		for _, f := range decoded.ReadFailures {
+			if f.Read == read && f.Detail != "" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("JSON read_failures missing %q: %s", read, raw)
+		}
+		rendered := formatWakeContext(data)
+		if !strings.Contains(rendered, "**Read Failures (") || !strings.Contains(rendered, read) {
+			t.Fatalf("rendered Read Failures missing %q:\n%s", read, rendered)
+		}
+	}
+
+	t.Run("session", func(t *testing.T) {
+		dm := NewTestDM(t)
+		if _, err := dm.SQLDB().Exec(`DROP TABLE IF EXISTS sessions`); err != nil {
+			t.Fatalf("drop sessions: %v", err)
+		}
+		assertEarlyFailure(t, dm, "session")
+	})
+
+	t.Run("previous_session", func(t *testing.T) {
+		dm, root := previousHandoffDM(t)
+		seedActiveMPMSession(t, root, "mpm-s2")
+		if _, err := dm.SQLDB().Exec(`DROP TABLE IF EXISTS session_handoffs`); err != nil {
+			t.Fatalf("drop session_handoffs: %v", err)
+		}
+		assertEarlyFailure(t, dm, "previous_session")
+	})
+}

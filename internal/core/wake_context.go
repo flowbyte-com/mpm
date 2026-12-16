@@ -759,6 +759,12 @@ func (dm *DatabaseManager) gatherActiveDirectives() ([]WakeContextDirective, err
 
 func (dm *DatabaseManager) gatherWakeContext(markHandoffRead bool) (WakeContextData, error) {
 	var data WakeContextData
+	// Invariant 3: initialize the always-present arrays BEFORE any read
+	// can append a failure. The session and previous-session lookups below
+	// append to ReadFailures on early failures; a later make() would wipe
+	// those rows (reproduced in issue #299 re-review).
+	data.ActiveDirectives = make([]WakeContextDirective, 0)
+	data.ReadFailures = make([]WakeContextReadFailure, 0)
 
 	// Metadata — emitted on every read. GeneratedAt and AsOf are the
 	// same instant for now (event-time = processing-time); the
@@ -828,8 +834,6 @@ func (dm *DatabaseManager) gatherWakeContext(markHandoffRead bool) (WakeContextD
 	data.OpenWorks = make([]WakeContextWork, 0)
 	data.CompletedWorks = make([]WakeContextWork, 0)
 	data.RecentActivity = make([]WakeContextActivity, 0)
-	data.ActiveDirectives = make([]WakeContextDirective, 0)
-	data.ReadFailures = make([]WakeContextReadFailure, 0)
 
 	// Pull the latest unread handoff. In consume mode the mark-read happens
 	// here so re-reading wake context (e.g. in the same session) doesn't
