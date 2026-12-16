@@ -84,10 +84,13 @@ func handleMpmActivation(dm mpminternal.CoreDB, _ mpminternal.ActiveContext, pay
 	case "occupancy_release":
 		return activationOccupancyCall(dm, params, mpminternal.ReleaseActivationOccupancy)
 	case "occupancy_reconcile":
-		// No runtime evidence probe is wired at this slice: reconciliation
-		// fails closed until the scheduler-owned handler supplies one.
+		// The probe reads the runtime's exact session.get report for the
+		// recorded native session id and its persisted busy/idle transition
+		// state. Unreachable/malformed/incomplete evidence remains a hard
+		// barrier (occupancy_unknown); only exact absence or a verified
+		// closed-ended session may release stale occupancy.
 		return activationOccupancyCall(dm, params, func(d mpminternal.CoreDB, p map[string]interface{}) (map[string]interface{}, error) {
-			return mpminternal.ReconcileActivationOccupancy(d, p, nil)
+			return mpminternal.ReconcileActivationOccupancy(d, p, mpminternal.DefaultOccupancySessionProbe())
 		})
 	case "occupancy_status":
 		return activationOccupancyCall(dm, params, mpminternal.ActivationOccupancyStatus)

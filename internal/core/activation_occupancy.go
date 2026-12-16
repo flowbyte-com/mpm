@@ -53,6 +53,7 @@ type OccupancySessionState string
 const (
 	OccupancySessionActive  OccupancySessionState = "active"
 	OccupancySessionAbsent  OccupancySessionState = "absent"
+	OccupancySessionEnded   OccupancySessionState = "ended"
 	OccupancySessionUnknown OccupancySessionState = "unknown"
 )
 
@@ -370,9 +371,9 @@ func ReleaseActivationOccupancy(dm CoreDB, params map[string]interface{}) (map[s
 }
 
 // ReconcileActivationOccupancy releases only an occupancy whose owning
-// session is authoritatively absent. An active session is a blocker; an
-// unknown/unreachable result is a hard barrier. The decision is idempotent
-// and the prior record is retained with a stale_released state.
+// session is authoritatively absent or ended. An active session is a
+// blocker; an unknown/unreachable result is a hard barrier. The decision is
+// idempotent and the prior record is retained with a stale_released state.
 func ReconcileActivationOccupancy(dm CoreDB, params map[string]interface{}, probe OccupancySessionProbe) (map[string]interface{}, error) {
 	projectID, _ := params["project_id"].(string)
 	if !activationOccupancyProjectPattern.MatchString(projectID) {
@@ -407,7 +408,7 @@ func ReconcileActivationOccupancy(dm CoreDB, params map[string]interface{}, prob
 	if evidence == OccupancySessionActive {
 		return nil, occupancyRefuse("occupancy_active", "owner session is authoritative active; no release attempted")
 	}
-	if evidence != OccupancySessionAbsent {
+	if evidence != OccupancySessionAbsent && evidence != OccupancySessionEnded {
 		return nil, occupancyRefuse("occupancy_unknown", "unrecognised session evidence; no release attempted")
 	}
 
