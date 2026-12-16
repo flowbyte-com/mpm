@@ -1,0 +1,1288 @@
+// activation_scheduler.go — RCN-003B3 scheduler-owned activation handler.
+//
+// This is the bounded scheduler side of the activation ledger. It claims
+// queued activation requests with an atomic transaction, coalesces pending
+// requests for one project/target into one activation session, writes the
+// per-attempt ledger rows before launch, registers/verifies runtime
+// occupancy through the existing occupancy contract, and reconciles
+// in-flight attempts from authoritative runtime evidence after a restart.
+//
+// It does not create assignments, leases, sessions, tools or schema. Every
+// launch goes through the narrow ActivationLauncher seam; the scheduler
+// slice leaves the production launcher unconfigured and automatic
+// activation disabled by default. No request body or message content is
+// ever copied into a launch request or report.
+package internal
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"sort"
+	"time"
+)
+
+const (
+	// ActivationSchedulerOwner is the fixed owner identity used by the
+	// scheduler-owned activation handler. It is not caller-supplied.
+	ActivationSchedulerOwner = "mpm-scheduler"
+
+	ActivationStateQueued      = "queued"
+	ActivationStateClaimed     = "claimed"
+	ActivationStateRunning     = "running"
+	ActivationStateSucceeded   = "succeeded"
+	ActivationStateFailed      = "failed"
+	ActivationStateStale       = "stale"
+	ActivationStateUnavailable = "unavailable"
+
+	ActivationAttemptStateClaimed   = "claimed"
+	ActivationAttemptStateRunning   = "running"
+	ActivationAttemptStateSucceeded = "succeeded"
+	ActivationAttemptStateFailed    = "failed"
+	ActivationAttemptStateStale     = "stale"
+
+	ActivationReasonNotRegistered         = "not_registered"
+	ActivationReasonWithdrawn             = "withdrawn"
+	ActivationReasonAmbiguousOrientation  = "ambiguous_orientation"
+	ActivationReasonOccupancyUnknown      = "occupancy_unknown"
+	ActivationReasonManualUnverifiable    = "manual_occupancy_unverifiable"
+	ActivationReasonLeaseStale            = "lease_stale"
+	ActivationReasonFenced                = "fenced"
+	ActivationReasonOccupancyActive       = "occupancy_active"
+	ActivationReasonInflightCap           = "inflight_cap"
+	ActivationReasonTargetInflight        = "target_inflight"
+	ActivationReasonMinInterval           = "min_interval"
+	ActivationReasonQueueLimit            = "queue_limit"
+	ActivationReasonAmbiguousAttempt      = "ambiguous_attempt"
+	ActivationReasonPreLaunchRecovery     = "pre_launch_recovery"
+	ActivationReasonSessionEnded          = "session_ended"
+	ActivationReasonLaunchFailed          = "launch_failed"
+	ActivationReasonLaunchAmbiguous       = "launch_ambiguous"
+	ActivationReasonOccupancyRegistration = "occupancy_registration_failed"
+	ActivationReasonCancelledBeforeLaunch = "cancelled_before_launch"
+	ActivationReasonRetryLimit            = "retry_limit"
+
+	ActivationLaunchRunning   = "running"
+	ActivationLaunchSucceeded = "succeeded"
+	ActivationLaunchFailed    = "failed"
+)
+
+// ActivationLaunchRequest is the only data the launcher receives. Message
+// bodies, references, commands, models, environments and credentials never
+// enter it.
+type ActivationLaunchRequest struct {
+	ProjectID       string
+	Target          string
+	Address         string
+	Owner           string
+	NativeSessionID string
+	RequestIDs      []string
+}
+
+// ActivationLaunchResult is the launcher's reported outcome. Unknown values
+// are treated as an ambiguous attempt hard barrier.
+type ActivationLaunchResult struct {
+	State string
+}
+
+// ActivationLauncher is the controlled launch seam. This slice exercises
+// it with isolated fake/controlled implementations; no production launch
+// is wired here.
+type ActivationLauncher interface {
+	LaunchActivation(ctx context.Context, req ActivationLaunchRequest) (ActivationLaunchResult, error)
+}
+
+// ActivationLauncherFunc adapts a function to ActivationLauncher.
+type ActivationLauncherFunc func(ctx context.Context, req ActivationLaunchRequest) (ActivationLaunchResult, error)
+
+func (f ActivationLauncherFunc) LaunchActivation(ctx context.Context, req ActivationLaunchRequest) (ActivationLaunchResult, error) {
+	return f(ctx, req)
+}
+
+// ActivationSchedulerOptions are the bounded limits and injected seams for
+// one scheduler handler pass. Zero values are normalised to safe defaults
+// by RunActivationScheduler.
+type ActivationSchedulerOptions struct {
+	Owner             string
+	MaxInflight       int
+	MinLaunchInterval time.Duration
+	MaxQueue          int
+	TargetAllowlist   []string
+	Now               func() time.Time
+	Probe             OccupancySessionProbe
+	Launcher          ActivationLauncher
+}
+
+// ActivationOutcome is a bounded metadata-only report item.
+type ActivationOutcome struct {
+	ProjectID       string   `json:"project_id"`
+	Target          string   `json:"target"`
+	RequestIDs      []string `json:"request_ids,omitempty"`
+	AttemptIDs      []string `json:"attempt_ids,omitempty"`
+	NativeSessionID string   `json:"native_session_id,omitempty"`
+	State           string   `json:"state"`
+	Reason          string   `json:"reason,omitempty"`
+}
+
+// ActivationRunReport is the bounded result of one scheduler handler pass.
+type ActivationRunReport struct {
+	Claimed     int                 `json:"claimed"`
+	Launched    int                 `json:"launched"`
+	Running     int                 `json:"running"`
+	Succeeded   int                 `json:"succeeded"`
+	Failed      int                 `json:"failed"`
+	Stale       int                 `json:"stale"`
+	Unavailable int                 `json:"unavailable"`
+	Deferred    int                 `json:"deferred"`
+	Reconciled  int                 `json:"reconciled"`
+	Outcomes    []ActivationOutcome `json:"outcomes,omitempty"`
+}
+
+func (r *ActivationRunReport) add(o ActivationOutcome) {
+	r.Outcomes = append(r.Outcomes, o)
+	switch o.State {
+	case ActivationStateRunning:
+		r.Running++
+	case ActivationStateSucceeded:
+		r.Succeeded++
+	case ActivationStateFailed:
+		r.Failed++
+	case ActivationStateStale:
+		r.Stale++
+	case ActivationStateUnavailable:
+		r.Unavailable++
+	case "deferred":
+		r.Deferred++
+	}
+}
+
+type activationLedgerRequest struct {
+	ID        string
+	ProjectID string
+	Target    string
+	Requester string
+	State     string
+	Epoch     int64
+	CreatedAt int64
+}
+
+type activationLedgerAttempt struct {
+	ID              string
+	RequestID       string
+	Attempt         int
+	ClaimEpoch      int64
+	Owner           string
+	NativeSessionID string
+	State           string
+	CreatedAt       int64
+}
+
+type activationOccupancyLiveRow struct {
+	ID              string
+	ProjectID       string
+	Target          string
+	Address         string
+	Owner           string
+	NativeSessionID string
+	State           string
+	Epoch           int64
+}
+
+type activationQueuedGroup struct {
+	ProjectID string
+	Target    string
+	Requests  []activationLedgerRequest
+}
+
+type activationClaimedGroup struct {
+	ProjectID       string
+	Target          string
+	Address         string
+	Owner           string
+	NativeSessionID string
+	Requests        []activationLedgerRequest
+	Attempts        []activationLedgerAttempt
+	OccupancyID     string
+	OccupancyEpoch  int64
+}
+
+var errActivationClaimConflict = errors.New("activation: claim conflict")
+
+func normalizeActivationOptions(o ActivationSchedulerOptions) ActivationSchedulerOptions {
+	if o.Owner == "" {
+		o.Owner = ActivationSchedulerOwner
+	}
+	if o.MaxInflight <= 0 {
+		o.MaxInflight = 1
+	}
+	if o.MaxQueue <= 0 {
+		o.MaxQueue = 50
+	}
+	if len(o.TargetAllowlist) == 0 {
+		o.TargetAllowlist = []string{"alpha", "charlie"}
+	}
+	if o.Now == nil {
+		o.Now = time.Now
+	}
+	return o
+}
+
+// RunActivationScheduler performs one bounded scheduler pass:
+//  1. reconcile in-flight requests/attempts from authoritative evidence;
+//  2. claim eligible queued requests (coalesced per project/target) within caps;
+//  3. register occupancy, write the attempt running state before launch, and
+//     invoke the injected launcher seam;
+//  4. record the fenced terminal outcome and release occupancy where safe.
+func RunActivationScheduler(ctx context.Context, dm CoreDB, opts ActivationSchedulerOptions) (ActivationRunReport, error) {
+	var report ActivationRunReport
+	if dm == nil {
+		return report, errors.New("activation scheduler: database is required")
+	}
+	opts = normalizeActivationOptions(opts)
+	if opts.Launcher == nil {
+		return report, errors.New("activation scheduler: no launcher is configured; refusing to claim")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return report, nil
+	}
+
+	if err := reconcileActivationInFlight(ctx, dm, opts, &report); err != nil {
+		return report, err
+	}
+	if err := ctx.Err(); err != nil {
+		return report, nil
+	}
+
+	groups, err := loadQueuedActivationGroups(dm, opts.MaxQueue)
+	if err != nil {
+		return report, err
+	}
+	allowed := make(map[string]bool, len(opts.TargetAllowlist))
+	for _, t := range opts.TargetAllowlist {
+		allowed[t] = true
+	}
+	for _, g := range groups {
+		if err := ctx.Err(); err != nil {
+			return report, nil
+		}
+		if !allowed[g.Target] {
+			if err := markQueuedRequestsUnavailable(dm, g.Requests, ActivationReasonNotRegistered); err != nil {
+				if errors.Is(err, errActivationClaimConflict) {
+					continue
+				}
+				return report, err
+			}
+			report.add(ActivationOutcome{
+				ProjectID: g.ProjectID, Target: g.Target, RequestIDs: activationRequestIDs(g.Requests),
+				State: ActivationStateUnavailable, Reason: ActivationReasonNotRegistered,
+			})
+			continue
+		}
+		address, reason, ok, err := resolveActivationAddress(dm, g.ProjectID, g.Target)
+		if err != nil {
+			return report, err
+		}
+		if !ok {
+			if err := markQueuedRequestsUnavailable(dm, g.Requests, reason); err != nil {
+				if errors.Is(err, errActivationClaimConflict) {
+					continue
+				}
+				return report, err
+			}
+			report.add(ActivationOutcome{
+				ProjectID: g.ProjectID, Target: g.Target, RequestIDs: activationRequestIDs(g.Requests),
+				State: ActivationStateUnavailable, Reason: reason,
+			})
+			continue
+		}
+		if handled, err := processActivationGroup(ctx, dm, opts, g, address, &report); err != nil {
+			return report, err
+		} else if !handled {
+			// Another concurrent handler claimed the queued rows; nothing
+			// was written by this pass for this group.
+			continue
+		}
+	}
+	return report, nil
+}
+
+func activationRequestIDs(reqs []activationLedgerRequest) []string {
+	out := make([]string, 0, len(reqs))
+	for _, r := range reqs {
+		out = append(out, r.ID)
+	}
+	return out
+}
+
+func activationAttemptIDs(atts []activationLedgerAttempt) []string {
+	out := make([]string, 0, len(atts))
+	for _, a := range atts {
+		out = append(out, a.ID)
+	}
+	return out
+}
+
+func loadQueuedActivationGroups(dm CoreDB, maxPerGroup int) ([]activationQueuedGroup, error) {
+	rows, err := dm.QueryTracked(
+		`SELECT id, project_id, target, requester, epoch, created_at
+		   FROM activation_requests
+		  WHERE requester = 'omega' AND state = 'queued'
+		  ORDER BY created_at ASC, id ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("activation scheduler: load queued requests: %w", err)
+	}
+	defer rows.Close()
+	byKey := map[string]*activationQueuedGroup{}
+	var order []string
+	for rows.Next() {
+		var r activationLedgerRequest
+		if err := rows.Scan(&r.ID, &r.ProjectID, &r.Target, &r.Requester, &r.Epoch, &r.CreatedAt); err != nil {
+			return nil, fmt.Errorf("activation scheduler: scan queued request: %w", err)
+		}
+		r.State = ActivationStateQueued
+		key := r.ProjectID + "\x00" + r.Target
+		g := byKey[key]
+		if g == nil {
+			g = &activationQueuedGroup{ProjectID: r.ProjectID, Target: r.Target}
+			byKey[key] = g
+			order = append(order, key)
+		}
+		if len(g.Requests) < maxPerGroup {
+			g.Requests = append(g.Requests, r)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("activation scheduler: queued requests: %w", err)
+	}
+	out := make([]activationQueuedGroup, 0, len(order))
+	for _, key := range order {
+		out = append(out, *byKey[key])
+	}
+	return out, nil
+}
+
+func resolveActivationAddress(dm CoreDB, projectID, target string) (string, string, bool, error) {
+	orientation, err := ResolveAgentOrientation(dm, OrientationResolveParams{
+		AgentID: target, AgentIDSet: true, ProjectID: projectID, ProjectIDSet: true,
+	})
+	if err != nil {
+		return "", "", false, fmt.Errorf("activation scheduler: resolve orientation: %w", err)
+	}
+	if orientation == nil || !orientation.Success || !orientation.ProjectLive || orientation.Address == "" {
+		reason := ActivationReasonNotRegistered
+		if orientation != nil {
+			switch orientation.Status {
+			case OrientationWithdrawnProject:
+				reason = ActivationReasonWithdrawn
+			case OrientationAmbiguousAgent, OrientationAmbiguousProject:
+				reason = ActivationReasonAmbiguousOrientation
+			}
+		}
+		return "", reason, false, nil
+	}
+	return orientation.Address, "", true, nil
+}
+
+func markQueuedRequestsUnavailable(dm CoreDB, reqs []activationLedgerRequest, reason string) error {
+	if len(reqs) == 0 {
+		return nil
+	}
+	_ = reason // reason is reported in the metadata result; state is the durable term
+	return dm.WithTx(func(node DBNode) error {
+		for _, r := range reqs {
+			res, err := node.ExecTracked(
+				`UPDATE activation_requests SET state = 'unavailable'
+				  WHERE id = ? AND project_id = ? AND epoch = ? AND state = 'queued'`,
+				5, r.ID, r.ProjectID, r.Epoch,
+			)
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n != 1 {
+				return errActivationClaimConflict
+			}
+			var state string
+			if err := node.QueryRowTracked(
+				`SELECT state FROM activation_requests WHERE id = ?`, r.ID,
+			).Scan(&state); err != nil {
+				return err
+			}
+			if state != ActivationStateUnavailable {
+				return fmt.Errorf("activation scheduler: unavailable read-back mismatch for %s", r.ID)
+			}
+		}
+		return nil
+	})
+}
+
+func occupancyAtAddress(dm CoreDB, projectID, address string) (*activationOccupancyLiveRow, error) {
+	var o activationOccupancyLiveRow
+	err := dm.QueryRowTracked(
+		`SELECT id, project_id, target, address, owner, native_session_id, state, epoch
+		   FROM activation_occupancy
+		  WHERE project_id = ? AND address = ? AND state = 'occupied'
+		  ORDER BY created_at ASC LIMIT 1`,
+		projectID, address,
+	).Scan(&o.ID, &o.ProjectID, &o.Target, &o.Address, &o.Owner, &o.NativeSessionID, &o.State, &o.Epoch)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("activation scheduler: live occupancy lookup: %w", err)
+	}
+	return &o, nil
+}
+
+func liveOccupancyForSession(dm CoreDB, projectID, owner, sessionID string) ([]activationOccupancyLiveRow, error) {
+	rows, err := dm.QueryTracked(
+		`SELECT id, project_id, target, address, owner, native_session_id, state, epoch
+		   FROM activation_occupancy
+		  WHERE project_id = ? AND owner = ? AND native_session_id = ? AND state = 'occupied'
+		  ORDER BY created_at ASC`,
+		projectID, owner, sessionID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("activation scheduler: session occupancy lookup: %w", err)
+	}
+	defer rows.Close()
+	var out []activationOccupancyLiveRow
+	for rows.Next() {
+		var o activationOccupancyLiveRow
+		if err := rows.Scan(&o.ID, &o.ProjectID, &o.Target, &o.Address, &o.Owner, &o.NativeSessionID, &o.State, &o.Epoch); err != nil {
+			return nil, err
+		}
+		out = append(out, o)
+	}
+	return out, rows.Err()
+}
+
+func processActivationGroup(ctx context.Context, dm CoreDB, opts ActivationSchedulerOptions, g activationQueuedGroup, address string, report *ActivationRunReport) (bool, error) {
+	// A live occupancy on the registered address must be authoritatively
+	// reconciled before this target can be claimed. Active is a temporary
+	// blocker (defer); unknown/unverifiable is fail-closed unavailable.
+	occ, err := occupancyAtAddress(dm, g.ProjectID, address)
+	if err != nil {
+		return false, err
+	}
+	if occ != nil {
+		_, rerr := ReconcileActivationOccupancy(dm, map[string]interface{}{
+			"project_id": g.ProjectID,
+			"receipt":    occ.ID,
+			"reason":     "scheduler occupancy verification",
+		}, opts.Probe)
+		if rerr != nil {
+			code := OccupancyErrorCode(rerr)
+			switch code {
+			case "occupancy_active":
+				report.add(ActivationOutcome{
+					ProjectID: g.ProjectID, Target: g.Target, RequestIDs: activationRequestIDs(g.Requests),
+					State: "deferred", Reason: ActivationReasonOccupancyActive,
+				})
+				return true, nil
+			case "occupancy_unknown", "occupancy_unverifiable", "occupancy_fenced":
+				reason := code
+				if code == "occupancy_unknown" && occ.Owner != opts.Owner {
+					reason = ActivationReasonManualUnverifiable
+				}
+				if err := markQueuedRequestsUnavailable(dm, g.Requests, reason); err != nil {
+					if errors.Is(err, errActivationClaimConflict) {
+						return false, nil
+					}
+					return false, err
+				}
+				report.add(ActivationOutcome{
+					ProjectID: g.ProjectID, Target: g.Target, RequestIDs: activationRequestIDs(g.Requests),
+					State: ActivationStateUnavailable, Reason: reason,
+				})
+				return true, nil
+			case "not_found":
+				// Row disappeared between lookup and reconcile; re-check in
+				// the claim transaction below.
+			default:
+				if code == "" {
+					return false, rerr
+				}
+				if err := markQueuedRequestsUnavailable(dm, g.Requests, code); err != nil {
+					if errors.Is(err, errActivationClaimConflict) {
+						return false, nil
+					}
+					return false, err
+				}
+				report.add(ActivationOutcome{
+					ProjectID: g.ProjectID, Target: g.Target, RequestIDs: activationRequestIDs(g.Requests),
+					State: ActivationStateUnavailable, Reason: code,
+				})
+				return true, nil
+			}
+		}
+	}
+
+	now := opts.Now()
+	nowUnix := now.Unix()
+	// Reconcile probe state may release stale occupancy; the claim
+	// transaction re-checks occupancy under the write lock.
+	claimed, handled, reason, err := claimActivationGroupTx(ctx, dm, opts, g, address, nowUnix)
+	if err != nil {
+		return false, err
+	}
+	if !handled {
+		return false, nil
+	}
+	if claimed == nil {
+		report.add(ActivationOutcome{
+			ProjectID: g.ProjectID, Target: g.Target, RequestIDs: activationRequestIDs(g.Requests),
+			State: "deferred", Reason: reason,
+		})
+		return true, nil
+	}
+	report.Claimed++
+
+	// Register occupancy before launch. Registration is idempotent on the
+	// exact session key; any typed refusal is a definite pre-launch failure.
+	occOut, regErr := RegisterActivationOccupancy(dm, map[string]interface{}{
+		"project_id":        claimed.ProjectID,
+		"target":            claimed.Target,
+		"owner":             claimed.Owner,
+		"native_session_id": claimed.NativeSessionID,
+		"idempotency_key":   "activation:" + claimed.NativeSessionID,
+	})
+	if regErr != nil {
+		code := OccupancyErrorCode(regErr)
+		if code == "" {
+			return true, fmt.Errorf("activation scheduler: register occupancy: %w", regErr)
+		}
+		stateReason := code
+		switch code {
+		case "occupancy_unverifiable":
+			stateReason = ActivationReasonNotRegistered
+		case "occupancy_busy":
+			stateReason = ActivationReasonOccupancyUnknown
+		}
+		if err := activationFinalizeGroup(dm, claimed, ActivationStateUnavailable, ActivationAttemptStateFailed, false, stateReason, now); err != nil {
+			return true, err
+		}
+		report.add(ActivationOutcome{
+			ProjectID: claimed.ProjectID, Target: claimed.Target,
+			RequestIDs: activationRequestIDs(claimed.Requests), AttemptIDs: activationAttemptIDs(claimed.Attempts),
+			NativeSessionID: claimed.NativeSessionID, State: ActivationStateUnavailable, Reason: stateReason,
+		})
+		return true, nil
+	}
+	claimed.OccupancyID, _ = occOut["receipt"].(string)
+	claimed.OccupancyEpoch, _ = occOut["epoch"].(int64)
+
+	// Write the running state BEFORE invoking the launcher. A crash after
+	// this point is reconciled as a launched/ambiguous attempt.
+	if err := activationMarkRunning(dm, claimed, now); err != nil {
+		// Pre-launch failure: release the occupancy we just acquired in
+		// the same terminal transaction where possible.
+		if ferr := activationFinalizeGroup(dm, claimed, ActivationStateFailed, ActivationAttemptStateFailed, true, ActivationReasonFenced, now); ferr != nil {
+			return true, ferr
+		}
+		report.add(ActivationOutcome{
+			ProjectID: claimed.ProjectID, Target: claimed.Target,
+			RequestIDs: activationRequestIDs(claimed.Requests), AttemptIDs: activationAttemptIDs(claimed.Attempts),
+			NativeSessionID: claimed.NativeSessionID, State: ActivationStateFailed, Reason: ActivationReasonFenced,
+		})
+		return true, nil
+	}
+	if err := ctx.Err(); err != nil {
+		if ferr := activationFinalizeGroup(dm, claimed, ActivationStateFailed, ActivationAttemptStateFailed, true, ActivationReasonCancelledBeforeLaunch, now); ferr != nil {
+			return true, ferr
+		}
+		report.add(ActivationOutcome{
+			ProjectID: claimed.ProjectID, Target: claimed.Target,
+			RequestIDs: activationRequestIDs(claimed.Requests), AttemptIDs: activationAttemptIDs(claimed.Attempts),
+			NativeSessionID: claimed.NativeSessionID, State: ActivationStateFailed, Reason: ActivationReasonCancelledBeforeLaunch,
+		})
+		return true, nil
+	}
+
+	launchReq := ActivationLaunchRequest{
+		ProjectID:       claimed.ProjectID,
+		Target:          claimed.Target,
+		Address:         claimed.Address,
+		Owner:           claimed.Owner,
+		NativeSessionID: claimed.NativeSessionID,
+		RequestIDs:      activationRequestIDs(claimed.Requests),
+	}
+	result, launchErr := safeLaunchActivation(ctx, opts.Launcher, launchReq)
+	report.Launched++
+	if launchErr != nil {
+		// The launcher may have started a process/session before failing.
+		// Ambiguous attempt: hard barrier, no auto retry/reuse, occupancy
+		// remains occupied to block blind relaunch until operator action.
+		if err := activationFinalizeGroup(dm, claimed, ActivationStateStale, ActivationAttemptStateStale, false, ActivationReasonLaunchAmbiguous, now); err != nil {
+			return true, err
+		}
+		report.add(ActivationOutcome{
+			ProjectID: claimed.ProjectID, Target: claimed.Target,
+			RequestIDs: activationRequestIDs(claimed.Requests), AttemptIDs: activationAttemptIDs(claimed.Attempts),
+			NativeSessionID: claimed.NativeSessionID, State: ActivationStateStale, Reason: ActivationReasonLaunchAmbiguous,
+		})
+		return true, nil
+	}
+	switch result.State {
+	case ActivationLaunchSucceeded:
+		if err := activationFinalizeGroup(dm, claimed, ActivationStateSucceeded, ActivationAttemptStateSucceeded, true, "activation succeeded", now); err != nil {
+			return true, err
+		}
+		report.add(ActivationOutcome{
+			ProjectID: claimed.ProjectID, Target: claimed.Target,
+			RequestIDs: activationRequestIDs(claimed.Requests), AttemptIDs: activationAttemptIDs(claimed.Attempts),
+			NativeSessionID: claimed.NativeSessionID, State: ActivationStateSucceeded, Reason: "launched",
+		})
+	case ActivationLaunchFailed:
+		if err := activationFinalizeGroup(dm, claimed, ActivationStateFailed, ActivationAttemptStateFailed, true, ActivationReasonLaunchFailed, now); err != nil {
+			return true, err
+		}
+		report.add(ActivationOutcome{
+			ProjectID: claimed.ProjectID, Target: claimed.Target,
+			RequestIDs: activationRequestIDs(claimed.Requests), AttemptIDs: activationAttemptIDs(claimed.Attempts),
+			NativeSessionID: claimed.NativeSessionID, State: ActivationStateFailed, Reason: ActivationReasonLaunchFailed,
+		})
+	case ActivationLaunchRunning:
+		report.add(ActivationOutcome{
+			ProjectID: claimed.ProjectID, Target: claimed.Target,
+			RequestIDs: activationRequestIDs(claimed.Requests), AttemptIDs: activationAttemptIDs(claimed.Attempts),
+			NativeSessionID: claimed.NativeSessionID, State: ActivationStateRunning, Reason: "launched",
+		})
+	default:
+		if err := activationFinalizeGroup(dm, claimed, ActivationStateStale, ActivationAttemptStateStale, false, ActivationReasonLaunchAmbiguous, now); err != nil {
+			return true, err
+		}
+		report.add(ActivationOutcome{
+			ProjectID: claimed.ProjectID, Target: claimed.Target,
+			RequestIDs: activationRequestIDs(claimed.Requests), AttemptIDs: activationAttemptIDs(claimed.Attempts),
+			NativeSessionID: claimed.NativeSessionID, State: ActivationStateStale, Reason: ActivationReasonLaunchAmbiguous,
+		})
+	}
+	return true, nil
+}
+
+func safeLaunchActivation(ctx context.Context, launcher ActivationLauncher, req ActivationLaunchRequest) (res ActivationLaunchResult, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			res = ActivationLaunchResult{}
+			err = fmt.Errorf("activation launcher panicked")
+		}
+	}()
+	return launcher.LaunchActivation(ctx, req)
+}
+
+func claimActivationGroupTx(ctx context.Context, dm CoreDB, opts ActivationSchedulerOptions, g activationQueuedGroup, address string, nowUnix int64) (*activationClaimedGroup, bool, string, error) {
+	var claimed *activationClaimedGroup
+	var deferredReason string
+	err := dm.WithTx(func(node DBNode) error {
+		claimed = nil
+		deferredReason = ""
+		// Re-read queued requests in the write transaction. Coalescing is
+		// bounded by MaxQueue; excess rows remain queued untouched.
+		rows, err := node.QueryTracked(
+			`SELECT id, project_id, target, requester, epoch, created_at
+			   FROM activation_requests
+			  WHERE requester = 'omega' AND project_id = ? AND target = ? AND state = 'queued'
+			  ORDER BY created_at ASC, id ASC LIMIT ?`,
+			g.ProjectID, g.Target, opts.MaxQueue,
+		)
+		if err != nil {
+			return err
+		}
+		var reqs []activationLedgerRequest
+		for rows.Next() {
+			var r activationLedgerRequest
+			if err := rows.Scan(&r.ID, &r.ProjectID, &r.Target, &r.Requester, &r.Epoch, &r.CreatedAt); err != nil {
+				rows.Close()
+				return err
+			}
+			r.State = ActivationStateQueued
+			reqs = append(reqs, r)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+		if len(reqs) == 0 {
+			return errActivationClaimConflict
+		}
+
+		var activeTarget int
+		if err := node.QueryRowTracked(
+			`SELECT COUNT(*) FROM activation_requests
+			  WHERE project_id = ? AND target = ? AND state IN ('claimed','running')`,
+			g.ProjectID, g.Target,
+		).Scan(&activeTarget); err != nil {
+			return err
+		}
+		if activeTarget > 0 {
+			deferredReason = ActivationReasonTargetInflight
+			return errActivationClaimConflict
+		}
+
+		var activeSessions int
+		if err := node.QueryRowTracked(
+			`SELECT COUNT(DISTINCT a.native_session_id)
+			   FROM activation_attempts a
+			   JOIN activation_requests r ON r.id = a.request_id
+			  WHERE r.state IN ('claimed','running') AND a.state IN ('claimed','running')`,
+		).Scan(&activeSessions); err != nil {
+			return err
+		}
+		if activeSessions >= opts.MaxInflight {
+			deferredReason = ActivationReasonInflightCap
+			return errActivationClaimConflict
+		}
+
+		if opts.MinLaunchInterval > 0 {
+			var last int64
+			if err := node.QueryRowTracked(
+				`SELECT COALESCE(MAX(created_at), 0) FROM activation_attempts WHERE owner = ?`,
+				opts.Owner,
+			).Scan(&last); err != nil {
+				return err
+			}
+			intervalSec := int64((opts.MinLaunchInterval + time.Second - 1) / time.Second)
+			if intervalSec < 1 {
+				intervalSec = 1
+			}
+			if last > 0 && nowUnix-last < intervalSec {
+				deferredReason = ActivationReasonMinInterval
+				return errActivationClaimConflict
+			}
+		}
+
+		var liveOcc int
+		if err := node.QueryRowTracked(
+			`SELECT COUNT(*) FROM activation_occupancy
+			  WHERE project_id = ? AND address = ? AND state = 'occupied'`,
+			g.ProjectID, address,
+		).Scan(&liveOcc); err != nil {
+			return err
+		}
+		if liveOcc > 0 {
+			deferredReason = ActivationReasonOccupancyActive
+			return errActivationClaimConflict
+		}
+
+		for _, r := range reqs {
+			var attempts int
+			if err := node.QueryRowTracked(
+				`SELECT COUNT(*) FROM activation_attempts WHERE request_id = ?`, r.ID,
+			).Scan(&attempts); err != nil {
+				return err
+			}
+			if attempts >= 1 {
+				deferredReason = ActivationReasonRetryLimit
+				return errActivationClaimConflict
+			}
+		}
+
+		sessionID, err := mintActivationSessionID()
+		if err != nil {
+			return err
+		}
+		at := make([]activationLedgerAttempt, 0, len(reqs))
+		for _, r := range reqs {
+			attID, err := mintActivationAttemptID()
+			if err != nil {
+				return err
+			}
+			if _, err := node.ExecTracked(
+				`INSERT INTO activation_attempts
+				 (id, request_id, attempt, claim_epoch, owner, native_session_id, state, created_at)
+				 VALUES (?, ?, 1, ?, ?, ?, 'claimed', ?)`,
+				5, attID, r.ID, r.Epoch, opts.Owner, sessionID, nowUnix,
+			); err != nil {
+				return err
+			}
+			res, err := node.ExecTracked(
+				`UPDATE activation_requests SET state = 'claimed'
+				  WHERE id = ? AND project_id = ? AND epoch = ? AND state = 'queued'`,
+				5, r.ID, r.ProjectID, r.Epoch,
+			)
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n != 1 {
+				return errActivationClaimConflict
+			}
+			// Write-path read-back assertions for both rows.
+			var reqState, attState, attSession string
+			var attEpoch int64
+			if err := node.QueryRowTracked(
+				`SELECT state FROM activation_requests WHERE id = ? AND epoch = ?`, r.ID, r.Epoch,
+			).Scan(&reqState); err != nil {
+				return err
+			}
+			if reqState != ActivationStateClaimed {
+				return fmt.Errorf("activation scheduler: request read-back %s=%s", r.ID, reqState)
+			}
+			if err := node.QueryRowTracked(
+				`SELECT state, native_session_id, claim_epoch FROM activation_attempts WHERE id = ?`,
+				attID,
+			).Scan(&attState, &attSession, &attEpoch); err != nil {
+				return err
+			}
+			if attState != ActivationAttemptStateClaimed || attSession != sessionID || attEpoch != r.Epoch {
+				return fmt.Errorf("activation scheduler: attempt read-back mismatch for %s", attID)
+			}
+			at = append(at, activationLedgerAttempt{
+				ID: attID, RequestID: r.ID, Attempt: 1, ClaimEpoch: r.Epoch,
+				Owner: opts.Owner, NativeSessionID: sessionID, State: ActivationAttemptStateClaimed, CreatedAt: nowUnix,
+			})
+		}
+		claimed = &activationClaimedGroup{
+			ProjectID: g.ProjectID, Target: g.Target, Address: address,
+			Owner: opts.Owner, NativeSessionID: sessionID, Requests: reqs, Attempts: at,
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, errActivationClaimConflict) {
+			if deferredReason != "" {
+				return nil, true, deferredReason, nil
+			}
+			return nil, false, "", nil
+		}
+		return nil, false, "", err
+	}
+	return claimed, true, "", nil
+}
+
+func activationMarkRunning(dm CoreDB, g *activationClaimedGroup, now time.Time) error {
+	return dm.WithTx(func(node DBNode) error {
+		for _, r := range g.Requests {
+			res, err := node.ExecTracked(
+				`UPDATE activation_requests SET state = 'running'
+				  WHERE id = ? AND project_id = ? AND epoch = ? AND state = 'claimed'`,
+				5, r.ID, r.ProjectID, r.Epoch,
+			)
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n != 1 {
+				return errActivationClaimConflict
+			}
+		}
+		for _, a := range g.Attempts {
+			res, err := node.ExecTracked(
+				`UPDATE activation_attempts SET state = 'running'
+				  WHERE id = ? AND request_id = ? AND claim_epoch = ? AND state = 'claimed'`,
+				5, a.ID, a.RequestID, a.ClaimEpoch,
+			)
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n != 1 {
+				return errActivationClaimConflict
+			}
+		}
+		for _, r := range g.Requests {
+			var state string
+			if err := node.QueryRowTracked(`SELECT state FROM activation_requests WHERE id = ?`, r.ID).Scan(&state); err != nil {
+				return err
+			}
+			if state != ActivationStateRunning {
+				return fmt.Errorf("activation scheduler: running read-back %s=%s", r.ID, state)
+			}
+		}
+		for _, a := range g.Attempts {
+			var state string
+			if err := node.QueryRowTracked(`SELECT state FROM activation_attempts WHERE id = ?`, a.ID).Scan(&state); err != nil {
+				return err
+			}
+			if state != ActivationAttemptStateRunning {
+				return fmt.Errorf("activation scheduler: attempt running read-back %s=%s", a.ID, state)
+			}
+		}
+		return nil
+	})
+}
+
+func activationFinalizeGroup(dm CoreDB, g *activationClaimedGroup, reqState, attState string, release bool, reason string, now time.Time) error {
+	return dm.WithTx(func(node DBNode) error {
+		for _, r := range g.Requests {
+			res, err := node.ExecTracked(
+				`UPDATE activation_requests SET state = ?
+				  WHERE id = ? AND project_id = ? AND epoch = ?
+				    AND state IN ('queued','claimed','running')`,
+				5, reqState, r.ID, r.ProjectID, r.Epoch,
+			)
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n != 1 {
+				var current string
+				if qerr := node.QueryRowTracked(
+					`SELECT state FROM activation_requests WHERE id = ? AND project_id = ? AND epoch = ?`,
+					r.ID, r.ProjectID, r.Epoch,
+				).Scan(&current); qerr != nil {
+					return fmt.Errorf("activation scheduler: fenced request write refused for %s", r.ID)
+				}
+				if current != reqState {
+					return fmt.Errorf("activation scheduler: fenced request write refused for %s (state %s)", r.ID, current)
+				}
+			}
+		}
+		for _, a := range g.Attempts {
+			res, err := node.ExecTracked(
+				`UPDATE activation_attempts SET state = ?
+				  WHERE id = ? AND request_id = ? AND claim_epoch = ?
+				    AND state IN ('claimed','running')`,
+				5, attState, a.ID, a.RequestID, a.ClaimEpoch,
+			)
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n != 1 {
+				var current string
+				if qerr := node.QueryRowTracked(
+					`SELECT state FROM activation_attempts WHERE id = ? AND request_id = ? AND claim_epoch = ?`,
+					a.ID, a.RequestID, a.ClaimEpoch,
+				).Scan(&current); qerr != nil {
+					return fmt.Errorf("activation scheduler: fenced attempt write refused for %s", a.ID)
+				}
+				if current != attState {
+					return fmt.Errorf("activation scheduler: fenced attempt write refused for %s (state %s)", a.ID, current)
+				}
+			}
+		}
+		if release && g.OccupancyID != "" {
+			res, err := node.ExecTracked(
+				`UPDATE activation_occupancy
+				    SET state = 'released', released_at = ?, reason = ?
+				  WHERE id = ? AND project_id = ? AND state = 'occupied'
+				    AND epoch = ? AND owner = ? AND native_session_id = ?`,
+				5, now.Unix(), truncateActivationReason(reason), g.OccupancyID, g.ProjectID,
+				g.OccupancyEpoch, g.Owner, g.NativeSessionID,
+			)
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n == 1 {
+				var state string
+				if err := node.QueryRowTracked(
+					`SELECT state FROM activation_occupancy WHERE id = ?`, g.OccupancyID,
+				).Scan(&state); err != nil {
+					return err
+				}
+				if state != "released" {
+					return fmt.Errorf("activation scheduler: occupancy release read-back %s=%s", g.OccupancyID, state)
+				}
+			} else {
+				var state string
+				err := node.QueryRowTracked(
+					`SELECT state FROM activation_occupancy WHERE id = ? AND project_id = ?`,
+					g.OccupancyID, g.ProjectID,
+				).Scan(&state)
+				if err == sql.ErrNoRows || state == "released" || state == "stale_released" {
+					// Idempotent/race: already released is not an error.
+				} else if err != nil {
+					return err
+				} else {
+					return fmt.Errorf("activation scheduler: occupancy release refused (%s)", state)
+				}
+			}
+		}
+		for _, r := range g.Requests {
+			var state string
+			if err := node.QueryRowTracked(`SELECT state FROM activation_requests WHERE id = ?`, r.ID).Scan(&state); err != nil {
+				return err
+			}
+			if state != reqState {
+				return fmt.Errorf("activation scheduler: request finalize read-back %s=%s", r.ID, state)
+			}
+		}
+		for _, a := range g.Attempts {
+			var state string
+			if err := node.QueryRowTracked(`SELECT state FROM activation_attempts WHERE id = ?`, a.ID).Scan(&state); err != nil {
+				return err
+			}
+			if state != attState {
+				return fmt.Errorf("activation scheduler: attempt finalize read-back %s=%s", a.ID, state)
+			}
+		}
+		return nil
+	})
+}
+
+func truncateActivationReason(reason string) string {
+	if len([]byte(reason)) <= 128 {
+		return reason
+	}
+	return string([]byte(reason)[:128])
+}
+
+func mintActivationSessionID() (string, error) {
+	var b [10]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("activation scheduler: mint session id: %w", err)
+	}
+	return "ses_mpm" + hex.EncodeToString(b[:]), nil
+}
+
+func mintActivationAttemptID() (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("activation scheduler: mint attempt id: %w", err)
+	}
+	return "att-" + hex.EncodeToString(b[:]), nil
+}
+
+type activationInFlightRow struct {
+	Req activationLedgerRequest
+	Att activationLedgerAttempt
+}
+
+// reconcileActivationInFlight reconciles non-terminal requests/attempts by
+// the durable (request_id, attempt, native_session_id, claim_epoch) tuple
+// and authoritative runtime evidence. It never launches or retries.
+func reconcileActivationInFlight(ctx context.Context, dm CoreDB, opts ActivationSchedulerOptions, report *ActivationRunReport) error {
+	rows, err := dm.QueryTracked(
+		`SELECT r.id, r.project_id, r.target, r.requester, r.state, r.epoch, r.created_at,
+		        a.id, a.attempt, a.claim_epoch, a.owner, a.native_session_id, a.state, a.created_at
+		   FROM activation_requests r
+		   JOIN activation_attempts a ON a.request_id = r.id
+		  WHERE r.requester = 'omega'
+		    AND r.state IN ('claimed','running')
+		    AND a.state IN ('claimed','running')
+		  ORDER BY a.owner ASC, a.native_session_id ASC, r.project_id ASC, r.created_at ASC, r.id ASC`)
+	if err != nil {
+		return fmt.Errorf("activation scheduler: load in-flight attempts: %w", err)
+	}
+	defer rows.Close()
+	var all []activationInFlightRow
+	for rows.Next() {
+		var x activationInFlightRow
+		if err := rows.Scan(
+			&x.Req.ID, &x.Req.ProjectID, &x.Req.Target, &x.Req.Requester, &x.Req.State, &x.Req.Epoch, &x.Req.CreatedAt,
+			&x.Att.ID, &x.Att.Attempt, &x.Att.ClaimEpoch, &x.Att.Owner, &x.Att.NativeSessionID, &x.Att.State, &x.Att.CreatedAt,
+		); err != nil {
+			return fmt.Errorf("activation scheduler: scan in-flight attempt: %w", err)
+		}
+		x.Att.RequestID = x.Req.ID
+		all = append(all, x)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("activation scheduler: in-flight rows: %w", err)
+	}
+	type groupKey struct{ owner, session, project string }
+	groups := map[groupKey][]activationInFlightRow{}
+	var order []groupKey
+	for _, x := range all {
+		k := groupKey{x.Att.Owner, x.Att.NativeSessionID, x.Req.ProjectID}
+		if _, ok := groups[k]; !ok {
+			order = append(order, k)
+		}
+		groups[k] = append(groups[k], x)
+	}
+	sort.SliceStable(order, func(i, j int) bool {
+		if order[i].owner != order[j].owner {
+			return order[i].owner < order[j].owner
+		}
+		if order[i].session != order[j].session {
+			return order[i].session < order[j].session
+		}
+		return order[i].project < order[j].project
+	})
+	for _, k := range order {
+		if err := ctx.Err(); err != nil {
+			return nil
+		}
+		if err := reconcileActivationGroupRows(dm, opts, groups[k], report); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func reconcileActivationGroupRows(dm CoreDB, opts ActivationSchedulerOptions, rows []activationInFlightRow, report *ActivationRunReport) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	first := rows[0]
+	owner := first.Att.Owner
+	session := first.Att.NativeSessionID
+	project := first.Req.ProjectID
+	target := first.Req.Target
+	reqIDs := make([]string, 0, len(rows))
+	attIDs := make([]string, 0, len(rows))
+	allRequested := make([]activationLedgerRequest, 0, len(rows))
+	allAttempts := make([]activationLedgerAttempt, 0, len(rows))
+	hasRunning := false
+	for _, x := range rows {
+		reqIDs = append(reqIDs, x.Req.ID)
+		attIDs = append(attIDs, x.Att.ID)
+		allRequested = append(allRequested, x.Req)
+		allAttempts = append(allAttempts, x.Att)
+		if x.Att.State == ActivationAttemptStateRunning {
+			hasRunning = true
+		}
+	}
+	base := ActivationOutcome{
+		ProjectID: project, Target: target, RequestIDs: reqIDs, AttemptIDs: attIDs,
+		NativeSessionID: session,
+	}
+	// Foreign owner rows are not ours to mutate; leave them as a barrier.
+	if owner != opts.Owner {
+		base.State = ActivationStateStale
+		base.Reason = ActivationReasonFenced
+		report.add(base)
+		return nil
+	}
+	// Epoch fence: a mismatched attempt is a hard barrier. Do not write
+	// through the mismatched epoch; leave the rows and occupancy intact.
+	for _, x := range rows {
+		if x.Att.ClaimEpoch != x.Req.Epoch {
+			base.State = ActivationStateStale
+			base.Reason = ActivationReasonFenced
+			report.add(base)
+			return nil
+		}
+	}
+
+	live, err := liveOccupancyForSession(dm, project, owner, session)
+	if err != nil {
+		return err
+	}
+	if len(live) > 1 {
+		// Ambiguous occupancy ownership: fail closed as a hard barrier.
+		if err := activationFinalizeGroup(dm, &activationClaimedGroup{
+			ProjectID: project, Target: target, Owner: owner, NativeSessionID: session,
+			Requests: allRequested, Attempts: allAttempts,
+		}, ActivationStateStale, ActivationAttemptStateStale, false, ActivationReasonFenced, opts.Now()); err != nil {
+			return err
+		}
+		base.State = ActivationStateStale
+		base.Reason = ActivationReasonFenced
+		report.add(base)
+		report.Reconciled++
+		return nil
+	}
+	var occ *activationOccupancyLiveRow
+	if len(live) == 1 {
+		o := live[0]
+		occ = &o
+	}
+	group := &activationClaimedGroup{
+		ProjectID: project, Target: target, Owner: owner, NativeSessionID: session,
+		Requests: allRequested, Attempts: allAttempts,
+	}
+	if occ != nil {
+		group.OccupancyID = occ.ID
+		group.OccupancyEpoch = occ.Epoch
+		group.Address = occ.Address
+	}
+
+	if !hasRunning {
+		// The launcher had not been invoked yet (state is written BEFORE
+		// the launcher). This is an unambiguous pre-launch recovery: fail
+		// the request/attempt and release any occupancy acquired before the
+		// crash. No retry/relaunch is attempted.
+		if err := activationFinalizeGroup(dm, group, ActivationStateFailed, ActivationAttemptStateFailed, occ != nil, ActivationReasonPreLaunchRecovery, opts.Now()); err != nil {
+			return err
+		}
+		base.State = ActivationStateFailed
+		base.Reason = ActivationReasonPreLaunchRecovery
+		report.add(base)
+		report.Reconciled++
+		return nil
+	}
+
+	evidence := OccupancySessionUnknown
+	if opts.Probe == nil {
+		evidence = OccupancySessionUnknown
+	} else {
+		st, perr := opts.Probe(project, owner, session)
+		if perr != nil {
+			evidence = OccupancySessionUnknown
+		} else {
+			evidence = st
+		}
+	}
+	switch evidence {
+	case OccupancySessionActive:
+		// Still active (or an open busy epoch after crash/shutdown): keep
+		// the request/attempt/occupancy intact and retry reconciliation on
+		// a later tick. No release, no relaunch.
+		base.State = ActivationStateRunning
+		base.Reason = ActivationReasonOccupancyActive
+		report.add(base)
+		report.Reconciled++
+		return nil
+	case OccupancySessionUnknown, "":
+		// Unknown/error is a hard barrier: preserve state and occupancy,
+		// report the barrier, and try again on a later tick only through
+		// authoritative evidence.
+		base.State = ActivationStateRunning
+		base.Reason = ActivationReasonOccupancyUnknown
+		report.add(base)
+		report.Reconciled++
+		return nil
+	case OccupancySessionAbsent:
+		// A running launch whose exact session is absent is an AMBIGUOUS
+		// attempt. It is a hard barrier: mark request/attempt stale and
+		// leave occupancy occupied so the target cannot be blind-relaunched.
+		if err := activationFinalizeGroup(dm, group, ActivationStateStale, ActivationAttemptStateStale, false, ActivationReasonAmbiguousAttempt, opts.Now()); err != nil {
+			return err
+		}
+		base.State = ActivationStateStale
+		base.Reason = ActivationReasonAmbiguousAttempt
+		report.add(base)
+		report.Reconciled++
+		return nil
+	case OccupancySessionEnded:
+		// The exact session reached a closed terminal transition. Activation
+		// outcome succeeded; release the exact-owner occupancy in the same
+		// fenced transaction.
+		if err := activationFinalizeGroup(dm, group, ActivationStateSucceeded, ActivationAttemptStateSucceeded, occ != nil, ActivationReasonSessionEnded, opts.Now()); err != nil {
+			return err
+		}
+		base.State = ActivationStateSucceeded
+		base.Reason = ActivationReasonSessionEnded
+		report.add(base)
+		report.Reconciled++
+		return nil
+	default:
+		base.State = ActivationStateRunning
+		base.Reason = ActivationReasonOccupancyUnknown
+		report.add(base)
+		report.Reconciled++
+		return nil
+	}
+}

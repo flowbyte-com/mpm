@@ -135,6 +135,9 @@ subprocess path, not an injected mock:
 
 ## Out of scope
 
-No scheduler `agent_activation` handler, request claim/coalescing, caps,
-actual launch, gateway operation, live occupancy/registration change,
-automatic activation enablement, installation, merge or provider call.
+No scheduler `agent_activation` handler in this slice (the follow-up
+handler slice is documented in
+[`rcn-003b3-scheduler-activation-handler.md`](rcn-003b3-scheduler-activation-handler.md)),
+no request claim/coalescing, caps, actual launch, gateway operation, live
+occupancy/registration change, automatic activation enablement,
+installation, merge or provider call.

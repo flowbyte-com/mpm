@@ -228,6 +228,12 @@ func main() {
 	//              internal/scheduler/dispatch_tick.go.
 	s.RegisterTickHandler("dispatch",
 		scheduler.NewDispatchTickHandler(dm, logger).TickHandler())
+	// agent_activation → RCN-003B3 scheduler-owned activation handler.
+	// Inert by default (activation.enabled=0) and no production launcher is
+	// wired in this slice; enabling without a later controlled-launch slice
+	// fails closed without claiming. See internal/scheduler/activation_handler.go.
+	s.RegisterTickHandler("agent_activation",
+		scheduler.NewActivationTickHandler(dm, logger).TickHandler())
 
 	ctx, cancel := signal.NotifyContext(context.Background(),
 		syscall.SIGINT, syscall.SIGTERM)
