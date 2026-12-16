@@ -501,8 +501,9 @@ func TestF3F4_ManagedBlockDiscoveryIsExecutable(t *testing.T) {
 	}
 	block := blocks[len(blocks)-1]
 
-	if !strings.Contains(block, "`mpm_help` action\n`list`, then `show` with `tool`") {
-		t.Fatalf("block must teach mpm_help list then show with tool")
+	flat := strings.Join(strings.Fields(block), " ")
+	if !strings.Contains(flat, "`mpm_help` action `list` then `show` discovers any operation not named here") {
+		t.Fatalf("block must teach mpm_help list then show for operations not named here")
 	}
 	if regexp.MustCompile("`mpm_help` action\\s+`show`(\\.|\\s+—)").MatchString(block) {
 		t.Fatalf("block still contains the pre-fix mpm_help action show shorthand")

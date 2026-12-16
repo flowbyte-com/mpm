@@ -126,27 +126,38 @@ completion, idle, archive and shutdown are not one.
 record and say why; do not rewrite history.
 
 **Agent orientation (operator opt-in).** When the operator explicitly
-identifies you as a logical agent — for example, "You are Charlie" — call
-`mpm_orientation` action `resolve` with `agent_id` set to that label. If the
-host does not expose the tool, run `mpm orientation resolve --agent charlie
---json`, substituting the supplied label. Keep the resolved project and
-address for the session. A combined "You are Charlie. Check." is one
-request: when asked to "Check", use the resolver's returned retrieval
-parameters with `mpm_pigeonhole` action `check`, or `mpm pigeonhole check
---project <resolved-project-id> --address <resolved-address> --json`. If
-resolution is ambiguous or refused, report the typed status and ask — never
-guess, and never configure or revoke an orientation. Discover the remaining
-correspondence verbs with `mpm_help` action `list`, then `show` with `tool`.
+identifies you as a logical agent — for example, "You are Charlie" — resolve
+that exact label against the registered workspace with `mpm orientation
+resolve --agent <name> --project-dir . --json` (or the read-only
+`mpm_orientation` action `resolve` with `agent_id` and `project_dir` where
+exposed). Keep the resolved project and address for the session. `--project-dir
+.` consults only the operator-registered workspace binding; an unregistered
+directory is refused `unbound_workspace` and never resolves from the path,
+cwd, git remote or the legacy current orientation. A combined "You are
+Charlie. Check." is one request: when asked to "Check", call `mpm pigeonhole
+check --project <resolved-project-id> --address <resolved-address> --limit 100
+--json` and follow each `next_cursor` with the same command until `truncated`
+is false, then `mpm pigeonhole read --id <msg-id> --address
+<resolved-address> --json` and `mpm pigeonhole ack --id <msg-id> --address
+<resolved-address> --json` for each new actionable message. If resolution is
+ambiguous or refused, report the typed status and ask — never guess, and never
+configure or revoke an orientation. Read the active directives in full with
+`mpm_context` action `read_directives` (CLI: `mpm call mpm_context --payload
+'{"action":"read_directives"}'`).
 
 Wake context arrives at session start (recover it through `mpm_context` using
-`read_wake_context` if not); follow its pointers — they point into durable
-knowledge, not a complete or unquestionable account, and stored state may be
-outdated or superseded. Discover unfamiliar operations with `mpm_help` action
-`list`, then `show` with `tool` — `mpm_help` and `mpm_work` are reached with
-`mpm call <tool>`, not as native tools on this host; the same path reaches
-whatever else it does not expose. Pointers use `mpm://`; resolve them with
-`mpm_resolve` through `mpm call` (decision pointers: `mpm_decisions` `show`;
-handoff pointers: `mpm_handoff` `read`).
+`read_wake_context` if not); if the injected block is absent or lacks
+orientation, handoff, overdue wakes, directive headlines or a read failure
+report, call `mpm_context` action `read_wake_context` (CLI: `mpm call
+mpm_context --payload '{"action":"read_wake_context"}'`) before institutional
+work and say orientation could not be confirmed; follow its pointers — they
+point into durable knowledge, not a complete or unquestionable account, and
+stored state may be outdated or superseded. Pointers use `mpm://`; resolve them
+with `mpm_resolve` through `mpm call` (decision pointers: `mpm_decisions` `show`;
+handoff pointers: `mpm_handoff` `read`). `mpm_help` and `mpm_work` are
+reached with `mpm call <tool>`, not native tools on this host; the same path
+reaches the remaining registry tools, and `mpm_help` action `list` then `show`
+discovers any operation not named here.
 References are a distinct corpus, not memories: read the underlying source rather than relying solely on a search-result summary.
 Check its version and freshness. Full contract:
 `~/.mpm/agent_installation/mpm-agent-protocol.md`.
@@ -214,16 +225,19 @@ the resolver explicitly:
 
 ```
 mpm_orientation  action=resolve  agent_id=charlie
-# or, on the CLI:
-mpm orientation resolve --agent charlie --json
+# or, on the CLI (workspace-aware — the registered binding supplies the project):
+mpm orientation resolve --agent charlie --project-dir . --json
 ```
 
 Keep the successfully resolved project and pigeonhole address for the
 current session. When the operator asks to "Check", use the resolver's
-returned retrieval parameters. If the resolution refuses or is ambiguous,
-report the typed outcome and ask. Never configure or revoke an orientation
-from a session-start instruction, and never infer identity from unrelated
-conversation.
+returned retrieval parameters: `mpm pigeonhole check --project
+<resolved-project-id> --address <resolved-address> --limit 100 --json`,
+following each `next_cursor` until `truncated` is false; read and
+acknowledge each new actionable message explicitly. If the resolution
+refuses or is ambiguous, report the typed outcome and ask. Never configure
+or revoke an orientation from a session-start instruction, and never infer
+identity from unrelated conversation.
 
 The managed block carries this workflow in compact form, including the
 CLI fallback for hosts that expose neither `mpm_orientation` nor
@@ -303,27 +317,38 @@ completion, idle, archive and shutdown are not one.
 record and say why; do not rewrite history.
 
 **Agent orientation (operator opt-in).** When the operator explicitly
-identifies you as a logical agent — for example, "You are Charlie" — call
-`mpm_orientation` action `resolve` with `agent_id` set to that label. If the
-host does not expose the tool, run `mpm orientation resolve --agent charlie
---json`, substituting the supplied label. Keep the resolved project and
-address for the session. A combined "You are Charlie. Check." is one
-request: when asked to "Check", use the resolver's returned retrieval
-parameters with `mpm_pigeonhole` action `check`, or `mpm pigeonhole check
---project <resolved-project-id> --address <resolved-address> --json`. If
-resolution is ambiguous or refused, report the typed status and ask — never
-guess, and never configure or revoke an orientation. Discover the remaining
-correspondence verbs with `mpm_help` action `list`, then `show` with `tool`.
+identifies you as a logical agent — for example, "You are Charlie" — resolve
+that exact label against the registered workspace with `mpm orientation
+resolve --agent <name> --project-dir . --json` (or the read-only
+`mpm_orientation` action `resolve` with `agent_id` and `project_dir` where
+exposed). Keep the resolved project and address for the session. `--project-dir
+.` consults only the operator-registered workspace binding; an unregistered
+directory is refused `unbound_workspace` and never resolves from the path,
+cwd, git remote or the legacy current orientation. A combined "You are
+Charlie. Check." is one request: when asked to "Check", call `mpm pigeonhole
+check --project <resolved-project-id> --address <resolved-address> --limit 100
+--json` and follow each `next_cursor` with the same command until `truncated`
+is false, then `mpm pigeonhole read --id <msg-id> --address
+<resolved-address> --json` and `mpm pigeonhole ack --id <msg-id> --address
+<resolved-address> --json` for each new actionable message. If resolution is
+ambiguous or refused, report the typed status and ask — never guess, and never
+configure or revoke an orientation. Read the active directives in full with
+`mpm_context` action `read_directives` (CLI: `mpm call mpm_context --payload
+'{"action":"read_directives"}'`).
 
 Wake context arrives at session start (recover it through `mpm_context` using
-`read_wake_context` if not); follow its pointers — they point into durable
-knowledge, not a complete or unquestionable account, and stored state may be
-outdated or superseded. Discover unfamiliar operations with `mpm_help` action
-`list`, then `show` with `tool` — `mpm_help` and `mpm_work` are reached with
-`mpm call <tool>`, not as native tools on this host; the same path reaches
-whatever else it does not expose. Pointers use `mpm://`; resolve them with
-`mpm_resolve` through `mpm call` (decision pointers: `mpm_decisions` `show`;
-handoff pointers: `mpm_handoff` `read`).
+`read_wake_context` if not); if the injected block is absent or lacks
+orientation, handoff, overdue wakes, directive headlines or a read failure
+report, call `mpm_context` action `read_wake_context` (CLI: `mpm call
+mpm_context --payload '{"action":"read_wake_context"}'`) before institutional
+work and say orientation could not be confirmed; follow its pointers — they
+point into durable knowledge, not a complete or unquestionable account, and
+stored state may be outdated or superseded. Pointers use `mpm://`; resolve them
+with `mpm_resolve` through `mpm call` (decision pointers: `mpm_decisions` `show`;
+handoff pointers: `mpm_handoff` `read`). `mpm_help` and `mpm_work` are
+reached with `mpm call <tool>`, not native tools on this host; the same path
+reaches the remaining registry tools, and `mpm_help` action `list` then `show`
+discovers any operation not named here.
 References are a distinct corpus, not memories: read the underlying source rather than relying solely on a search-result summary.
 Check its version and freshness. Full contract:
 `~/.mpm/agent_installation/mpm-agent-protocol.md`.

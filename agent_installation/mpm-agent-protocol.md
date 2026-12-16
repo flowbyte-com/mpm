@@ -52,10 +52,19 @@
 At the beginning of a new agent session, **before any substantive work**:
 
 - Read the MPM wake context — the bounded orientation surface
-  (active mode and persona, recent topics, memories, milestones, last
-  handoff, overdue wakes, available-skills inventory, and the additive
-  `contextual_focus` projection — §1.1). The full field list lives on
-  the `WakeContextData` struct in `internal/core/wake_context.go`.
+  (active mode and persona, typed orientation, active directive headlines,
+  recent topics, memories, milestones, last handoff, overdue wakes,
+  available-skills inventory, any per-read failures in `read_failures`, and
+  the additive `contextual_focus` projection — §1.1). The full field list
+  lives on the `WakeContextData` struct in `internal/core/wake_context.go`.
+- The injected/system-prompt wake block carries the active directive set in
+  headline form with an instruction to fetch full text on demand
+  (`mpm_context` action `read_directives`). It also carries an explicit
+  `read_failures` report whenever any wake-context read failed, and an
+  explicit `REFUSED` (or `FAILED`) orientation status with its reason when
+  orientation did not resolve. If the injected block lacks any of those
+  elements, use the explicit `read_wake_context` fallback and state plainly
+  that native orientation could not be confirmed.
 - The wake payload already includes inherited working awareness —
   `contextual_candidates` / `_selection` / `_materialization` are
   **diagnostic** surfaces for inspecting the routing pipeline; the
@@ -215,20 +224,35 @@ surface lacks `mpm_orientation` or `mpm_pigeonhole`; this section is the
 full contract behind it.
 
 ```
-mpm_orientation  action=resolve  agent_id=charlie
+mpm_orientation  action=resolve  agent_id=charlie  project_dir=.
 ```
 
 or, through the CLI:
 
 ```
-mpm orientation resolve --agent charlie --json
+mpm orientation resolve --agent charlie --project-dir . --json
 ```
+
+The registered workspace is resolved through the operator-registered
+project binding (`mpm assignment bind-project`); the working directory is
+never an identity source. An unregistered directory is refused with the
+typed `unbound_workspace` status, not resolved from the path, git remote
+or the legacy current-orientation fallback.
 
 Retain the successfully resolved project and pigeonhole orientation for
 the **current session**. When the operator later asks you to **"Check"**,
 use the exact retrieval parameters the resolver returned — do not
 reconstruct a project id or an address from memory, from the conversation
-or from a guess.
+or from a guess. The authoritative outstanding-inbox path is
+`mpm pigeonhole check --project <resolved-project-id> --address
+<resolved-address> --limit 100 --json`; follow each returned `next_cursor`
+with the same command until `truncated` is false, then read and
+acknowledge each new actionable message explicitly with `mpm pigeonhole
+read --id <msg-id> --address <resolved-address> --json` and `mpm pigeonhole
+ack --id <msg-id> --address <resolved-address> --json`. Read active
+directives in full with `mpm_context` action `read_directives` (CLI: `mpm
+call mpm_context --payload '{"action":"read_directives"}'`); the wake block
+carries their headlines only.
 
 If the resolution refuses or is ambiguous, report the typed outcome and
 ask for the clarification you need. Do **not** automatically configure or

@@ -210,6 +210,26 @@ type WakeContextData struct {
 	// failure and a budget-induced omission, so a shed or failed
 	// resolution is never reported as an empty mailbox.
 	Orientation WakeContextOrientation `json:"orientation"`
+	// ActiveDirectives is the active directive set in bounded headline
+	// form (issue #299). Always present as a non-nil array; the full text
+	// is fetched on demand with `mpm_context` action `read_directives`.
+	ActiveDirectives []WakeContextDirective `json:"active_directives"`
+	// ReadFailures reports each wake-context read that failed during this
+	// gather, so a partial payload explicitly says what is missing rather
+	// than silently omitting it. Always present as a non-nil array.
+	ReadFailures []WakeContextReadFailure `json:"read_failures"`
+}
+
+// WakeContextDirective is one active directive in headline form.
+type WakeContextDirective struct {
+	ID       string `json:"id"`
+	Headline string `json:"headline"`
+}
+
+// WakeContextReadFailure is one non-fatal wake-context read failure.
+type WakeContextReadFailure struct {
+	Read   string `json:"read"`
+	Detail string `json:"detail"`
 }
 
 // EpistemicPressureData is the structured payload of the substrate's
@@ -658,6 +678,7 @@ func applyPreviousSessionIdentity(data *WakeContextData, dm *DatabaseManager) {
 		// and the rest of the context is still useful without it.
 		if !errors.Is(err, sql.ErrNoRows) {
 			dm.LogAudit(AuditWarn, "wake_context", "previous session lookup failed: "+err.Error(), "", AuditContext{})
+			appendWakeReadFailure(data, "previous_session", err)
 		}
 		return
 	}
@@ -673,8 +694,77 @@ func applyPreviousSessionIdentity(data *WakeContextData, dm *DatabaseManager) {
 	data.SessionPreviousEndedAt = prev.EndedAt
 }
 
+// appendWakeReadFailure records one non-fatal wake-context read failure.
+// Detail is bounded so a pathological error string cannot bloat the prompt.
+func appendWakeReadFailure(data *WakeContextData, read string, err error) {
+	if data == nil || err == nil {
+		return
+	}
+	detail := err.Error()
+	if utf8.RuneCountInString(detail) > 200 {
+		runes := []rune(detail)
+		detail = string(runes[:200]) + "…"
+	}
+	data.ReadFailures = append(data.ReadFailures, WakeContextReadFailure{Read: read, Detail: detail})
+}
+
+// wakeContextFramework returns the framework id used to filter scoped
+// directives for this wake read, matching the active-context precedence.
+func wakeContextFramework() string {
+	if fw := os.Getenv("MPM_PROVENANCE_FRAMEWORK"); fw != "" {
+		return fw
+	}
+	return os.Getenv("MPM_FRAMEWORK")
+}
+
+// wakeDirectiveHeadline produces the bounded headline form of one directive
+// content: the first non-empty line, with markdown heading markers stripped
+// and whitespace collapsed, cut at a rune boundary.
+func wakeDirectiveHeadline(content string) string {
+	var first string
+	for _, line := range strings.Split(content, "\n") {
+		line = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(line), "#"))
+		if line != "" {
+			first = line
+			break
+		}
+	}
+	first = strings.Join(strings.Fields(first), " ")
+	const maxRunes = 160
+	if utf8.RuneCountInString(first) > maxRunes {
+		runes := []rune(first)
+		first = string(runes[:maxRunes]) + "…"
+	}
+	return first
+}
+
+// gatherActiveDirectives reads the active directive set for this framework
+// in headline form. It is read-only and never mutates a directive row.
+func (dm *DatabaseManager) gatherActiveDirectives() ([]WakeContextDirective, error) {
+	rows, err := dm.ReadDirectivesForFramework(wakeContextFramework())
+	if err != nil {
+		return nil, err
+	}
+	out := make([]WakeContextDirective, 0, len(rows))
+	for _, row := range rows {
+		id, _ := row["id"].(string)
+		content, _ := row["content"].(string)
+		if id == "" {
+			continue
+		}
+		out = append(out, WakeContextDirective{ID: id, Headline: wakeDirectiveHeadline(content)})
+	}
+	return out, nil
+}
+
 func (dm *DatabaseManager) gatherWakeContext(markHandoffRead bool) (WakeContextData, error) {
 	var data WakeContextData
+	// Invariant 3: initialize the always-present arrays BEFORE any read
+	// can append a failure. The session and previous-session lookups below
+	// append to ReadFailures on early failures; a later make() would wipe
+	// those rows (reproduced in issue #299 re-review).
+	data.ActiveDirectives = make([]WakeContextDirective, 0)
+	data.ReadFailures = make([]WakeContextReadFailure, 0)
 
 	// Metadata — emitted on every read. GeneratedAt and AsOf are the
 	// same instant for now (event-time = processing-time); the
@@ -687,7 +777,7 @@ func (dm *DatabaseManager) gatherWakeContext(markHandoffRead bool) (WakeContextD
 
 	session, err := dm.GetLastSession()
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return data, fmt.Errorf("get last session: %w", err)
+		appendWakeReadFailure(&data, "session", err)
 	}
 	if err == nil && session != nil {
 		data.SessionID, _ = session["session_id"].(string)
@@ -765,6 +855,7 @@ func (dm *DatabaseManager) gatherWakeContext(markHandoffRead bool) (WakeContextD
 	peek, peekErr := dm.GetLatestUnreadHandoff()
 	if peekErr != nil && !errors.Is(peekErr, sql.ErrNoRows) {
 		dm.LogAudit(AuditWarn, "wake_context", "handoff peek failed: "+peekErr.Error(), "", AuditContext{})
+		appendWakeReadFailure(&data, "handoff", peekErr)
 	}
 
 	// Build the contextual focus projection from authoritative
@@ -782,9 +873,13 @@ func (dm *DatabaseManager) gatherWakeContext(markHandoffRead bool) (WakeContextD
 		// Should not happen — focus builder returns nil error
 		// and uses status=degraded internally.
 		dm.LogAudit(AuditWarn, "wake_context", "focus build error: "+focusErr.Error(), "", AuditContext{})
+		appendWakeReadFailure(&data, "contextual_focus", focusErr)
 	}
 	if focus != nil {
 		data.ContextualFocus = focus
+		if focus.Status == ContextualFocusDegraded {
+			appendWakeReadFailure(&data, "contextual_focus", fmt.Errorf("projection degraded"))
+		}
 	}
 
 	if markHandoffRead {
@@ -796,6 +891,7 @@ func (dm *DatabaseManager) gatherWakeContext(markHandoffRead bool) (WakeContextD
 		// Non-fatal: log the handoff read failure to audit but continue
 		// with wake context. The handoff is bootstrap data; the agent
 		// can still wake up without it.
+		appendWakeReadFailure(&data, "handoff", herr)
 		//
 		// The audit write is DEFERRED (issue #178, F2). It used to be
 		// paid inline, with the substrate's full durable-write budget:
@@ -847,40 +943,65 @@ func (dm *DatabaseManager) gatherWakeContext(markHandoffRead bool) (WakeContextD
 	// payload size is unchanged.
 	memories, err := dm.recentMemories(5)
 	if err != nil {
-		return data, fmt.Errorf("gather recent memories: %w", err)
+		appendWakeReadFailure(&data, "recent_memories", err)
+		data.RecentMemories = make([]WakeContextMemory, 0)
+	} else {
+		data.RecentMemories = memories
 	}
-	data.RecentMemories = memories
 
 	milestones, err := dm.recentMilestones(5)
 	if err != nil {
-		return data, fmt.Errorf("gather recent milestones: %w", err)
+		appendWakeReadFailure(&data, "recent_milestones", err)
+		data.RecentMilestones = make([]WakeContextMemory, 0)
+	} else {
+		data.RecentMilestones = milestones
 	}
-	data.RecentMilestones = milestones
 
 	topics, err := dm.GetRecentUserTopics(5)
 	if err != nil {
-		return data, fmt.Errorf("gather recent user topics: %w", err)
+		appendWakeReadFailure(&data, "recent_topics", err)
+		data.RecentTopics = make([]string, 0)
+	} else {
+		data.RecentTopics = topics
 	}
-	data.RecentTopics = topics
-	data.AuditSummary = dm.AuditSummary()
-	data.OpenWorks = dm.gatherOpenWorks()
-	data.CompletedWorks = dm.gatherCompletedWorks()
+	auditSummary, auditErr := dm.auditSummaryRichChecked()
+	if auditErr != nil {
+		appendWakeReadFailure(&data, "audit_summary", auditErr)
+	}
+	data.AuditSummary = auditSummary
+	openWorks, openErr := dm.gatherOpenWorksChecked()
+	if openErr != nil {
+		appendWakeReadFailure(&data, "open_works", openErr)
+		openWorks = make([]WakeContextWork, 0)
+	}
+	data.OpenWorks = openWorks
+	completedWorks, completedErr := dm.gatherCompletedWorksChecked()
+	if completedErr != nil {
+		appendWakeReadFailure(&data, "completed_works", completedErr)
+		completedWorks = make([]WakeContextWork, 0)
+	}
+	data.CompletedWorks = completedWorks
 
 	// Epistemic pressure — single COUNT query against the view plus
 	// the system_config threshold lookup, folded into one sub-millisecond
-	// SELECT. Defaults are non-fatal: a missing compaction key in
-	// system_config falls back to 100; a view query failure is logged
-	// to audit and the field is left as the zero value (the agent
-	// sees absent → no compaction pressure, which is the safe
-	// default).
-	data.EpistemicPressure = dm.gatherEpistemicPressure()
+	// SELECT. A view query failure is reported in read_failures and the
+	// field carries the safe zero-value default.
+	pressure, pressureErr := dm.gatherEpistemicPressureChecked()
+	if pressureErr != nil {
+		appendWakeReadFailure(&data, "epistemic_pressure", pressureErr)
+	}
+	data.EpistemicPressure = pressure
 
 	// Phase 2c (this commit): surface shared global rules in wake
 	// context. Cheap to query (lazy-backfilled FTS) and high-signal —
 	// every agent on the workstation sees the same house rules on
-	// wake. Skipped silently when no shared DB is attached (local-only
-	// mode is the default).
-	if rules, _ := dm.QueryGlobalRules("", 10, false); len(rules) > 0 {
+	// wake. A failed read is recorded in read_failures; with no shared
+	// DB attached the call is an ordinary empty result.
+	rules, rulesErr := dm.QueryGlobalRules("", 10, false)
+	if rulesErr != nil {
+		appendWakeReadFailure(&data, "global_rules", rulesErr)
+	}
+	if len(rules) > 0 {
 		data.GlobalRules = make([]WakeContextRule, 0, len(rules))
 		for _, r := range rules {
 			content, _ := r["content"].(string)
@@ -897,12 +1018,35 @@ func (dm *DatabaseManager) gatherWakeContext(markHandoffRead bool) (WakeContextD
 
 	orphans, err := dm.ScratchpadOrphansSummary()
 	if err != nil {
-		return data, fmt.Errorf("gather scratchpad orphans: %w", err)
+		appendWakeReadFailure(&data, "scratchpad_orphans", err)
+	} else {
+		data.ScratchpadOrphans = orphans
 	}
-	data.ScratchpadOrphans = orphans
-	data.OverdueWakes = dm.gatherOverdueWakes()
-	data.AvailableSkills = populateAvailableSkills(dm, "all")
-	data.RecentActivity = dm.gatherRecentActivity(10)
+	overdue, overdueErr := dm.gatherOverdueWakesChecked()
+	if overdueErr != nil {
+		appendWakeReadFailure(&data, "overdue_wakes", overdueErr)
+		overdue = make([]OverdueWake, 0)
+	}
+	data.OverdueWakes = overdue
+	skills, skillsErr := populateAvailableSkillsChecked(dm, "all")
+	if skillsErr != nil {
+		appendWakeReadFailure(&data, "available_skills", skillsErr)
+		skills = make([]SkillSummary, 0)
+	}
+	data.AvailableSkills = skills
+	activity, activityErr := dm.gatherRecentActivityChecked(10)
+	if activityErr != nil {
+		appendWakeReadFailure(&data, "recent_activity", activityErr)
+		activity = make([]WakeContextActivity, 0)
+	}
+	data.RecentActivity = activity
+
+	directives, dirErr := dm.gatherActiveDirectives()
+	if dirErr != nil {
+		appendWakeReadFailure(&data, "active_directives", dirErr)
+	} else {
+		data.ActiveDirectives = directives
+	}
 
 	// Pigeonholes 003: the persistent agent orientation.
 	//
@@ -916,7 +1060,11 @@ func (dm *DatabaseManager) gatherWakeContext(markHandoffRead bool) (WakeContextD
 	// inferred from the prompt, the model, the provider, the credentials,
 	// recent correspondence, recent assignments, the working directory,
 	// the git remote or the default mpm_cli attribution.
-	data.Orientation = dm.gatherOrientation()
+	orientation, orientErr := dm.gatherOrientation()
+	if orientErr != nil {
+		appendWakeReadFailure(&data, "orientation", orientErr)
+	}
+	data.Orientation = orientation
 
 	return data, nil
 }
@@ -927,7 +1075,7 @@ func (dm *DatabaseManager) gatherWakeContext(markHandoffRead bool) (WakeContextD
 // A resolution failure is reported as resolution_failed, never as an
 // empty mailbox: the agent must be able to tell "I have no mail" from
 // "I could not find out".
-func (dm *DatabaseManager) gatherOrientation() WakeContextOrientation {
+func (dm *DatabaseManager) gatherOrientation() (WakeContextOrientation, error) {
 	params := MergeOrientationEnvParams(OrientationResolveParams{})
 	res, err := ResolveAgentOrientation(dm, params)
 	if err != nil {
@@ -936,9 +1084,9 @@ func (dm *DatabaseManager) gatherOrientation() WakeContextOrientation {
 			Checked:    false,
 			Candidates: []WakeContextOrientationCandidate{},
 			Reason:     "the orientation resolver could not complete: " + err.Error(),
-		}
+		}, err
 	}
-	return OrientationToWakeContext(res)
+	return OrientationToWakeContext(res), nil
 }
 
 // OrientationToWakeContext projects a canonical resolution onto the
@@ -985,8 +1133,13 @@ func OrientationToWakeContext(res *OrientationResolution) WakeContextOrientation
 // durable state (its own tool_invocations row is classified as
 // read_only and excluded from the default semantic activity feed).
 func (dm *DatabaseManager) gatherRecentActivity(limit int) []WakeContextActivity {
+	out, _ := dm.gatherRecentActivityChecked(limit)
+	return out
+}
+
+func (dm *DatabaseManager) gatherRecentActivityChecked(limit int) ([]WakeContextActivity, error) {
 	if dm == nil || dm.db == nil {
-		return nil
+		return nil, nil
 	}
 	if limit <= 0 {
 		limit = 10
@@ -996,7 +1149,7 @@ func (dm *DatabaseManager) gatherRecentActivity(limit int) []WakeContextActivity
 	})
 	if err != nil {
 		dm.LogAudit(AuditWarn, "wake_context", "gatherRecentActivity: "+err.Error(), "", AuditContext{})
-		return nil
+		return nil, err
 	}
 	out := make([]WakeContextActivity, 0, len(events))
 	for _, ev := range events {
@@ -1014,7 +1167,7 @@ func (dm *DatabaseManager) gatherRecentActivity(limit int) []WakeContextActivity
 			Summary:            ev.Summary,
 		})
 	}
-	return out
+	return out, nil
 }
 
 // gatherEpistemicPressure returns the cognitive-load snapshot the agent
@@ -1030,6 +1183,11 @@ func (dm *DatabaseManager) gatherRecentActivity(limit int) []WakeContextActivity
 // information" — a fresh agent has no lessons, but the metric is
 // still meaningful via RawCount alone.
 func (dm *DatabaseManager) gatherEpistemicPressure() EpistemicPressureData {
+	data, _ := dm.gatherEpistemicPressureChecked()
+	return data
+}
+
+func (dm *DatabaseManager) gatherEpistemicPressureChecked() (EpistemicPressureData, error) {
 	var (
 		rawCount          int
 		lessonCount       int
@@ -1056,7 +1214,7 @@ func (dm *DatabaseManager) gatherEpistemicPressure() EpistemicPressureData {
 		// safe default — no spurious compaction triggers from a
 		// substrate glitch.
 		dm.LogAudit(AuditWarn, "wake_context", "epistemic_pressure read failed: "+err.Error(), "", AuditContext{})
-		return EpistemicPressureData{Threshold: 100}
+		return EpistemicPressureData{Threshold: 100}, err
 	}
 
 	// Last compaction timestamp. Read separately so a missing
@@ -1069,6 +1227,9 @@ func (dm *DatabaseManager) gatherEpistemicPressure() EpistemicPressureData {
 		FROM system_config WHERE key = 'compaction.last_run'
 	`).Scan(&lastCompacted); err != nil {
 		lastCompacted = ""
+		if !errors.Is(err, sql.ErrNoRows) {
+			return EpistemicPressureData{Threshold: 100}, err
+		}
 	}
 
 	// Divide-by-zero guard. With LessonCount == 0 the ratio is undefined;
@@ -1103,7 +1264,7 @@ func (dm *DatabaseManager) gatherEpistemicPressure() EpistemicPressureData {
 		ActionablePending: actionablePending,
 		Exceeded:          actionablePending > threshold,
 		LastCompactedAt:   lastCompacted,
-	}
+	}, nil
 }
 
 // gatherOverdueWakes returns the most-overdue un-fired scheduled
@@ -1132,8 +1293,13 @@ func (dm *DatabaseManager) gatherEpistemicPressure() EpistemicPressureData {
 // for "what should I do today" were structurally blind to reminders,
 // deferred check-ins, and drill launches.
 func (dm *DatabaseManager) gatherOverdueWakes() []OverdueWake {
+	out, _ := dm.gatherOverdueWakesChecked()
+	return out
+}
+
+func (dm *DatabaseManager) gatherOverdueWakesChecked() ([]OverdueWake, error) {
 	if dm == nil || dm.db == nil {
-		return nil
+		return nil, nil
 	}
 	rows, err := dm.db.Query(`
 		SELECT id, target_time, reason,
@@ -1148,15 +1314,19 @@ func (dm *DatabaseManager) gatherOverdueWakes() []OverdueWake {
 		LIMIT 5`)
 	if err != nil {
 		dm.LogAudit(AuditWarn, "wake_context", "overdue_wakes read failed: "+err.Error(), "", AuditContext{})
-		return nil
+		return nil, err
 	}
 	defer rows.Close()
 
 	out := make([]OverdueWake, 0, 5)
+	var scanErr error
 	for rows.Next() {
 		var w OverdueWake
 		if err := rows.Scan(&w.ID, &w.TargetTime, &w.Reason, &w.Kind, &w.OverdueSecs); err != nil {
 			dm.LogAudit(AuditWarn, "wake_context", "scan overdue wake row: "+err.Error(), "", AuditContext{})
+			if scanErr == nil {
+				scanErr = err
+			}
 			continue
 		}
 		if w.OverdueSecs < 0 {
@@ -1164,7 +1334,7 @@ func (dm *DatabaseManager) gatherOverdueWakes() []OverdueWake {
 		}
 		out = append(out, w)
 	}
-	return out
+	return out, scanErr
 }
 
 // recentMemories returns up to `limit` non-deleted memories ordered newest first.
@@ -1366,6 +1536,18 @@ func formatWakeContext(d WakeContextData) string {
 	if d.Orientation.Status != "" {
 		lines = append(lines, formatWakeOrientation(d.Orientation))
 	}
+	if d.ActiveDirectives != nil {
+		lines = append(lines, fmt.Sprintf("**Active Directives (%d):** headlines only; fetch full text with `mpm_context` action `read_directives` (CLI: `mpm call mpm_context --payload '{\"action\":\"read_directives\"}'`)", len(d.ActiveDirectives)))
+		for _, directive := range d.ActiveDirectives {
+			lines = append(lines, fmt.Sprintf("  - %s: %s", directive.ID, directive.Headline))
+		}
+	}
+	if len(d.ReadFailures) > 0 {
+		lines = append(lines, fmt.Sprintf("**Read Failures (%d):**", len(d.ReadFailures)))
+		for _, failure := range d.ReadFailures {
+			lines = append(lines, fmt.Sprintf("  - %s: %s", failure.Read, failure.Detail))
+		}
+	}
 	if len(d.RecentTopics) > 0 {
 		lines = append(lines, "**Recent Topics:** "+strings.Join(d.RecentTopics, ", "))
 	}
@@ -1495,11 +1677,19 @@ func formatWakeOrientation(o WakeContextOrientation) string {
 		return fmt.Sprintf("**Orientation:** %s → project %s, address %s (%d outstanding)",
 			o.AgentID, o.ProjectID, o.Address, o.Unacknowledged)
 	case string(OrientationMissingAgentContext):
-		return "**Orientation:** <none> (no agent label in the launch environment)"
+		return "**Orientation:** REFUSED missing_agent_context — no agent label was supplied; resolve explicitly with `mpm orientation resolve --agent <name> --project-dir . --json`"
 	case string(OrientationBudgetOmitted):
 		return "**Orientation:** <shed> (wake budget; resolve with `mpm orientation resolve`)"
+	case string(OrientationResolutionFailed):
+		if o.Reason != "" {
+			return "**Orientation:** FAILED resolution_failed — " + o.Reason
+		}
+		return "**Orientation:** FAILED resolution_failed"
 	default:
-		return fmt.Sprintf("**Orientation:** %s", o.Status)
+		if o.Reason != "" {
+			return fmt.Sprintf("**Orientation:** REFUSED %s — %s", o.Status, o.Reason)
+		}
+		return fmt.Sprintf("**Orientation:** REFUSED %s", o.Status)
 	}
 }
 
@@ -1567,8 +1757,13 @@ func formatHandoff(h *Handoff) string {
 //
 // Or, if nothing to surface: "" (caller skips the line entirely).
 func (dm *DatabaseManager) auditSummaryRich() string {
+	out, _ := dm.auditSummaryRichChecked()
+	return out
+}
+
+func (dm *DatabaseManager) auditSummaryRichChecked() (string, error) {
 	if dm == nil || dm.db == nil {
-		return ""
+		return "", nil
 	}
 
 	// --- Headline: raw error/warning counts in 7d window ---
@@ -1584,17 +1779,15 @@ func (dm *DatabaseManager) auditSummaryRich() string {
 		FROM system_audit_log
 		WHERE created_at >= CAST(strftime('%s','now', '-7 days') AS INTEGER)`)
 	if err := row.Scan(&errCount, &warnCount); err != nil {
-		// Non-fatal: degrade to silent so a transient DB hiccup never
-		// floods wake context. The agent still has query_audit_log.
-		return ""
+		// Non-fatal: the caller records the failure in read_failures
+		// instead of silently claiming there is nothing to report.
+		return "", err
 	}
 	// --- Fetch + dedup via shared helper (same source as list_active_clusters) ---
 	knownClusters, unknownClusters, err := dm.ActiveClusters()
 	if err != nil {
-		// Non-fatal: degrade to silent so a transient DB hiccup never
-		// floods wake context. The agent still has query_audit_log +
-		// list_active_clusters for structured retrieval.
-		return ""
+		// Non-fatal: the caller records the failure in read_failures.
+		return "", err
 	}
 
 	// --- Build output ---
@@ -1603,7 +1796,7 @@ func (dm *DatabaseManager) auditSummaryRich() string {
 	hasUnknowns := len(unknownClusters) > 0
 	hasKnowns := len(knownClusters) > 0
 	if !hasHeadline && !hasUnknowns && !hasKnowns {
-		return ""
+		return "", nil
 	}
 
 	var lines []string
@@ -1639,7 +1832,7 @@ func (dm *DatabaseManager) auditSummaryRich() string {
 		}
 	}
 
-	return strings.Join(lines, "\n")
+	return strings.Join(lines, "\n"), nil
 }
 
 // previewThesisTruncated strips embedded newlines and truncates to
@@ -1919,6 +2112,11 @@ func (dm *DatabaseManager) clusterKeyKnownByEpistemology(clusterKey string) (boo
 // terminal-only), so the two predicates do not overlap in practice.
 // Titles are truncated to 120 chars.
 func (dm *DatabaseManager) gatherOpenWorks() []WakeContextWork {
+	out, _ := dm.gatherOpenWorksChecked()
+	return out
+}
+
+func (dm *DatabaseManager) gatherOpenWorksChecked() ([]WakeContextWork, error) {
 	rows, err := dm.db.Query(`
 		SELECT id, title, status, verification, created_at
 		FROM works WHERE status = 'open' AND archived_at IS NULL
@@ -1927,16 +2125,20 @@ func (dm *DatabaseManager) gatherOpenWorks() []WakeContextWork {
 	`)
 	if err != nil {
 		dm.LogAudit(AuditWarn, "wake_context", "gatherOpenWorks: "+err.Error(), "", AuditContext{})
-		return nil
+		return nil, err
 	}
 	defer rows.Close()
 
 	out := make([]WakeContextWork, 0, 5)
+	var scanErr error
 	for rows.Next() {
 		var w WakeContextWork
 		var verification sql.NullString
 		if err := rows.Scan(&w.ID, &w.Title, &w.Status, &verification, &w.CreatedAt); err != nil {
 			dm.LogAudit(AuditWarn, "wake_context", "gatherOpenWorks scan: "+err.Error(), "", AuditContext{})
+			if scanErr == nil {
+				scanErr = err
+			}
 			continue
 		}
 		if verification.Valid {
@@ -1956,7 +2158,7 @@ func (dm *DatabaseManager) gatherOpenWorks() []WakeContextWork {
 		}
 		out = append(out, w)
 	}
-	return out
+	return out, scanErr
 }
 
 // gatherCompletedWorks returns up to 5 done-status work items for wake
@@ -1982,6 +2184,11 @@ func (dm *DatabaseManager) gatherOpenWorks() []WakeContextWork {
 // (invariant 3) even on query failure, so the slice is initialized
 // with make at the top.
 func (dm *DatabaseManager) gatherCompletedWorks() []WakeContextWork {
+	out, _ := dm.gatherCompletedWorksChecked()
+	return out
+}
+
+func (dm *DatabaseManager) gatherCompletedWorksChecked() ([]WakeContextWork, error) {
 	out := make([]WakeContextWork, 0, 5)
 	rows, err := dm.db.Query(`
 		SELECT id, title, status, verification, created_at
@@ -1991,15 +2198,19 @@ func (dm *DatabaseManager) gatherCompletedWorks() []WakeContextWork {
 	`)
 	if err != nil {
 		dm.LogAudit(AuditWarn, "wake_context", "gatherCompletedWorks: "+err.Error(), "", AuditContext{})
-		return out
+		return out, err
 	}
 	defer rows.Close()
 
+	var scanErr error
 	for rows.Next() {
 		var w WakeContextWork
 		var verification sql.NullString
 		if err := rows.Scan(&w.ID, &w.Title, &w.Status, &verification, &w.CreatedAt); err != nil {
 			dm.LogAudit(AuditWarn, "wake_context", "gatherCompletedWorks scan: "+err.Error(), "", AuditContext{})
+			if scanErr == nil {
+				scanErr = err
+			}
 			continue
 		}
 		if verification.Valid {
@@ -2019,5 +2230,5 @@ func (dm *DatabaseManager) gatherCompletedWorks() []WakeContextWork {
 		}
 		out = append(out, w)
 	}
-	return out
+	return out, scanErr
 }

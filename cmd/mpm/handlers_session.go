@@ -605,11 +605,23 @@ func renderWakeOrientation(o mpminternal.WakeContextOrientation) {
 		fmt.Printf("Orientation (%s): %s / %s — %d outstanding\n",
 			o.AgentID, o.ProjectID, o.Address, o.Unacknowledged)
 	case string(mpminternal.OrientationMissingAgentContext):
-		fmt.Println("Orientation: <none> (no agent label in the launch environment)")
+		fmt.Println("Orientation: REFUSED missing_agent_context — no agent label was supplied")
 	case "":
 		// No orientation was attempted. Nothing to report.
+	case string(mpminternal.OrientationBudgetOmitted):
+		fmt.Println("Orientation: <shed> (wake budget; resolve with `mpm orientation resolve`)")
+	case string(mpminternal.OrientationResolutionFailed):
+		if o.Reason != "" {
+			fmt.Printf("Orientation: FAILED resolution_failed — %s\n", o.Reason)
+		} else {
+			fmt.Println("Orientation: FAILED resolution_failed")
+		}
 	default:
-		fmt.Printf("Orientation: %s\n", o.Status)
+		if o.Reason != "" {
+			fmt.Printf("Orientation: REFUSED %s — %s\n", o.Status, o.Reason)
+		} else {
+			fmt.Printf("Orientation: REFUSED %s\n", o.Status)
+		}
 	}
 }
 
