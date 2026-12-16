@@ -32,6 +32,9 @@ func TestWakeContextSystemPromptCarriesFiveElements(t *testing.T) {
 	content, _ := m["content"].(string)
 	for _, want := range []string{
 		"**Active Directives (",
+		"headlines are discovery, not full instruction text",
+		"at bootstrap, before substantive work, read the active directives in full with `mpm_context` action `read_directives`",
+		"skip a redundant read only if the full current text was already delivered this session",
 		"read_directives",
 		dirID,
 		"Wake-headline contract has a visible active directive headline",

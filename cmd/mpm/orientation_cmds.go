@@ -428,6 +428,13 @@ MPM_AGENT_ID, MPM_AGENT_PROJECT and MPM_AGENT_ADDRESS. An explicitly
 empty value is an INVALID input, not an absent one: an empty agent label
 is invalid_agent_context, a missing one is missing_agent_context.
 
+Agent label matching: an exact registered label wins; if none exists, a
+unique case-insensitive match returns the canonical registered agent_id, so
+normal capitalisation such as "Charlie" for registered "charlie" works.
+Several case-distinct matches refuse ambiguous_agent rather than merging or
+guessing; unknown labels refuse unknown_agent; unbound workspaces refuse
+unbound_workspace. Labels are never trimmed or silently rewritten.
+
 Orientation is NEVER inferred from the prompt, the model, the provider,
 the credentials, recent correspondence, recent assignments, the working
 directory, the git remote, the default mpm_cli attribution, or OpenCode's

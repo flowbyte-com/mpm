@@ -57,6 +57,9 @@ func TestWakeContextActiveDirectivesHeadlineForm(t *testing.T) {
 	rendered := formatWakeContext(data)
 	for _, want := range []string{
 		"**Active Directives (",
+		"headlines are discovery, not full instruction text",
+		"at bootstrap, before substantive work, read the active directives in full with `mpm_context` action `read_directives`",
+		"skip a redundant read only if the full current text was already delivered this session",
 		"read_directives",
 		customID,
 		"Custom 299 directive headline",
@@ -64,6 +67,9 @@ func TestWakeContextActiveDirectivesHeadlineForm(t *testing.T) {
 		if !strings.Contains(rendered, want) {
 			t.Fatalf("system-prompt block missing %q:\n%s", want, rendered)
 		}
+	}
+	if strings.Contains(rendered, "headlines only") {
+		t.Fatalf("system-prompt block kept the old headlines-only instruction:\n%s", rendered)
 	}
 
 	// JSON wire form carries the same typed field.

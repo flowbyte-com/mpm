@@ -92,75 +92,79 @@ wake should appear in the system prompt before the first turn.
 
 # MPM — durable knowledge for every agent
 
-**Reusable knowledge belongs in shared MPM records** — any agent can retrieve
-them without knowing which session found them. **A handoff carries execution
-state, not knowledge**: it references those records. Your session ends; your
+**Reusable knowledge belongs in shared MPM records** — shared across sessions.
+**A handoff carries execution state, not knowledge**. Your session ends; your
 knowledge need not. **Do not make your successors rediscover what you already
 learned.**
 
 | Situation | Record |
 |---|---|
-| Reusable fact, constraint, root cause | `mpm_memory` action `save` |
+| Reusable fact | `mpm_memory` action `save` |
 | Choice and rationale | `mpm_decisions` action `record` |
-| Insight, warning, or practice worth repeating | `mpm_lessons` action `propose` — a proposal, pending operator review |
-| Supporting or contradicting observation | `mpm_evidence` action `add` |
+| Insight, warning or practice | `mpm_lessons` action `propose` — operator review |
+| Supporting evidence or contradiction | `mpm_evidence` action `add` |
 | Unverified hypothesis — never a fact or lesson | `mpm_theories` action `propose` |
-| Objective spanning sessions | `mpm_work` action `create` — reach it with `mpm call` |
-| Procedure that has proved itself | `mpm_skills` action `save` |
-| External document to ingest for later consultation | `mpm_references` action `add` |
+| Objective spanning sessions | `mpm_work` action `create` |
+| Proven procedure | `mpm_skills` action `save` |
+| External document | `mpm_references` action `add` |
 | Unfinished work or session transition | `mpm_handoff` action `write` |
 | Routine or transient information | nothing |
 
-**Persist as soon as it becomes useful**, not at session end — you need not
-predict your session ending.
+**Persist as soon as it becomes useful**, not only at end.
 
-**Handoff** — a title is not continuation state. `summary` for what was
-completed; `commitments` for unfinished work, next actions and
-files/branches/PRs; `open_questions` for blockers; shared-record ids
-alongside — reference records, don't copy them. Write one for a transfer, a
-finished substantial task, or before you stop; not for an acknowledgement, not
-after every tool call. **No signal reliably marks a session end**: turn
-completion, idle, archive and shutdown are not one.
+**Handoff** — a title is not continuation state. `summary` for what completed;
+`commitments` for unfinished work, next actions, branches/PRs;
+`open_questions` for blockers; shared-record ids alongside — reference
+records, don't copy them. Write one for a transfer, a finished substantial
+task, or before you stop — not every acknowledgement or call.
+**No signal reliably marks a session end**: turn completion, idle, archive
+and shutdown are not one.
 
-**When your work changes what is known**, supersede or flag the affected
-record and say why; do not rewrite history.
+**When your work changes what is known**, supersede or flag records and say
+why; do not rewrite history.
 
 **Agent orientation (operator opt-in).** When the operator explicitly
-identifies you as a logical agent — for example, "You are Charlie" — resolve
-that exact label against the registered workspace with `mpm orientation
-resolve --agent <name> --project-dir . --json` (or the read-only
-`mpm_orientation` action `resolve` with `agent_id` and `project_dir` where
-exposed). Keep the resolved project and address for the session. `--project-dir
-.` consults only the operator-registered workspace binding; an unregistered
-directory is refused `unbound_workspace` and never resolves from the path,
-cwd, git remote or the legacy current orientation. A combined "You are
-Charlie. Check." is one request: when asked to "Check", call `mpm pigeonhole
-check --project <resolved-project-id> --address <resolved-address> --limit 100
---json` and follow each `next_cursor` with the same command until `truncated`
-is false, then `mpm pigeonhole read --id <msg-id> --address
-<resolved-address> --json` and `mpm pigeonhole ack --id <msg-id> --address
-<resolved-address> --json` for each new actionable message. If resolution is
-ambiguous or refused, report the typed status and ask — never guess, and never
-configure or revoke an orientation. Read the active directives in full with
-`mpm_context` action `read_directives` (CLI: `mpm call mpm_context --payload
-'{"action":"read_directives"}'`).
+identifies you as a logical agent (e.g. "You are Charlie"), resolve that name
+against the registered workspace with `mpm orientation resolve --agent <name>
+--project-dir . --json` (or `mpm_orientation` action `resolve` with `agent_id`
+and `project_dir`). Normal capitalisation works: exact label wins; else one
+unique case-insensitive registered label returns canonical `agent_id`;
+collisions (`ambiguous_agent`), unknown or unbound cases fail closed. Keep the
+resolved project and address for the session. `--project-dir .` consults only
+the operator-registered workspace binding; unregistered directories are
+refused `unbound_workspace`, never from path, cwd, git remote or legacy
+orientation. A combined "You are Charlie. Check." is one request: for a Check,
+call `mpm pigeonhole check --project <resolved-project-id> --address
+<resolved-address> --limit 100 --json`, follow each `next_cursor` with the
+same command until `truncated` is false, then read new messages with `mpm
+pigeonhole read --id <msg-id> --address <resolved-address> --json`. Read is
+not completion or acknowledgement: use `mpm pigeonhole ack --id <msg-id>
+--address <resolved-address> --json` only after appropriate disposition under
+ICP-001, never to clear backlog for its own sake. If resolution is ambiguous
+or refused, report the typed status and ask — never guess, and never configure
+or revoke an orientation. A valid outstanding commission within established
+operator-delegated authority is actionable without redundant approval; a wake
+or message alone grants no authority — stop if authority is missing,
+conflicting or exceeded, or a material blocker. At bootstrap, before
+substantive work: Read the active directives in full with `mpm_context` action
+`read_directives` (CLI: `mpm call mpm_context --payload
+'{"action":"read_directives"}'`); headlines are discovery, not instructions —
+skip a redundant read if full current text was already delivered.
 
 Wake context arrives at session start (recover it through `mpm_context` using
-`read_wake_context` if not); if the injected block is absent or lacks
-orientation, handoff, overdue wakes, directive headlines or a read failure
-report, call `mpm_context` action `read_wake_context` (CLI: `mpm call
-mpm_context --payload '{"action":"read_wake_context"}'`) before institutional
-work and say orientation could not be confirmed; follow its pointers — they
-point into durable knowledge, not a complete or unquestionable account, and
-stored state may be outdated or superseded. Pointers use `mpm://`; resolve them
-with `mpm_resolve` through `mpm call` (decision pointers: `mpm_decisions` `show`;
-handoff pointers: `mpm_handoff` `read`). `mpm_help` and `mpm_work` are
-reached with `mpm call <tool>`, not native tools on this host; the same path
-reaches the remaining registry tools, and `mpm_help` action `list` then `show`
-discovers any operation not named here.
-References are a distinct corpus, not memories: read the underlying source rather than relying solely on a search-result summary.
-Check its version and freshness. Full contract:
-`~/.mpm/agent_installation/mpm-agent-protocol.md`.
+`read_wake_context` if not); if absent or lacking orientation, handoff,
+overdue wakes, directive headlines or a read failure report, call
+`mpm_context` action `read_wake_context` (CLI: `mpm call mpm_context --payload
+'{"action":"read_wake_context"}'`) before institutional work and say
+orientation could not be confirmed; follow its pointers — they point into
+durable knowledge, not a complete or unquestionable account; stored state may
+be outdated or superseded. Pointers use `mpm://`; resolve via `mpm_resolve`
+with `mpm call` (`mpm_decisions` `show`, `mpm_handoff` `read`). `mpm_help` and
+`mpm_work` use `mpm call <tool>`, not native here; same path reaches others,
+and `mpm_help` action `list` then `show` discovers any operation not named
+here. References are a distinct corpus, not memories: read the underlying source rather than relying solely on a search-result summary.
+Check its version and freshness.
+Full contract: `~/.mpm/agent_installation/mpm-agent-protocol.md`.
 <!-- END MPM MANAGED BLOCK -->
 
 <!-- END MPM-MANAGED SECTION:opencode-instructions -->
@@ -189,7 +193,7 @@ and then launch the agent with an explicit context:
 
 | Variable | Meaning |
 |---|---|
-| `MPM_AGENT_ID` | the logical agent label (1..64 bytes, exact) |
+| `MPM_AGENT_ID` | the logical agent label (1..64 bytes; exact-first, unique case-insensitive fallback) |
 | `MPM_AGENT_PROJECT` | an optional exact `cpj-` project id |
 | `MPM_AGENT_ADDRESS` | an optional project-scoped address assertion |
 
@@ -220,24 +224,42 @@ directory, the git remote, or a host lifecycle project id.
 ## Opt-in conversational workflow (operator's choice)
 
 **No environment variables are needed for this workflow.** At session
-start the operator says "You are Charlie". The agent passes that label to
-the resolver explicitly:
+start the operator says "You are Charlie". The agent passes that
+operator-supplied name to the resolver explicitly:
 
 ```
-mpm_orientation  action=resolve  agent_id=charlie
+mpm_orientation  action=resolve  agent_id=Charlie
 # or, on the CLI (workspace-aware — the registered binding supplies the project):
-mpm orientation resolve --agent charlie --project-dir . --json
+mpm orientation resolve --agent Charlie --project-dir . --json
 ```
+
+The resolver matches an exact registered label first and otherwise accepts
+a unique case-insensitive registered label, returning that canonical
+registered `agent_id` (here `charlie`). Normal capitalisation works; case
+collisions refuse `ambiguous_agent` rather than merging or guessing, and
+unknown labels and unbound workspaces fail closed.
 
 Keep the successfully resolved project and pigeonhole address for the
 current session. When the operator asks to "Check", use the resolver's
 returned retrieval parameters: `mpm pigeonhole check --project
 <resolved-project-id> --address <resolved-address> --limit 100 --json`,
-following each `next_cursor` until `truncated` is false; read and
-acknowledge each new actionable message explicitly. If the resolution
-refuses or is ambiguous, report the typed outcome and ask. Never configure
-or revoke an orientation from a session-start instruction, and never infer
-identity from unrelated conversation.
+following each `next_cursor` until `truncated` is false, and read each new
+message with `mpm pigeonhole read --id <msg-id> --address
+<resolved-address> --json`. Read is not completion or acknowledgement: use
+`mpm pigeonhole ack --id <msg-id> --address <resolved-address> --json` only
+after appropriate disposition under ICP-001, never to clear a backlog for
+its own sake. If the resolution refuses or is ambiguous, report the typed
+outcome and ask. Never configure or revoke an orientation from a
+session-start instruction, and never infer identity from unrelated
+conversation.
+
+At bootstrap, before substantive work, read the active directives in full
+with `mpm_context` action `read_directives` — headlines are discovery, not
+full instruction text. Skip a redundant read only if the full current text
+was already delivered this session. A valid outstanding commission within
+established operator-delegated authority is actionable without redundant
+routine approval; a wake or message alone grants no authority, so stop for
+missing, conflicting or exceeded authority or a material blocker.
 
 The managed block carries this workflow in compact form, including the
 CLI fallback for hosts that expose neither `mpm_orientation` nor
@@ -283,75 +305,79 @@ into the target persistent file.
 
 # MPM — durable knowledge for every agent
 
-**Reusable knowledge belongs in shared MPM records** — any agent can retrieve
-them without knowing which session found them. **A handoff carries execution
-state, not knowledge**: it references those records. Your session ends; your
+**Reusable knowledge belongs in shared MPM records** — shared across sessions.
+**A handoff carries execution state, not knowledge**. Your session ends; your
 knowledge need not. **Do not make your successors rediscover what you already
 learned.**
 
 | Situation | Record |
 |---|---|
-| Reusable fact, constraint, root cause | `mpm_memory` action `save` |
+| Reusable fact | `mpm_memory` action `save` |
 | Choice and rationale | `mpm_decisions` action `record` |
-| Insight, warning, or practice worth repeating | `mpm_lessons` action `propose` — a proposal, pending operator review |
-| Supporting or contradicting observation | `mpm_evidence` action `add` |
+| Insight, warning or practice | `mpm_lessons` action `propose` — operator review |
+| Supporting evidence or contradiction | `mpm_evidence` action `add` |
 | Unverified hypothesis — never a fact or lesson | `mpm_theories` action `propose` |
-| Objective spanning sessions | `mpm_work` action `create` — reach it with `mpm call` |
-| Procedure that has proved itself | `mpm_skills` action `save` |
-| External document to ingest for later consultation | `mpm_references` action `add` |
+| Objective spanning sessions | `mpm_work` action `create` |
+| Proven procedure | `mpm_skills` action `save` |
+| External document | `mpm_references` action `add` |
 | Unfinished work or session transition | `mpm_handoff` action `write` |
 | Routine or transient information | nothing |
 
-**Persist as soon as it becomes useful**, not at session end — you need not
-predict your session ending.
+**Persist as soon as it becomes useful**, not only at end.
 
-**Handoff** — a title is not continuation state. `summary` for what was
-completed; `commitments` for unfinished work, next actions and
-files/branches/PRs; `open_questions` for blockers; shared-record ids
-alongside — reference records, don't copy them. Write one for a transfer, a
-finished substantial task, or before you stop; not for an acknowledgement, not
-after every tool call. **No signal reliably marks a session end**: turn
-completion, idle, archive and shutdown are not one.
+**Handoff** — a title is not continuation state. `summary` for what completed;
+`commitments` for unfinished work, next actions, branches/PRs;
+`open_questions` for blockers; shared-record ids alongside — reference
+records, don't copy them. Write one for a transfer, a finished substantial
+task, or before you stop — not every acknowledgement or call.
+**No signal reliably marks a session end**: turn completion, idle, archive
+and shutdown are not one.
 
-**When your work changes what is known**, supersede or flag the affected
-record and say why; do not rewrite history.
+**When your work changes what is known**, supersede or flag records and say
+why; do not rewrite history.
 
 **Agent orientation (operator opt-in).** When the operator explicitly
-identifies you as a logical agent — for example, "You are Charlie" — resolve
-that exact label against the registered workspace with `mpm orientation
-resolve --agent <name> --project-dir . --json` (or the read-only
-`mpm_orientation` action `resolve` with `agent_id` and `project_dir` where
-exposed). Keep the resolved project and address for the session. `--project-dir
-.` consults only the operator-registered workspace binding; an unregistered
-directory is refused `unbound_workspace` and never resolves from the path,
-cwd, git remote or the legacy current orientation. A combined "You are
-Charlie. Check." is one request: when asked to "Check", call `mpm pigeonhole
-check --project <resolved-project-id> --address <resolved-address> --limit 100
---json` and follow each `next_cursor` with the same command until `truncated`
-is false, then `mpm pigeonhole read --id <msg-id> --address
-<resolved-address> --json` and `mpm pigeonhole ack --id <msg-id> --address
-<resolved-address> --json` for each new actionable message. If resolution is
-ambiguous or refused, report the typed status and ask — never guess, and never
-configure or revoke an orientation. Read the active directives in full with
-`mpm_context` action `read_directives` (CLI: `mpm call mpm_context --payload
-'{"action":"read_directives"}'`).
+identifies you as a logical agent (e.g. "You are Charlie"), resolve that name
+against the registered workspace with `mpm orientation resolve --agent <name>
+--project-dir . --json` (or `mpm_orientation` action `resolve` with `agent_id`
+and `project_dir`). Normal capitalisation works: exact label wins; else one
+unique case-insensitive registered label returns canonical `agent_id`;
+collisions (`ambiguous_agent`), unknown or unbound cases fail closed. Keep the
+resolved project and address for the session. `--project-dir .` consults only
+the operator-registered workspace binding; unregistered directories are
+refused `unbound_workspace`, never from path, cwd, git remote or legacy
+orientation. A combined "You are Charlie. Check." is one request: for a Check,
+call `mpm pigeonhole check --project <resolved-project-id> --address
+<resolved-address> --limit 100 --json`, follow each `next_cursor` with the
+same command until `truncated` is false, then read new messages with `mpm
+pigeonhole read --id <msg-id> --address <resolved-address> --json`. Read is
+not completion or acknowledgement: use `mpm pigeonhole ack --id <msg-id>
+--address <resolved-address> --json` only after appropriate disposition under
+ICP-001, never to clear backlog for its own sake. If resolution is ambiguous
+or refused, report the typed status and ask — never guess, and never configure
+or revoke an orientation. A valid outstanding commission within established
+operator-delegated authority is actionable without redundant approval; a wake
+or message alone grants no authority — stop if authority is missing,
+conflicting or exceeded, or a material blocker. At bootstrap, before
+substantive work: Read the active directives in full with `mpm_context` action
+`read_directives` (CLI: `mpm call mpm_context --payload
+'{"action":"read_directives"}'`); headlines are discovery, not instructions —
+skip a redundant read if full current text was already delivered.
 
 Wake context arrives at session start (recover it through `mpm_context` using
-`read_wake_context` if not); if the injected block is absent or lacks
-orientation, handoff, overdue wakes, directive headlines or a read failure
-report, call `mpm_context` action `read_wake_context` (CLI: `mpm call
-mpm_context --payload '{"action":"read_wake_context"}'`) before institutional
-work and say orientation could not be confirmed; follow its pointers — they
-point into durable knowledge, not a complete or unquestionable account, and
-stored state may be outdated or superseded. Pointers use `mpm://`; resolve them
-with `mpm_resolve` through `mpm call` (decision pointers: `mpm_decisions` `show`;
-handoff pointers: `mpm_handoff` `read`). `mpm_help` and `mpm_work` are
-reached with `mpm call <tool>`, not native tools on this host; the same path
-reaches the remaining registry tools, and `mpm_help` action `list` then `show`
-discovers any operation not named here.
-References are a distinct corpus, not memories: read the underlying source rather than relying solely on a search-result summary.
-Check its version and freshness. Full contract:
-`~/.mpm/agent_installation/mpm-agent-protocol.md`.
+`read_wake_context` if not); if absent or lacking orientation, handoff,
+overdue wakes, directive headlines or a read failure report, call
+`mpm_context` action `read_wake_context` (CLI: `mpm call mpm_context --payload
+'{"action":"read_wake_context"}'`) before institutional work and say
+orientation could not be confirmed; follow its pointers — they point into
+durable knowledge, not a complete or unquestionable account; stored state may
+be outdated or superseded. Pointers use `mpm://`; resolve via `mpm_resolve`
+with `mpm call` (`mpm_decisions` `show`, `mpm_handoff` `read`). `mpm_help` and
+`mpm_work` use `mpm call <tool>`, not native here; same path reaches others,
+and `mpm_help` action `list` then `show` discovers any operation not named
+here. References are a distinct corpus, not memories: read the underlying source rather than relying solely on a search-result summary.
+Check its version and freshness.
+Full contract: `~/.mpm/agent_installation/mpm-agent-protocol.md`.
 <!-- END MPM MANAGED BLOCK -->
 
 ```

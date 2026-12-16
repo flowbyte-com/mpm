@@ -58,8 +58,11 @@ At the beginning of a new agent session, **before any substantive work**:
   the additive `contextual_focus` projection — §1.1). The full field list
   lives on the `WakeContextData` struct in `internal/core/wake_context.go`.
 - The injected/system-prompt wake block carries the active directive set in
-  headline form with an instruction to fetch full text on demand
-  (`mpm_context` action `read_directives`). It also carries an explicit
+  headline form with an instruction to fetch full text
+  (`mpm_context` action `read_directives`). Headlines are discovery, not full
+  instruction text: at bootstrap, before substantive work, read the active
+  directives in full. Avoid a redundant read when the full current directive
+  text was already delivered this session. The block also carries an explicit
   `read_failures` report whenever any wake-context read failed, and an
   explicit `REFUSED` (or `FAILED`) orientation status with its reason when
   orientation did not resolve. If the injected block lacks any of those
@@ -224,14 +227,22 @@ surface lacks `mpm_orientation` or `mpm_pigeonhole`; this section is the
 full contract behind it.
 
 ```
-mpm_orientation  action=resolve  agent_id=charlie  project_dir=.
+mpm_orientation  action=resolve  agent_id=Charlie  project_dir=.
 ```
 
 or, through the CLI:
 
 ```
-mpm orientation resolve --agent charlie --project-dir . --json
+mpm orientation resolve --agent Charlie --project-dir . --json
 ```
+
+The resolver matches an exact registered label first. When no exact label
+exists, it accepts a unique case-insensitive registered label and returns
+that canonical registered `agent_id` (normal capitalisation — e.g. `Charlie`
+for registered `charlie` — works safely). Multiple case-distinct matches
+refuse `ambiguous_agent` rather than merging or guessing; unknown labels
+refuse `unknown_agent`; unbound workspaces fail closed. Labels are never
+trimmed or silently rewritten.
 
 The registered workspace is resolved through the operator-registered
 project binding (`mpm assignment bind-project`); the working directory is
@@ -246,13 +257,16 @@ reconstruct a project id or an address from memory, from the conversation
 or from a guess. The authoritative outstanding-inbox path is
 `mpm pigeonhole check --project <resolved-project-id> --address
 <resolved-address> --limit 100 --json`; follow each returned `next_cursor`
-with the same command until `truncated` is false, then read and
-acknowledge each new actionable message explicitly with `mpm pigeonhole
-read --id <msg-id> --address <resolved-address> --json` and `mpm pigeonhole
-ack --id <msg-id> --address <resolved-address> --json`. Read active
-directives in full with `mpm_context` action `read_directives` (CLI: `mpm
-call mpm_context --payload '{"action":"read_directives"}'`); the wake block
-carries their headlines only.
+with the same command until `truncated` is false, then read each new message
+with `mpm pigeonhole read --id <msg-id> --address <resolved-address> --json`.
+Read is not completion and never implies acknowledgement: acknowledge with
+`mpm pigeonhole ack --id <msg-id> --address <resolved-address> --json` only
+after appropriate disposition under ICP-001, never to clear a backlog for its
+own sake. At bootstrap, before substantive work, read the active directives
+in full with `mpm_context` action `read_directives` (CLI: `mpm call
+mpm_context --payload '{"action":"read_directives"}'`); headlines are
+discovery, not full instruction text, and a redundant read is skipped only
+when the full current text was already delivered this session.
 
 If the resolution refuses or is ambiguous, report the typed outcome and
 ask for the clarification you need. Do **not** automatically configure or
@@ -268,6 +282,20 @@ substrate does not infer an identity from the sentence, the conversation,
 the model, the provider or the credentials. It only reads the configured
 relation for the label it was given. Do not describe this workflow as
 framework session binding or as automatic identity inference.
+
+### 1.5 Correspondence lifecycle and delegated authority
+
+`mpm pigeonhole read` records first-read attribution; it is not completion,
+acceptance or acknowledgement. `mpm pigeonhole ack` confirms receipt only and
+is not assignment acceptance. Acknowledge a message according to the ICP-001
+lifecycle after appropriate disposition — never infer completion from a read
+flag, and never clear a backlog for its own sake.
+
+An outstanding valid commission within established operator-delegated
+authority is actionable without a redundant routine approval. A wake or
+message alone grants no authority: if authority is missing, conflicting or
+exceeded, or a material blocker exists, stop and report it rather than
+acting.
 
 ---
 

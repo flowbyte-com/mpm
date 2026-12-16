@@ -19,12 +19,15 @@
 // IDENTITY:
 //
 //	Orientation is resolved ONLY from an explicit agent label plus the
-//	operator-configured rows. This handler does NOT read the per-call
-//	attribution label: an agent's identity must never be derived from
-//	another agent's most recent call, and the default `mpm_cli`
-//	attribution is not an orientation context. The launch environment
-//	(MPM_AGENT_ID and friends) is a PROCESS-level fallback — it describes
-//	the process, not the connected client.
+//	operator-configured rows. Matching is exact-first; when no exact
+//	registered label exists, a unique case-insensitive match returns the
+//	canonical registered identity (ambiguous case collisions refuse
+//	ambiguous_agent). This handler does NOT read the per-call attribution
+//	label: an agent's identity must never be derived from another agent's
+//	most recent call, and the default `mpm_cli` attribution is not an
+//	orientation context. The launch environment (MPM_AGENT_ID and
+//	friends) is a PROCESS-level fallback — it describes the process, not
+//	the connected client.
 
 package tools
 

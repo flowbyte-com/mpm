@@ -211,8 +211,9 @@ type WakeContextData struct {
 	// resolution is never reported as an empty mailbox.
 	Orientation WakeContextOrientation `json:"orientation"`
 	// ActiveDirectives is the active directive set in bounded headline
-	// form (issue #299). Always present as a non-nil array; the full text
-	// is fetched on demand with `mpm_context` action `read_directives`.
+	// form (issue #299). Always present as a non-nil array. Headlines are
+	// discovery only; the full current directive text is read at bootstrap
+	// before substantive work with `mpm_context` action `read_directives`.
 	ActiveDirectives []WakeContextDirective `json:"active_directives"`
 	// ReadFailures reports each wake-context read that failed during this
 	// gather, so a partial payload explicitly says what is missing rather
@@ -371,8 +372,9 @@ type WakeContextOrientationRetrieve struct {
 type WakeContextOrientation struct {
 	Status  string `json:"status"`
 	Checked bool   `json:"checked"`
-	// AgentID echoes the resolved label. It is the caller's own input,
-	// not a claim about a project.
+	// AgentID is the canonical registered label on success (a
+	// normal-capitalisation input resolves to the stored identity); it
+	// is empty on a refusal.
 	AgentID string `json:"agent_id,omitempty"`
 	// ProjectID, Address, ProjectLive and ProjectSource are present only
 	// on a successful resolution.
@@ -1537,7 +1539,7 @@ func formatWakeContext(d WakeContextData) string {
 		lines = append(lines, formatWakeOrientation(d.Orientation))
 	}
 	if d.ActiveDirectives != nil {
-		lines = append(lines, fmt.Sprintf("**Active Directives (%d):** headlines only; fetch full text with `mpm_context` action `read_directives` (CLI: `mpm call mpm_context --payload '{\"action\":\"read_directives\"}'`)", len(d.ActiveDirectives)))
+		lines = append(lines, fmt.Sprintf("**Active Directives (%d):** headlines are discovery, not full instruction text — at bootstrap, before substantive work, read the active directives in full with `mpm_context` action `read_directives` (CLI: `mpm call mpm_context --payload '{\"action\":\"read_directives\"}'`); skip a redundant read only if the full current text was already delivered this session", len(d.ActiveDirectives)))
 		for _, directive := range d.ActiveDirectives {
 			lines = append(lines, fmt.Sprintf("  - %s: %s", directive.ID, directive.Headline))
 		}

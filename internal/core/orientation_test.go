@@ -158,6 +158,76 @@ func TestOrientationUnknownAgent(t *testing.T) {
 	}
 }
 
+// TestOrientationNormalCapitalisationResolvesCanonicalIdentity pins the
+// safe title-case bootstrap path: an operator-supplied "Charlie" resolves
+// to the registered lowercase "charlie" only when that case-insensitive
+// match is unique, and the result carries the canonical stored identity.
+func TestOrientationNormalCapitalisationResolvesCanonicalIdentity(t *testing.T) {
+	f := newOrientFixture(t)
+	f.orientRow(t, "charlie", orientProjA, "charlie", true, false)
+
+	for _, supplied := range []string{"Charlie", "CHARLIE", "charlie"} {
+		res := f.resolve(t, agentParams(supplied))
+		if !res.Success || res.Status != OrientationOK {
+			t.Fatalf("%q did not resolve: %+v", supplied, res)
+		}
+		if res.AgentID != "charlie" {
+			t.Fatalf("%q resolved AgentID = %q, want canonical registered label charlie", supplied, res.AgentID)
+		}
+		if res.ProjectID != orientProjA || res.Address != "charlie" {
+			t.Fatalf("%q resolved project/address = %q/%q", supplied, res.ProjectID, res.Address)
+		}
+		if res.Retrieve.Params["address"] != "charlie" {
+			t.Fatalf("%q retrieval params = %+v", supplied, res.Retrieve.Params)
+		}
+	}
+}
+
+// TestOrientationCaseCollisionFailsClosed pins the collision rule that
+// makes the case-insensitive fallback safe: exact registered labels remain
+// distinct identities, and a variant that matches more than one of them
+// refuses ambiguous_agent with no project, address or retrieval route.
+func TestOrientationCaseCollisionFailsClosed(t *testing.T) {
+	f := newOrientFixture(t)
+	f.orientRow(t, "Charlie", orientProjA, "charlie-upper", false, false)
+	f.orientRow(t, "charlie", orientProjA, "charlie-lower", false, false)
+
+	upper := f.resolve(t, agentParams("Charlie"))
+	if !upper.Success || upper.AgentID != "Charlie" || upper.Address != "charlie-upper" {
+		t.Fatalf("exact canonical Charlie did not win: %+v", upper)
+	}
+	lower := f.resolve(t, agentParams("charlie"))
+	if !lower.Success || lower.AgentID != "charlie" || lower.Address != "charlie-lower" {
+		t.Fatalf("exact canonical charlie did not win: %+v", lower)
+	}
+
+	ambiguous := f.resolve(t, agentParams("CHARLIE"))
+	if ambiguous.Success || ambiguous.Status != OrientationAmbiguousAgent {
+		t.Fatalf("third-case variant status = %q success=%t, want %q refusal",
+			ambiguous.Status, ambiguous.Success, OrientationAmbiguousAgent)
+	}
+	if ambiguous.ProjectID != "" || ambiguous.Address != "" ||
+		ambiguous.Retrieve.Tool != "" || ambiguous.Unacknowledged != 0 {
+		t.Fatalf("ambiguous_agent claimed an orientation: %+v", ambiguous)
+	}
+	if strings.TrimSpace(ambiguous.Reason) == "" {
+		t.Fatal("ambiguous_agent carries no reason")
+	}
+
+	// A revoked case-distinct identity is still a distinct registered
+	// identity: it must not be silently ignored in favour of the live one.
+	f.orientRow(t, "Delta", orientProjB, "delta-revoked", false, true)
+	f.orientRow(t, "delta", orientProjC, "delta-live", false, false)
+	revokedCollision := f.resolve(t, agentParams("DELTA"))
+	if revokedCollision.Success || revokedCollision.Status != OrientationAmbiguousAgent {
+		t.Fatalf("revoked collision status = %q success=%t, want %q",
+			revokedCollision.Status, revokedCollision.Success, OrientationAmbiguousAgent)
+	}
+	if revokedCollision.ProjectID != "" || revokedCollision.Address != "" {
+		t.Fatalf("revoked collision claimed an orientation: %+v", revokedCollision)
+	}
+}
+
 func TestOrientationSingleOrientation(t *testing.T) {
 	f := newOrientFixture(t)
 	f.orientRow(t, "alpha", orientProjA, "alpha", false, false)
