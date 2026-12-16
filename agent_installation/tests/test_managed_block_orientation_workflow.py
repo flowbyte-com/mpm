@@ -191,11 +191,39 @@ class ConversationalWorkflowAssertion:
             flat,
             f"{where}: the block must name the exact ack route",
         )
+        self.assertIn(
+            "Read is not completion or acknowledgement", flat,
+            f"{where}: the block must distinguish read from completion/ack",
+        )
+        self.assertIn(
+            "only after appropriate disposition under ICP-001, never to clear "
+            "backlog for its own sake", flat,
+            f"{where}: the block must tie ack to disposition, not backlog "
+            f"clearing",
+        )
+        self.assertNotIn(
+            "for each new actionable message", flat,
+            f"{where}: the old read-then-immediately-ack wording must be gone",
+        )
 
         # 4. Session retention of the resolved project and address.
         self.assertIn(
             "Keep the resolved project and address for the session", flat,
             f"{where}: the block must require session retention",
+        )
+
+        # 4a. Safe normal capitalisation and fail-closed case collisions.
+        self.assertIn(
+            "Normal capitalisation works: exact label wins; else one unique "
+            "case-insensitive registered label returns canonical `agent_id`",
+            flat,
+            f"{where}: the block must state the exact-first unique "
+            f"case-insensitive identity contract",
+        )
+        self.assertIn(
+            "collisions (`ambiguous_agent`), unknown or unbound cases fail "
+            "closed", flat,
+            f"{where}: the block must fail closed on collisions and unknowns",
         )
 
         # 5. A combined request is answered in one turn.
@@ -225,6 +253,21 @@ class ConversationalWorkflowAssertion:
             f"{where}: the block must name the directive full-text route",
         )
         self.assertIn(
+            "At bootstrap, before substantive work", flat,
+            f"{where}: full directive retrieval must be explicit before "
+            f"substantive work",
+        )
+        self.assertIn(
+            "headlines are discovery, not instructions", flat,
+            f"{where}: headlines must be distinguished from full instruction "
+            f"text",
+        )
+        self.assertIn(
+            "skip a redundant read if full current text was already delivered",
+            flat,
+            f"{where}: the block must avoid a redundant directive read",
+        )
+        self.assertIn(
             "`mpm call mpm_context --payload '{\"action\":\"read_directives\"}'`",
             flat,
             f"{where}: the block must give the directive CLI route",
@@ -239,6 +282,27 @@ class ConversationalWorkflowAssertion:
             "read failure report",
             flat,
             f"{where}: the block must state the five-element fallback trigger",
+        )
+
+        # 7a. Commission authority: act on a valid delegated commission
+        # without redundant routine approval; a wake/message alone is not
+        # authority and blocking authority failures stop work.
+        self.assertIn(
+            "A valid outstanding commission within established "
+            "operator-delegated authority is actionable without redundant "
+            "approval", flat,
+            f"{where}: the block must make valid delegated commissions "
+            f"actionable",
+        )
+        self.assertIn(
+            "a wake or message alone grants no authority", flat,
+            f"{where}: the block must deny authority to wakes/messages alone",
+        )
+        self.assertIn(
+            "stop if authority is missing, conflicting or exceeded, or a "
+            "material blocker", flat,
+            f"{where}: the block must stop on missing/conflicting/exceeded "
+            f"authority or a material blocker",
         )
 
         # 8. No tool-catalogue/help discovery in the startup path; the
@@ -397,6 +461,64 @@ class NonVacuity(ConversationalWorkflowAssertion, unittest.TestCase):
             "workflow",
             _flat(source),
             "the orientation section must say the block now carries it",
+        )
+
+
+class ProtocolCarriesBootstrapCorrections(unittest.TestCase):
+    """The canonical protocol behind the managed block states all four
+    #299 bootstrap corrections in full so the always-on summary and the
+    deeper contract cannot drift apart."""
+
+    def setUp(self):
+        self.flat = _flat(
+            (AGENT_INSTALLATION / "mpm-agent-protocol.md").read_text(
+                encoding="utf-8",
+            )
+        )
+
+    def test_protocol_states_safe_capitalisation_and_collisions(self):
+        self.assertIn(
+            "The resolver matches an exact registered label first. When no "
+            "exact label exists, it accepts a unique case-insensitive "
+            "registered label and returns that canonical registered "
+            "`agent_id`", self.flat,
+        )
+        self.assertIn(
+            "Multiple case-distinct matches refuse `ambiguous_agent` rather "
+            "than merging or guessing; unknown labels refuse `unknown_agent`; "
+            "unbound workspaces fail closed.", self.flat,
+        )
+
+    def test_protocol_states_directive_bootstrap_and_redundancy(self):
+        self.assertIn(
+            "Headlines are discovery, not full instruction text: at "
+            "bootstrap, before substantive work, read the active directives "
+            "in full.", self.flat,
+        )
+        self.assertIn(
+            "Avoid a redundant read when the full current directive text was "
+            "already delivered this session.", self.flat,
+        )
+
+    def test_protocol_states_read_ack_and_disposition(self):
+        self.assertIn(
+            "`mpm pigeonhole read` records first-read attribution; it is not "
+            "completion, acceptance or acknowledgement.", self.flat,
+        )
+        self.assertIn(
+            "Acknowledge a message according to the ICP-001 lifecycle after "
+            "appropriate disposition — never infer completion from a read "
+            "flag, and never clear a backlog for its own sake.", self.flat,
+        )
+
+    def test_protocol_states_commission_authority_boundary(self):
+        self.assertIn(
+            "An outstanding valid commission within established "
+            "operator-delegated authority is actionable without a redundant "
+            "routine approval. A wake or message alone grants no authority: "
+            "if authority is missing, conflicting or exceeded, or a material "
+            "blocker exists, stop and report it rather than acting.",
+            self.flat,
         )
 
 

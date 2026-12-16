@@ -3475,6 +3475,9 @@ attribution once; `ack` records explicit receipt once; `reply` creates a
 new correlated message from the original recipient to the original
 sender. Reading does not acknowledge, acknowledging does not accept an
 assignment, and replying does not read or acknowledge the original.
+`read` is not completion or acknowledgement; acknowledge according to the
+ICP-001 lifecycle after appropriate disposition, never infer completion from a
+read flag, and never clear a backlog for its own sake.
 
 `send` and `reply` are idempotent per `(project_id, sender,
 idempotency_key)`. An identical retry returns the existing durable
@@ -3560,14 +3563,25 @@ natural-language instructions, provider or model, credentials, recent
 correspondence, recent assignments, the working directory, the git remote,
 the default `mpm_cli` attribution, or a host lifecycle project id.
 
+Agent-label matching is exact-first and deterministic. When an exact
+registered label exists, it wins. When no exact label exists, a
+case-insensitive match is accepted only if it identifies exactly one
+registered agent label; the resolution then returns that canonical
+registered `agent_id` (so normal capitalisation such as `Charlie` for
+registered `charlie` works safely). Several case-distinct matches refuse
+`ambiguous_agent` rather than merging or guessing; unknown labels refuse
+`unknown_agent`, and unbound workspaces fail closed. Labels are never
+trimmed or otherwise rewritten, and no second identity registry exists.
+Addresses remain strictly case-sensitive.
+
 Selection is deterministic: an explicit project, else the configured
 current selection, else the single selectable live-project orientation,
 else a typed refusal. A non-revoked orientation may reference a withdrawn
 project, and a withdrawn project is a refusal — **never** a reason to
 select another one. The typed outcomes are `ok`,
 `missing_agent_context`, `invalid_agent_context`, `unknown_agent`,
-`missing_project_context`, `ambiguous_project`, `unknown_project`,
-`withdrawn_project`, `conflicting_configuration`,
+`ambiguous_agent`, `missing_project_context`, `ambiguous_project`,
+`unknown_project`, `withdrawn_project`, `conflicting_configuration`,
 `stale_session_binding`, `invalid_project_context`,
 `invalid_address_context`, `invalid_session_context`,
 `invalid_project_dir`, `unbound_workspace`, `ambiguous_binding` and
@@ -3600,10 +3614,12 @@ The wake payload also carries two always-present, non-nil arrays:
 
 - `active_directives` — the active directive set (scope-filtered by the
   framework) in headline form: `{id, headline}` rows, bounded per headline.
-  The system-prompt projection renders them with the instruction to fetch
-  full text via `mpm_context` action `read_directives`. Headlines are
-  independent of the Recent Memories window, so a crowded memory stream
-  cannot hide the active directive set.
+  The system-prompt projection states that headlines are discovery, not full
+  instruction text, and instructs the agent to read the active directives in
+  full before substantive work via `mpm_context` action `read_directives`
+  (skipping a redundant read only when the full current text was already
+  delivered this session). Headlines are independent of the Recent Memories
+  window, so a crowded memory stream cannot hide the active directive set.
 - `read_failures` — one `{read, detail}` row for each non-fatal wake-context
   read that failed during the gather (`orientation`, `handoff`,
   `active_directives`, `overdue_wakes`, `epistemic_pressure`, etc.). The
@@ -3633,18 +3649,30 @@ with the correct variables for that one logical agent.
 
 The operator's chosen workflow is the simple **opt-in** form and needs no
 environment variables: at session start the operator says "You are
-Charlie", and the agent calls `mpm_orientation` with `action=resolve`,
-`agent_id=charlie` and `project_dir=.` (or `mpm orientation resolve --agent
-charlie --project-dir . --json`). The registered workspace binding supplies
-the exact project; the working directory is never an identity source and an
-unregistered directory is refused `unbound_workspace`. It retains the
-resolved project and address for the current session and uses the returned
-retrieval parameters when asked to "Check", following `next_cursor` until
-`truncated` is false and reading/acknowledging each new actionable message
-explicitly. A refusal is reported and clarified; the agent never
-configures, revokes or infers an identity from unrelated conversation. The
-operator's statement is explicit context, not automatic identity inference
-by the substrate.
+Charlie", and the agent calls the resolver with that operator-supplied name
+(`mpm_orientation` with `action=resolve`, `agent_id=Charlie` and
+`project_dir=.`, or `mpm orientation resolve --agent Charlie --project-dir .
+--json`). The resolver's exact-first, unique case-insensitive match returns
+the canonical registered `agent_id` (`charlie`); case collisions refuse
+`ambiguous_agent`, unknown labels fail closed, and the registered workspace
+binding supplies the exact project — the working directory is never an
+identity source and an unregistered directory is refused `unbound_workspace`.
+It retains the resolved project and address for the current session and uses
+the returned retrieval parameters when asked to "Check", following
+`next_cursor` until `truncated` is false and reading each new message
+explicitly; `read` is neither completion nor acknowledgement, and `ack`
+follows appropriate disposition under ICP-001 rather than clearing a backlog
+for its own sake. At bootstrap, before substantive work, the agent reads the
+active directives in full via `mpm_context` action `read_directives`;
+headlines are discovery, not full instruction text, and a redundant read is
+skipped only when the full current text was already delivered this session.
+An outstanding valid commission within established operator-delegated
+authority is actionable without redundant routine approval, while a wake or
+message alone grants no authority — the agent stops for missing, conflicting
+or exceeded authority or a material blocker. A refusal is reported and
+clarified; the agent never configures, revokes or infers an identity from
+unrelated conversation. The operator's statement is explicit context, not
+automatic identity inference by the substrate.
 
 ### 6.20 Workspace-derived project addressing
 

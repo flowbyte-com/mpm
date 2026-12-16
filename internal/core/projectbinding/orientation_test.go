@@ -127,6 +127,39 @@ func TestWorkspaceAwareRefusalsAndLegacyBehaviour(t *testing.T) {
 	}
 }
 
+// TestWorkspaceAwareNormalCapitalisationAndFailClosed pins that the
+// case-insensitive bootstrap fallback composes with the explicit registered
+// workspace binding: a title-case name resolves to the canonical registered
+// identity at the bound project, while an unbound directory still refuses
+// unbound_workspace rather than resolving from the path or current state.
+func TestWorkspaceAwareNormalCapitalisationAndFailClosed(t *testing.T) {
+	f := newOrientationFixture(t)
+	f.orient(t, "charlie", projA, "charlie", true)
+	dirA := f.bind(t, projA, "a")
+	unbound := f.root + "/unregistered"
+	if err := mkdirAll(unbound); err != nil {
+		t.Fatal(err)
+	}
+
+	p := internal.OrientationResolveParams{AgentID: "Charlie", AgentIDSet: true}
+	res, err := ResolveOrientation(f.dm, p, dirA, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != internal.OrientationOK || res.AgentID != "charlie" ||
+		res.ProjectID != projA || res.Address != "charlie" {
+		t.Fatalf("title-case workspace resolve = %+v", res)
+	}
+
+	res, err = ResolveOrientation(f.dm, p, unbound, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != internal.OrientationUnboundWorkspace || res.ProjectID != "" || res.Address != "" {
+		t.Fatalf("unbound title-case resolve = %+v", res)
+	}
+}
+
 func TestWorkspaceAwareAmbiguousBinding(t *testing.T) {
 	f := newOrientationFixture(t)
 	f.orient(t, "alpha", projA, "alpha", true)

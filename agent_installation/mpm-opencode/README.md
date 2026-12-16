@@ -208,7 +208,7 @@ agent, the launcher may export the explicit orientation context:
 
 | Variable | Meaning |
 |---|---|
-| `MPM_AGENT_ID` | the logical agent label (1..64 bytes, exact) |
+| `MPM_AGENT_ID` | the logical agent label (1..64 bytes; exact-first, unique case-insensitive fallback) |
 | `MPM_AGENT_PROJECT` | an optional exact `cpj-` project id |
 | `MPM_AGENT_ADDRESS` | an optional project-scoped address assertion |
 
@@ -234,16 +234,23 @@ several clients must pass the agent explicitly instead.
 
 **The operator's chosen workflow needs none of these variables.** At
 session start the operator says "You are Charlie"; the agent resolves the
-label against the registered workspace with `mpm orientation resolve
---agent charlie --project-dir . --json` on the CLI (or `mpm_orientation`
-action `resolve` with `agent_id` and `project_dir` where exposed), keeps
-the resolved project and address for the session, and uses the returned
-retrieval parameters with the paginated `mpm pigeonhole check` when the
-operator asks to "Check". An unregistered directory is refused
-`unbound_workspace`; the working directory is never an identity source.
-The label is explicit operator-supplied context, never an inference by the
-substrate from the prompt, the model, `ctx.sessionID` or an earlier
-assignment.
+operator-supplied name against the registered workspace with `mpm orientation
+resolve --agent Charlie --project-dir . --json` on the CLI (or `mpm_orientation`
+action `resolve` with `agent_id` and `project_dir` where exposed), keeps the
+resolved project and address for the session, and uses the returned retrieval
+parameters with the paginated `mpm pigeonhole check` when the operator asks to
+"Check". Normal capitalisation is safe: an exact registered label wins, else
+a unique case-insensitive registered label returns the canonical `agent_id`;
+case collisions refuse `ambiguous_agent`, unknown labels refuse `unknown_agent`,
+and an unregistered directory is refused `unbound_workspace`. `mpm pigeonhole
+read` is not completion or acknowledgement; acknowledge only after appropriate
+ICP-001 disposition, never to clear a backlog for its own sake. A valid
+outstanding commission within established operator-delegated authority is
+actionable without redundant routine approval; a wake or message alone grants
+no authority, and stop for missing, conflicting or exceeded authority or a
+material blocker. The working directory is never an identity source, and the
+label is explicit operator-supplied context, never an inference by the
+substrate from the prompt, the model, `ctx.sessionID` or an earlier assignment.
 
 This plugin's tool surface does not currently register `mpm_orientation`
 or `mpm_pigeonhole`. The always-on managed block therefore names the CLI
@@ -255,11 +262,13 @@ a plugin change.
 **Wake-context elements.** The injected block carries the typed orientation
 (or explicit `REFUSED`/`FAILED` status with its reason), the latest unread
 handoff, overdue wakes, the active directive set in headline form with an
-instruction to fetch full text via `read_directives`, and an explicit
-`read_failures` report whenever any wake-context read failed. When the
-launch has no explicit label the block truthfully reports
-`missing_agent_context` instead of inventing identity; the agent then
-follows the operator-provided resolver path above.
+instruction to read full text via `read_directives` at bootstrap before
+substantive work, and an explicit `read_failures` report whenever any
+wake-context read failed. Headlines are discovery, not full instruction
+text; skip a redundant read only when the full current text was already
+delivered this session. When the launch has no explicit label the block
+truthfully reports `missing_agent_context` instead of inventing identity; the
+agent then follows the operator-provided resolver path above.
 
 ### Semantic Contract: Session End ≠ Claimed Complete
 

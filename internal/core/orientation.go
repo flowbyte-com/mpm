@@ -66,6 +66,12 @@ const (
 	// orientation history at all.
 	OrientationUnknownAgent OrientationStatus = "unknown_agent"
 
+	// OrientationAmbiguousAgent: the supplied label matched no exact
+	// registered agent label, and more than one registered label differs
+	// only by case. The resolver refuses rather than guessing between
+	// case-distinct identities.
+	OrientationAmbiguousAgent OrientationStatus = "ambiguous_agent"
+
 	// OrientationMissingProjectContext: the agent IS known, but no
 	// project can be selected — every orientation has been revoked, or
 	// several non-revoked orientations exist and none of them points at a
@@ -231,8 +237,10 @@ type OrientationRetrieve struct {
 type OrientationResolution struct {
 	Success bool              `json:"success"`
 	Status  OrientationStatus `json:"status"`
-	// AgentID echoes the resolved label. It is the caller's own input,
-	// not a claim about a project.
+	// AgentID is the canonical registered agent label on success. A
+	// normal-capitalisation input (e.g. "Charlie" for registered
+	// "charlie") resolves to the stored canonical identity. It is empty
+	// on a refusal.
 	AgentID string `json:"agent_id"`
 	// ProjectID, Address and ProjectSource are present only on success.
 	ProjectID     string `json:"project_id,omitempty"`
@@ -362,8 +370,11 @@ func ValidOrientationProjectID(id string) bool {
 }
 
 // validOrientationLabel reports whether label is a usable logical agent
-// label: 1..64 bytes and not whitespace-only. Labels are compared
-// EXACTLY — never trimmed, folded or rewritten.
+// label: 1..64 bytes and not whitespace-only. Labels are never trimmed or
+// rewritten. Resolution matches an exact registered label first; only when
+// none exists does a unique case-insensitive match canonicalise to the
+// stored registered label. Several case-distinct matches refuse
+// ambiguous_agent. Addresses remain strictly case-sensitive.
 func validOrientationLabel(label string) bool {
 	if len(label) == 0 || len(label) > OrientationMaxAgentLabelBytes {
 		return false
@@ -424,11 +435,18 @@ func NewOrientationRefusal(status OrientationStatus, reason string) *Orientation
 // a mixed answer (an orientation from before the change and a count from
 // after it).
 //
+// The agent label is matched EXACT first. If no exact registered label
+// exists, a case-insensitive match is accepted only when it identifies
+// exactly one registered agent label; the result then carries that
+// canonical registered label. Several case-distinct matches refuse
+// ambiguous_agent. Labels are never trimmed or otherwise rewritten.
+//
 // The typed outcomes are:
 //
 //	missing_agent_context   no label was supplied at all
 //	invalid_agent_context   the label was supplied but is unusable
 //	unknown_agent           the label has no orientation history
+//	ambiguous_agent         the label matches several case-distinct registered labels
 //	invalid_project_context the project id is not an exact cpj- id
 //	unknown_project         the project id does not exist
 //	withdrawn_project       the selected project has been withdrawn
@@ -488,17 +506,12 @@ func ResolveAgentOrientation(db OrientationDB, params OrientationResolveParams) 
 // resolveOrientationSnapshot performs the resolution against one
 // consistent snapshot.
 func resolveOrientationSnapshot(node DBNode, params OrientationResolveParams) (*OrientationResolution, error) {
-	rows, err := loadOrientationRows(node, params.AgentID)
+	agentID, rows, refusal, err := resolveOrientationAgentRows(node, params.AgentID)
 	if err != nil {
 		return nil, err
 	}
-
-	// No orientation history at all: the agent is unknown. This is
-	// deliberately distinct from a known agent whose orientations have
-	// all been revoked (missing_project_context below).
-	if len(rows) == 0 {
-		return orientationRefusal(OrientationUnknownAgent,
-			fmt.Sprintf("agent %q has no orientation history", params.AgentID)), nil
+	if refusal != nil {
+		return refusal, nil
 	}
 
 	nonRevoked := make([]orientationRow, 0, len(rows))
@@ -511,7 +524,7 @@ func resolveOrientationSnapshot(node DBNode, params OrientationResolveParams) (*
 	// project context. It is not an unknown agent: the operator knows it.
 	if len(nonRevoked) == 0 {
 		return orientationRefusal(OrientationMissingProjectContext,
-			fmt.Sprintf("agent %q has orientation history but every orientation has been revoked", params.AgentID)), nil
+			fmt.Sprintf("agent %q has orientation history but every orientation has been revoked", agentID)), nil
 	}
 
 	var selected *orientationRow
@@ -543,7 +556,7 @@ func resolveOrientationSnapshot(node DBNode, params OrientationResolveParams) (*
 		}
 		if selected == nil {
 			return orientationRefusal(OrientationConflictingConfiguration,
-				fmt.Sprintf("agent %q has no live orientation for project %s", params.AgentID, params.ProjectID)), nil
+				fmt.Sprintf("agent %q has no live orientation for project %s", agentID, params.ProjectID)), nil
 		}
 		source = OrientationSourceExplicitProject
 	} else {
@@ -561,7 +574,7 @@ func resolveOrientationSnapshot(node DBNode, params OrientationResolveParams) (*
 			if !current[0].ProjectLive {
 				return orientationRefusal(OrientationWithdrawnProject,
 					fmt.Sprintf("the current project %s of agent %q has been withdrawn",
-						current[0].ProjectID, params.AgentID)), nil
+						current[0].ProjectID, agentID)), nil
 			}
 			selected = &current[0]
 			source = OrientationSourceExplicitCurrent
@@ -570,7 +583,7 @@ func resolveOrientationSnapshot(node DBNode, params OrientationResolveParams) (*
 			// resolver must not silently pick one if the index is ever
 			// bypassed by a hand-edited database.
 			return orientationRefusal(OrientationAmbiguousProject,
-				fmt.Sprintf("agent %q has %d current project selections", params.AgentID, len(current))), nil
+				fmt.Sprintf("agent %q has %d current project selections", agentID, len(current))), nil
 		default:
 			// ── Single selectable live-project orientation ──
 			live := make([]orientationRow, 0, len(nonRevoked))
@@ -596,13 +609,13 @@ func resolveOrientationSnapshot(node DBNode, params OrientationResolveParams) (*
 				if len(nonRevoked) == 1 {
 					return orientationRefusal(OrientationWithdrawnProject,
 						fmt.Sprintf("the only project %s of agent %q has been withdrawn",
-							nonRevoked[0].ProjectID, params.AgentID)), nil
+							nonRevoked[0].ProjectID, agentID)), nil
 				}
 				return orientationRefusal(OrientationMissingProjectContext,
 					fmt.Sprintf("agent %q has %d orientations but none points at a live project",
-						params.AgentID, len(nonRevoked))), nil
+						agentID, len(nonRevoked))), nil
 			default:
-				return orientationAmbiguous(params.AgentID, live), nil
+				return orientationAmbiguous(agentID, live), nil
 			}
 		}
 	}
@@ -649,7 +662,7 @@ func resolveOrientationSnapshot(node DBNode, params OrientationResolveParams) (*
 	return &OrientationResolution{
 		Success:        true,
 		Status:         OrientationOK,
-		AgentID:        params.AgentID,
+		AgentID:        agentID,
 		ProjectID:      selected.ProjectID,
 		Address:        selected.Address,
 		ProjectLive:    true,
@@ -665,6 +678,73 @@ func resolveOrientationSnapshot(node DBNode, params OrientationResolveParams) (*
 			},
 		},
 	}, nil
+}
+
+// resolveOrientationAgentRows returns the canonical registered agent label
+// and its retained orientation rows.
+//
+// Exact matching always wins. Only when no exact registered label exists
+// does the resolver try a case-insensitive match: one unique registered
+// label canonicalises to that stored identity; several are refused as
+// ambiguous_agent; none stays unknown_agent. This never creates, merges or
+// guesses an identity.
+func resolveOrientationAgentRows(node DBNode, supplied string) (string, []orientationRow, *OrientationResolution, error) {
+	rows, err := loadOrientationRows(node, supplied)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	if len(rows) > 0 {
+		return supplied, rows, nil, nil
+	}
+
+	matches, err := caseInsensitiveAgentLabels(node, supplied)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	switch len(matches) {
+	case 0:
+		return "", nil, orientationRefusal(OrientationUnknownAgent,
+			fmt.Sprintf("agent %q has no orientation history", supplied)), nil
+	case 1:
+		canonical := matches[0]
+		rows, err = loadOrientationRows(node, canonical)
+		if err != nil {
+			return "", nil, nil, err
+		}
+		return canonical, rows, nil, nil
+	default:
+		return "", nil, orientationRefusal(OrientationAmbiguousAgent,
+			fmt.Sprintf("agent label %q matches %d registered labels that differ only by case; pass the exact registered label",
+				supplied, len(matches))), nil
+	}
+}
+
+// caseInsensitiveAgentLabels lists the distinct registered agent labels
+// equal to supplied under Unicode simple case folding, in deterministic
+// order. It never creates or aliases a label.
+func caseInsensitiveAgentLabels(node DBNode, supplied string) ([]string, error) {
+	rows, err := node.QueryTracked(
+		`SELECT DISTINCT agent_id FROM agent_orientations ORDER BY agent_id ASC`,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("orientation: list agent labels: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]string, 0, 2)
+	for rows.Next() {
+		var label string
+		if err := rows.Scan(&label); err != nil {
+			return nil, fmt.Errorf("orientation: scan agent label: %w", err)
+		}
+		if strings.EqualFold(label, supplied) {
+			out = append(out, label)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("orientation: iterate agent labels: %w", err)
+	}
+	return out, nil
 }
 
 // orientationAmbiguous builds the bounded ambiguity refusal.

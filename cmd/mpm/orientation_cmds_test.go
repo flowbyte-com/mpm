@@ -167,6 +167,96 @@ func TestOrientationCLIConfigureListRevoke(t *testing.T) {
 	}
 }
 
+// TestOrientationCLITitleCaseCanonicalAndCollision drives the documented
+// title-case operator prompt through the real CLI: a unique
+// case-insensitive match resolves to the canonical registered label at the
+// explicitly bound project, exact case-distinct identities stay separate,
+// and a third spelling collision, an unknown label or an unbound workspace
+// fails closed with the typed status.
+func TestOrientationCLITitleCaseCanonicalAndCollision(t *testing.T) {
+	const project = "cpj-0505050505050505"
+	ws := orientWorkspace(t, project)
+	dir := filepath.Join(ws, "bound")
+	unbound := filepath.Join(ws, "unbound")
+	for _, d := range []string{dir, unbound} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, errOut, code := orientRun(t, ws, nil,
+		"assignment", "bind-project", "--project-id", project, "--dir", dir, "--json")
+	if code != 0 {
+		t.Fatalf("bind-project: rc=%d\n%s\n%s", code, out, errOut)
+	}
+	orientConfigure(t, ws, "charlie", project, "charlie-mail", true)
+
+	resolve := func(agent, projectDir string) (map[string]interface{}, int) {
+		args := []string{"--agent", agent}
+		if projectDir != "" {
+			args = append(args, "--project-dir", projectDir)
+		}
+		return orientResolve(t, ws, nil, args...)
+	}
+
+	res, code := resolve("Charlie", dir)
+	if code != 0 || res["success"] != true || res["status"] != "ok" {
+		t.Fatalf("title-case resolve: code=%d res=%+v", code, res)
+	}
+	if res["agent_id"] != "charlie" || res["project_id"] != project || res["address"] != "charlie-mail" {
+		t.Fatalf("title-case resolve identity = %+v", res)
+	}
+	lower, code := resolve("charlie", dir)
+	if code != 0 || lower["agent_id"] != "charlie" || lower["address"] != "charlie-mail" {
+		t.Fatalf("lowercase resolve: code=%d res=%+v", code, lower)
+	}
+
+	// The read-only MCP/`mpm call` route returns the same canonical identity.
+	payload := `{"action":"resolve","params":{"agent_id":"Charlie","project_dir":"` + dir + `"}}`
+	out, errOut, code = orientRun(t, ws, nil, "call", "mpm_orientation", "--payload", payload)
+	if code != 0 {
+		t.Fatalf("mpm call mpm_orientation: rc=%d\n%s\n%s", code, out, errOut)
+	}
+	toolRes := orientJSON(t, out)
+	if toolRes["agent_id"] != "charlie" || toolRes["project_id"] != project {
+		t.Fatalf("mpm_orientation title-case resolve = %+v", toolRes)
+	}
+
+	unboundRes, code := resolve("Charlie", unbound)
+	if code == 0 || unboundRes["status"] != "unbound_workspace" {
+		t.Fatalf("unbound title-case resolve: code=%d res=%+v", code, unboundRes)
+	}
+	if unboundRes["project_id"] != nil && unboundRes["project_id"] != "" {
+		t.Fatalf("unbound refusal claimed a project: %+v", unboundRes)
+	}
+	unknown, code := resolve("Nobody", dir)
+	if code == 0 || unknown["status"] != "unknown_agent" {
+		t.Fatalf("unknown resolve: code=%d res=%+v", code, unknown)
+	}
+
+	// A second registered label differing only by case is a distinct
+	// identity. Exact labels continue to resolve to themselves; a third
+	// spelling that matches both refuses ambiguous_agent.
+	orientConfigure(t, ws, "Charlie", project, "Charlie-mail", false)
+	upper, code := resolve("Charlie", dir)
+	if code != 0 || upper["agent_id"] != "Charlie" || upper["address"] != "Charlie-mail" {
+		t.Fatalf("exact Charlie resolve: code=%d res=%+v", code, upper)
+	}
+	lower, code = resolve("charlie", dir)
+	if code != 0 || lower["agent_id"] != "charlie" || lower["address"] != "charlie-mail" {
+		t.Fatalf("exact charlie resolve: code=%d res=%+v", code, lower)
+	}
+	amb, code := resolve("CHARLIE", dir)
+	if code == 0 || amb["success"] != false || amb["status"] != "ambiguous_agent" {
+		t.Fatalf("collision resolve: code=%d res=%+v", code, amb)
+	}
+	if amb["project_id"] != nil && amb["project_id"] != "" {
+		t.Fatalf("ambiguous_agent claimed a project: %+v", amb)
+	}
+	if amb["address"] != nil && amb["address"] != "" {
+		t.Fatalf("ambiguous_agent claimed an address: %+v", amb)
+	}
+}
+
 // TestOrientationCLIResolveRefusals pins the typed refusals and that a
 // refusal never looks like an empty mailbox.
 func TestOrientationCLIResolveRefusals(t *testing.T) {
