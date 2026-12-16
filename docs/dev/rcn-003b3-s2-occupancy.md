@@ -41,9 +41,11 @@ supplies the real `OccupancySessionProbe` (using the runtime's exact
 `active` blocks, verified `absent`/`ended` may release, `unknown`/error is
 a hard barrier; a persisted historical terminal outcome alone is never
 ended evidence) and wires it into the existing
-`mpm_activation action=occupancy_reconcile`. The scheduler-owned handler
-remains a later slice. Heartbeat/elapsed-time telemetry is deliberately not
-used as stale evidence.
+`mpm_activation action=occupancy_reconcile`. The scheduler-owned
+`agent_activation` handler slice now follows:
+[`rcn-003b3-scheduler-activation-handler.md`](rcn-003b3-scheduler-activation-handler.md).
+Heartbeat/elapsed-time telemetry is deliberately not used as stale
+evidence.
 
 ## Verified properties
 
