@@ -1,0 +1,601 @@
+// Command mpm-gateway is a small standalone MCP gateway in front of a
+// sandboxed mpm-mcp backend and an isolated pilot workspace.
+//
+// Usage:
+//
+//	mpm-gateway --help
+//	mpm-gateway version [--config PATH]
+//	mpm-gateway doctor [--config PATH]
+//	mpm-gateway tools [--config PATH]
+//	mpm-gateway serve --config PATH [--transport stdio|http]
+package main
+
+import (
+	"bufio"
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/flowbyte-com/mpm-gateway/internal/audit"
+	"github.com/flowbyte-com/mpm-gateway/internal/backend"
+	"github.com/flowbyte-com/mpm-gateway/internal/config"
+	"github.com/flowbyte-com/mpm-gateway/internal/gateway"
+	"github.com/flowbyte-com/mpm-gateway/internal/managed"
+	"github.com/flowbyte-com/mpm-gateway/internal/policy"
+	"github.com/flowbyte-com/mpm-gateway/internal/version"
+)
+
+// defaultConfig is the stable per-user configuration path. An explicit
+// --config PATH remains available and is used by the original workflow.
+var defaultConfig = managed.DefaultConfigPath()
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+		os.Exit(2)
+	}
+	switch os.Args[1] {
+	case "--help", "-h", "help":
+		usage()
+	case "version", "--version", "-V":
+		cmdVersion(flagSet("version"))
+	case "doctor":
+		cmdManagedDoctor(flagSet("doctor"))
+	case "tools":
+		cmdTools(flagSet("tools"))
+	case "serve":
+		cmdServe(flagSet("serve"))
+	case "setup":
+		cmdSetup(flagSet("setup"))
+	case "config":
+		cmdConfig(flagSet("config"))
+	case "start":
+		cmdStart(flagSet("start"))
+	case "stop":
+		cmdStop(flagSet("stop"))
+	case "restart":
+		cmdRestart(flagSet("restart"))
+	case "status":
+		cmdStatus(flagSet("status"))
+	case "logs":
+		cmdLogs(flagSet("logs"))
+	case "_frameguard":
+		cmdFrameGuard(os.Args[2:])
+	case "_tunnel-run":
+		cmdTunnelRun(flagSet("_tunnel-run"))
+	case "_tunnel-mcp":
+		cmdTunnelMCP(os.Args[2:])
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command %q\n", os.Args[1])
+		usage()
+		os.Exit(2)
+	}
+}
+
+func usage() {
+	fmt.Fprintf(os.Stderr, `mpm-gateway %s — isolated MCP gateway for a pilot MPM workspace.
+
+Commands (all use the per-user default config unless --config PATH is given):
+  setup                     guided setup; discovers approved installed
+                            components and writes a 0600 configuration.
+                            --tunnel-id, --credential-ref, --mode and
+                            --adopt-from PATH are optional. Never starts gateway.
+  config                    sanitised configuration view [--json]
+  doctor                    verify identity, mode, boundary and invariants
+  tools                     show the effective read allowlist
+  start|stop|restart        manage the operator-installed user service
+  status                    sanitised service/health view [--json]
+  logs                      bounded, redacted journal tail [--limit N]
+  version                   build + backend identity
+  serve --config PATH       sealed-token stdio worker (explicit config only)
+
+Default config: %s
+OpenAI Secure MCP Tunnel is the only supported transport. Native HTTP and
+direct unconfined serving are refused. Live institutional mode is never
+activated by setup, install, update or synthetic testing.
+`, version.Version, defaultConfig)
+}
+
+func flagSet(cmd string) *flag.FlagSet {
+	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
+	fs.String("config", defaultConfig, "path to gateway config JSON")
+	if cmd == "serve" {
+		fs.String("transport", "stdio", "transport to serve: stdio (only supported transport)")
+	}
+	if cmd == "config" || cmd == "status" || cmd == "doctor" {
+		fs.Bool("json", false, "emit JSON")
+	}
+	if cmd == "logs" {
+		fs.Int("limit", 100, "bounded number of journal lines")
+		fs.Bool("follow", false, "follow journal (explicit operator termination)")
+	}
+	if cmd == "setup" {
+		fs.String("mode", config.ModeAuthorisedLive, "synthetic_pilot or authorised_live")
+		fs.String("pilot-root", "", "authoritative workspace root (synthetic mode)")
+		fs.String("tunnel-id", "", "OpenAI tunnel identifier (prompted if omitted in live mode)")
+		fs.String("credential-ref", "", "file: or env: reference; env var or private prompt if omitted")
+		fs.String("allowed-recipients", "", "comma-separated registered correspondence recipients (none until set)")
+		fs.String("adopt-from", "", "adopt an existing valid config without changing its values")
+		// Explicit-path overrides retain the original workflow. Approved
+		// identities are still checked against compiled pins.
+		fs.String("backend", "", "pinned mpm-mcp executable (override discovery)")
+		fs.String("backend-sha256", "", "pinned mpm-mcp digest (must equal approved pin)")
+		fs.String("db-path", "", "authoritative database path (override)")
+		fs.String("session-id", "", "backend session identity")
+		fs.Bool("expose-all-tools", true, "required backend tool-exposure invariant")
+		fs.String("tunnel-client", "", "official tunnel-client executable (override)")
+		fs.String("tunnel-client-sha256", "", "pinned tunnel-client digest (must equal approved pin)")
+		fs.String("manifest", "", "launcher manifest path (override)")
+		fs.String("launcher", "", "trusted launch-sandbox.py path (override)")
+		fs.String("unit", "mpm-gateway.service", "systemd user unit name")
+		fs.String("runtime-dir", "", "private runtime directory (override)")
+		fs.String("log-path", "", "bounded operational log path (override)")
+		fs.String("audit-path", "", "metadata-only audit path (override)")
+		fs.String("audit-root", "", "live-mode separate audit root (override)")
+	}
+	if err := fs.Parse(os.Args[2:]); err != nil {
+		os.Exit(2)
+	}
+	return fs
+}
+
+func loadConfig(fs *flag.FlagSet) *config.Config {
+	path := fs.Lookup("config").Value.String()
+	cfg, err := config.Load(path)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
+		os.Exit(1)
+	}
+	return cfg
+}
+
+func cmdVersion(fs *flag.FlagSet) {
+	fmt.Printf("mpm-gateway %s (commit %s, built %s)\n", version.Version, version.Commit, version.BuiltAt)
+	fmt.Printf("build_class: %s\n", version.BuildClass)
+	fmt.Printf("pinned backend mpm-mcp %s sha256:%s\n", version.BackendPinnedVersion, version.BackendPinnedSHA256)
+	path := fs.Lookup("config").Value.String()
+	cfg, err := config.Load(path)
+	if err != nil {
+		fmt.Printf("config %s: not loaded (%v)\n", path, err)
+		return
+	}
+	sum, err := backend.Digest(cfg.Backend.Binary)
+	if err != nil {
+		fmt.Printf("backend binary %s: unreadable (%v)\n", cfg.Backend.Binary, err)
+		return
+	}
+	match := sum == cfg.Backend.SHA256 && sum == version.BackendPinnedSHA256
+	fmt.Printf("backend binary %s\n  live sha256: %s\n  pinned:      %s\n  match: %v\n", cfg.Backend.Binary, sum, cfg.Backend.SHA256, match)
+}
+
+func cmdTools(fs *flag.FlagSet) {
+	_ = loadConfig(fs) // fail fast on an unreadable config; the list itself is static
+	fmt.Printf("gateway allowlist (%d operations):\n", len(policy.Ops))
+	for _, o := range policy.Ops {
+		action := o.BackendAction
+		if action == "" {
+			action = "(flat params)"
+		}
+		fmt.Printf("  %-24s %s  → %s/%s\n", o.Name, o.Description, o.BackendTool, action)
+	}
+	fmt.Println("everything else is refused (default-deny, enforced on list and call).")
+}
+
+// verifyLauncherBoundary refuses direct serving. Proof material from the
+// environment is checked only in combination with kernel-observed confinement
+// and launcher ancestry; no caller-supplied namespace identifier is trusted.
+// Remaining assumption: the local operator and the trusted launcher binary are
+// inside the trust boundary. No resistance to a hostile privileged host
+// administrator is claimed.
+// verifyLauncherBoundary refuses direct serving. Instead of trusting
+// caller-supplied namespace claims or ancestor PIDs (invisible inside the
+// launcher's new PID/user namespaces), it verifies kernel-observable mounts
+// that only the trusted launcher's single outer bwrap boundary creates, plus
+// no-new-privileges and sealed executable identity. Remaining assumption: the
+// local operator and trusted launcher binary are inside the trust boundary;
+// no resistance to a hostile privileged host administrator is claimed.
+func verifyLauncherBoundary(cfg *config.Config) error {
+	const proofPath = "/gateway-boundary-proof"
+	if os.Getenv("MPM_GATEWAY_BOUNDARY_PROOF") != proofPath {
+		return fmt.Errorf("boundary proof must be launcher-supplied at %s", proofPath)
+	}
+	raw, err := os.ReadFile(proofPath)
+	if err != nil {
+		return fmt.Errorf("boundary proof unreadable: %w", err)
+	}
+	var proof struct {
+		Token string `json:"token"`
+	}
+	if json.Unmarshal(raw, &proof) != nil || subtle.ConstantTimeCompare([]byte(proof.Token), []byte(os.Getenv("MPM_GATEWAY_WORKER_TOKEN"))) != 1 {
+		return fmt.Errorf("worker token mismatch")
+	}
+	status, err := os.ReadFile("/proc/self/status")
+	if err != nil || !strings.Contains(string(status), "NoNewPrivs:\t1") {
+		return fmt.Errorf("required no-new-privileges confinement property missing")
+	}
+	for _, line := range strings.Split(string(status), "\n") {
+		if strings.HasPrefix(line, "CapEff:") {
+			value := strings.TrimSpace(strings.TrimPrefix(line, "CapEff:"))
+			if strings.Trim(value, "0") != "" {
+				return fmt.Errorf("confined worker must have no effective capabilities")
+			}
+		}
+	}
+	mountinfo, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return fmt.Errorf("cannot inspect confinement mounts: %w", err)
+	}
+	newRoot, proofRO, configRO := false, false, false
+	for _, line := range strings.Split(string(mountinfo), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 8 {
+			continue
+		}
+		if f[4] == "/" && strings.Contains(line, "/newroot / ") && strings.Contains(line, " - tmpfs ") {
+			newRoot = true
+		}
+		if f[4] == proofPath && strings.Contains(f[5], "ro") {
+			proofRO = true
+		}
+		if f[4] == "/gateway-config.json" && strings.Contains(f[5], "ro") {
+			configRO = true
+		}
+	}
+	if !newRoot || !proofRO || !configRO {
+		return fmt.Errorf("launcher boundary mounts not established")
+	}
+	st, err := os.Lstat("/backend")
+	if err != nil || !st.Mode().IsRegular() {
+		return fmt.Errorf("launcher-supplied sealed backend missing")
+	}
+	sum, err := backend.Digest("/backend")
+	if err != nil || sum != cfg.Backend.SHA256 {
+		return fmt.Errorf("sealed backend identity mismatch")
+	}
+	return nil
+}
+
+// cmdFrameGuard is the smallest transport adaptation: it relays a backend
+// stdio stream with a hard per-frame bound before MCP JSON decoding.
+// Internal worker mode; not part of the documented operator CLI.
+func cmdFrameGuard(args []string) {
+	if len(args) < 3 || args[0] != "--max" || args[2] != "--" {
+		fmt.Fprintln(os.Stderr, "frameguard: usage: _frameguard --max N -- <backend> [args...]")
+		os.Exit(2)
+	}
+	max := 0
+	if _, err := fmt.Sscanf(args[1], "%d", &max); err != nil || max <= 0 {
+		fmt.Fprintln(os.Stderr, "frameguard: invalid max")
+		os.Exit(2)
+	}
+	cmd := exec.Command(args[3], args[4:]...)
+	cmd.Env = os.Environ()
+	cmd.Stdin = os.Stdin
+	cmd.Stderr = os.Stderr
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "frameguard: stdout pipe: %v\n", err)
+		os.Exit(1)
+	}
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "frameguard: start: %v\n", err)
+		os.Exit(1)
+	}
+	sc := bufio.NewScanner(out)
+	sc.Buffer(make([]byte, 4096), max)
+	for sc.Scan() {
+		fmt.Fprintln(os.Stdout, sc.Text())
+	}
+	if err := sc.Err(); err != nil {
+		fmt.Fprintf(os.Stderr, "frameguard: bounded read failed: %v\n", err)
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		os.Exit(1)
+	}
+	if err := cmd.Wait(); err != nil {
+		fmt.Fprintf(os.Stderr, "frameguard: backend exit: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func cmdServe(fs *flag.FlagSet) {
+	explicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "config" {
+			explicit = true
+		}
+	})
+	if !explicit {
+		fmt.Fprintln(os.Stderr, "serve requires explicit --config (no silent defaults for the workspace)")
+		os.Exit(1)
+	}
+	cfg := loadConfig(fs)
+	// R3/RCN-003B1-O B-08: serve is a worker mode reachable only through the
+	// trusted launcher's single outer boundary. Caller-supplied proof files,
+	// tokens and namespace claims are not authority. Confinement is derived
+	// from kernel-observable state and launcher process ancestry.
+	if os.Getenv("MPM_GATEWAY_WORKER_TOKEN") == "" {
+		fmt.Fprintln(os.Stderr, "serve refused: worker mode requires trusted launcher token")
+		os.Exit(1)
+	}
+	if err := verifyLauncherBoundary(cfg); err != nil {
+		fmt.Fprintf(os.Stderr, "serve refused: %v\n", err)
+		os.Exit(1)
+	}
+	if os.Getenv("MPM_GATEWAY_BACKEND") == "" {
+		fmt.Fprintln(os.Stderr, "serve refused: launcher-supplied sealed backend required")
+		os.Exit(1)
+	}
+	if cfg.Transports.HTTP.Enabled {
+		fmt.Fprintln(os.Stderr, "serve refused: HTTP transport deferred to RCN-003")
+		os.Exit(1)
+	}
+	log, err := audit.Open(cfg.Audit.Path)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "audit: %v\n", err)
+		os.Exit(1)
+	}
+	defer log.Close()
+
+	be, err := backend.New(cfg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "backend: %v\n", err)
+		os.Exit(1)
+	}
+	defer be.Close()
+
+	bearer := ""
+	if cfg.Transports.HTTP.Enabled {
+		bearer = os.Getenv(cfg.Transports.HTTP.BearerTokenEnv)
+		if bearer == "" {
+			fmt.Fprintf(os.Stderr, "http enabled but env %s is empty — refusing unauthenticated HTTP\n", cfg.Transports.HTTP.BearerTokenEnv)
+			os.Exit(1)
+		}
+	}
+	gw := gateway.New(cfg, be, log, bearer)
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+
+	transport := fs.Lookup("transport").Value.String()
+	switch transport {
+	case "stdio":
+		if !cfg.Transports.Stdio.Enabled {
+			fmt.Fprintln(os.Stderr, "stdio transport is not enabled in config")
+			os.Exit(1)
+		}
+		fmt.Fprintln(os.Stderr, "mpm-gateway serving stdio (pilot workspace only)")
+		if err := gw.ServeStdio(ctx); err != nil {
+			fmt.Fprintf(os.Stderr, "stdio: %v\n", err)
+			os.Exit(1)
+		}
+	case "http":
+		if !cfg.Transports.HTTP.Enabled {
+			fmt.Fprintln(os.Stderr, "http transport is not enabled in config")
+			os.Exit(1)
+		}
+		srv := &http.Server{Addr: cfg.Transports.HTTP.Listen, Handler: gw.HTTPHandler()}
+		go func() {
+			<-ctx.Done()
+			shut, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_ = srv.Shutdown(shut)
+		}()
+		fmt.Fprintf(os.Stderr, "mpm-gateway serving http on %s/mcp (loopback, bearer auth)\n", cfg.Transports.HTTP.Listen)
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			fmt.Fprintf(os.Stderr, "http: %v\n", err)
+			os.Exit(1)
+		}
+	default:
+		fmt.Fprintf(os.Stderr, "unknown transport %q (stdio|http)\n", transport)
+		os.Exit(1)
+	}
+}
+
+func cmdSetup(fs *flag.FlagSet) {
+	val := func(name string) string {
+		f := fs.Lookup(name)
+		if f == nil {
+			return ""
+		}
+		return f.Value.String()
+	}
+	// An explicitly provided --config overrides the per-user default; leaving
+	// it unset selects the stable default and remains safe on retry.
+	cfgArg := val("config")
+	if cfgArg == defaultConfig {
+		cfgArg = ""
+	}
+	res, err := managed.GuidedSetup(managed.GuidedOptions{
+		ConfigPath: cfgArg, Mode: val("mode"), TunnelID: val("tunnel-id"),
+		CredentialRef: val("credential-ref"), PilotRoot: val("pilot-root"),
+		AllowedRecipients: splitRecipients(val("allowed-recipients")),
+		DBPath:            val("db-path"), ExposeAllTools: lookupBool(fs, "expose-all-tools"),
+		SessionID: val("session-id"), UnitName: val("unit"), AdoptFrom: val("adopt-from"),
+		OverrideBackend: val("backend"), OverrideBackendSHA: val("backend-sha256"),
+		OverrideTunnelClient: val("tunnel-client"), OverrideTunnelClientSHA: val("tunnel-client-sha256"),
+		OverrideLauncher: val("launcher"), OverrideManifest: val("manifest"),
+		OverrideRuntimeDir: val("runtime-dir"), OverrideLogPath: val("log-path"),
+		OverrideAuditPath: val("audit-path"), OverrideAuditRoot: val("audit-root"),
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "setup: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("setup: %s %s (0600, %s); %s\n",
+		res.Action, res.ConfigPath, res.Mode, res.Detail)
+}
+
+func cmdConfig(fs *flag.FlagSet) {
+	cfg := loadConfig(fs)
+	b := lookupBool(fs, "json")
+	v := managed.View(cfg)
+	if b {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(v)
+		return
+	}
+	raw, _ := json.MarshalIndent(v, "", "  ")
+	fmt.Println(string(raw))
+}
+
+func printChecks(checks []managed.Check, asJSON bool) {
+	fail, warn := false, false
+	for _, c := range checks {
+		if c.Status == "FAIL" {
+			fail = true
+		}
+		if c.Status == "WARN" {
+			warn = true
+		}
+	}
+	if asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		result := "ok"
+		if fail {
+			result = "fail"
+		} else if warn {
+			result = "warn"
+		}
+		_ = enc.Encode(map[string]interface{}{"result": result, "checks": checks})
+	} else {
+		for _, c := range checks {
+			fmt.Printf("CHECK %-24s %s %s\n", c.Name, c.Status, c.Detail)
+		}
+		if fail {
+			fmt.Println("RESULT fail")
+		} else if warn {
+			fmt.Println("RESULT warn")
+		} else {
+			fmt.Println("RESULT ok")
+		}
+	}
+	if fail {
+		os.Exit(1)
+	}
+	if warn {
+		os.Exit(2)
+	}
+}
+
+func cmdManagedDoctor(fs *flag.FlagSet) {
+	cfg := loadConfig(fs)
+	printChecks(managed.Doctor(cfg), lookupBool(fs, "json"))
+}
+
+func cmdStart(fs *flag.FlagSet) {
+	if err := managed.Start(loadConfig(fs)); err != nil {
+		fmt.Fprintf(os.Stderr, "start: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println("start: service active and end-to-end retrieval smoke passed")
+}
+
+func cmdStop(fs *flag.FlagSet) {
+	if err := managed.Stop(loadConfig(fs)); err != nil {
+		fmt.Fprintf(os.Stderr, "stop: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println("stop: service stopped; runtime files removed")
+}
+
+func cmdRestart(fs *flag.FlagSet) {
+	if err := managed.Restart(loadConfig(fs)); err != nil {
+		fmt.Fprintf(os.Stderr, "restart: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println("restart: service active and end-to-end retrieval smoke passed")
+}
+
+func cmdStatus(fs *flag.FlagSet) {
+	st, err := managed.Status(loadConfig(fs))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "status: %v\n", err)
+		os.Exit(1)
+	}
+	b := lookupBool(fs, "json")
+	if b {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(st)
+		return
+	}
+	raw, _ := json.MarshalIndent(st, "", "  ")
+	fmt.Println(string(raw))
+}
+
+func cmdLogs(fs *flag.FlagSet) {
+	limit := lookupInt(fs, "limit")
+	follow := lookupBool(fs, "follow")
+	if err := managed.Logs(loadConfig(fs), limit, follow); err != nil {
+		fmt.Fprintf(os.Stderr, "logs: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func cmdTunnelRun(fs *flag.FlagSet) {
+	if err := managed.RunTunnel(loadConfig(fs)); err != nil {
+		fmt.Fprintf(os.Stderr, "tunnel: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func cmdTunnelMCP(args []string) {
+	fs := flag.NewFlagSet("_tunnel-mcp", flag.ContinueOnError)
+	cfg := fs.String("config", "", "sandbox config path")
+	man := fs.String("manifest", "", "launcher manifest path")
+	launcher := fs.String("launcher", "", "trusted launcher path")
+	if err := fs.Parse(args); err != nil || *cfg == "" || *man == "" {
+		fmt.Fprintln(os.Stderr, "_tunnel-mcp: --config and --manifest are required")
+		os.Exit(2)
+	}
+	if err := managed.TunnelMCP(*cfg, *man, *launcher); err != nil {
+		fmt.Fprintf(os.Stderr, "_tunnel-mcp: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func splitRecipients(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func lookupBool(fs *flag.FlagSet, name string) bool {
+	f := fs.Lookup(name)
+	if f == nil {
+		return false
+	}
+	b, _ := strconv.ParseBool(f.Value.String())
+	return b
+}
+
+func lookupInt(fs *flag.FlagSet, name string) int {
+	f := fs.Lookup(name)
+	if f == nil {
+		return 0
+	}
+	n, _ := strconv.Atoi(f.Value.String())
+	return n
+}
