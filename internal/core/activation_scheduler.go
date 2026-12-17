@@ -72,7 +72,8 @@ const (
 
 // ActivationLaunchRequest is the only data the launcher receives. Message
 // bodies, references, commands, models, environments and credentials never
-// enter it.
+// enter it. OccupancyID/OccupancyEpoch are the scheduler-created occupancy
+// fence the production launcher verifies immediately before spawning.
 type ActivationLaunchRequest struct {
 	ProjectID       string
 	Target          string
@@ -80,6 +81,8 @@ type ActivationLaunchRequest struct {
 	Owner           string
 	NativeSessionID string
 	RequestIDs      []string
+	OccupancyID     string
+	OccupancyEpoch  int64
 }
 
 // ActivationLaunchResult is the launcher's reported outcome. Unknown values
@@ -210,6 +213,12 @@ type activationClaimedGroup struct {
 }
 
 var errActivationClaimConflict = errors.New("activation: claim conflict")
+
+// ErrActivationLaunchNotStarted classifies a launcher refusal that happened
+// BEFORE any runtime process was spawned (configuration, identity, workspace
+// binding, occupancy fence or pre-spawn agent verification). It is distinct
+// from an ambiguous in-flight launch error, which must remain a hard barrier.
+var ErrActivationLaunchNotStarted = errors.New("activation: launch did not start")
 
 func normalizeActivationOptions(o ActivationSchedulerOptions) ActivationSchedulerOptions {
 	if o.Owner == "" {
@@ -615,10 +624,26 @@ func processActivationGroup(ctx context.Context, dm CoreDB, opts ActivationSched
 		Owner:           claimed.Owner,
 		NativeSessionID: claimed.NativeSessionID,
 		RequestIDs:      activationRequestIDs(claimed.Requests),
+		OccupancyID:     claimed.OccupancyID,
+		OccupancyEpoch:  claimed.OccupancyEpoch,
 	}
 	result, launchErr := safeLaunchActivation(ctx, opts.Launcher, launchReq)
 	report.Launched++
 	if launchErr != nil {
+		if errors.Is(launchErr, ErrActivationLaunchNotStarted) {
+			// The launcher refused before spawning anything. This is a
+			// definitive pre-launch failure: fail the request/attempt and
+			// release the exact-owner occupancy, with no retry loop.
+			if err := activationFinalizeGroup(dm, claimed, ActivationStateFailed, ActivationAttemptStateFailed, true, ActivationReasonLaunchFailed, now); err != nil {
+				return true, err
+			}
+			report.add(ActivationOutcome{
+				ProjectID: claimed.ProjectID, Target: claimed.Target,
+				RequestIDs: activationRequestIDs(claimed.Requests), AttemptIDs: activationAttemptIDs(claimed.Attempts),
+				NativeSessionID: claimed.NativeSessionID, State: ActivationStateFailed, Reason: ActivationReasonLaunchFailed,
+			})
+			return true, nil
+		}
 		// The launcher may have started a process/session before failing.
 		// Ambiguous attempt: hard barrier, no auto retry/reuse, occupancy
 		// remains occupied to block blind relaunch until operator action.

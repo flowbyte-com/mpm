@@ -2,14 +2,19 @@ package scheduler
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	core "github.com/flowbyte-com/mpm-core"
+	"github.com/flowbyte-com/mpm-core/activationlaunch"
+	"github.com/flowbyte-com/mpm-core/projectbinding"
 )
 
 var schedulerActivationSeed atomic.Int64
@@ -87,6 +92,8 @@ func TestActivationTickHandlerEnabledWithoutLauncherFailsClosed(t *testing.T) {
 	if _, err := dm.SaveSystemConfig(ActivationEnabledKey, "1", "1", ""); err != nil {
 		t.Fatal(err)
 	}
+	// No production launcher configuration exists for this fixture.
+	t.Setenv(activationlaunch.EnvConfigPath, filepath.Join(t.TempDir(), "absent-activation-launch.json"))
 	h := NewActivationTickHandler(dm, testLogger())
 	if err := h.TickHandler()(context.Background()); err != nil {
 		t.Fatalf("enabled nil-launcher tick: %v", err)
@@ -105,6 +112,124 @@ func TestActivationTickHandlerEnabledWithoutLauncherFailsClosed(t *testing.T) {
 	if attempts != 0 {
 		t.Fatalf("nil launcher created %d attempts", attempts)
 	}
+}
+
+// TestActivationTickHandlerProductionLauncherThroughConfig exercises the
+// real production-launcher wiring: activation.enabled=1 plus an operator
+// config file (no injected launcher), real Scheduler.Tick, real OpenCode
+// Runtime subprocess path against a controlled fake opencode executable.
+func TestActivationTickHandlerProductionLauncherThroughConfig(t *testing.T) {
+	dm := core.NewTestDM(t)
+	project, reqID := seedSchedulerActivationFixture(t, dm)
+	workspace := t.TempDir()
+	id, err := projectbinding.BindingIdentity(workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dm.SQLDB().Exec(
+		`INSERT INTO project_bindings (project_id, binding_key, kind, created_at, created_by)
+		 VALUES (?, ?, ?, ?, 'operator')`,
+		project, id.Key, id.Kind, time.Now().Unix(),
+	); err != nil {
+		t.Fatal(err)
+	}
+	stateDir := t.TempDir()
+	bin := filepath.Join(t.TempDir(), "fake-opencode")
+	script := `#!/bin/sh
+state_dir='` + stateDir + `'
+workspace='` + workspace + `'
+case "$*" in
+  *"debug agents"*) echo '[{"id":"build","mode":"primary","permissions":[]}]'; exit 0;;
+  *"run"*)
+    pwd > "$state_dir/run_pwd"
+    : > "$state_dir/run_args"
+    prev=""
+    for a in "$@"; do
+      printf '%s\n' "$a" >> "$state_dir/run_args"
+      if [ "$prev" = "--session" ]; then printf '%s' "$a" > "$state_dir/session"; fi
+      if [ "$prev" = "--agent" ]; then printf '%s' "$a" > "$state_dir/agent"; fi
+      prev="$a"
+    done
+    exit 0;;
+  *"session.list"*)
+    sid=$(cat "$state_dir/session" 2>/dev/null)
+    ag=$(cat "$state_dir/agent" 2>/dev/null)
+    printf '{"data":[{"id":"%s","agent":"%s","model":{"id":"build-model","providerID":"test"},"outcome":"succeeded","location":{"directory":"%s"},"permissions":[]}]}\n' "$sid" "$ag" "$workspace"
+    exit 0;;
+esac
+exit 42
+`
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(t.TempDir(), "activation-launch.json")
+	cfgBody, err := json.Marshal(activationlaunch.Config{
+		OpenCodeBin: bin,
+		Targets: map[string]activationlaunch.Target{
+			"charlie": {Workspace: workspace, Agent: "build", TimeoutSeconds: 5},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgPath, cfgBody, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(activationlaunch.EnvConfigPath, cfgPath)
+	if _, err := dm.SaveSystemConfig(ActivationEnabledKey, "1", "1", ""); err != nil {
+		t.Fatal(err)
+	}
+	handler := NewActivationTickHandler(dm, testLogger())
+	handler.now = func() time.Time { return time.Unix(2_000_000_000, 0) }
+
+	s, err := New(dm.SQLDB(), testLogger())
+	if err != nil {
+		t.Fatalf("scheduler.New: %v", err)
+	}
+	s.RegisterTickHandler("agent_activation", handler.TickHandler())
+	if _, err := s.Tick(context.Background()); err != nil {
+		t.Fatalf("scheduler Tick: %v", err)
+	}
+	var reqState string
+	if err := dm.SQLDB().QueryRow(`SELECT state FROM activation_requests WHERE id = ?`, reqID).Scan(&reqState); err != nil {
+		t.Fatal(err)
+	}
+	if reqState != core.ActivationStateSucceeded {
+		t.Fatalf("request state = %q, want succeeded", reqState)
+	}
+	var sessionID string
+	if err := dm.SQLDB().QueryRow(`SELECT native_session_id FROM activation_attempts WHERE request_id = ?`, reqID).Scan(&sessionID); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(readTestFile(t, filepath.Join(stateDir, "session"))); got != sessionID {
+		t.Fatalf("launch session id = %q, want exact attempt session %q", got, sessionID)
+	}
+	if got := strings.TrimSpace(readTestFile(t, filepath.Join(stateDir, "run_pwd"))); got != workspace {
+		t.Fatalf("launcher cwd = %q, want exact registered workspace %q", got, workspace)
+	}
+	args := strings.Split(strings.TrimSpace(readTestFile(t, filepath.Join(stateDir, "run_args"))), "\n")
+	if len(args) == 0 || args[len(args)-1] != "You are Charlie. Check MPM." {
+		t.Fatalf("bootstrap prompt argv = %v", args)
+	}
+	var attemptState, occState string
+	if err := dm.SQLDB().QueryRow(`SELECT state FROM activation_attempts WHERE request_id = ?`, reqID).Scan(&attemptState); err != nil {
+		t.Fatal(err)
+	}
+	if err := dm.SQLDB().QueryRow(`SELECT state FROM activation_occupancy WHERE native_session_id = ?`, sessionID).Scan(&occState); err != nil {
+		t.Fatal(err)
+	}
+	if attemptState != core.ActivationAttemptStateSucceeded || occState != "released" {
+		t.Fatalf("attempt=%s occupancy=%s, want succeeded/released", attemptState, occState)
+	}
+}
+
+func readTestFile(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return string(b)
 }
 
 func TestActivationTickHandlerEnabledThroughRealSchedulerTick(t *testing.T) {

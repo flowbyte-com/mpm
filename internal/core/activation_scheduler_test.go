@@ -473,6 +473,35 @@ func TestActivationSchedulerFailureAndHardBarriers(t *testing.T) {
 		}
 	})
 
+	t.Run("launcher_not_started_fails_and_releases_occupancy", func(t *testing.T) {
+		f := newOrientFixture(t)
+		seedActivationTestProject(t, f.dm, orientProjA, map[string]string{"charlie": "charlie"})
+		now := time.Unix(2_000_000_000, 0)
+		req := seedActivationTestRequest(t, f.dm, orientProjA, "charlie", now.Unix()-1)
+		launcher := &recordingActivationLauncher{err: fmt.Errorf("%w: pre-spawn identity refusal", ErrActivationLaunchNotStarted)}
+		opts := activationTestOptions(launcher, now)
+		report, err := RunActivationScheduler(context.Background(), f.dm, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report.Failed != 1 || launcher.callCount() != 1 {
+			t.Fatalf("report=%+v calls=%d", report, launcher.callCount())
+		}
+		var reqState, attState, occState string
+		if err := f.dm.SQLDB().QueryRow(`SELECT state FROM activation_requests WHERE id = ?`, req.ID).Scan(&reqState); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.dm.SQLDB().QueryRow(`SELECT state FROM activation_attempts WHERE request_id = ?`, req.ID).Scan(&attState); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.dm.SQLDB().QueryRow(`SELECT state FROM activation_occupancy WHERE target = 'charlie' ORDER BY created_at DESC LIMIT 1`).Scan(&occState); err != nil {
+			t.Fatal(err)
+		}
+		if reqState != ActivationStateFailed || attState != ActivationAttemptStateFailed || occState != "released" {
+			t.Fatalf("not-started states req=%s att=%s occ=%s", reqState, attState, occState)
+		}
+	})
+
 	t.Run("launcher_error_is_ambiguous_hard_barrier_and_keeps_occupancy", func(t *testing.T) {
 		f := newOrientFixture(t)
 		seedActivationTestProject(t, f.dm, orientProjA, map[string]string{"charlie": "charlie"})
