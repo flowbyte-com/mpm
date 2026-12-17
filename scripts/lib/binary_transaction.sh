@@ -116,7 +116,7 @@ bt_err() {
 # "mpm mpm-mcp mpm-scheduler ...". The two orders disagreed, which meant a
 # partial promotion left a different mixture depending on which surface was
 # used. There is now exactly one order, defined here.
-BT_DEFAULT_BINARIES="mpm mpm-scheduler mpm-critic mpm-mcp mpm-telemetry"
+BT_DEFAULT_BINARIES="mpm mpm-scheduler mpm-critic mpm-mcp mpm-telemetry mpm-gateway"
 
 # ---------- test seam ----------
 # Promote this many binaries, then fail. Empty/unset = disabled.

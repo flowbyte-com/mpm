@@ -222,11 +222,13 @@ mpm ops init directives
 mpm doctor
 ```
 
-That is the whole install. `install.sh` builds the five binaries into
-`~/.mpm/bin/` and links only `mpm` and `mpm-mcp` into `~/.local/bin` for your
-PATH; there is no wrapper and no `mpm.real`. The three daemon binaries
-(`mpm-scheduler`, `mpm-critic`, `mpm-telemetry`) are invoked from
-`~/.mpm/bin/` by systemd and are not on your PATH.
+That is the whole install. `install.sh` builds the runtime binaries
+(including the separate `mpm-gateway`) into `~/.mpm/bin/` release bundle and
+links only `mpm` and `mpm-mcp` into `~/.local/bin` for your PATH; there is no
+wrapper and no `mpm.real`. The daemon binaries (`mpm-scheduler`, `mpm-critic`,
+`mpm-telemetry`) are invoked from `~/.mpm/bin/` by systemd and are not on your
+PATH; `mpm-gateway` is a separate optional executable managed through
+`mpm gateway`.
 
 You can still reach each one through the CLI: `mpm telemetry`,
 `mpm critic run` and `mpm scheduler status|logs|start|stop|restart` run the

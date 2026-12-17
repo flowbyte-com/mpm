@@ -28,6 +28,7 @@ type GuidedOptions struct {
 	SessionID         string
 	UnitName          string
 	AdoptFrom         string // explicit migration of an existing valid config
+	AdoptRelease      bool   // explicitly adopt the running release layout for an existing valid config
 	Exe               string // empty: os.Executable()
 	Prompt            PromptFunc
 	Env               func(string) string
@@ -63,7 +64,7 @@ func DefaultConfigPath() string {
 // GuidedResult describes what setup did without exposing any secret.
 type GuidedResult struct {
 	ConfigPath string `json:"config_path"`
-	Action     string `json:"action"` // created | adopted | unchanged
+	Action     string `json:"action"` // created | adopted | adopted-release | unchanged
 	Mode       string `json:"mode"`
 	Detail     string `json:"detail"`
 }
@@ -325,6 +326,126 @@ func authoritativeRoot(mode, pilotRoot string) (string, error) {
 	return real, nil
 }
 
+// adoptReleaseOnExisting explicitly migrates an existing approved config to
+// the release layout of the running gateway executable. It preserves tunnel,
+// credential, audit, mode, identity, limits and correspondence settings and
+// backs up both config and manifest before writing any release-scoped path.
+func adoptReleaseOnExisting(o GuidedOptions, p guidedPaths, l *install.Layout, existing config.Config) (*GuidedResult, error) {
+	if o.AdoptFrom != "" {
+		return nil, fmt.Errorf("setup: --adopt-release and --adopt-from are mutually exclusive")
+	}
+	if existing.Managed.ManifestPath != "" {
+		mp, err := filepath.Abs(existing.Managed.ManifestPath)
+		if err != nil {
+			return nil, fmt.Errorf("setup: resolve existing manifest path: %w", err)
+		}
+		p.manifest = mp
+	}
+	updated := existing
+	updated.Backend.Binary = l.Backend
+	updated.Backend.SHA256 = l.BackendSHA256
+	updated.Tunnel.ClientExecutable = l.TunnelClient
+	updated.Tunnel.ClientSHA256 = l.TunnelClientSHA256
+	updated.Managed.LauncherPath = l.Launcher
+	updated.Managed.ConfigPath = p.configPath
+	updated.Managed.ManifestPath = p.manifest
+	changed := updated.Backend.Binary != existing.Backend.Binary ||
+		updated.Backend.SHA256 != existing.Backend.SHA256 ||
+		updated.Tunnel.ClientExecutable != existing.Tunnel.ClientExecutable ||
+		updated.Tunnel.ClientSHA256 != existing.Tunnel.ClientSHA256 ||
+		updated.Managed.LauncherPath != existing.Managed.LauncherPath ||
+		updated.Managed.ConfigPath != existing.Managed.ConfigPath ||
+		updated.Managed.ManifestPath != existing.Managed.ManifestPath
+	if !changed {
+		if err := ensureArtifacts(p, existing.Backend.PilotRoot, l); err != nil {
+			return nil, err
+		}
+		return &GuidedResult{ConfigPath: p.configPath, Action: "unchanged", Mode: existing.Mode,
+			Detail: "existing approved config already targets this release; derived artifacts verified; gateway not started"}, nil
+	}
+	configBackup, err := backupFileExclusive(p.configPath)
+	if err != nil {
+		return nil, err
+	}
+	manifestBackup := ""
+	if _, err := os.Lstat(p.manifest); err == nil {
+		manifestBackup, err = backupFileExclusive(p.manifest)
+		if err != nil {
+			_ = os.Remove(configBackup)
+			return nil, err
+		}
+	} else if !os.IsNotExist(err) {
+		_ = os.Remove(configBackup)
+		return nil, fmt.Errorf("setup: inspect existing manifest: %w", err)
+	}
+	newRaw, err := json.MarshalIndent(updated, "", "  ")
+	if err != nil {
+		_ = os.Remove(configBackup)
+		if manifestBackup != "" {
+			_ = os.Remove(manifestBackup)
+		}
+		return nil, err
+	}
+	newRaw = append(newRaw, '\n')
+	if err := install.AtomicWrite(p.configPath, newRaw); err != nil {
+		return nil, err
+	}
+	if _, err := config.Load(p.configPath); err != nil {
+		return nil, fmt.Errorf("setup: adopted release config failed validation: %w", err)
+	}
+	if err := ensureArtifacts(p, updated.Backend.PilotRoot, l); err != nil {
+		return nil, err
+	}
+	detail := fmt.Sprintf("release-scoped paths updated to %s; config backup %s", l.ReleaseDir, configBackup)
+	if manifestBackup != "" {
+		detail += "; manifest backup " + manifestBackup
+	}
+	detail += "; tunnel, credentials, audit history and approvals preserved; gateway not started"
+	return &GuidedResult{ConfigPath: p.configPath, Action: "adopted-release", Mode: existing.Mode, Detail: detail}, nil
+}
+
+// backupFileExclusive copies path to path+".pre-adopt-release" with mode 0600,
+// refusing to overwrite prior rollback material.
+func backupFileExclusive(path string) (string, error) {
+	st, err := os.Lstat(path)
+	if err != nil {
+		return "", fmt.Errorf("setup: inspect existing %s for backup: %w", path, err)
+	}
+	if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+		return "", fmt.Errorf("setup: existing %s must be a regular non-symlink file", path)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("setup: read existing %s for backup: %w", path, err)
+	}
+	backup := path + ".pre-adopt-release"
+	f, err := os.OpenFile(backup, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		if os.IsExist(err) {
+			return "", fmt.Errorf("setup: adoption backup already exists at %s; refusing to overwrite rollback material", backup)
+		}
+		return "", fmt.Errorf("setup: create adoption backup %s: %w", backup, err)
+	}
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(backup)
+		return "", fmt.Errorf("setup: write adoption backup %s: %w", backup, err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(backup)
+		return "", fmt.Errorf("setup: sync adoption backup %s: %w", backup, err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(backup)
+		return "", fmt.Errorf("setup: close adoption backup %s: %w", backup, err)
+	}
+	if err := os.Chmod(backup, 0600); err != nil {
+		return "", fmt.Errorf("setup: chmod adoption backup %s: %w", backup, err)
+	}
+	return backup, nil
+}
+
 // GuidedSetup prepares a stable, operator-owned configuration without starting
 // or enabling the gateway. It is idempotent, refuses to overwrite an existing
 // untrusted configuration, and supports explicit adoption of a valid one.
@@ -340,6 +461,9 @@ func GuidedSetup(o GuidedOptions) (result *GuidedResult, retErr error) {
 	l, err := approvedLayout(o, pinSet)
 	if err != nil {
 		return nil, err
+	}
+	if o.AdoptRelease && o.AdoptFrom != "" {
+		return nil, fmt.Errorf("setup: --adopt-release and --adopt-from are mutually exclusive")
 	}
 	mode := o.mode()
 	if mode != config.ModeSyntheticPilot && mode != config.ModeAuthorisedLive {
@@ -378,6 +502,9 @@ func GuidedSetup(o GuidedOptions) (result *GuidedResult, retErr error) {
 		if o.AdoptFrom != "" {
 			return nil, fmt.Errorf("setup: destination config already exists; choose another --config path")
 		}
+		if o.AdoptRelease {
+			return adoptReleaseOnExisting(o, p, l, existing)
+		}
 		if err := ensureArtifacts(p, existing.Backend.PilotRoot, l); err != nil {
 			return nil, err
 		}
@@ -387,6 +514,9 @@ func GuidedSetup(o GuidedOptions) (result *GuidedResult, retErr error) {
 		return nil, fmt.Errorf("setup: cannot inspect config path: %w", statErr)
 	}
 
+	if o.AdoptRelease {
+		return nil, fmt.Errorf("setup: --adopt-release requires an existing approved config; run ordinary setup to create one")
+	}
 	if o.AdoptFrom != "" {
 		src, err := filepath.Abs(o.AdoptFrom)
 		if err != nil {

@@ -30,7 +30,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 LIB = REPO_ROOT / "scripts" / "lib" / "binary_transaction.sh"
 
-BINARIES = ("mpm", "mpm-scheduler", "mpm-critic", "mpm-mcp", "mpm-telemetry")
+BINARIES = ("mpm", "mpm-scheduler", "mpm-critic", "mpm-mcp", "mpm-telemetry", "mpm-gateway")
 
 
 def sha(p: Path) -> str:

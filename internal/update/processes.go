@@ -161,7 +161,7 @@ func classifyPID(dataRoot string, pid int) (LiveProcess, bool) {
 // other MPM binaries. They must never be reported as agent sessions.
 func isHelperProcess(base string) bool {
 	switch base {
-	case "mpm", "mpm-mcp", "mpm-scheduler", "mpm-critic", "mpm-telemetry", "mpm-update",
+	case "mpm", "mpm-gateway", "mpm-mcp", "mpm-scheduler", "mpm-critic", "mpm-telemetry", "mpm-update",
 		"opencode-pty", "chrome_crashpad_handler", "chrome_crashpad_handler.exe",
 		"opencode-updater":
 		return true
@@ -327,7 +327,7 @@ func cmdBase(cmd string) string {
 
 func isMPMBinary(name string) bool {
 	switch name {
-	case "mpm", "mpm-mcp", "mpm-scheduler", "mpm-critic", "mpm-telemetry", "mpm-update":
+	case "mpm", "mpm-gateway", "mpm-mcp", "mpm-scheduler", "mpm-critic", "mpm-telemetry", "mpm-update":
 		return true
 	}
 	return false

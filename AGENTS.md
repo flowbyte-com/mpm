@@ -23,7 +23,7 @@ explicit authorisation. See `CLAUDE.md` §3.
 ## 1. Commands & Build Flags
 
 ```bash
-make build                          # .build/bin/{mpm, mpm-mcp, mpm-scheduler, mpm-critic, mpm-telemetry}
+make build                          # .build/bin/{mpm, mpm-gateway, mpm-mcp, mpm-scheduler, mpm-critic, mpm-telemetry, mpm-update}
                                     # (disposable; only `make install` writes ~/.mpm/bin/)
 make test                           # all Go tests (FTS5 build flags, no race detector)
 make test-race                      # all Go tests WITH the race detector (canonical CI gate)

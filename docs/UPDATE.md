@@ -50,6 +50,23 @@ The updater itself does not change `install.sh` or the shared shell
 libraries. The **bootstrap** does, because a first installation is the
 one surface that can guarantee a recovery executable — see below.
 
+A candidate bundle is a coordinated release: it carries the core binaries,
+the separate `mpm-gateway` executable, the gateway's sandbox launcher and the approved
+`trusted/mpm-mcp` and `trusted/tunnel-client-official` bytes. Staging
+verifies those trusted bytes against the pins compiled into the gateway
+(`MPM_GATEWAY_APPROVED_ASSETS` / `--gateway-approved-assets`); the bundle
+validator requires the `mpm-gateway` binary and `trusted/` for candidates while
+pre-consolidation installed releases remain valid rollback targets. The
+operator config and live pins are never rewritten by an update. If a
+combined release is installed while an older separately pinned gateway
+manifest still names different bytes, normal `mpm gateway` operations fail
+closed as ambiguous; `mpm gateway stop` still uses the approved manifest,
+and `mpm gateway setup --adopt-release` is the explicit adoption step
+(updates only release-scoped paths, backs up config/manifest as
+`.pre-adopt-release`, preserves credentials/audit, never starts). Rollback
+restores the previous release pointer and, for an adopted gateway, those
+backups; existing release directories are preserved as rollback material.
+
 ### The standalone updater
 
 `mpm-update` is a small static binary installed as a **real file** at
@@ -120,6 +137,7 @@ the in-process `mpm update --status` marshal the same report shape.
 | malicious archive (path escape, symlinks) | fail-closed extraction: no absolute paths, no `..`, no links, per-file and total size caps |
 | mixture of two builds | RELEASE.json commit must equal the candidate `mpm --version` report |
 | bundle carrying operator data | forbidden-list refusal (`src/db`, `mpm_config.json`, …) |
+| missing/substituted gateway trusted assets | the `mpm-gateway` executable + `trusted/{mpm-mcp,tunnel-client-official,launch-sandbox.py}` are required; staging verifies compiled pins and refuses symlinks/wrong digests |
 | bundle registering an empty plugin | the whole declared package must be present and loadable: every file the payload manifest declares, and every relative import resolving inside the package. Fail-closed, not advisory |
 | concurrent updates racing on one data root | exclusive file lock; the second updater is refused, never queued |
 | migration stranding a rollback | schema fingerprint recorded at backup time; a changed shape refuses a runtime-only rollback and names the recovery options; a failed activation with a migrated schema verifies the old runtime against a scratch copy before falling back, otherwise stops degraded (never silently restores the database) |

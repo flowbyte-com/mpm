@@ -48,6 +48,7 @@ INSTALL_SH = REPO_ROOT / "install.sh"
 
 BINARIES = (
     "mpm",
+    "mpm-gateway",
     "mpm-scheduler",
     "mpm-critic",
     "mpm-mcp",
@@ -102,6 +103,33 @@ def build_sourced_lib(install_text: str) -> str:
     return "\n".join(out_lines) + "\n"
 
 
+def setup_gateway_test_assets(project: Path):
+    """Write fake gateway pins/source and matching approved asset bytes."""
+    import hashlib
+    approved = project.parent / "gateway-approved-assets"
+    approved.mkdir(parents=True, exist_ok=True)
+    assets = {
+        "mpm-mcp": b"fixture approved gateway backend bytes\n",
+        "tunnel-client-official": b"fixture approved tunnel client bytes\n",
+    }
+    for name, data in assets.items():
+        p = approved / name
+        p.write_bytes(data)
+        p.chmod(0o755)
+    gateway = project / "gateway"
+    (gateway / "internal" / "version").mkdir(parents=True, exist_ok=True)
+    (gateway / "scripts").mkdir(parents=True, exist_ok=True)
+    (gateway / "internal" / "version" / "version.go").write_text(
+        "package version\n\n"
+        f'const BackendPinnedSHA256 = "{hashlib.sha256(assets["mpm-mcp"]).hexdigest()}"\n'
+        f'const TunnelClientPinnedSHA256 = "{hashlib.sha256(assets["tunnel-client-official"]).hexdigest()}"\n'
+    )
+    (gateway / "scripts" / "launch-sandbox.py").write_text("#!/usr/bin/env python3\n")
+    shutil.copy(REPO_ROOT / "scripts" / "stage_gateway_trusted_assets.py",
+                project / "scripts" / "stage_gateway_trusted_assets.py")
+    return approved
+
+
 class GateFixture(unittest.TestCase):
     """A disposable MPM installation: a fake checkout plus a data root."""
 
@@ -122,6 +150,7 @@ class GateFixture(unittest.TestCase):
 
         self._make_fake_binaries()
         self._make_fake_checkout()
+        self.approved_gateway_assets = setup_gateway_test_assets(self.project)
         self._make_checkout_style_layout()
 
     # ------------------------------------------------------------------
@@ -294,6 +323,7 @@ class GateFixture(unittest.TestCase):
         env["HOME"] = str(self.home)
         env.pop("MPM_WORKSPACE", None)
         env.pop("MPM_DB_PATH", None)
+        env.setdefault("MPM_GATEWAY_APPROVED_ASSETS", str(self.approved_gateway_assets))
         if env_extra:
             env.update({k: str(v) for k, v in env_extra.items()})
 

@@ -184,6 +184,11 @@ func runProbe(t *testing.T, cfg *config.Config, probe string, args ...string) (s
 	probeArgv = append(probeArgv, probe)
 	probeArgv = append(probeArgv, args...)
 	cmd := exec.Command(probeArgv[0], probeArgv[1:]...)
+	envPairs := make([]string, 0, len(env)+2)
+	for k, v := range env {
+		envPairs = append(envPairs, k+"="+v)
+	}
+	cmd.Env = append(envPairs, "MPM_WORKSPACE="+cfg.Backend.Workspace, "HOME="+cfg.Backend.Workspace)
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }

@@ -42,7 +42,8 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          # gateway/go.mod requires Go 1.27.5; it also builds the root module.
+          go-version: '1.27.5'
 
       - name: Set up Node
         uses: actions/setup-node@v4
@@ -59,6 +60,10 @@ jobs:
         run: make build
 
       - name: Assemble the bundle
+        env:
+          # Approved gateway backend/tunnel-client bytes are an explicit
+          # operator-supplied input, never discovered or auto-approved.
+          MPM_GATEWAY_APPROVED_ASSETS: ${{ vars.MPM_GATEWAY_APPROVED_ASSETS }}
         run: |
           mkdir -p dist-release
           bash scripts/assemble-release-bundle.sh --tag "${GITHUB_REF_NAME}" --out dist-release

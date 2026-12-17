@@ -19,6 +19,14 @@ public listener, no caller-selected identity and no backend passthrough.
 > requires a separate, explicit operator approval at the production gate
 > (RCN-003 §17). No tunnel, credential, public endpoint or production
 > database connection is authorised by this document or by the specification.
+>
+> **Repository consolidation (issue #315, 2026-12-17).** The gateway source
+> now lives with full Git history under `gateway/` in the main
+> `flowbyte-com/mpm` repository as a nested Go module. The original
+> `flowbyte-com/mpm-gateway` repository remains preserved; no history was
+> rewritten, squashed or archived by the import. See
+> [`IMPORT-PROVENANCE.md`](IMPORT-PROVENANCE.md). Release bundles from the
+> combined repository carry the `mpm-gateway` executable and `trusted/` assets.
 
 ## Operating model
 
@@ -57,13 +65,20 @@ is started by the launcher (target: `mpm gateway start`). `[ACCEPTED]` /
 
 ### Managed `mpm gateway` interface `[IMPLEMENTED — RCN-003B1-O]`
 
-MPM Gateway remains a separate repository and Go module. The MPM CLI exposes
-a **thin `mpm gateway` command family that delegates to gateway-owned verbs**
-via the established sibling-binary pattern (`siblingBinary()` resolves from
-the executable's directory, never `PATH`; `runSibling()` forwards stdio and
-SIGINT/SIGTERM). The MPM CLI does not import the gateway module and does not
-duplicate process management. Bare `mpm gateway`, `-h`, `mpm help gateway`
-and unknown subcommands print help and start nothing.
+MPM Gateway remains a separate executable and nested Go module. The MPM CLI
+exposes a **thin `mpm gateway` command family that delegates to
+gateway-owned verbs** via the established sibling-binary pattern
+(`siblingBinary()` resolves from the executable's directory, never `PATH`;
+`runSibling()` forwards stdio and SIGINT/SIGTERM). The MPM CLI does not import
+the gateway module and does not duplicate process management. In a combined
+release it resolves `mpm-gateway` beside `mpm`; when the sibling is
+absent (a core-only update) it may use the operator config's
+`managed.manifest_path` manifest only after verifying the manifest's
+`gateway_binary` SHA-256, and refuses a sibling/manifest mismatch as ambiguous
+(except `stop`, which remains available against the approved manifest, and the
+explicit `setup --adopt-release` action). There is no `PATH`, glob or
+latest-release fallback. Bare `mpm gateway`, `-h`, `mpm help gateway` and
+unknown subcommands print help and start nothing.
 
 Gateway-owned verbs (invoked as `mpm-gateway <verb> --config <path>`):
 
@@ -186,7 +201,7 @@ At head `fd611b3`, verification uses the gateway binary directly and the
 reference launcher; the managed `mpm gateway` setup/start flow is implemented.
 
 ```bash
-cd ~/projects/mpm-gateway
+cd ~/src/mpm/gateway
 python3 scripts/pin-pilot-paths.py   # repoint config at this checkout
 ./scripts/seed-pilot.sh              # reseed disposable synthetic fixtures
 ./scripts/seed-canaries.sh           # optional retrieval canaries
@@ -244,6 +259,19 @@ keeps an existing valid config, credential and audit history unchanged.
 `--adopt-from PATH` explicitly migrates an existing approved config into the
 stable default location without replacing its secrets, audit history or
 approvals. A corrupt or untrusted existing config is never overwritten.
+
+`setup --adopt-release` explicitly adopts the **running release layout** for
+an existing valid config (for example after installing a combined release
+while an older separately pinned gateway remains approved). It verifies the
+running release's approved assets against the compiled pins, updates only the
+release-scoped paths (`backend.binary`, `tunnel.client_executable`,
+`managed.launcher_path`, `managed.manifest_path`, `managed.config_path`),
+preserves the tunnel id, credential reference, audit path/history, mode,
+identity, limits, correspondence and permitted operations, writes
+`.pre-adopt-release` backups of the config and manifest (never overwriting
+existing rollback material), and never starts or enables the service. Rollback
+restores those backups and the previous release pointer; no automatic restart
+or repinning occurs.
 
 Setup never starts or enables the service. `doctor` checks the full preflight,
 and `status` reports process, local MCP readiness and remote tunnel

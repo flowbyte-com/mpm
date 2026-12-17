@@ -88,8 +88,11 @@ func usage() {
 Commands (all use the per-user default config unless --config PATH is given):
   setup                     guided setup; discovers approved installed
                             components and writes a 0600 configuration.
-                            --tunnel-id, --credential-ref, --mode and
-                            --adopt-from PATH are optional. Never starts gateway.
+                            --tunnel-id, --credential-ref, --mode,
+                            --adopt-from PATH and --adopt-release are optional.
+                            --adopt-release explicitly adopts the running
+                            release layout for an existing valid config.
+                            Never starts gateway.
   config                    sanitised configuration view [--json]
   doctor                    verify identity, mode, boundary and invariants
   tools                     show the effective read allowlist
@@ -126,6 +129,7 @@ func flagSet(cmd string) *flag.FlagSet {
 		fs.String("credential-ref", "", "file: or env: reference; env var or private prompt if omitted")
 		fs.String("allowed-recipients", "", "comma-separated registered correspondence recipients (none until set)")
 		fs.String("adopt-from", "", "adopt an existing valid config without changing its values")
+		fs.Bool("adopt-release", false, "explicitly adopt the running release layout for an existing valid config")
 		// Explicit-path overrides retain the original workflow. Approved
 		// identities are still checked against compiled pins.
 		fs.String("backend", "", "pinned mpm-mcp executable (override discovery)")
@@ -422,6 +426,7 @@ func cmdSetup(fs *flag.FlagSet) {
 		AllowedRecipients: splitRecipients(val("allowed-recipients")),
 		DBPath:            val("db-path"), ExposeAllTools: lookupBool(fs, "expose-all-tools"),
 		SessionID: val("session-id"), UnitName: val("unit"), AdoptFrom: val("adopt-from"),
+		AdoptRelease:    lookupBool(fs, "adopt-release"),
 		OverrideBackend: val("backend"), OverrideBackendSHA: val("backend-sha256"),
 		OverrideTunnelClient: val("tunnel-client"), OverrideTunnelClientSHA: val("tunnel-client-sha256"),
 		OverrideLauncher: val("launcher"), OverrideManifest: val("manifest"),

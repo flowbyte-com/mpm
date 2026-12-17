@@ -195,7 +195,7 @@ class PromotionDelegatesToSharedTransaction(unittest.TestCase):
 
     def test_canonical_five_binary_order_is_defined_once(self):
         self.assertIn(
-            'BT_DEFAULT_BINARIES="mpm mpm-scheduler mpm-critic mpm-mcp mpm-telemetry"',
+            'BT_DEFAULT_BINARIES="mpm mpm-scheduler mpm-critic mpm-mcp mpm-telemetry mpm-gateway"',
             PROMOTION_LIB.read_text(),
         )
 

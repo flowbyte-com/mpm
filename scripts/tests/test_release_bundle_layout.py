@@ -119,7 +119,7 @@ class TestReleaseBundleLayout(unittest.TestCase):
 
     def test_the_archive_carries_the_payload_and_the_identity(self):
         entries = library_bundle_entries()
-        for required in ("bin", "agent_installation", "RELEASE.json"):
+        for required in ("bin", "agent_installation", "trusted", "RELEASE.json"):
             self.assertIn(required, entries)
 
 

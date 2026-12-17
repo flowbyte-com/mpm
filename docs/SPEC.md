@@ -74,6 +74,8 @@ Every section is self-contained enough to read in isolation. This document is th
    - 6.14 [Durable Assignment Storage (Continuity 001, PR 1 — storage only)](#614-durable-assignment-storage-continuity-001-pr-1--storage-only)
    - 6.18 [Pigeonholes (durable, project-scoped addressed correspondence)](#618-pigeonholes-durable-project-scoped-addressed-correspondence)
    - 6.19 [Agent Orientation (persistent, framework-neutral)](#619-agent-orientation-persistent-framework-neutral)
+   - 6.20 [Workspace-derived project addressing](#620-workspace-derived-project-addressing)
+   - 6.21 [Gateway consolidation (issue #315)](#621-gateway-consolidation-issue-315)
 7. [Core Stability](#7-core-stability)
 8. [CLI Reference](#8-cli-reference)
 9. [Runtime Services](#9-runtime-services)
@@ -797,14 +799,14 @@ Five minutes from zero to first decision. Choose your depth:
 ```bash
 git clone https://github.com/flowbyte-com/mpm ~/src/mpm
 cd ~/src/mpm
-make build           # produces .build/bin/{mpm,mpm-mcp,mpm-scheduler,mpm-critic,mpm-telemetry}
+make build           # produces .build/bin/{mpm,mpm-gateway,mpm-mcp,mpm-scheduler,mpm-critic,mpm-telemetry,mpm-update}
 ```
 
 `~/.mpm` is the canonical **runtime** root. The checkout is a separate directory that may live anywhere outside it (`~/src/mpm` is the suggested convention); a checkout colocated at `~/.mpm` still works. The runtime root requires no repository content — no `.git/`, no Go source, no Makefile — and everything MPM writes there at runtime is runtime state, so updating code with a `git pull` in the checkout cannot touch your data.
 
 The single binary lives at `.build/bin/mpm` after `make build`. Build output is
 checkout-local and disposable; it is never installed and never executed by a
-service. Try it without installing anything — no daemon setup, no service registration, no config files. (`make install` is the explicit promotion step; it copies all five binaries from `.build/bin/` to `$HOME/.mpm/bin` — the canonical install prefix, and the only thing that writes it. For a full systemd install, run `./install.sh` — the canonical path. The companion daemons `mpm-mcp` and `mpm-scheduler` install together when you want autonomous operation — see §5.2.)
+service. Try it without installing anything — no daemon setup, no service registration, no config files. (`make install` is the explicit promotion step; it copies the six runtime binaries (including `mpm-gateway`) from `.build/bin/` to `$HOME/.mpm/bin` — the canonical install prefix, and the only thing that writes it. For a full systemd install, run `./install.sh` — the canonical path. The companion daemons `mpm-mcp` and `mpm-scheduler` install together when you want autonomous operation — see §5.2.)
 
 ### 5.2 Run it as a daemon
 
@@ -815,8 +817,8 @@ For autonomous operation — the scheduler dispatches system-kind wakes (critic 
 ```bash
 git clone https://github.com/flowbyte-com/mpm ~/src/mpm
 cd ~/src/mpm
-make build           # produces .build/bin/{mpm,mpm-mcp,mpm-scheduler,mpm-critic,mpm-telemetry}
-make install         # optional — verifies/syncs all five to $HOME/.mpm/bin (no sudo)
+make build           # produces .build/bin/{mpm,mpm-gateway,mpm-mcp,mpm-scheduler,mpm-critic,mpm-telemetry,mpm-update}
+make install         # optional — verifies/syncs the six runtime binaries to $HOME/.mpm/bin (no sudo)
 ```
 
 **Install the scheduler as a systemd user service:**
@@ -889,7 +891,7 @@ an explicit path that exists, is a regular file, and carries an execute bit; a
 *configured* candidate that fails any of those is an error rather than a
 reason to fall through, so an operator who named a binary and got it wrong
 finds out. Sibling resolution is what makes a non-standard `PREFIX` install
-work — `make install PREFIX=/opt/mpm` keeps all five binaries together — and
+work — `make install PREFIX=/opt/mpm` keeps the runtime binaries together — and
 nothing here assumes `~/.mpm`. The scheduler-launched critic inherits the
 scheduler's `MPM_BIN`, so step 2 is what normally serves it; an operator
 running `mpm-telemetry observe` by hand from an installed prefix gets step 3.
@@ -3796,7 +3798,65 @@ two registered projects resolves to two distinct project-qualified mailbox
 contexts. Reply scope is unchanged: replies inherit the original message's
 project and a cross-project mismatch is refused by storage.
 
+### 6.21 Gateway consolidation (issue #315)
+
+The canonical `flowbyte-com/mpm-gateway` source was imported with its full
+Git ancestry under `gateway/` in the MPM repository, preserving all original
+gateway commits via a merge parent (no squash-only copy, no rewrite; the
+original repository remains preserved). `gateway/` stays a nested Go module
+(`go 1.27.5`) while the root module remains `go 1.26.6`; canonical CI uses
+Go 1.27.5 so one toolchain builds both. Provenance is recorded in
+`gateway/IMPORT-PROVENANCE.md`.
+
+`make build` builds the separate `mpm-gateway` executable beside the core
+binaries. A combined release bundle carries the separate `mpm-gateway` executable plus
+`trusted/launch-sandbox.py`, `trusted/mpm-mcp` and
+`trusted/tunnel-client-official`. The trusted backend and tunnel-client bytes
+come from an explicit approved-assets directory (`MPM_GATEWAY_APPROVED_ASSETS`
+or `--gateway-approved-assets`), are verified against the compiled pins in
+`gateway/internal/version/version.go` by
+`scripts/stage_gateway_trusted_assets.py`, and are refused when missing,
+substituted, symlinked or malformed. The gateway keeps its sealed launcher,
+sandbox boundary, fixed Omega identity, 23-operation allowlist, credential
+reference isolation, metadata-only audit and exact executable/backend pins.
+
+`mpm gateway` delegation resolves the executable in this order: a sibling
+the `mpm-gateway` sibling in the running release; otherwise the operator config's
+`managed.manifest_path` manifest after verifying the manifest's
+`gateway_binary` SHA-256. A sibling and manifest naming different executables
+is an ambiguity refusal, except `mpm gateway stop` (which remains available
+against the approved manifest) and the explicit
+`mpm gateway setup --adopt-release` action (which selects the running
+release). No `PATH`, glob or latest-release search occurs. A missing,
+substituted or ambiguous executable/manifest fails closed with actionable
+diagnostics.
+
+`mpm gateway setup --adopt-release` explicitly adopts the running release
+layout for an existing valid configuration: it verifies the approved assets
+against the compiled pins, updates only release-scoped paths, preserves the
+tunnel id, credential reference, audit path/history, mode, identity, limits,
+correspondence and permitted operations, writes 0600 `.pre-adopt-release`
+backups of the config and manifest before replacing them, and never starts or
+enables the service. Rollback restores those backups and the previous release
+pointer; the old gateway release is not archived or deleted by this change.
+Existing live gateway/backend pins remain until a later explicit
+operator-approved installation; gateway #9 remote activation operations are
+not added here. A pre-consolidation pinned gateway backend is unchanged and
+continues the old ascending `check` and unversioned cursor behavior until it
+is explicitly upgraded; the §6.18 cursor upgrade contract (versioned
+`check:v2` cursors and fail-closed rejection of legacy unversioned check
+cursors) applies when that backend is replaced.
+
+Monotonic regression: the previous core-only update could leave
+the gateway executable absent from the active release. That is now handled by the
+manifest fallback above, while combined releases ship the sibling and trusted
+assets. `mpm update` release validation requires the gateway binary and
+trusted assets for candidate bundles while keeping pre-consolidation installed
+releases valid rollback targets.
+
 ## 7. Core Stability
+
+
 
 The following concepts define MPM. They should change rarely.
 
@@ -4121,8 +4181,9 @@ binaries.
 #### What is embedded
 
 The canonical build (`scripts/build-provenance.sh`, driven by the
-Makefile and by `install.sh`) stamps six values into all five binaries
-(`mpm`, `mpm-mcp`, `mpm-scheduler`, `mpm-critic`, `mpm-telemetry`):
+Makefile and by `install.sh`) stamps six values into the core binaries
+(`mpm`, `mpm-mcp`, `mpm-scheduler`, `mpm-critic`, `mpm-telemetry`) and the
+gateway binary (`mpm-gateway`, using its own `internal/version` package):
 
 | Value | Meaning |
 |---|---|

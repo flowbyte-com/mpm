@@ -496,7 +496,7 @@ older checkout of install.sh with a matching Makefile." 2
     if ! make build; then
         die "make build failed" 2
     fi
-    for bin in mpm mpm-mcp mpm-scheduler mpm-critic mpm-telemetry; do
+    for bin in mpm mpm-mcp mpm-scheduler mpm-critic mpm-telemetry mpm-gateway; do
         [ -x "$(build_dir)/$bin" ] || die "build did not produce $(build_dir)/$bin" 2
     done
     # The standalone updater. Required only by the bundle layout, which
@@ -960,6 +960,23 @@ nothing. Nothing was activated." 3
         rm -rf "$candidate"
         die "the candidate bundle was discarded. Nothing was changed." 3
     }
+
+    # ---- gateway trusted assets and launcher ----
+    #
+    # The gateway executable in bin/ is built from the imported nested module,
+    # but its compiled pins refer to the approved backend and tunnel client
+    # bytes that cannot be rebuilt from current source. Stage those exact
+    # approved bytes from MPM_GATEWAY_APPROVED_ASSETS (or an explicit path)
+    # and verify them against the compiled pins; fail closed if absent or
+    # substituted. The sandbox launcher comes from the imported gateway tree.
+    if ! rb_stage_gateway_trusted_assets "$PROJECT_ROOT" "$candidate"; then
+        rm -rf "$candidate"
+        die "the gateway trusted assets could not be staged into the candidate bundle.
+A combined release without the approved gateway backend/tunnel-client bytes and
+sandbox launcher cannot support mpm gateway setup/start. Export
+MPM_GATEWAY_APPROVED_ASSETS to the trusted/ directory of an approved gateway
+release and retry. Nothing was activated." 3
+    fi
 
     # ---- the build identity ----
     rb_write_release "$candidate" "$rev" "$commit" "$epoch" "$version" "$tree"

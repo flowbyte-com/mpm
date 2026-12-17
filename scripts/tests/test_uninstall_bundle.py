@@ -33,7 +33,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 UNINSTALL_SH = REPO_ROOT / "uninstall.sh"
 
-BINARIES = ("mpm", "mpm-mcp", "mpm-scheduler", "mpm-critic", "mpm-telemetry")
+BINARIES = ("mpm", "mpm-mcp", "mpm-scheduler", "mpm-critic", "mpm-telemetry", "mpm-gateway")
 
 
 def _make_fake_bin_dir(tmp: Path) -> Path:

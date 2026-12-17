@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -120,6 +121,12 @@ type GoBuilder struct {
 	// never in the operator's HOME. A caller that builds several
 	// candidates can point them at one cache.
 	CacheDir string
+	// GatewayApprovedAssets names the explicit directory containing the
+	// approved gateway backend and tunnel-client bytes. Empty falls back to
+	// MPM_GATEWAY_APPROVED_ASSETS; the staging helper verifies both files
+	// against the pins compiled into the gateway module and fails closed.
+	GatewayApprovedAssets string
+
 	// PayloadBuilder builds the checkout's runtime package payloads
 	// before they are staged.
 	//
@@ -181,13 +188,32 @@ func (b GoBuilder) BuildFromCheckout(srcDir, dstDir string) (string, error) {
 	}
 	for _, bin := range b.binaries() {
 		out := filepath.Join(binDir, bin)
-		cmd := exec.Command(goBin, "build", "-tags", tags, "-ldflags", ld, "-o", out, "./cmd/"+bin) //nolint:gosec
-		cmd.Dir = srcDir
+		var cmd *exec.Cmd
+		if bin == "mpm-gateway" {
+			// The gateway is a nested Go module with its own module path and
+			// go directive. Stamp its version package with the same source
+			// provenance as the core binaries.
+			gwLd := fmt.Sprintf("-X github.com/flowbyte-com/mpm-gateway/internal/version.Version=%s -X github.com/flowbyte-com/mpm-gateway/internal/version.Commit=%s -X github.com/flowbyte-com/mpm-gateway/internal/version.BuiltAt=%s",
+				version, commit, time.Unix(epochFromLdflags(ld), 0).UTC().Format(time.RFC3339))
+			if epochFromLdflags(ld) == 0 {
+				gwLd = fmt.Sprintf("-X github.com/flowbyte-com/mpm-gateway/internal/version.Version=%s -X github.com/flowbyte-com/mpm-gateway/internal/version.Commit=%s",
+					version, commit)
+			}
+			cmd = exec.Command(goBin, "build", "-ldflags", gwLd, "-o", out, "./cmd/mpm-gateway") //nolint:gosec
+			cmd.Dir = filepath.Join(srcDir, "gateway")
+		} else {
+			cmd = exec.Command(goBin, "build", "-tags", tags, "-ldflags", ld, "-o", out, "./cmd/"+bin) //nolint:gosec
+			cmd.Dir = srcDir
+		}
 		cmd.Env = append(os.Environ(),
-			"CGO_CFLAGS="+cflags, "CGO_LDFLAGS="+ldflags, "GOCACHE="+goCache)
+			"CGO_CFLAGS="+cflags, "CGO_LDFLAGS="+ldflags, "GOCACHE="+goCache,
+			"GOTOOLCHAIN=auto")
 		if raw, err := cmd.CombinedOutput(); err != nil {
 			return "", fmt.Errorf("building %s failed: %v\n%s", bin, err, raw)
 		}
+	}
+	if err := b.stageGatewayTrustedAssets(srcDir, dstDir); err != nil {
+		return "", err
 	}
 	if err := WriteRelease(dstDir, commit, commit, tree, time.Now().Unix(), version); err != nil {
 		return "", err
@@ -236,6 +262,49 @@ func (b GoBuilder) buildPayloads(srcDir string, env payloadBuildEnv) (payloadSou
 		return b.PayloadBuilder(srcDir, env)
 	}
 	return buildRuntimePayloads(srcDir, env)
+}
+
+// epochFromLdflags extracts the build epoch stamped into the mpm provenance
+// ldflags when present; zero means no epoch could be recovered.
+func epochFromLdflags(ld string) int64 {
+	const needle = ".BuildEpoch="
+	if i := strings.Index(ld, needle); i >= 0 {
+		rest := ld[i+len(needle):]
+		if j := strings.IndexAny(rest, " \t\"'"); j >= 0 {
+			rest = rest[:j]
+		}
+		if n, err := strconv.ParseInt(rest, 10, 64); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 0
+}
+
+// stageGatewayTrustedAssets stages the launcher and the externally approved
+// gateway backend/tunnel-client bytes into the candidate bundle.
+func (b GoBuilder) stageGatewayTrustedAssets(srcDir, dstDir string) error {
+	helper := filepath.Join(srcDir, "scripts", "stage_gateway_trusted_assets.py")
+	if _, err := os.Stat(helper); err != nil {
+		return fmt.Errorf("the checkout has no gateway trusted-asset staging helper at %s: %w", helper, err)
+	}
+	python, err := pythonBinary()
+	if err != nil {
+		return err
+	}
+	approved := b.GatewayApprovedAssets
+	if approved == "" {
+		approved = os.Getenv("MPM_GATEWAY_APPROVED_ASSETS")
+	}
+	args := []string{helper, "--source-root", srcDir, "--bundle", dstDir}
+	if approved != "" {
+		args = append(args, "--approved-assets", approved)
+	}
+	cmd := exec.Command(python, args...) //nolint:gosec
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("the gateway trusted assets could not be staged: %v\n%s", err, out)
+	}
+	return nil
 }
 
 // BuildFlagsOrDefault applies the FTS5 discipline with buildinfo

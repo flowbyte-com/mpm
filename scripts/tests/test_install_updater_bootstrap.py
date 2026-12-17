@@ -62,7 +62,7 @@ INSTALL_SH = REPO_ROOT / "install.sh"
 
 # The five substrate binaries. The updater is handled separately because
 # its presence is the thing under test.
-CORE_BINARIES = ("mpm", "mpm-scheduler", "mpm-critic", "mpm-mcp", "mpm-telemetry")
+CORE_BINARIES = ("mpm", "mpm-scheduler", "mpm-critic", "mpm-mcp", "mpm-telemetry", "mpm-gateway")
 UPDATER = "mpm-update"
 
 FAKE_COMMIT = "1a2b3c4d5e6f70819a2b3c4d5e6f70819a2b3c4d"
@@ -99,6 +99,33 @@ def build_sourced_lib(install_text: str) -> str:
     return "\n".join(out) + "\n"
 
 
+def setup_gateway_test_assets(project: Path):
+    """Write fake gateway pins/source and matching approved asset bytes."""
+    import hashlib
+    approved = project.parent / "gateway-approved-assets"
+    approved.mkdir(parents=True, exist_ok=True)
+    assets = {
+        "mpm-mcp": b"fixture approved gateway backend bytes\n",
+        "tunnel-client-official": b"fixture approved tunnel client bytes\n",
+    }
+    for name, data in assets.items():
+        p = approved / name
+        p.write_bytes(data)
+        p.chmod(0o755)
+    gateway = project / "gateway"
+    (gateway / "internal" / "version").mkdir(parents=True, exist_ok=True)
+    (gateway / "scripts").mkdir(parents=True, exist_ok=True)
+    (gateway / "internal" / "version" / "version.go").write_text(
+        "package version\n\n"
+        f'const BackendPinnedSHA256 = "{hashlib.sha256(assets["mpm-mcp"]).hexdigest()}"\n'
+        f'const TunnelClientPinnedSHA256 = "{hashlib.sha256(assets["tunnel-client-official"]).hexdigest()}"\n'
+    )
+    (gateway / "scripts" / "launch-sandbox.py").write_text("#!/usr/bin/env python3\n")
+    shutil.copy(REPO_ROOT / "scripts" / "stage_gateway_trusted_assets.py",
+                project / "scripts" / "stage_gateway_trusted_assets.py")
+    return approved
+
+
 class BootstrapFixture(unittest.TestCase):
     """A disposable MPM installation plus a fake build tree."""
 
@@ -117,6 +144,7 @@ class BootstrapFixture(unittest.TestCase):
 
         self._make_binaries()
         self._make_checkout()
+        self.approved_gateway_assets = setup_gateway_test_assets(self.project)
         self._make_layout()
 
     # ------------------------------------------------------------------
@@ -269,6 +297,7 @@ class BootstrapFixture(unittest.TestCase):
         env["HOME"] = str(self.home)
         env.pop("MPM_WORKSPACE", None)
         env.pop("MPM_DB_PATH", None)
+        env.setdefault("MPM_GATEWAY_APPROVED_ASSETS", str(self.approved_gateway_assets))
         if env_extra:
             env.update({k: str(v) for k, v in env_extra.items()})
         cmd = ["bash", str(driver)]

@@ -111,7 +111,7 @@ STRIP_PATTERNS = (
     re.compile(r'^\s*main\s+"\$@"\s*$'),
 )
 
-BINARIES = ("mpm", "mpm-scheduler", "mpm-critic", "mpm-mcp", "mpm-telemetry")
+BINARIES = ("mpm", "mpm-scheduler", "mpm-critic", "mpm-mcp", "mpm-telemetry", "mpm-gateway")
 
 # A marker written to stderr AFTER the thing under test has run. If
 # the marker is absent from stderr, the process lost stderr and every

@@ -69,11 +69,11 @@ What the script does, in order:
    `/etc/systemd/system/mpm-scheduler.service` and offers to disable it
    (avoids split-brain dual-scheduler scenario for upgrading testers).
    Detects legacy data at `/var/lib/mpm/mpm.db` and warns about migration.
-2. **Build** — `make build` produces all five binaries in `.build/bin/`
-   (a checkout-local scratch directory; `make build` never writes the
-   install prefix)
-3. **Binaries** — installs `mpm`, `mpm-scheduler`, `mpm-critic`, `mpm-mcp`, and
-   `mpm-telemetry` to `$HOME/.mpm/bin/`. The CLI binary at
+2. **Build** — `make build` produces the core binaries and the separate
+   `mpm-gateway` executable in `.build/bin/` (a checkout-local scratch
+   directory; `make build` never writes the install prefix)
+3. **Binaries** — installs `mpm`, `mpm-gateway`, `mpm-scheduler`, `mpm-critic`,
+   `mpm-mcp`, and `mpm-telemetry` to `$HOME/.mpm/bin/`. The CLI binary at
    `$HOME/.mpm/bin/mpm` is the compiled Go binary itself; it defaults
    `MPM_WORKSPACE` to `$HOME/.mpm` internally via
    `internal/core/config.GetMPMDir()` so no shell wrapper is required.
@@ -215,7 +215,8 @@ state are separate:
 ├── current                      → symlink to releases/<rev>   (THE POINTER)
 ├── releases/
 │   └── <rev>/                   ← a versioned, Git-free bundle
-│       ├── bin/                 (the five binaries)
+│       ├── bin/                 (the six runtime binaries incl. mpm-gateway)
+│       ├── trusted/             (approved gateway backend, tunnel client, launcher)
 │       ├── agent_installation/  (the host assets and the plugin payload)
 │       ├── RELEASE.json         (the build identity — readable without Git)
 │       └── schema/              (the substrate's own DDL, for the preflight)
@@ -232,8 +233,10 @@ definitions live in the data root, where a version switch cannot reach
 them. The installer refuses to promote a bundle that carries any of them.
 
 **What happens during the install.** The candidate bundle is assembled in
-`staging/`, the five binaries are promoted into it as one transaction, the
-bundle is validated (five executable binaries, no `.git`, no state, an
+`staging/`, the runtime binaries (including `mpm-gateway`) are promoted into
+it as one transaction, the approved gateway trusted assets and launcher are
+staged and verified against the compiled pins, the bundle is validated (all
+runtime binaries executable, no `.git`, no state, an
 identity that matches the binaries inside, the **host-asset declaration**
 the bundle carries, and the **schema preflight** — the substrate's own
 `lifecycle_events` DDL, without which the schema-collision check would
@@ -295,6 +298,34 @@ named `lifecycle_events` that is not the substrate's. SQLite's
 apply the substrate's schema, so the install stops instead. The live
 database is read only through SQLite's online backup API; no MPM binary
 is run against it.
+
+**Gateway assets and explicit adoption (issue #315).** A combined bundle
+carries the separate `mpm-gateway` executable and its
+supporting assets under `trusted/` (`mpm-mcp`, `tunnel-client-official`,
+`launch-sandbox.py`). Packaging reads the externally approved backend and
+tunnel-client bytes from `MPM_GATEWAY_APPROVED_ASSETS` (or an explicit
+`--gateway-approved-assets DIR` for `scripts/assemble-release-bundle.sh`) and
+verifies them against the pins compiled into the imported gateway module;
+missing or substituted bytes fail closed.
+
+An existing separately pinned gateway remains usable after a core-only update
+because `mpm gateway` verifies and uses the operator config's
+`managed.manifest_path` manifest when the release sibling is absent. When a
+combined release is installed while an older approved manifest still names a
+different gateway binary, `mpm gateway` refuses the ambiguity for normal
+operations (`stop` remains available against the approved manifest). The
+operator explicitly adopts the running release layout with:
+
+```bash
+mpm gateway setup --adopt-release
+```
+
+This verifies the running release assets against compiled pins, updates only
+release-scoped paths, preserves tunnel/credential/audit/identity/allowlist
+settings, writes 0600 `.pre-adopt-release` backups of the config and manifest,
+and never starts or enables the service. To roll back the adoption, restore
+those backups and the previous release pointer; old gateway releases remain
+preserved and are not archived or deleted here.
 
 **Rollback to the previous release:**
 
@@ -594,7 +625,7 @@ to reach for.
 ./install.sh --uninstall
 ```
 
-Removes: `~/.mpm/bin/` (all five compiled binaries), the `~/.local/bin/mpm`
+Removes: `~/.mpm/bin/` (all six compiled runtime binaries), the `~/.local/bin/mpm`
 and `~/.local/bin/mpm-mcp` symlinks, and
 `~/.config/systemd/user/mpm-scheduler.service`.
 **Preserves:** your data (`~/.mpm/src/db/`, `~/.mpm/backups/`,
@@ -685,7 +716,7 @@ SOURCE CHECKOUT (yours, disposable, rebuilt from upstream)
 
 RUNTIME ROOT (MPM's, installed, operator-owned)
     ~/.mpm/
-    ├── bin/                        ← the five installed binaries
+    ├── bin/                        ← the six installed runtime binaries
     ├── mode/ persona/ drills/      ← PROVISIONED runtime definitions
     ├── src/db/                     ← mpm.db, telemetry.db, sidecars
     ├── config/                     ← incl. runtime-assets.json (ownership manifest)
@@ -746,18 +777,18 @@ are never touched by an upgrade.
 
 #### Binary promotion is transactional
 
-The five installed binaries — `mpm`, `mpm-mcp`, `mpm-scheduler`,
+The runtime binaries — `mpm`, `mpm-gateway`, `mpm-mcp`, `mpm-scheduler`,
 `mpm-critic`, `mpm-telemetry` — are promoted as **one transaction**. Both
 `./install.sh` and `make install` use the same implementation
 (`scripts/lib/binary_transaction.sh`):
 
 1. Every candidate is validated (regular file, readable, executable) **before**
    any installed binary is touched.
-2. All five are staged into a private directory under `~/.mpm/bin/`, so
+2. All are staged into a private directory under `~/.mpm/bin/`, so
    promotion is a same-filesystem `rename(2)` rather than a copy.
-3. The currently installed five are backed up by `rename(2)`.
+3. The currently installed set is backed up by `rename(2)`.
 4. Each staged binary is promoted by `rename(2)`.
-5. The **fifth rename is the commit point.** Rollback material is deleted only
+5. The **last rename is the commit point.** Rollback material is deleted only
    after it.
 
 If any step fails before the commit, the installer returns non-zero and
@@ -787,7 +818,7 @@ Promotion is serialised per install prefix with `flock` on
 `~/.mpm/.mpm-install.lock`, so two concurrent installers cannot interleave. The
 lock is released by the kernel when the process exits, including on a crash.
 
-**Scope — what this does and does not promise.** Only the five-binary promotion
+**Scope — what this does and does not promise.** Only the binary promotion
 is transactional. The installer performs other work after the commit point
 (PATH symlinks, runtime-asset reconciliation, the systemd unit,
 `daemon-reload`, service start). If one of *those* fails, the binaries are
@@ -805,7 +836,7 @@ command to recover by hand.
 
 | Symptom | Diagnose with | Fix |
 |---------|---------------|-----|
-| Install fails: "Go not found" | `go version` | Install Go 1.26+ or add to PATH |
+| Install fails: "Go not found" | `go version` | Install Go 1.27.5+ or add to PATH (gateway module requires 1.27.5; core remains 1.26.6) |
 | Install fails: "systemd required" | `systemctl --version` | Install systemd (most distros have it) |
 | `systemctl --user` fails with "Failed to connect to bus" | `loginctl show-user $USER --property=Linger` | `loginctl enable-linger $USER` (set `Linger=yes`) |
 | Service won't start: "permission denied" on data dir | `ls -la ~/.mpm/` | `chown -R $USER:$USER ~/.mpm` |

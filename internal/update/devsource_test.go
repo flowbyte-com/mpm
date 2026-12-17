@@ -2,10 +2,13 @@ package update
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -58,6 +61,9 @@ type devSourceFixture struct {
 	commit string
 	// branch is a branch in the checkout, for the --branch path.
 	branch string
+	// gatewayApprovedAssets is the explicit approved-assets fixture
+	// directory matched to fake pins injected into the copied checkout.
+	gatewayApprovedAssets string
 	// mpm is the substrate binary built from the checkout. It exists
 	// so a disposable root can be given the substrate's REAL schema:
 	// the smoke checks in an end-to-end update run the actual binary
@@ -154,6 +160,11 @@ func prepareDevSourceIn(tmpDir string) (*devSourceFixture, error) {
 	if err := injectDevSourceFailure("copy"); err != nil {
 		return fail(err)
 	}
+	approved, err := prepareDevGatewayApprovedAssets(f.checkout, root)
+	if err != nil {
+		return fail(err)
+	}
+	f.gatewayApprovedAssets = approved
 	if err := initFixtureRepo(f.checkout); err != nil {
 		return fail(err)
 	}
@@ -183,6 +194,43 @@ func prepareDevSourceIn(tmpDir string) (*devSourceFixture, error) {
 		return fail(err)
 	}
 	return f, nil
+}
+
+// prepareDevGatewayApprovedAssets writes fake approved gateway assets and
+// rewrites the copied checkout's gateway pins to match them, so the real
+// gateway-module build and trusted-asset staging run hermetically without the
+// operator host's approved binaries.
+func prepareDevGatewayApprovedAssets(checkout, root string) (string, error) {
+	dir := filepath.Join(root, "gateway-approved-assets")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return "", err
+	}
+	files := map[string]string{
+		"mpm-mcp":                "fixture approved backend bytes\n",
+		"tunnel-client-official": "fixture approved tunnel client bytes\n",
+	}
+	hashes := map[string]string{}
+	for name, content := range files {
+		sum := sha256.Sum256([]byte(content))
+		hashes[name] = hex.EncodeToString(sum[:])
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0700); err != nil {
+			return "", err
+		}
+	}
+	versionPath := filepath.Join(checkout, "gateway", "internal", "version", "version.go")
+	raw, err := os.ReadFile(versionPath)
+	if err != nil {
+		return "", err
+	}
+	reBackend := regexp.MustCompile(`BackendPinnedSHA256 = "[0-9a-f]{64}"`)
+	reClient := regexp.MustCompile(`TunnelClientPinnedSHA256 = "[0-9a-f]{64}"`)
+	text := string(raw)
+	text = reBackend.ReplaceAllString(text, `BackendPinnedSHA256 = "`+hashes["mpm-mcp"]+`"`)
+	text = reClient.ReplaceAllString(text, `TunnelClientPinnedSHA256 = "`+hashes["tunnel-client-official"]+`"`)
+	if err := os.WriteFile(versionPath, []byte(text), 0644); err != nil {
+		return "", err
+	}
+	return dir, nil
 }
 
 // copySourceTree copies the repository under test into a scratch
@@ -320,7 +368,7 @@ func TestDevelopmentBuildFromACheckoutProducesTheWholePayload(t *testing.T) {
 	}
 
 	dst := filepath.Join(t.TempDir(), "bundle")
-	b := GoBuilder{CacheDir: dev.cache}
+	b := GoBuilder{CacheDir: dev.cache, GatewayApprovedAssets: dev.gatewayApprovedAssets}
 	commit, err := b.BuildFromCheckout(dev.checkout, dst)
 	if err != nil {
 		t.Fatalf("the development build failed: %v", err)
@@ -380,7 +428,7 @@ func TestDevelopmentBuildFromALocalCheckoutProducesTheWholePayload(t *testing.T)
 	dev := sharedDevSource(t)
 
 	dst := filepath.Join(t.TempDir(), "bundle")
-	b := GoBuilder{CacheDir: dev.cache}
+	b := GoBuilder{CacheDir: dev.cache, GatewayApprovedAssets: dev.gatewayApprovedAssets}
 	if _, err := b.BuildFromCheckout(dev.checkout, dst); err != nil {
 		t.Fatalf("the development build failed: %v", err)
 	}
@@ -498,6 +546,9 @@ func writeStubRelease(t *testing.T, dir, rev string) {
 	if err := writeTestPayload(dir); err != nil {
 		t.Fatal(err)
 	}
+	if err := writeTestGatewayTrusted(dir); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // TestUpdateFromALocalCheckoutEndToEnd proves the --from workflow
@@ -515,7 +566,7 @@ func TestUpdateFromALocalCheckoutEndToEnd(t *testing.T) {
 		DataRoot:   root,
 		WantLocal:  dev.checkout,
 		AllowDirty: true,
-		Builder:    GoBuilder{CacheDir: dev.cache},
+		Builder:    GoBuilder{CacheDir: dev.cache, GatewayApprovedAssets: dev.gatewayApprovedAssets},
 		Services:   &fakeServices{},
 		Now:        func() time.Time { return time.Unix(1700000000, 0).UTC() },
 	}
@@ -571,7 +622,7 @@ func TestUpdateFromABranchEndToEnd(t *testing.T) {
 		// The branch resolves against the fixture's own repository.
 		Remote:     dev.checkout,
 		WantBranch: dev.branch,
-		Builder:    GoBuilder{CacheDir: dev.cache},
+		Builder:    GoBuilder{CacheDir: dev.cache, GatewayApprovedAssets: dev.gatewayApprovedAssets},
 		Services:   &fakeServices{},
 		Now:        func() time.Time { return time.Unix(1700000000, 0).UTC() },
 	}
@@ -666,7 +717,7 @@ func TestAFailedDevelopmentBuildChangesNothing(t *testing.T) {
 		DataRoot:   root,
 		WantLocal:  broken,
 		AllowDirty: true,
-		Builder:    GoBuilder{CacheDir: dev.cache},
+		Builder:    GoBuilder{CacheDir: dev.cache, GatewayApprovedAssets: dev.gatewayApprovedAssets},
 		Services:   services,
 		Now:        func() time.Time { return time.Unix(1700000000, 0).UTC() },
 	}

@@ -78,6 +78,7 @@ REV = "v0.1.0"
 
 BUNDLE_BINARIES = (
     "mpm",
+    "mpm-gateway",
     "mpm-scheduler",
     "mpm-critic",
     "mpm-mcp",
@@ -249,6 +250,14 @@ def add_host_assets(bundle: Path) -> None:
         "CREATE TABLE IF NOT EXISTS lifecycle_events (\n"
         "\tevent_id TEXT PRIMARY KEY NOT NULL\n"
         ");\n")
+
+
+    trusted = bundle / "trusted"
+    trusted.mkdir(parents=True, exist_ok=True)
+    for name in ("launch-sandbox.py", "mpm-mcp", "tunnel-client-official"):
+        p = trusted / name
+        p.write_text("#!/bin/sh\nexit 0\n")
+        p.chmod(0o755)
 
 
 class ProbeFixture(unittest.TestCase):

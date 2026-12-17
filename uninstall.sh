@@ -180,7 +180,7 @@ AUTOSTART_FILE="$AUTOSTART_DIR/mpm-post-decrypt.desktop"
 # MPM-owned bin names. The first two are the only ones exposed on the
 # user PATH (symlinks in ~/.local/bin). The rest are internal daemons.
 PATH_BINARIES=(mpm mpm-mcp)
-ALL_BINARIES=(mpm mpm-mcp mpm-scheduler mpm-critic mpm-telemetry)
+ALL_BINARIES=(mpm mpm-mcp mpm-scheduler mpm-critic mpm-telemetry mpm-gateway)
 
 # Legacy files from older installs that split mpm into wrapper + mpm.real.
 # These are NOT part of the current layout; uninstall removes them so

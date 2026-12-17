@@ -1,3 +1,8 @@
+> **Repository consolidation (issue #315).** This module now lives under
+> `gateway/` in the `flowbyte-com/mpm` repository with full Git history; run
+> the commands below from that `gateway/` directory (or `cd gateway && go ...`
+> from the MPM checkout). CI has a dedicated nested-module job/step set.
+
 # Host prerequisites for the integration suite
 
 The behavioural tests deliberately exercise the **real, pinned MPM

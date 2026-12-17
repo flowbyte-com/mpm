@@ -8,6 +8,7 @@ import (
 
 func gatewayTestBundle(t *testing.T, script string) (string, string) {
 	t.Helper()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	dir := t.TempDir()
 	exe := filepath.Join(dir, "mpm")
 	if err := os.WriteFile(exe, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
@@ -56,6 +57,7 @@ func TestGatewayDelegatesVerbsAndFlags(t *testing.T) {
 		{[]string{"setup", "--tunnel-id", "tunnel_0123456789abcdef0123456789abcdef", "--mode", "synthetic_pilot"}, "setup\n--tunnel-id\ntunnel_0123456789abcdef0123456789abcdef\n--mode\nsynthetic_pilot\n"},
 		{[]string{"setup", "--adopt-from", "/x/gateway.json"}, "setup\n--adopt-from\n/x/gateway.json\n"},
 		{[]string{"setup", "--allowed-recipients", "charlie,bravo"}, "setup\n--allowed-recipients\ncharlie,bravo\n"},
+		{[]string{"setup", "--adopt-release"}, "setup\n--adopt-release\n"},
 	}
 	for _, c := range cases {
 		if code := gatewayCommand(exe, c.args); code != 0 {
@@ -126,6 +128,7 @@ func TestGatewayContractSurface(t *testing.T) {
 }
 
 func TestGatewayPreservesSiblingExitCodeWithoutConfig(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	dir := t.TempDir()
 	exe := filepath.Join(dir, "mpm")
 	if err := os.WriteFile(exe, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {

@@ -229,6 +229,10 @@ func init() {
 		// dispatch happens below it — so it accepts the union and the
 		// LEAF rejects what it does not support.
 		"call": {"payload", "payload-file", "json", "j"},
+		// Thin gateway namespace flags parsed by the delegated binary; the
+		// router passes the rest of the gateway vocabulary through because
+		// the namespace is deferred (cliOptionDeferred).
+		"gateway": {"config", "adopt-release"},
 	}
 
 	// The families accept the union of every other command's

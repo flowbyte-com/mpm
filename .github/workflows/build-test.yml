@@ -111,13 +111,11 @@ jobs:
 
       - uses: actions/setup-go@v7
         with:
-          # Bumped from 1.26.1 to 1.26.6 on 2026-08-17 (commit cf66916
-          # raised the go.mod minimum to match the Dependabot audit
-          # close-out). Keep this pin in lock-step with the `go` directive
-          # in go.mod — `GOTOOLCHAIN=local` below refuses to auto-fetch,
-          # so a stale pin here fails the build with "go.mod requires
-          # go >= X (running go Y; GOTOOLCHAIN=local)".
-          go-version: '1.26.6'
+          # The root module declares go 1.26.6, while the imported gateway
+          # module keeps its go 1.27.5 directive. CI installs 1.27.5 (which
+          # builds both modules) so `make build` can build mpm-gateway
+          # without implicit toolchain downloads or a module rewrite.
+          go-version: '1.27.5'
           cache: true
 
       # Some downstream steps (full-suite job, changelog scripts, future
@@ -187,6 +185,12 @@ jobs:
       # five Go modules, so running it from internal/core still covers
       # cmd/mpm, internal/scheduler, internal/core/tools, and
       # release_acceptance.
+      - name: Gateway module tests (nested module)
+        run: make test-gateway
+
+      - name: Gateway module race tests
+        run: make test-gateway-race
+
       - name: Core tests (synthesis, reliability, lifecycle, hybrid, wake context, DB safety)
         # -tags fts5 is required on every invocation even though CGO_CFLAGS is
         # pinned at workflow level: the C flag and the Go build tag are
@@ -318,7 +322,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           # See the gate job above for the bump rationale (2026-08-17).
-          go-version: '1.26.6'
+          go-version: '1.27.5'
           cache: true
 
       # `./...` excludes internal/core/tools (separate go.mod). Sweep it
@@ -367,7 +371,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.26.6'
+          go-version: '1.27.5'
           cache: true
       - name: Build
         run: make build
@@ -397,7 +401,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.26.6'
+          go-version: '1.27.5'
           cache: true
       - name: Build
         run: make build
@@ -411,7 +415,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.26.6'
+          go-version: '1.27.5'
           cache: true
       - name: Build
         run: make build
@@ -429,7 +433,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.26.6'
+          go-version: '1.27.5'
           cache: true
       - uses: actions/setup-node@v7
         with:

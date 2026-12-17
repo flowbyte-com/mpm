@@ -13,11 +13,17 @@
 #   - scripts/install_runtime_assets.py provisions the host assets.
 #
 # Usage:
-#   scripts/assemble-release-bundle.sh --tag <tag> --out <dir>
+#   scripts/assemble-release-bundle.sh --tag <tag> --out <dir> \
+#       [--gateway-approved-assets <dir>]
+#
+# The approved gateway assets directory (or MPM_GATEWAY_APPROVED_ASSETS)
+# supplies the exact externally approved mpm-mcp and tunnel-client-official
+# bytes; the staging helper verifies them against the pins compiled into
+# gateway/go and refuses missing or substituted bytes.
 #
 # Output in <out>:
 #   mpm_<tag>_linux_amd64.tar.gz   the bundle (bin/, agent_installation/,
-#                                  RELEASE.json, schema/)
+#                                  config/, schema/, trusted/, RELEASE.json)
 #   SHA256SUMS                     checksums of the tarball
 #
 # The bundle directory inside the tarball is the bundle ROOT (no
@@ -28,10 +34,12 @@
 set -u
 TAG=""
 OUT=""
+APPROVED_ASSETS="${MPM_GATEWAY_APPROVED_ASSETS:-}"
 while [ $# -gt 0 ]; do
   case "$1" in
     --tag) TAG="${2:-}"; shift 2 ;;
     --out) OUT="${2:-}"; shift 2 ;;
+    --gateway-approved-assets) APPROVED_ASSETS="${2:-}"; shift 2 ;;
     -h|--help) sed -n '1,30p' "$0"; exit 0 ;;
     *) echo "assemble-release-bundle: unknown argument: $1" >&2; exit 1 ;;
   esac
@@ -73,7 +81,7 @@ echo "assembling $TAG ($COMMIT) for $PLAT"
 #    (`npm ci && npm run build` in agent_installation/mpm-opencode):
 #    the bundle ships the COMPILED plugin, and staging a source tree
 #    without its build output would register an empty plugin.
-for b in mpm mpm-scheduler mpm-critic mpm-mcp mpm-telemetry mpm-update; do
+for b in mpm mpm-gateway mpm-scheduler mpm-critic mpm-mcp mpm-telemetry mpm-update; do
   src="$PROJECT_ROOT/.build/bin/$b"
   [ -x "$src" ] || { echo "assemble-release-bundle: missing $src — run 'make build' first" >&2; rm -rf "$WORK"; exit 1; }
   install -m 0755 "$src" "$CANDIDATE/bin/$b"
@@ -85,6 +93,15 @@ if ! python3 "$PROJECT_ROOT/scripts/install_runtime_assets.py" \
     --runtime-root "$CANDIDATE" \
     --groups host-assets; then
   echo "assemble-release-bundle: host assets failed" >&2; rm -rf "$WORK"; exit 1
+fi
+
+# 2b. The gateway trusted assets and launcher (fail-closed; verified against
+#     the pins compiled into the gateway module).
+if [ -n "$APPROVED_ASSETS" ]; then
+  export MPM_GATEWAY_APPROVED_ASSETS="$APPROVED_ASSETS"
+fi
+if ! rb_stage_gateway_trusted_assets "$PROJECT_ROOT" "$CANDIDATE"; then
+  rm -rf "$WORK"; exit 1
 fi
 
 # 3. The host runtime payloads (fail-closed, same rule as install.sh).

@@ -100,7 +100,7 @@ RB_UPDATER_JOURNAL_NAME=".$RB_UPDATER_BINARY.rollback"
 # non-bundle install path promotes. Kept separate so the difference is
 # explicit: a release built before the updater existed has these five
 # and no updater, and the updater must still be able to verify it.
-RB_CORE_BINARIES="mpm mpm-scheduler mpm-critic mpm-mcp mpm-telemetry"
+RB_CORE_BINARIES="mpm mpm-gateway mpm-scheduler mpm-critic mpm-mcp mpm-telemetry"
 
 # The binaries a complete runtime contains: the five above plus the
 # standalone updater. Defined once here so the bundle validator, the
@@ -166,7 +166,7 @@ RB_FORBIDDEN_IN_BUNDLE="src/db src/backups backups mpm_config.json mode persona 
 # So the shape is declared ONCE, here, and both the assembler and the
 # test read it. A bundle entry added to this list is in the archive by
 # construction.
-RB_BUNDLE_ENTRIES="bin agent_installation config schema RELEASE.json"
+RB_BUNDLE_ENTRIES="bin agent_installation config schema trusted RELEASE.json"
 
 # RB_SCHEMA_PREFLIGHT_REL is where the bundle carries the substrate's
 # lifecycle_events DDL, so the schema-collision preflight has something
@@ -426,6 +426,28 @@ PYHASH
     rb_log "  payload declaration carried at $RB_BUNDLE_PAYLOAD_MANIFEST"
 
     rb_log "  staged $count runtime package payload(s)"
+    return 0
+}
+
+# rb_stage_gateway_trusted_assets <source_root> <bundle_dir>
+#
+# Stage the sandbox launcher from the imported gateway source and the two
+# externally approved gateway binaries (mpm-mcp and tunnel-client-official)
+# into the candidate bundle's trusted/ directory. The scripts/
+# stage_gateway_trusted_assets.py helper reads the compiled pins from
+# gateway/internal/version/version.go and verifies every approved byte against
+# them; missing, substituted, symlinked or malformed inputs fail closed.
+rb_stage_gateway_trusted_assets() {
+    local source_root="$1" bundle_dir="$2"
+    local helper="$source_root/scripts/stage_gateway_trusted_assets.py"
+    if [ ! -f "$helper" ]; then
+        rb_err "the gateway trusted-asset staging helper is missing at $helper"
+        return 1
+    fi
+    if ! python3 "$helper" --source-root "$source_root" --bundle "$bundle_dir"; then
+        rb_err "the gateway trusted assets could not be staged into the candidate bundle"
+        return 1
+    fi
     return 0
 }
 
@@ -1159,6 +1181,11 @@ rb_validate_bundle_scope() {
     for bin in $RB_BINARIES; do
         local p="$bundle/bin/$bin"
         if [ ! -e "$p" ]; then
+            if [ "$scope" != "candidate" ] && [ "$bin" = "mpm-gateway" ]; then
+                # Legacy pre-consolidation installed release: gateway absent.
+                rb_log "  legacy installed release carries no bin/$bin (reported, not refused)"
+                continue
+            fi
             rb_err "bundle is missing bin/$bin"
             if [ "$bin" = "$RB_UPDATER_BINARY" ]; then
                 rb_err "the updater is the recovery executable: without it a broken runtime has no"
@@ -1269,6 +1296,40 @@ rb_validate_bundle_scope() {
     if ! rb_validate_schema_preflight "$bundle" "$preflight_required"; then
         rb_err "the bundle's schema preflight is missing or does not declare the table it exists to protect"
         return 1
+    fi
+
+    # 8. Gateway trusted supporting assets and launcher.
+    #
+    # Required for a candidate (which always carries bin/mpm-gateway) and for
+    # an installed release that carries mpm-gateway. Old pre-consolidation
+    # releases without mpm-gateway remain valid rollback targets. The gateway
+    # binary itself verifies the exact compiled pins when setup/doctor/start
+    # use these assets; this packaging check refuses missing, symlinked or
+    # empty supporting files.
+    local require_trusted=0
+    if [ "$scope" = "candidate" ] || [ -e "$bundle/bin/mpm-gateway" ]; then
+        require_trusted=1
+    fi
+    if [ "$require_trusted" = "1" ]; then
+        for rel in trusted/launch-sandbox.py trusted/mpm-mcp trusted/tunnel-client-official; do
+            local tp="$bundle/$rel"
+            if [ -L "$tp" ]; then
+                rb_err "the bundle's $rel is a symlink; refusing"
+                return 1
+            fi
+            if [ ! -f "$tp" ]; then
+                rb_err "the bundle is missing $rel (gateway supporting asset)"
+                return 1
+            fi
+            if [ ! -x "$tp" ]; then
+                rb_err "the bundle's $rel is not executable"
+                return 1
+            fi
+            if [ ! -s "$tp" ]; then
+                rb_err "the bundle's $rel is empty"
+                return 1
+            fi
+        done
     fi
 
     return 0

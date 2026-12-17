@@ -39,6 +39,7 @@ LIB = REPO_ROOT / "scripts" / "lib" / "runtime_bundle.sh"
 
 BINARIES = (
     "mpm",
+    "mpm-gateway",
     "mpm-scheduler",
     "mpm-critic",
     "mpm-mcp",
@@ -119,6 +120,12 @@ class BundleFixture(unittest.TestCase):
             '}\n'
         )
         self._add_host_assets(bundle)
+        trusted = bundle / "trusted"
+        trusted.mkdir(parents=True, exist_ok=True)
+        for name in ("launch-sandbox.py", "mpm-mcp", "tunnel-client-official"):
+            p = trusted / name
+            p.write_text("#!/bin/sh\nexit 0\n")
+            p.chmod(0o755)
         return bundle
 
     def _add_host_assets(self, bundle: Path) -> None:
@@ -254,6 +261,29 @@ class TestBundleValidation(BundleFixture):
         r = self.drive(f'rb_validate_bundle "{bundle}"; echo "rc=$?"')
         self.assertIn("rc=1", r.stdout, r.stderr)
         self.assertIn("not a regular file", r.stderr)
+
+    def test_a_bundle_without_gateway_trusted_assets_is_refused(self):
+        bundle = self.make_bundle()
+        (bundle / "trusted" / "mpm-mcp").unlink()
+        r = self.drive(f'rb_validate_bundle "{bundle}"; echo "rc=$?"')
+        self.assertIn("rc=1", r.stdout, r.stderr)
+        self.assertIn("trusted/mpm-mcp", r.stderr)
+
+    def test_a_bundle_with_a_symlinked_trusted_asset_is_refused(self):
+        bundle = self.make_bundle()
+        launcher = bundle / "trusted" / "launch-sandbox.py"
+        launcher.unlink()
+        launcher.symlink_to("/bin/sh")
+        r = self.drive(f'rb_validate_bundle "{bundle}"; echo "rc=$?"')
+        self.assertIn("rc=1", r.stdout, r.stderr)
+        self.assertIn("symlink", r.stderr)
+
+    def test_a_bundle_without_the_gateway_binary_is_refused(self):
+        bundle = self.make_bundle()
+        (bundle / "bin" / "mpm-gateway").unlink()
+        r = self.drive(f'rb_validate_bundle "{bundle}"; echo "rc=$?"')
+        self.assertIn("rc=1", r.stdout, r.stderr)
+        self.assertIn("mpm-gateway", r.stderr)
 
     def test_a_bundle_carrying_git_metadata_is_refused(self):
         bundle = self.make_bundle()
