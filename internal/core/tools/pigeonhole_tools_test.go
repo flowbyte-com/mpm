@@ -1,12 +1,23 @@
 package tools
 
 import (
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
 	mpminternal "github.com/flowbyte-com/mpm-core"
 )
+
+func pigeonToolNilPtr(v interface{}) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	return rv.Kind() == reflect.Ptr && rv.IsNil()
+}
 
 func pigeonToolsProject(t *testing.T, dm *mpminternal.DatabaseManager, id string) {
 	t.Helper()
@@ -284,5 +295,280 @@ func TestPigeonholeToolHistorySurface(t *testing.T) {
 	})
 	if unknown["success"] != false || unknown["reason"] != "pigeonhole_not_found" {
 		t.Fatalf("unknown project = %+v", unknown)
+	}
+}
+
+// TestPigeonholeToolSlice1CheckPeek pins the slice 1 MCP surface: newest
+// ordering metadata, all four read/ack counts, explicit states/filters,
+// and bounded non-consuming peek with exact project/address scope.
+func TestPigeonholeToolSlice1CheckPeek(t *testing.T) {
+	dm := newTestDMForTools(t)
+	const project = "cpj-1313131313131313"
+	const other = "cpj-1414141414141414"
+	pigeonToolsProject(t, dm, project)
+	pigeonToolsProject(t, dm, other)
+
+	sendOne := func(key, sender, subject, body string, ref interface{}) string {
+		params := map[string]interface{}{
+			"project_id": project, "sender": sender, "recipient": "delta",
+			"subject": subject, "body": body, "idempotency_key": key,
+		}
+		if ref != nil {
+			params["reference"] = ref
+		}
+		res := pigeonToolCall(t, dm, "send", params)
+		return res["message_id"].(string)
+	}
+	idUnread := sendOne("k1", "omega", "first review", "body one", "https://example.test/pr/1")
+	idReadUnacked := sendOne("k2", "omega", "second read", "body two", nil)
+	idUnreadAcked := sendOne("k3", "bravo", "third acked", "body three", nil)
+	longBody := strings.Repeat("x", 2000)
+	idLong := sendOne("k4", "omega", "fourth long", longBody, nil)
+
+	if res := pigeonToolCall(t, dm, "read", map[string]interface{}{"message_id": idReadUnacked, "address": "delta"}); res["success"] != true {
+		t.Fatalf("read = %+v", res)
+	}
+	if res := pigeonToolCall(t, dm, "ack", map[string]interface{}{"message_id": idUnreadAcked, "address": "delta"}); res["success"] != true {
+		t.Fatalf("ack = %+v", res)
+	}
+
+	check := pigeonToolCall(t, dm, "check", map[string]interface{}{"project_id": project, "address": "delta"})
+	if check["success"] != true || check["state"] != "outstanding" {
+		t.Fatalf("check = %+v", check)
+	}
+	counts, ok := check["counts"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("counts = %T %+v", check["counts"], check["counts"])
+	}
+	wantCounts := map[string]float64{
+		"total": 4, "new_mail": 2, "outstanding": 3, "unread": 3,
+		"unread_unacknowledged": 2, "read_unacknowledged": 1,
+		"unread_acknowledged": 1, "read_acknowledged": 0,
+	}
+	for k, v := range wantCounts {
+		if counts[k] != v {
+			t.Errorf("counts[%s] = %v, want %v", k, counts[k], v)
+		}
+	}
+	msgs := check["messages"].([]interface{})
+	if len(msgs) != 3 {
+		t.Fatalf("outstanding messages = %d: %+v", len(msgs), msgs)
+	}
+	for _, raw := range msgs {
+		m := raw.(map[string]interface{})
+		if _, leaked := m["body"]; leaked {
+			t.Fatalf("check envelope leaked body: %+v", m)
+		}
+		if _, leaked := m["reference"]; leaked {
+			t.Fatalf("check envelope leaked reference: %+v", m)
+		}
+		for _, field := range []string{"id", "sender", "subject", "created_at", "reply_to", "read_at", "read_by", "acknowledged_at", "acknowledged_by"} {
+			if _, present := m[field]; !present {
+				t.Errorf("check envelope missing %q: %+v", field, m)
+			}
+		}
+		if m["id"] == idUnreadAcked {
+			t.Errorf("acked message listed in outstanding: %+v", m)
+		}
+	}
+
+	unread := pigeonToolCall(t, dm, "check", map[string]interface{}{
+		"project_id": project, "address": "delta", "state": "unread",
+	})
+	if unread["success"] != true || unread["state"] != "unread" || unread["count"] != float64(3) {
+		t.Fatalf("unread state = %+v", unread)
+	}
+	readUnacked := pigeonToolCall(t, dm, "check", map[string]interface{}{
+		"project_id": project, "address": "delta", "state": "read_unacknowledged",
+	})
+	if readUnacked["success"] != true || readUnacked["count"] != float64(1) ||
+		readUnacked["messages"].([]interface{})[0].(map[string]interface{})["id"] != idReadUnacked {
+		t.Fatalf("read unacked state = %+v", readUnacked)
+	}
+	unreadAcked := pigeonToolCall(t, dm, "check", map[string]interface{}{
+		"project_id": project, "address": "delta", "state": "unread_acknowledged",
+	})
+	if unreadAcked["success"] != true || unreadAcked["count"] != float64(1) ||
+		unreadAcked["messages"].([]interface{})[0].(map[string]interface{})["id"] != idUnreadAcked {
+		t.Fatalf("unread acked state = %+v", unreadAcked)
+	}
+	bySender := pigeonToolCall(t, dm, "check", map[string]interface{}{
+		"project_id": project, "address": "delta", "sender": "omega", "subject": "REVIEW",
+	})
+	if bySender["success"] != true || bySender["count"] != float64(1) ||
+		bySender["messages"].([]interface{})[0].(map[string]interface{})["id"] != idUnread {
+		t.Fatalf("sender+subject filter = %+v", bySender)
+	}
+	byRef := pigeonToolCall(t, dm, "check", map[string]interface{}{
+		"project_id": project, "address": "delta", "reference": "https://example.test/pr/1",
+	})
+	if byRef["success"] != true || byRef["count"] != float64(1) ||
+		byRef["messages"].([]interface{})[0].(map[string]interface{})["id"] != idUnread {
+		t.Fatalf("reference filter = %+v", byRef)
+	}
+	bySince := pigeonToolCall(t, dm, "check", map[string]interface{}{
+		"project_id": project, "address": "delta", "since": 1,
+	})
+	if bySince["success"] != true || bySince["count"] != float64(3) {
+		t.Fatalf("since filter = %+v", bySince)
+	}
+	badState := pigeonToolCall(t, dm, "check", map[string]interface{}{
+		"project_id": project, "address": "delta", "state": "bogus",
+	})
+	if badState["success"] != false || badState["reason"] != "pigeonhole_invalid" {
+		t.Fatalf("bad state = %+v", badState)
+	}
+	badSince := pigeonToolCall(t, dm, "check", map[string]interface{}{
+		"project_id": project, "address": "delta", "since": -1,
+	})
+	if badSince["success"] != false || badSince["reason"] != "pigeonhole_invalid" {
+		t.Fatalf("negative since = %+v", badSince)
+	}
+	badSinceType := pigeonToolCall(t, dm, "check", map[string]interface{}{
+		"project_id": project, "address": "delta", "since": "yesterday",
+	})
+	if badSinceType["success"] != false || badSinceType["reason"] != "pigeonhole_invalid" {
+		t.Fatalf("malformed since = %+v", badSinceType)
+	}
+
+	status := pigeonToolCall(t, dm, "address", map[string]interface{}{"project_id": project, "address": "delta"})
+	if status["success"] != true || status["outstanding"] != float64(3) {
+		t.Fatalf("address = %+v", status)
+	}
+	statusCounts := status["counts"].(map[string]interface{})
+	if statusCounts["total"] != float64(4) || statusCounts["new_mail"] != float64(2) {
+		t.Fatalf("address counts = %+v", statusCounts)
+	}
+
+	// Peek is bounded, metadata-only plus preview, and non-consuming.
+	peek := pigeonToolCall(t, dm, "peek", map[string]interface{}{
+		"project_id": project, "address": "delta", "message_id": idLong, "max_preview_bytes": 32,
+	})
+	if peek["success"] != true || peek["project_id"] != project || peek["address"] != "delta" {
+		t.Fatalf("peek = %+v", peek)
+	}
+	if peek["body_preview"] != strings.Repeat("x", 32) ||
+		peek["preview_bytes"] != float64(32) || peek["body_bytes"] != float64(2000) ||
+		peek["body_truncated"] != true {
+		t.Fatalf("peek bounds = %+v", peek)
+	}
+	msg := peek["message"].(map[string]interface{})
+	if msg["id"] != idLong || msg["sender"] != "omega" || msg["recipient"] != "delta" ||
+		msg["subject"] != "fourth long" || !pigeonToolNilPtr(msg["read_at"]) || !pigeonToolNilPtr(msg["acknowledged_at"]) {
+		t.Fatalf("peek message metadata = %+v", msg)
+	}
+	if _, leaked := msg["body"]; leaked {
+		t.Fatalf("peek metadata carried full body: %+v", msg)
+	}
+	// Scope and validation refusals.
+	for _, params := range []map[string]interface{}{
+		{"project_id": project, "address": "alpha", "message_id": idLong},
+		{"project_id": other, "address": "delta", "message_id": idLong},
+	} {
+		res := pigeonToolCall(t, dm, "peek", params)
+		if res["success"] != false || res["reason"] != "pigeonhole_not_found" {
+			t.Errorf("out-of-scope peek %+v = %+v", params, res)
+		}
+	}
+	badPeek := pigeonToolCall(t, dm, "peek", map[string]interface{}{
+		"project_id": project, "address": "delta", "message_id": idLong, "max_preview_bytes": -1,
+	})
+	if badPeek["success"] != false || badPeek["reason"] != "pigeonhole_invalid" {
+		t.Fatalf("negative preview bound = %+v", badPeek)
+	}
+	badPeekType := pigeonToolCall(t, dm, "peek", map[string]interface{}{
+		"project_id": project, "address": "delta", "message_id": idLong, "max_preview_bytes": "small",
+	})
+	if badPeekType["success"] != false || badPeekType["reason"] != "pigeonhole_invalid" {
+		t.Fatalf("malformed preview bound = %+v", badPeekType)
+	}
+	// Peek left the mailbox state unchanged and did not consume the long message.
+	after := pigeonToolCall(t, dm, "check", map[string]interface{}{"project_id": project, "address": "delta"})
+	if after["count"] != float64(3) ||
+		after["counts"].(map[string]interface{})["new_mail"] != float64(2) {
+		t.Fatalf("peek mutated state: %+v", after)
+	}
+	for _, raw := range after["messages"].([]interface{}) {
+		m := raw.(map[string]interface{})
+		if m["id"] == idLong && !pigeonToolNilPtr(m["read_at"]) {
+			t.Fatalf("peek recorded a read: %+v", m)
+		}
+	}
+}
+
+// TestPigeonholeToolCheckLegacyCursorRejectedAndVersioned pins the MCP
+// check surface at the cursor upgrade boundary: a legacy unversioned
+// ascending cursor is an actionable pigeonhole_invalid refusal, while a
+// fresh check issues a versioned check:v2 cursor (at most 128 bytes) that
+// walks every message exactly once.
+func TestPigeonholeToolCheckLegacyCursorRejectedAndVersioned(t *testing.T) {
+	dm := newTestDMForTools(t)
+	const project = "cpj-aaaaaaaaaaaaaaab"
+	pigeonToolsProject(t, dm, project)
+	db := dm.SQLDB()
+	for i := 1; i <= 25; i++ {
+		id := fmt.Sprintf("msg-%016x", i)
+		if _, err := db.Exec(`INSERT INTO pigeonhole_messages
+			(id, project_id, sender, recipient, subject, body, idempotency_key, created_at)
+			VALUES (?, ?, 'omega', 'delta', ?, 'body', ?, ?)`,
+			id, project, fmt.Sprintf("msg %d", i), id, int64(1000+i)); err != nil {
+			t.Fatalf("seed %s: %v", id, err)
+		}
+	}
+
+	// Exact baseline d377c34c ascending cursor for the 25-message fixture.
+	legacy := "MTAxMDptc2ctMDAwMDAwMDAwMDAwMDAwYQ"
+	bad := pigeonToolCall(t, dm, "check", map[string]interface{}{
+		"project_id": project, "address": "delta", "limit": 10, "cursor": legacy,
+	})
+	if bad["success"] != false || bad["reason"] != "pigeonhole_invalid" {
+		t.Fatalf("legacy cursor = %+v", bad)
+	}
+	msg, _ := bad["error"].(string)
+	if !strings.Contains(msg, "legacy unversioned check cursor") ||
+		!strings.Contains(msg, "restart from a fresh check without a cursor") {
+		t.Fatalf("legacy cursor refusal lacks actionable guidance: %q", msg)
+	}
+
+	cursor := ""
+	seen := map[string]bool{}
+	pages := 0
+	for {
+		if pages > 10 {
+			t.Fatal("versioned walk did not terminate")
+		}
+		params := map[string]interface{}{"project_id": project, "address": "delta", "limit": 10}
+		if cursor != "" {
+			params["cursor"] = cursor
+		}
+		page := pigeonToolCall(t, dm, "check", params)
+		if page["success"] != true {
+			t.Fatalf("check = %+v", page)
+		}
+		for _, raw := range page["messages"].([]interface{}) {
+			id := raw.(map[string]interface{})["id"].(string)
+			if seen[id] {
+				t.Fatalf("duplicate %s in versioned walk", id)
+			}
+			seen[id] = true
+		}
+		pages++
+		if page["truncated"] != true {
+			if page["next_cursor"] != "" {
+				t.Fatalf("final page carried cursor: %+v", page)
+			}
+			break
+		}
+		cursor, _ = page["next_cursor"].(string)
+		if len(cursor) == 0 || len(cursor) > 128 {
+			t.Fatalf("check cursor length=%d, want 1..128", len(cursor))
+		}
+		decoded, err := base64.RawURLEncoding.DecodeString(cursor)
+		if err != nil || !strings.HasPrefix(string(decoded), "check:v2:") {
+			t.Fatalf("check cursor %q is not versioned check:v2", cursor)
+		}
+	}
+	if pages != 3 || len(seen) != 25 {
+		t.Fatalf("versioned walk pages=%d unique=%d, want 3 and 25", pages, len(seen))
 	}
 }

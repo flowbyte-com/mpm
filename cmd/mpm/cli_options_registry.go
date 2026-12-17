@@ -164,7 +164,8 @@ func init() {
 		// cmd/mpm/pigeonhole_cmds.go; an unregistered option would be
 		// refused by the router before the verb ran.
 		"pigeonhole": {"json", "j", "project", "from", "to", "subject", "body",
-			"body-file", "reference", "idempotency-key", "address", "id", "limit", "cursor"},
+			"body-file", "reference", "idempotency-key", "address", "id", "limit", "cursor",
+			"state", "since", "max-preview-bytes"},
 		// Pigeonholes 003. The vocabulary is the flag set parsed in
 		// cmd/mpm/orientation_cmds.go; an unregistered option would be
 		// refused by the router before the verb ran.

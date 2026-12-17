@@ -35,6 +35,12 @@ const (
 	DefaultConversationLimit = 50
 	MaxConversationLimit     = 100
 
+	// Non-consuming peek preview bounds. A peek returns metadata plus a
+	// bounded UTF-8-safe prefix of the body; the full body stays behind the
+	// explicit read path. Over-maximum requests clamp, like list limits.
+	DefaultPreviewBytes = 1024
+	MaxPreviewBytes     = 8192
+
 	// MaxConversationDepth bounds ancestor and descendant walking. It is
 	// a depth bound only: width is bounded separately by
 	// MaxConversationNodes, because 128 levels of fan-out is still
@@ -100,15 +106,57 @@ type Message struct {
 }
 
 // Envelope is the bounded discovery projection used by check and the
-// optional wake hint. It carries no body and no reference.
+// optional wake hint. It carries no body and no reference. Read and
+// acknowledgement attribution are projected verbatim so state filters can
+// expose all four read/ack combinations without consulting another view.
 type Envelope struct {
-	ID        string  `json:"id"`
-	Sender    string  `json:"sender"`
-	Subject   string  `json:"subject"`
-	CreatedAt int64   `json:"created_at"`
-	ReplyTo   *string `json:"reply_to"`
-	ReadAt    *int64  `json:"read_at,omitempty"`
+	ID             string  `json:"id"`
+	Sender         string  `json:"sender"`
+	Subject        string  `json:"subject"`
+	CreatedAt      int64   `json:"created_at"`
+	ReplyTo        *string `json:"reply_to"`
+	ReadAt         *int64  `json:"read_at"`
+	ReadBy         *string `json:"read_by"`
+	AcknowledgedAt *int64  `json:"acknowledged_at"`
+	AcknowledgedBy *string `json:"acknowledged_by"`
 }
+
+// MailboxCounts is the complete exact-(project, address) mailbox split by
+// read and acknowledgement state. Counts ignore check filters, state,
+// cursor and limit; they describe the whole mailbox. Reading never
+// acknowledges, so the four combinations are distinct:
+//
+//	UnreadUnacknowledged — new mail: neither read_at nor acknowledged_at
+//	ReadUnacknowledged   — read, still outstanding
+//	UnreadAcknowledged   — acknowledged without ever being read
+//	ReadAcknowledged     — read and acknowledged
+//
+// NewMail mirrors UnreadUnacknowledged; Outstanding is the unacknowledged
+// view (new mail + read-unacknowledged); Unread is the read_at IS NULL
+// view (new mail + unread-acknowledged). None of the three are synonyms.
+type MailboxCounts struct {
+	Total                int `json:"total"`
+	NewMail              int `json:"new_mail"`
+	Outstanding          int `json:"outstanding"`
+	Unread               int `json:"unread"`
+	UnreadUnacknowledged int `json:"unread_unacknowledged"`
+	ReadUnacknowledged   int `json:"read_unacknowledged"`
+	UnreadAcknowledged   int `json:"unread_acknowledged"`
+	ReadAcknowledged     int `json:"read_acknowledged"`
+}
+
+// Check states. An empty state selects Outstanding (the unacknowledged
+// inbox, with the accepted alias "unacked"). Unread is the explicit
+// read_at IS NULL view, and all four exact read/ack combinations are
+// selectable by name.
+const (
+	CheckStateOutstanding          = "outstanding"
+	CheckStateUnread               = "unread"
+	CheckStateUnreadUnacknowledged = "unread_unacknowledged"
+	CheckStateReadUnacknowledged   = "read_unacknowledged"
+	CheckStateUnreadAcknowledged   = "unread_acknowledged"
+	CheckStateReadAcknowledged     = "read_acknowledged"
+)
 
 // SendParams is one addressed message. Body and Reference are validated
 // as a pair: at least one is non-empty.
@@ -145,22 +193,35 @@ type SendResult struct {
 	Duplicate bool    `json:"duplicate"`
 }
 
-// CheckParams is one bounded inbox read.
+// CheckParams is one bounded inbox read. State defaults to outstanding
+// (unacknowledged); Sender and Reference are exact matches, Subject is an
+// ASCII case-insensitive substring, and Since is an inclusive lower bound
+// on created_at in unix seconds.
 type CheckParams struct {
 	ProjectID string
 	Address   string
 	Limit     int
 	Cursor    string
+	State     string
+	Sender    string
+	Subject   string
+	Reference string
+	Since     int64
 }
 
-// CheckPage is the bounded, ordered inbox listing. Messages is never nil.
+// CheckPage is the bounded, newest-first inbox listing. Messages is never
+// nil. Counts always describes the whole exact mailbox, independent of
+// State, filters, Cursor and Limit. Count is the number of messages on
+// this page; NextCursor/Truncated describe whether more pages exist.
 type CheckPage struct {
-	ProjectID  string     `json:"project_id"`
-	Address    string     `json:"address"`
-	Messages   []Envelope `json:"messages"`
-	Count      int        `json:"count"`
-	NextCursor string     `json:"next_cursor"`
-	Truncated  bool       `json:"truncated"`
+	ProjectID  string        `json:"project_id"`
+	Address    string        `json:"address"`
+	State      string        `json:"state"`
+	Messages   []Envelope    `json:"messages"`
+	Count      int           `json:"count"`
+	NextCursor string        `json:"next_cursor"`
+	Truncated  bool          `json:"truncated"`
+	Counts     MailboxCounts `json:"counts"`
 }
 
 // ReadResult is one full message plus whether this call first recorded the
@@ -177,12 +238,57 @@ type AckResult struct {
 	AlreadyAcknowledged bool   `json:"already_acknowledged"`
 }
 
-// AddressStatus is the mailbox identity report.
+// AddressStatus is the mailbox identity report. Outstanding is retained
+// for compatibility and equals Counts.Outstanding.
 type AddressStatus struct {
-	ProjectID   string `json:"project_id"`
-	Address     string `json:"address"`
-	ProjectLive bool   `json:"project_live"`
-	Outstanding int    `json:"outstanding"`
+	ProjectID   string        `json:"project_id"`
+	Address     string        `json:"address"`
+	ProjectLive bool          `json:"project_live"`
+	Outstanding int           `json:"outstanding"`
+	Counts      MailboxCounts `json:"counts"`
+}
+
+// PeekParams is one bounded, non-consuming body preview request. Preview
+// bytes are exact project/address scoped: the address must be a
+// participant (sender or recipient) in that project, and a wrong project
+// or address is not_found.
+type PeekParams struct {
+	ProjectID       string
+	Address         string
+	MessageID       string
+	MaxPreviewBytes int
+}
+
+// PeekMessage is the metadata projection returned by Peek. It deliberately
+// has no body: the body is returned only as the bounded BodyPreview.
+type PeekMessage struct {
+	ID             string  `json:"id"`
+	ProjectID      string  `json:"project_id"`
+	Sender         string  `json:"sender"`
+	Recipient      string  `json:"recipient"`
+	Subject        string  `json:"subject"`
+	Reference      *string `json:"reference"`
+	ReplyTo        *string `json:"reply_to"`
+	CreatedAt      int64   `json:"created_at"`
+	ReadAt         *int64  `json:"read_at"`
+	ReadBy         *string `json:"read_by"`
+	AcknowledgedAt *int64  `json:"acknowledged_at"`
+	AcknowledgedBy *string `json:"acknowledged_by"`
+}
+
+// PeekResult is a bounded, non-consuming preview. BodyBytes is the full
+// stored body size; PreviewBytes is len(BodyPreview) and never exceeds the
+// requested bound; BodyTruncated reports whether bytes were omitted.
+// Peek never changes read_at, acknowledgement, handoffs or wakes.
+type PeekResult struct {
+	Success       bool        `json:"success"`
+	ProjectID     string      `json:"project_id"`
+	Address       string      `json:"address"`
+	Message       PeekMessage `json:"message"`
+	BodyPreview   string      `json:"body_preview"`
+	BodyBytes     int         `json:"body_bytes"`
+	PreviewBytes  int         `json:"preview_bytes"`
+	BodyTruncated bool        `json:"body_truncated"`
 }
 
 // Hint is the bounded, non-consuming wake-context orientation. Messages

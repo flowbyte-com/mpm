@@ -525,6 +525,9 @@ func TestCheckDoesNotMutateOtherSubsystems(t *testing.T) {
 	}
 	r := send(t, s, projA, "alpha", "delta", "Subject", "body", "k")
 	s.Check(CheckParams{ProjectID: projA, Address: "delta"})
+	if _, err := s.Peek(PeekParams{ProjectID: projA, Address: "delta", MessageID: r.MessageID}); err != nil {
+		t.Fatalf("peek: %v", err)
+	}
 	s.Read(r.MessageID, "delta")
 	s.Ack(r.MessageID, "delta")
 	s.Hint(projA, "delta")

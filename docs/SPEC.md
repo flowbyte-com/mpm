@@ -3431,7 +3431,7 @@ Four query-only operations extend the six lifecycle verbs:
   the commit (`created_at`); there is no separate delivery state.
 - `history` lists acknowledged incoming correspondence newest first. It
   includes acknowledged-without-read rows (`read_at: null`) and is
-  disjoint from `check` by acknowledgement state.
+  disjoint from the default outstanding `check` by acknowledgement state.
 - `show` returns one full message **to its sender only** and never
   records a read. A recipient must use `read`.
 - `conversation` returns a flat, chronological page of the thread rooted
@@ -3459,9 +3459,41 @@ Lists are newest first (`created_at DESC, id DESC`); a conversation is
 chronological (`created_at ASC, id ASC`). The id is the stable tie-breaker,
 so equal-second timestamps or a clock change may place a parent after its
 child; `root_id` is authoritative and page one is not guaranteed to start
-with the root row. Cursors are operation-scoped base64url positions, not
-authenticated tokens and not frozen snapshots; the `check` cursor keeps its
-original format.
+with the root row. `sent`, `history` and `conversation` cursors remain the
+operation-scoped base64url `<kind>:<created_at>:<id>` positions, not
+authenticated tokens and not frozen snapshots. The newest-first `check`
+cursor is versioned: base64url `check:v2:<created_at>:<id>`, an opaque
+position of at most 66 bytes (inside the gateway's 128-byte opaque-cursor
+bound). A legacy unversioned `check` cursor — base64url
+`<created_at>:<id>`, issued by the pre-upgrade ascending backend or an
+unversioned descending build — is rejected fail-closed with
+`pigeonhole_invalid` and guidance to discard it and restart from a fresh
+`check` without a cursor; it is never reinterpreted as a descending
+position. A cursor issued by another operation remains invalid for `check`
+and vice versa.
+
+A `check` walk in progress across an upgrade must restart from a fresh
+`check` without a cursor. A gateway/backend pinned to an older mpm release
+continues to serve its old ascending `check` and legacy unversioned cursors
+until separately deployed; source changes alone do not update a pinned
+gateway. The original `check` JSON fields (`project_id`, `address`,
+`messages`, `count`, `next_cursor`, `truncated`) stay wire-compatible with
+the additive `state`/`counts`, but callers must not carry an old backend's
+cursor into an upgraded backend or assume newest-first ordering from an
+unmodified pinned backend.
+
+`check` pagination is a newest-first keyset walk. Its cursor names the last
+row already returned, and continuation returns only rows strictly lower in
+the `(created_at DESC, id DESC)` order (older `created_at`, or equal
+`created_at` with a lower id). A page walk therefore never repeats a row
+and never silently omits an older eligible row. A message committed
+concurrently after a page was read whose key sorts before the cursor is not
+retroactively inserted into that walk; a fresh `check` discovers it. A
+concurrent message whose key sorts after the cursor may appear on a later
+page. Equal timestamps are ordered deterministically by id DESC. When the
+eligible set ends exactly on the page limit the final page is full,
+`truncated: false` and `next_cursor` is empty; presenting a cursor at the
+last row after exhaustion returns an empty, untruncated page.
 
 `sent` and `history` refuse an unknown project with `pigeonhole_not_found`
 instead of reporting an empty history. A withdrawn project remains readable
@@ -3469,12 +3501,41 @@ with `project_live: false`; new `send` and `reply` stay refused. `check`
 keeps its existing unknown-project behaviour.
 
 Lifecycle is explicit and non-consuming: `send` commits a message to the
-recipient's inbox; `check` lists unacknowledged envelopes in stable
-`(created_at, id)` order and never marks read; `read` records first-read
+recipient's inbox; `check` lists outstanding envelopes newest first
+(`created_at DESC, id DESC`) by default (unacknowledged, i.e.
+`acknowledged_at IS NULL`) and never marks read; `read` records first-read
 attribution once; `ack` records explicit receipt once; `reply` creates a
 new correlated message from the original recipient to the original
 sender. Reading does not acknowledge, acknowledging does not accept an
 assignment, and replying does not read or acknowledge the original.
+
+`check` accepts an explicit `state` and optional filters. An empty state is
+`outstanding` (accepted alias `unacked`, the unacknowledged view);
+`unread` is the explicit `read_at IS NULL` view; and the four exact read/ack
+combinations are selectable as `unread_unacknowledged`,
+`read_unacknowledged`, `unread_acknowledged` and `read_acknowledged`. Every
+response carries the canonical `state` plus whole-mailbox `counts` for the
+exact `(project_id, address)`: `total`, `new_mail` (same value as
+`unread_unacknowledged`), `outstanding` (`new_mail + read_unacknowledged`),
+`unread` (`new_mail + unread_acknowledged`), and all four combination counts
+(`unread_unacknowledged`, `read_unacknowledged`, `unread_acknowledged`,
+`read_acknowledged`). Counts describe the whole mailbox and ignore state,
+filters, cursor and limit; they are not page counts. Filters are `sender`
+exact, `subject` ASCII case-insensitive substring (literal `%` and `_` are
+escaped), `reference` exact, and `since` an inclusive `created_at` lower
+bound in unix seconds. No subject/reference-based threading is inferred;
+thread membership remains the explicit `reply_to` traversal. Thread
+filtering, batch acknowledgement, split wake counts and operator
+cleanup/retention are deliberately outside this slice.
+
+`peek` returns one message's metadata plus a bounded, UTF-8-safe
+`body_preview` without changing any state. It requires the exact `project_id`
+and a `message_id` visible to `address` (the sender or recipient in that
+project); wrong project or address is `pigeonhole_not_found`, never a
+partial response. The preview defaults to 1024 bytes, clamps above 8192
+bytes, and reports `body_bytes` (full stored body), `preview_bytes` and
+`body_truncated`. Peek never marks read, acknowledges, consumes a handoff or
+creates a wake; ordinary `read` and `ack` remain explicit and separate.
 `read` is not completion or acknowledgement; acknowledge according to the
 ICP-001 lifecycle after appropriate disposition, never infer completion from a
 read flag, and never clear a backlog for its own sake.
@@ -3489,10 +3550,13 @@ insert statement, so a concurrent withdrawal cannot be raced into a new
 row.
 
 Surfaces: `mpm pigeonhole
-send|check|read|ack|reply|address|sent|history|show|conversation` and the
-read-only-shape `mpm_pigeonhole` MCP tool with the same ten actions. Both
-call one service. The human empty inbox prints exactly `GTFO`; JSON and
-MCP return an empty typed `messages` array and never that literal. The
+send|check|read|ack|reply|address|sent|history|show|conversation|peek` and
+the read-only-shape `mpm_pigeonhole` MCP tool with the same eleven actions.
+Both call one service. `check` keeps the original gateway-compatible JSON
+fields (`project_id`, `address`, `messages`, `count`, `next_cursor`,
+`truncated`) alongside the additive `state` and `counts`. The human empty
+inbox prints exactly `GTFO`; JSON and MCP return an empty typed `messages`
+array and never that literal. The
 new views are not inboxes: they print explicit prose instead of the
 sentinel. `mpm pigeonhole check` is the authoritative outstanding-inbox
 path. The existing `mpm check` engineering-queue command is a different
@@ -3501,11 +3565,11 @@ command and is unchanged.
 `read_wake_context` accepts the optional pair `pigeonhole_project_id` and
 `pigeonhole_address` (both or neither). When supplied, the payload's
 always-present `pigeonholes` field carries `checked: true`, the
-outstanding count and at most three envelopes (id, sender, subject,
-created_at, reply_to) — **no body and no reference**. It never marks read
-or ack and never creates a wake. Without the pair the field is present
-with `checked: false` and an empty `messages` array, distinguishing "not
-checked" from "checked, none found". The hint is shed first if the 32 KB
+outstanding count and at most three newest outstanding envelopes (id,
+sender, subject, created_at, reply_to) — **no body and no reference**. It
+never marks read or ack and never creates a wake. Without the pair the
+field is present with `checked: false` and an empty `messages` array,
+distinguishing "not checked" from "checked, none found". The hint is shed first if the 32 KB
 wake-context budget is exceeded.
 
 Durability is the existing database policy: WAL with
