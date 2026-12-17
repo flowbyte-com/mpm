@@ -337,7 +337,7 @@ build: assert-build-dir-safe
 	CGO_CFLAGS=$(CGO_CFLAGS) CGO_LDFLAGS=$(CGO_LDFLAGS) $(GO) build -tags fts5 $(BUILD_LDFLAGS) -o $(BUILD_DIR)/$(CRITIC_BINARY) ./cmd/mpm-critic
 	CGO_CFLAGS=$(CGO_CFLAGS) CGO_LDFLAGS=$(CGO_LDFLAGS) $(GO) build -tags fts5 $(BUILD_LDFLAGS) -o $(BUILD_DIR)/$(TELEMETRY_BINARY) ./cmd/mpm-telemetry
 	CGO_CFLAGS=$(CGO_CFLAGS) CGO_LDFLAGS=$(CGO_LDFLAGS) $(GO) build -tags fts5 $(BUILD_LDFLAGS) -o $(BUILD_DIR)/$(UPDATE_BINARY) ./cmd/mpm-update
-	@GO_BIN="$(GO)" bash scripts/build-gateway-binary.sh "$(BUILD_DIR)/$(GATEWAY_BINARY)"
+	@GO_BIN="$(GO)" bash scripts/build-gateway-binary.sh "$(BUILD_DIR)/$(GATEWAY_BINARY)" "$(BUILD_DIR)/$(MCP_BINARY)"
 	@echo "🤖 Built $(BUILD_DIR)/$(BINARY_NAME), $(BUILD_DIR)/$(MCP_BINARY), $(BUILD_DIR)/$(SCHED_BINARY), $(BUILD_DIR)/$(CRITIC_BINARY), $(BUILD_DIR)/$(TELEMETRY_BINARY), $(BUILD_DIR)/$(UPDATE_BINARY), and $(BUILD_DIR)/$(GATEWAY_BINARY) (mpm-alpha)"
 
 # Print the ABSOLUTE resolved build output directory, one line, nothing else.

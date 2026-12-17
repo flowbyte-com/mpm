@@ -25,11 +25,17 @@ installs Go 1.27.5 so one toolchain builds both.
 The gateway executable remains a separate binary (`mpm-gateway`), with
 its compiled backend and tunnel-client pins, sandbox launcher, fixed Omega
 identity, 23-operation allowlist, metadata-only audit, credential-reference
-isolation and exact pins preserved. Release bundles now carry
-`trusted/launch-sandbox.py`, `trusted/mpm-mcp` and
-`trusted/tunnel-client-official`; `scripts/stage_gateway_trusted_assets.py`
-verifies the externally approved bytes against the compiled pins before
-staging and fails closed on missing or substituted inputs.
+isolation and exact pins preserved. The build stamps the same-release
+`mpm-mcp` digest and identity into the gateway's compiled backend pin.
+Release bundles carry the same-release `mpm-mcp` backend executable in the
+release `bin/` directory (no duplicate
+`trusted/mpm-mcp`) plus `trusted/launch-sandbox.py`,
+`trusted/tunnel-client-official` and the release-generated
+`trusted/gateway-release.json` digest manifest. The official tunnel client is
+deterministically acquired from its exact versioned release URL and verified
+against pinned archive/executable digests; `scripts/stage_gateway_trusted_assets.py`
+verifies the same-release backend and tunnel client before staging and fails
+closed on missing, substituted, symlinked or malformed inputs.
 
 No live gateway configuration, activation setting, old repository archive
 state or production installation was changed by the import.

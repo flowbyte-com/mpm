@@ -14,12 +14,15 @@
 #
 # Usage:
 #   scripts/assemble-release-bundle.sh --tag <tag> --out <dir> \
-#       [--gateway-approved-assets <dir>]
+#       [--gateway-tunnel-client <path>] [--gateway-tunnel-client-archive <path>]
 #
-# The approved gateway assets directory (or MPM_GATEWAY_APPROVED_ASSETS)
-# supplies the exact externally approved mpm-mcp and tunnel-client-official
-# bytes; the staging helper verifies them against the pins compiled into
-# gateway/go and refuses missing or substituted bytes.
+# The official external OpenAI tunnel-client dependency is versioned and
+# digest-pinned. With neither an explicit verified executable path nor a local
+# copy of the exact official archive, staging deterministically fetches and
+# verifies the official v0.0.23 release. The same-release mpm-mcp backend is
+# the bin/mpm-mcp built from this checkout; the staging helper verifies it
+# against the gateway binary's compiled pin and refuses missing, substituted,
+# symlinked or malformed inputs.
 #
 # Output in <out>:
 #   mpm_<tag>_linux_amd64.tar.gz   the bundle (bin/, agent_installation/,
@@ -28,24 +31,38 @@
 #
 # The bundle directory inside the tarball is the bundle ROOT (no
 # top-level wrapper directory): the updater extracts it and validates
-# the result with the same five checks install.sh applies.
+# the result with the same checks install.sh applies.
 #
 # Exit codes: 0 success, 1 refusal (the reason is on stderr).
 set -u
 TAG=""
 OUT=""
-APPROVED_ASSETS="${MPM_GATEWAY_APPROVED_ASSETS:-}"
+TUNNEL_CLIENT="${MPM_GATEWAY_TUNNEL_CLIENT:-}"
+TUNNEL_CLIENT_ARCHIVE="${MPM_GATEWAY_TUNNEL_CLIENT_ARCHIVE:-}"
+EXPLICIT_TUNNEL_CLIENT=0
+EXPLICIT_TUNNEL_ARCHIVE=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --tag) TAG="${2:-}"; shift 2 ;;
     --out) OUT="${2:-}"; shift 2 ;;
-    --gateway-approved-assets) APPROVED_ASSETS="${2:-}"; shift 2 ;;
+    --gateway-tunnel-client) TUNNEL_CLIENT="${2:-}"; EXPLICIT_TUNNEL_CLIENT=1; shift 2 ;;
+    --gateway-tunnel-client-archive) TUNNEL_CLIENT_ARCHIVE="${2:-}"; EXPLICIT_TUNNEL_ARCHIVE=1; shift 2 ;;
     -h|--help) sed -n '1,30p' "$0"; exit 0 ;;
     *) echo "assemble-release-bundle: unknown argument: $1" >&2; exit 1 ;;
   esac
 done
+if [ "$EXPLICIT_TUNNEL_CLIENT" = "1" ] && [ "$EXPLICIT_TUNNEL_ARCHIVE" = "1" ]; then
+  echo "assemble-release-bundle: --gateway-tunnel-client and --gateway-tunnel-client-archive are mutually exclusive" >&2
+  exit 1
+fi
+if [ "$EXPLICIT_TUNNEL_CLIENT" = "1" ]; then TUNNEL_CLIENT_ARCHIVE=""; fi
+if [ "$EXPLICIT_TUNNEL_ARCHIVE" = "1" ]; then TUNNEL_CLIENT=""; fi
 [ -n "$TAG" ] || { echo "assemble-release-bundle: --tag is required (e.g. --tag v0.2.0)" >&2; exit 1; }
 [ -n "$OUT" ] || { echo "assemble-release-bundle: --out is required" >&2; exit 1; }
+if [ -n "$TUNNEL_CLIENT" ] && [ -n "$TUNNEL_CLIENT_ARCHIVE" ]; then
+  echo "assemble-release-bundle: MPM_GATEWAY_TUNNEL_CLIENT and MPM_GATEWAY_TUNNEL_CLIENT_ARCHIVE are mutually exclusive" >&2
+  exit 1
+fi
 
 PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUNDLE_LIB="$PROJECT_ROOT/scripts/lib/runtime_bundle.sh"
@@ -95,11 +112,11 @@ if ! python3 "$PROJECT_ROOT/scripts/install_runtime_assets.py" \
   echo "assemble-release-bundle: host assets failed" >&2; rm -rf "$WORK"; exit 1
 fi
 
-# 2b. The gateway trusted assets and launcher (fail-closed; verified against
-#     the pins compiled into the gateway module).
-if [ -n "$APPROVED_ASSETS" ]; then
-  export MPM_GATEWAY_APPROVED_ASSETS="$APPROVED_ASSETS"
-fi
+# 2b. The gateway trusted assets and launcher (fail-closed; the same-release
+#     bin/mpm-mcp backend is verified against the gateway's compiled pin and
+#     the official tunnel client against its compiled pin).
+export MPM_GATEWAY_TUNNEL_CLIENT="$TUNNEL_CLIENT"
+export MPM_GATEWAY_TUNNEL_CLIENT_ARCHIVE="$TUNNEL_CLIENT_ARCHIVE"
 if ! rb_stage_gateway_trusted_assets "$PROJECT_ROOT" "$CANDIDATE"; then
   rm -rf "$WORK"; exit 1
 fi

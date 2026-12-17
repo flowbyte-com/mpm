@@ -22,7 +22,14 @@ var runtimeBinaries = []string{"mpm", "mpm-gateway", "mpm-scheduler", "mpm-criti
 
 // gatewayTrustedFiles are the supporting assets the gateway executable pins and
 // the sandbox launcher require. A combined release carries them in trusted/.
-var gatewayTrustedFiles = []string{"launch-sandbox.py", "mpm-mcp", "tunnel-client-official"}
+// The same-release backend is bin/mpm-mcp (checked as a runtime binary above).
+var gatewayTrustedFiles = []string{"launch-sandbox.py", "tunnel-client-official"}
+
+// gatewayReleaseManifestRelPath is the release-generated digest manifest for
+// the gateway binary, same-release backend, official tunnel client and
+// launcher. It is provenance checked by packaging validators; the gateway's
+// compiled pins and explicit operator adoption remain the runtime trust path.
+const gatewayReleaseManifestRelPath = "trusted/gateway-release.json"
 
 // UpdaterBinaryName is the standalone recovery binary.
 const UpdaterBinaryName = "mpm-update"
@@ -267,6 +274,13 @@ func validateBundle(bundleDir, expectedRev string, scope BundleScope) BundleRepo
 			default:
 				check("trusted/"+rel, "present, regular and executable", true)
 			}
+		}
+		if problems := gatewayReleaseManifestProblems(bundleDir, scope); len(problems) > 0 {
+			for _, p := range problems {
+				check("gateway-release-manifest", p, false)
+			}
+		} else {
+			check("gateway-release-manifest", "trusted/gateway-release.json matches the bundled gateway/backend/tunnel/launcher digests", true)
 		}
 	}
 

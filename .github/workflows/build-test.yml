@@ -447,6 +447,10 @@ jobs:
         run: make build
       - name: Adapter suites
         run: make test-agent-installation
+      - name: Ensure bubblewrap launcher runtime
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap
       - name: Release acceptance
         run: make test-release
 

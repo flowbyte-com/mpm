@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -24,6 +25,56 @@ func gatewayTestBundle(t *testing.T, script string) (string, string) {
 }
 
 const gatewayRecorder = "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$MPM_TEST_RECORD\"\nexit 0\n"
+
+func TestGatewayAdoptReleaseBoolFlagParsingAndConflicts(t *testing.T) {
+	exe, record := gatewayTestBundle(t, gatewayRecorder)
+	t.Setenv("MPM_TEST_RECORD", record)
+
+	accepted := [][]string{
+		{"setup", "--adopt-release"},
+		{"setup", "--adopt-release=true"},
+		{"setup", "--adopt-release=1"},
+		{"setup", "-adopt-release"},
+		{"setup", "--adopt-release=false"},
+		{"setup", "--adopt-release", "--adopt-release=true"},
+		{"setup", "--adopt-release=false", "--adopt-release=0"},
+	}
+	for _, args := range accepted {
+		if err := validateGatewayArgs("setup", args[1:]); err != nil {
+			t.Fatalf("valid gateway flags %v refused: %v", args, err)
+		}
+	}
+	conflicting := [][]string{
+		{"setup", "--adopt-release", "--adopt-release=false"},
+		{"setup", "--adopt-release=false", "--adopt-release"},
+		{"setup", "--adopt-release=1", "--adopt-release=0"},
+		{"setup", "-adopt-release", "--adopt-release=false"},
+	}
+	for _, args := range conflicting {
+		err := validateGatewayArgs("setup", args[1:])
+		if err == nil || !strings.Contains(err.Error(), "conflicting duplicate flag --adopt-release") {
+			t.Fatalf("conflicting adoption flags %v not refused consistently: %v", args, err)
+		}
+		if code := gatewayCommand(exe, args); code == 0 {
+			t.Fatalf("gatewayCommand accepted conflicting adoption flags %v", args)
+		}
+		if _, err := os.Stat(record); !os.IsNotExist(err) {
+			t.Fatalf("conflicting adoption flags %v launched the gateway sibling", args)
+		}
+	}
+	for _, args := range [][]string{
+		{"setup", "--adopt-release=maybe"},
+		{"setup", "--adopt-release="},
+		{"setup", "--adopt-release", "false"},
+	} {
+		if code := gatewayCommand(exe, args); code == 0 {
+			t.Fatalf("invalid adoption flag form %v accepted", args)
+		}
+		if _, err := os.Stat(record); !os.IsNotExist(err) {
+			t.Fatalf("invalid adoption flag form %v launched sibling", args)
+		}
+	}
+}
 
 func TestGatewayHelpDoesNotLaunchSibling(t *testing.T) {
 	exe, record := gatewayTestBundle(t, gatewayRecorder)

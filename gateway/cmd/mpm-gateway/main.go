@@ -115,7 +115,7 @@ func flagSet(cmd string) *flag.FlagSet {
 	if cmd == "serve" {
 		fs.String("transport", "stdio", "transport to serve: stdio (only supported transport)")
 	}
-	if cmd == "config" || cmd == "status" || cmd == "doctor" {
+	if cmd == "config" || cmd == "status" || cmd == "doctor" || cmd == "version" {
 		fs.Bool("json", false, "emit JSON")
 	}
 	if cmd == "logs" {
@@ -150,7 +150,51 @@ func flagSet(cmd string) *flag.FlagSet {
 	if err := fs.Parse(os.Args[2:]); err != nil {
 		os.Exit(2)
 	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "%s: unexpected positional argument(s): %s\n", cmd, strings.Join(fs.Args(), " "))
+		os.Exit(2)
+	}
 	return fs
+}
+
+// rejectConflictingAdoptReleaseFlags keeps the direct gateway CLI aligned with
+// the MPM delegation layer: repeated --adopt-release flags with different
+// boolean values are conflicting and refused before any setup mutation.
+func rejectConflictingAdoptReleaseFlags(args []string) error {
+	seen := false
+	value := false
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			continue
+		}
+		raw := strings.TrimPrefix(a, "-")
+		raw = strings.TrimPrefix(raw, "-")
+		name, val := raw, ""
+		hasEq := false
+		if j := strings.IndexByte(raw, '='); j >= 0 {
+			name, val, hasEq = raw[:j], raw[j+1:], true
+		}
+		if name != "adopt-release" {
+			continue
+		}
+		parsed := true
+		if hasEq {
+			b, err := strconv.ParseBool(val)
+			if err != nil {
+				return fmt.Errorf("invalid boolean value %q for --adopt-release", val)
+			}
+			parsed = b
+		}
+		if seen && parsed != value {
+			return fmt.Errorf("conflicting duplicate flag --adopt-release values %v and %v", value, parsed)
+		}
+		seen = true
+		value = parsed
+	}
+	return nil
 }
 
 func loadConfig(fs *flag.FlagSet) *config.Config {
@@ -164,6 +208,25 @@ func loadConfig(fs *flag.FlagSet) *config.Config {
 }
 
 func cmdVersion(fs *flag.FlagSet) {
+	if lookupBool(fs, "json") {
+		out := map[string]interface{}{
+			"version":                      version.Version,
+			"commit":                       version.Commit,
+			"short_commit":                 version.ShortCommit,
+			"dirty":                        version.Dirty,
+			"build_type":                   version.BuildType,
+			"built_at":                     version.BuiltAt,
+			"build_class":                  version.BuildClass,
+			"pinned_backend_version":       version.BackendPinnedVersion,
+			"pinned_backend_sha256":        version.BackendPinnedSHA256,
+			"pinned_tunnel_client_version": version.TunnelClientPinnedVersion,
+			"pinned_tunnel_client_sha256":  version.TunnelClientPinnedSHA256,
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(out)
+		return
+	}
 	fmt.Printf("mpm-gateway %s (commit %s, built %s)\n", version.Version, version.Commit, version.BuiltAt)
 	fmt.Printf("build_class: %s\n", version.BuildClass)
 	fmt.Printf("pinned backend mpm-mcp %s sha256:%s\n", version.BackendPinnedVersion, version.BackendPinnedSHA256)
@@ -407,6 +470,10 @@ func cmdServe(fs *flag.FlagSet) {
 }
 
 func cmdSetup(fs *flag.FlagSet) {
+	if err := rejectConflictingAdoptReleaseFlags(os.Args[2:]); err != nil {
+		fmt.Fprintf(os.Stderr, "setup: %v\n", err)
+		os.Exit(2)
+	}
 	val := func(name string) string {
 		f := fs.Lookup(name)
 		if f == nil {

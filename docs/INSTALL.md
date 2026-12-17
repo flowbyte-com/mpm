@@ -216,7 +216,7 @@ state are separate:
 ├── releases/
 │   └── <rev>/                   ← a versioned, Git-free bundle
 │       ├── bin/                 (the six runtime binaries incl. mpm-gateway)
-│       ├── trusted/             (approved gateway backend, tunnel client, launcher)
+│       ├── trusted/             (verified tunnel client, launcher, gateway release manifest)
 │       ├── agent_installation/  (the host assets and the plugin payload)
 │       ├── RELEASE.json         (the build identity — readable without Git)
 │       └── schema/              (the substrate's own DDL, for the preflight)
@@ -234,8 +234,9 @@ them. The installer refuses to promote a bundle that carries any of them.
 
 **What happens during the install.** The candidate bundle is assembled in
 `staging/`, the runtime binaries (including `mpm-gateway`) are promoted into
-it as one transaction, the approved gateway trusted assets and launcher are
-staged and verified against the compiled pins, the bundle is validated (all
+it as one transaction, the same-release gateway backend is verified against the
+compiled pin, and the verified official tunnel client, launcher and release
+digest manifest are staged, the bundle is validated (all
 runtime binaries executable, no `.git`, no state, an
 identity that matches the binaries inside, the **host-asset declaration**
 the bundle carries, and the **schema preflight** — the substrate's own
@@ -300,13 +301,25 @@ database is read only through SQLite's online backup API; no MPM binary
 is run against it.
 
 **Gateway assets and explicit adoption (issue #315).** A combined bundle
-carries the separate `mpm-gateway` executable and its
-supporting assets under `trusted/` (`mpm-mcp`, `tunnel-client-official`,
-`launch-sandbox.py`). Packaging reads the externally approved backend and
-tunnel-client bytes from `MPM_GATEWAY_APPROVED_ASSETS` (or an explicit
-`--gateway-approved-assets DIR` for `scripts/assemble-release-bundle.sh`) and
-verifies them against the pins compiled into the imported gateway module;
-missing or substituted bytes fail closed.
+carries the separate `mpm-gateway` executable, the same-release `mpm-mcp`
+executable in the release `bin/` directory, and supporting assets under `trusted/` (`tunnel-client-official`,
+`launch-sandbox.py`, and the release-generated digest manifest
+`gateway-release.json`). There is no duplicate `trusted/mpm-mcp`. The default
+non-bundle `./install.sh` stages the same `trusted/` assets beside the
+installed binaries in `$PREFIX/trusted` (under the same staging helper the
+bundle path uses).
+
+Packaging verifies the built same-release `mpm-mcp` executable digest against the gateway
+binary's compiled backend pin and the official OpenAI tunnel-client executable
+against the compiled/source pin. The official external tunnel client is an
+explicitly versioned dependency (v0.0.23): with no explicit verified copy
+(`MPM_GATEWAY_TUNNEL_CLIENT` / `--tunnel-client` for an executable, or
+`MPM_GATEWAY_TUNNEL_CLIENT_ARCHIVE` / `--tunnel-client-archive` for the exact
+archive), `scripts/fetch_gateway_tunnel_client.py` deterministically downloads
+the official versioned release URL, verifies the pinned archive and executable
+SHA-256 digests, extracts only the regular `tunnel-client` member and writes it
+atomically. No credentials are used; missing, substituted, symlinked or
+malformed bytes fail closed.
 
 An existing separately pinned gateway remains usable after a core-only update
 because `mpm gateway` verifies and uses the operator config's
@@ -320,12 +333,18 @@ operator explicitly adopts the running release layout with:
 mpm gateway setup --adopt-release
 ```
 
-This verifies the running release assets against compiled pins, updates only
+This verifies the running gateway's compiled backend/tunnel pins and the
+same-release `mpm-mcp` executable against the existing config, updates only
 release-scoped paths, preserves tunnel/credential/audit/identity/allowlist
-settings, writes 0600 `.pre-adopt-release` backups of the config and manifest,
-and never starts or enables the service. To roll back the adoption, restore
-those backups and the previous release pointer; old gateway releases remain
-preserved and are not archived or deleted here.
+settings, stages new config and manifest files before replacing either, writes
+0600 `.pre-adopt-release` backups, rolls back on failure and leaves a
+fail-closed `.adopt-release-transaction` marker plus preserved backups if
+interrupted. It never starts or enables the service. Ordinary `setup` never
+rewrites an existing config's pinned manifest to another release, and
+conflicting duplicate `--adopt-release` flags are refused before delegation.
+To roll back a successful adoption, restore those backups and the previous
+release pointer; old gateway releases remain preserved and are not archived or
+deleted here.
 
 **Rollback to the previous release:**
 

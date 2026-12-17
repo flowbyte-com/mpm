@@ -37,7 +37,7 @@ func TestTheReleaseStillValidatesAfterTheInstructionRefresh(t *testing.T) {
 	dev := sharedDevSource(t)
 
 	dst := filepath.Join(t.TempDir(), "bundle")
-	b := GoBuilder{CacheDir: dev.cache, GatewayApprovedAssets: dev.gatewayApprovedAssets}
+	b := GoBuilder{CacheDir: dev.cache, GatewayTunnelClient: dev.gatewayTunnelClient}
 	if _, err := b.BuildFromCheckout(dev.checkout, dst); err != nil {
 		t.Fatalf("the development build failed: %v", err)
 	}

@@ -431,12 +431,15 @@ PYHASH
 
 # rb_stage_gateway_trusted_assets <source_root> <bundle_dir>
 #
-# Stage the sandbox launcher from the imported gateway source and the two
-# externally approved gateway binaries (mpm-mcp and tunnel-client-official)
-# into the candidate bundle's trusted/ directory. The scripts/
-# stage_gateway_trusted_assets.py helper reads the compiled pins from
-# gateway/internal/version/version.go and verifies every approved byte against
-# them; missing, substituted, symlinked or malformed inputs fail closed.
+# Stage the sandbox launcher and the verified official tunnel-client
+# dependency into the candidate bundle's trusted/ directory, and write the
+# release-generated digest manifest trusted/gateway-release.json. The
+# same-release mpm-mcp backend stays at bin/mpm-mcp; the staging helper
+# verifies it against the gateway binary's compiled backend pin and the
+# official tunnel client against the source/compiled pin. Missing,
+# substituted, symlinked or malformed inputs fail closed. With no explicit
+# tunnel-client path/archive, the helper deterministically fetches and
+# verifies the official versioned release.
 rb_stage_gateway_trusted_assets() {
     local source_root="$1" bundle_dir="$2"
     local helper="$source_root/scripts/stage_gateway_trusted_assets.py"
@@ -1298,20 +1301,22 @@ rb_validate_bundle_scope() {
         return 1
     fi
 
-    # 8. Gateway trusted supporting assets and launcher.
+    # 8. Gateway supporting assets, launcher and release manifest.
     #
     # Required for a candidate (which always carries bin/mpm-gateway) and for
     # an installed release that carries mpm-gateway. Old pre-consolidation
-    # releases without mpm-gateway remain valid rollback targets. The gateway
-    # binary itself verifies the exact compiled pins when setup/doctor/start
-    # use these assets; this packaging check refuses missing, symlinked or
-    # empty supporting files.
+    # releases without mpm-gateway remain valid rollback targets. The backend
+    # is the same-release bin/mpm-mcp already checked above; the gateway
+    # binary verifies its exact compiled pins when setup/doctor/start use the
+    # assets. A candidate must declare exact digests in
+    # trusted/gateway-release.json; a legacy installed release without a
+    # manifest remains a valid rollback target.
     local require_trusted=0
     if [ "$scope" = "candidate" ] || [ -e "$bundle/bin/mpm-gateway" ]; then
         require_trusted=1
     fi
     if [ "$require_trusted" = "1" ]; then
-        for rel in trusted/launch-sandbox.py trusted/mpm-mcp trusted/tunnel-client-official; do
+        for rel in trusted/launch-sandbox.py trusted/tunnel-client-official; do
             local tp="$bundle/$rel"
             if [ -L "$tp" ]; then
                 rb_err "the bundle's $rel is a symlink; refusing"
@@ -1330,6 +1335,71 @@ rb_validate_bundle_scope() {
                 return 1
             fi
         done
+        local gw_manifest="$bundle/trusted/gateway-release.json"
+        if [ -L "$gw_manifest" ]; then
+            rb_err "the bundle's trusted/gateway-release.json is a symlink; refusing"
+            return 1
+        fi
+        if [ -f "$gw_manifest" ]; then
+            if ! python3 - "$bundle" <<'PY'
+import hashlib, json, os, stat, sys
+
+bundle = sys.argv[1]
+manifest_rel = "trusted/gateway-release.json"
+path = os.path.join(bundle, manifest_rel)
+
+def fail(msg):
+    sys.stderr.write(msg + "\n")
+    raise SystemExit(1)
+
+try:
+    doc = json.load(open(path, "r", encoding="utf-8"))
+except Exception as exc:
+    fail(f"the bundle's {manifest_rel} is not readable JSON: {exc}")
+if not isinstance(doc, dict) or doc.get("version") != 1:
+    fail(f"the bundle's {manifest_rel} must be version 1")
+expected = {
+    "gateway": ("bin/mpm-gateway", ("version", "commit")),
+    "backend": ("bin/mpm-mcp", ("version",)),
+    "tunnel_client": ("trusted/tunnel-client-official", ("version",)),
+    "launcher": ("trusted/launch-sandbox.py", ()),
+}
+for section, (rel, extra_strings) in expected.items():
+    rec = doc.get(section)
+    if not isinstance(rec, dict):
+        fail(f"the bundle's {manifest_rel} is missing section {section!r}")
+    if rec.get("path") != rel:
+        fail(f"the bundle's {manifest_rel} section {section!r} must name path {rel!r}")
+    digest = rec.get("sha256")
+    if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        fail(f"the bundle's {manifest_rel} section {section!r} has an invalid sha256")
+    for field in extra_strings:
+        value = rec.get(field)
+        if not isinstance(value, str) or not value.strip():
+            fail(f"the bundle's {manifest_rel} section {section!r} is missing {field}")
+    full = os.path.join(bundle, *rel.split("/"))
+    try:
+        st = os.lstat(full)
+    except OSError as exc:
+        fail(f"the bundle's {manifest_rel} names {rel}, which is missing: {exc}")
+    if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+        fail(f"the bundle's {manifest_rel} names {rel}, which is not a regular non-symlink file")
+    h = hashlib.sha256()
+    with open(full, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    got = h.hexdigest()
+    if got != digest:
+        fail(f"the bundle's {manifest_rel} says {rel} has sha256 {digest} but it has {got}")
+PY
+            then
+                rb_err "the bundle's gateway release manifest is missing, malformed or does not match its contents"
+                return 1
+            fi
+        elif [ "$scope" = "candidate" ]; then
+            rb_err "the bundle is missing trusted/gateway-release.json (gateway release manifest)"
+            return 1
+        fi
     fi
 
     return 0

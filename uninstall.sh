@@ -201,6 +201,10 @@ RUNTIME_PATHS=(
     "$PREFIX/active.json.lock"
     "$PREFIX/cascade.lock"
     "$PREFIX/logs"
+    # Generated default-layout gateway trusted assets (launcher, verified
+    # official tunnel client, release digest manifest). The source tree's
+    # gateway/ directory is not touched.
+    "$PREFIX/trusted"
 )
 
 # Persistent state (removed by --purge/--shred ONLY).

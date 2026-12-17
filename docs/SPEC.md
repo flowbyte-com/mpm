@@ -3808,17 +3808,41 @@ original repository remains preserved). `gateway/` stays a nested Go module
 Go 1.27.5 so one toolchain builds both. Provenance is recorded in
 `gateway/IMPORT-PROVENANCE.md`.
 
-`make build` builds the separate `mpm-gateway` executable beside the core
-binaries. A combined release bundle carries the separate `mpm-gateway` executable plus
-`trusted/launch-sandbox.py`, `trusted/mpm-mcp` and
-`trusted/tunnel-client-official`. The trusted backend and tunnel-client bytes
-come from an explicit approved-assets directory (`MPM_GATEWAY_APPROVED_ASSETS`
-or `--gateway-approved-assets`), are verified against the compiled pins in
-`gateway/internal/version/version.go` by
-`scripts/stage_gateway_trusted_assets.py`, and are refused when missing,
-substituted, symlinked or malformed. The gateway keeps its sealed launcher,
-sandbox boundary, fixed Omega identity, 23-operation allowlist, credential
-reference isolation, metadata-only audit and exact executable/backend pins.
+`make build` builds the same-release `mpm-mcp` backend and the separate
+`mpm-gateway` executable beside the core binaries. The gateway build script
+(`scripts/build-gateway-binary.sh`) reads that exact `mpm-mcp` artifact,
+verifies its build identity, and stamps its SHA-256 and reported version into
+the gateway as compiled pins alongside the repository version, commit, dirty
+state and build type; a direct unstamped gateway module build carries an empty
+backend pin and fails closed. The gateway's external official OpenAI tunnel
+client remains an explicitly versioned, digest-pinned dependency.
+
+A combined release bundle carries the separate `mpm-gateway` executable in the
+release `bin/` directory, the same-release
+`mpm-mcp` executable there (there is no duplicate
+`trusted/mpm-mcp` asset), and
+`trusted/{launch-sandbox.py,tunnel-client-official,gateway-release.json}`.
+`scripts/fetch_gateway_tunnel_client.py` deterministically acquires the exact
+official v0.0.23 linux-amd64 archive from its versioned release URL, verifies
+the pinned archive and executable SHA-256 digests, extracts the regular
+`tunnel-client` member and writes it atomically; no credentials are used.
+An explicit verified executable (`MPM_GATEWAY_TUNNEL_CLIENT` /
+`--tunnel-client`) or exact archive copy (`MPM_GATEWAY_TUNNEL_CLIENT_ARCHIVE`
+/ `--tunnel-client-archive`) is also accepted after the same verification.
+`scripts/stage_gateway_trusted_assets.py` verifies the candidate
+same-release `mpm-mcp` executable digest against the gateway binary's compiled
+backend pin and the
+verified tunnel-client digest against the source and compiled pins, copies the
+launcher from `gateway/scripts/launch-sandbox.py`, and writes the
+release-generated digest manifest `trusted/gateway-release.json`; missing,
+substituted, symlinked or malformed inputs fail closed. Default source
+installs stage the same `trusted/` assets into `$PREFIX/trusted`, and the
+versioned bundle path, updater GoBuilder and tagged release workflow all use
+the same staging helper. The manifest is release provenance checked by
+packaging validators, not an independent approval authority; the gateway keeps
+its sealed launcher, sandbox boundary, fixed Omega identity, 23-operation
+allowlist, credential reference isolation, metadata-only audit and compiled
+executable pins.
 
 `mpm gateway` delegation resolves the executable in this order: a sibling
 the `mpm-gateway` sibling in the running release; otherwise the operator config's
@@ -3832,14 +3856,26 @@ substituted or ambiguous executable/manifest fails closed with actionable
 diagnostics.
 
 `mpm gateway setup --adopt-release` explicitly adopts the running release
-layout for an existing valid configuration: it verifies the approved assets
-against the compiled pins, updates only release-scoped paths, preserves the
-tunnel id, credential reference, audit path/history, mode, identity, limits,
-correspondence and permitted operations, writes 0600 `.pre-adopt-release`
-backups of the config and manifest before replacing them, and never starts or
-enables the service. Rollback restores those backups and the previous release
-pointer; the old gateway release is not archived or deleted by this change.
-Existing live gateway/backend pins remain until a later explicit
+layout for an existing valid configuration: it verifies the running gateway's
+compiled backend/tunnel pins and the same-release `mpm-mcp` executable against
+the
+existing config, and is the only transition allowed to replace an existing
+config's old pins. It updates only release-scoped paths, preserves the tunnel
+id, credential reference, audit path/history, mode, identity, limits,
+correspondence and permitted operations, and never starts or enables the
+service. Ordinary `setup` on an existing config never rewrites its launch
+manifest to another release. Adoption stages new config and manifest files
+before touching either target, writes 0600 `.pre-adopt-release` backups of the
+existing config and manifest, and commits the pair with rollback on failure;
+an interrupted transaction leaves an explicit fail-closed
+`gateway.json.adopt-release-transaction` marker plus the preserved backups for
+operator recovery. Successful adoption keeps the backups; rollback restores
+those backups and the previous release pointer. The old gateway release is
+not archived or deleted by this change. `mpm gateway` parses
+`--adopt-release` with Go boolean-flag semantics and rejects invalid values,
+unexpected positional arguments and conflicting duplicate flags before
+delegation (the gateway's direct `setup` parser applies the same conflict
+refusal). Existing live gateway/backend pins remain until a later explicit
 operator-approved installation; gateway #9 remote activation operations are
 not added here. A pre-consolidation pinned gateway backend is unchanged and
 continues the old ascending `check` and unversioned cursor behavior until it
@@ -3850,9 +3886,14 @@ cursors) applies when that backend is replaced.
 Monotonic regression: the previous core-only update could leave
 the gateway executable absent from the active release. That is now handled by the
 manifest fallback above, while combined releases ship the sibling and trusted
-assets. `mpm update` release validation requires the gateway binary and
-trusted assets for candidate bundles while keeping pre-consolidation installed
-releases valid rollback targets.
+assets. `mpm update` release validation requires the candidate gateway binary,
+same-release `mpm-mcp` executable, trusted launcher/tunnel-client assets and
+matching
+`trusted/gateway-release.json` while keeping pre-consolidation installed
+releases valid rollback targets. `release_acceptance` drives the actual built
+candidate binaries through the sealed launcher and verifies the compiled backend
+pin/provenance plus versioned `check:v2` acceptance and legacy cursor refusal
+through the real gateway/backend path.
 
 ## 7. Core Stability
 

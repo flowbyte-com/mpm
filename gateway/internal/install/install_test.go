@@ -25,7 +25,7 @@ func newFixture(t *testing.T) fixture {
 	}
 	files := map[string]string{
 		filepath.Join(bin, "mpm-gateway"):        "gateway-bytes",
-		filepath.Join(trusted, backendName):      "backend-bytes",
+		filepath.Join(bin, backendName):          "backend-bytes",
 		filepath.Join(trusted, launcherName):     "launcher-bytes",
 		filepath.Join(trusted, tunnelClientName): "client-bytes",
 	}
@@ -43,7 +43,7 @@ func newFixture(t *testing.T) fixture {
 	exe := filepath.Join(bin, "mpm-gateway")
 	return fixture{
 		dir: dir, exe: exe,
-		pins: Pins{BackendSHA256: sums[filepath.Join(trusted, backendName)], TunnelClientSHA256: sums[filepath.Join(trusted, tunnelClientName)]},
+		pins: Pins{BackendSHA256: sums[filepath.Join(bin, backendName)], TunnelClientSHA256: sums[filepath.Join(trusted, tunnelClientName)]},
 	}
 }
 
@@ -66,7 +66,7 @@ func TestDiscoverRefusesChangedOrUnpinnedComponents(t *testing.T) {
 	if _, err := Discover(f.exe, Pins{TunnelClientSHA256: f.pins.TunnelClientSHA256}); err == nil {
 		t.Fatal("missing backend pin accepted")
 	}
-	if err := os.WriteFile(filepath.Join(f.dir, trustedDirName, backendName), []byte("substituted"), 0700); err != nil {
+	if err := os.WriteFile(filepath.Join(f.dir, binDirName, backendName), []byte("substituted"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Discover(f.exe, f.pins); err == nil || !strings.Contains(err.Error(), "identity changed") {
@@ -76,7 +76,7 @@ func TestDiscoverRefusesChangedOrUnpinnedComponents(t *testing.T) {
 
 func TestDiscoverRefusesSymlinkSubstitution(t *testing.T) {
 	f := newFixture(t)
-	backend := filepath.Join(f.dir, trustedDirName, backendName)
+	backend := filepath.Join(f.dir, binDirName, backendName)
 	if err := os.Remove(backend); err != nil {
 		t.Fatal(err)
 	}

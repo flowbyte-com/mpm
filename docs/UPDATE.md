@@ -51,21 +51,30 @@ libraries. The **bootstrap** does, because a first installation is the
 one surface that can guarantee a recovery executable — see below.
 
 A candidate bundle is a coordinated release: it carries the core binaries,
-the separate `mpm-gateway` executable, the gateway's sandbox launcher and the approved
-`trusted/mpm-mcp` and `trusted/tunnel-client-official` bytes. Staging
-verifies those trusted bytes against the pins compiled into the gateway
-(`MPM_GATEWAY_APPROVED_ASSETS` / `--gateway-approved-assets`); the bundle
-validator requires the `mpm-gateway` binary and `trusted/` for candidates while
-pre-consolidation installed releases remain valid rollback targets. The
-operator config and live pins are never rewritten by an update. If a
-combined release is installed while an older separately pinned gateway
-manifest still names different bytes, normal `mpm gateway` operations fail
-closed as ambiguous; `mpm gateway stop` still uses the approved manifest,
-and `mpm gateway setup --adopt-release` is the explicit adoption step
-(updates only release-scoped paths, backs up config/manifest as
-`.pre-adopt-release`, preserves credentials/audit, never starts). Rollback
-restores the previous release pointer and, for an adopted gateway, those
-backups; existing release directories are preserved as rollback material.
+the separate `mpm-gateway` executable, the same-release `mpm-mcp` executable in
+the release `bin/` directory,
+the gateway's sandbox launcher and the verified official
+`trusted/tunnel-client-official` plus the release-generated digest manifest
+`trusted/gateway-release.json`. There is no duplicate `trusted/mpm-mcp`;
+legacy installed releases that carried it remain valid rollback targets.
+Staging verifies the backend against the gateway binary's compiled pin and
+deterministically acquires/verifies the official tunnel client (or accepts an
+explicit verified copy via `MPM_GATEWAY_TUNNEL_CLIENT` /
+`MPM_GATEWAY_TUNNEL_CLIENT_ARCHIVE`), failing closed on missing, substituted,
+symlinked or malformed inputs. The bundle validator requires the `mpm-gateway`
+binary, same-release `mpm-mcp` executable, trusted supporting assets and matching
+manifest for candidates while pre-consolidation installed releases remain
+valid rollback targets. The operator config and live pins are never rewritten
+by an update. If a combined release is installed while an older separately
+pinned gateway manifest still names different bytes, normal `mpm gateway`
+operations fail closed as ambiguous; `mpm gateway stop` still uses the approved
+manifest, and `mpm gateway setup --adopt-release` is the explicit adoption step
+(stages the new config/manifest before replacing either, backs both up as
+`.pre-adopt-release`, rolls back on failure, leaves a fail-closed
+`.adopt-release-transaction` marker plus backups if interrupted, preserves
+credentials/audit, and never starts). Rollback restores the previous release
+pointer and, for an adopted gateway, those backups; existing release
+directories are preserved as rollback material.
 
 ### The standalone updater
 
@@ -137,7 +146,7 @@ the in-process `mpm update --status` marshal the same report shape.
 | malicious archive (path escape, symlinks) | fail-closed extraction: no absolute paths, no `..`, no links, per-file and total size caps |
 | mixture of two builds | RELEASE.json commit must equal the candidate `mpm --version` report |
 | bundle carrying operator data | forbidden-list refusal (`src/db`, `mpm_config.json`, …) |
-| missing/substituted gateway trusted assets | the `mpm-gateway` executable + `trusted/{mpm-mcp,tunnel-client-official,launch-sandbox.py}` are required; staging verifies compiled pins and refuses symlinks/wrong digests |
+| missing/substituted gateway trusted assets | candidate requires the `mpm-gateway` executable in the release `bin/` directory, same-release `mpm-mcp` executable there, trusted `tunnel-client-official`/`launch-sandbox.py` and matching `trusted/gateway-release.json`; staging verifies the gateway's compiled pins, deterministically acquires/verifies the official tunnel client (or accepts an explicit verified copy), and refuses symlinks/wrong digests |
 | bundle registering an empty plugin | the whole declared package must be present and loadable: every file the payload manifest declares, and every relative import resolving inside the package. Fail-closed, not advisory |
 | concurrent updates racing on one data root | exclusive file lock; the second updater is refused, never queued |
 | migration stranding a rollback | schema fingerprint recorded at backup time; a changed shape refuses a runtime-only rollback and names the recovery options; a failed activation with a migrated schema verifies the old runtime against a scratch copy before falling back, otherwise stops degraded (never silently restores the database) |

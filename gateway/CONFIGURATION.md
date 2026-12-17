@@ -196,9 +196,14 @@ control, log or support export may contain one.
   binary are inside the trusted computing base; no resistance to a hostile
   privileged host administrator is claimed.
 - `setup --adopt-release` explicitly rebinds an existing valid config to the
-  running release layout after verifying compiled pins. It updates only
-  release-scoped paths (backend/tunnel-client/launcher/manifest), preserves the
-  tunnel id, credential reference, audit path/history, mode, identity, limits,
-  operations and correspondence allowlist, writes 0600 `.pre-adopt-release`
-  backups, and never starts or enables the service. The prior release and
-  backups remain the explicit rollback path.
+  running release layout after verifying the gateway's compiled pins and the
+  same-release `mpm-mcp` executable. It updates only release-scoped paths
+  (backend/tunnel-client/launcher/manifest), preserves the tunnel id,
+  credential reference, audit path/history, mode, identity, limits,
+  operations and correspondence allowlist, stages both files before replacing
+  either, writes 0600 `.pre-adopt-release` backups, rolls back on failure,
+  leaves a fail-closed `.adopt-release-transaction` marker plus backups if
+  interrupted, and never starts or enables the service. The prior release and
+  backups remain the explicit rollback path. Ordinary `setup` never rewrites
+  an existing config's pinned manifest to another release, and conflicting
+  duplicate `--adopt-release` flags are refused before mutation.

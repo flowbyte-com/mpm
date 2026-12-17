@@ -32,6 +32,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/flowbyte-com/mpm-core/usererror"
@@ -93,76 +94,76 @@ var gatewayBoolFlags = map[string]bool{
 	"adopt-release": true, "help": true,
 }
 
+// parseGatewayFlags parses the delegated flag surface with Go flag semantics:
+// boolean flags accept bare form or =<bool> parsed by strconv.ParseBool, and
+// string flags accept --name value or --name=value. It rejects unknown flags,
+// unexpected positionals, invalid boolean values and conflicting duplicate
+// values BEFORE resolution or delegation can cause any mutation.
+func parseGatewayFlags(args []string) (map[string]string, error) {
+	values := map[string]string{}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			if i+1 < len(args) {
+				return nil, fmt.Errorf("unexpected positional argument %q", args[i+1])
+			}
+			break
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			return nil, fmt.Errorf("unexpected positional argument %q", a)
+		}
+		raw := a[1:]
+		if strings.HasPrefix(raw, "-") {
+			raw = raw[1:]
+		}
+		if raw == "" || strings.HasPrefix(raw, "-") {
+			return nil, fmt.Errorf("unknown flag %q", a)
+		}
+		name, value := raw, ""
+		hasEq := false
+		if j := strings.IndexByte(raw, '='); j >= 0 {
+			name, value, hasEq = raw[:j], raw[j+1:], true
+		}
+		if !gatewayFlags[name] {
+			return nil, fmt.Errorf("unknown flag %q", a)
+		}
+		if gatewayBoolFlags[name] {
+			if !hasEq {
+				value = "true"
+			} else {
+				b, err := strconv.ParseBool(value)
+				if err != nil {
+					return nil, fmt.Errorf("invalid boolean value %q for --%s", value, name)
+				}
+				if b {
+					value = "true"
+				} else {
+					value = "false"
+				}
+			}
+		} else if !hasEq {
+			if i+1 >= len(args) {
+				return nil, fmt.Errorf("--%s requires a value", name)
+			}
+			i++
+			value = args[i]
+		}
+		if prev, seen := values[name]; seen && prev != value {
+			return nil, fmt.Errorf("conflicting duplicate flag --%s values %q and %q", name, prev, value)
+		}
+		values[name] = value
+	}
+	return values, nil
+}
+
 // validateGatewayArgs checks only the flag surface. --config is deliberately
 // optional: the gateway sibling resolves its own stable per-user default from
 // the trusted installation, so this delegation layer never selects a config.
 func validateGatewayArgs(verb string, args []string) error {
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if !strings.HasPrefix(a, "-") {
-			return fmt.Errorf("unexpected positional argument %q for %s", a, verb)
-		}
-		name := strings.TrimLeft(a, "-")
-		hasValue := false
-		if j := strings.IndexByte(name, '='); j >= 0 {
-			name = name[:j]
-		} else {
-			hasValue = true
-		}
-		if !gatewayFlags[name] {
-			return fmt.Errorf("unknown flag %q for %s", a, verb)
-		}
-		if hasValue && !gatewayBoolFlags[name] {
-			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
-				return fmt.Errorf("%s requires a value", a)
-			}
-			i++
-		}
+	if _, err := parseGatewayFlags(args); err != nil {
+		return fmt.Errorf("%s: %v", verb, err)
 	}
 	return nil
-}
-
-// gatewayConfigFlag extracts an explicit --config value if present.
-func gatewayConfigFlag(args []string) (value string, present bool, err error) {
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if a == "--config" || a == "-config" {
-			if i+1 >= len(args) {
-				return "", true, fmt.Errorf("--config requires a value")
-			}
-			v := args[i+1]
-			i++
-			if present && v != value {
-				return "", true, fmt.Errorf("conflicting --config values %q and %q", value, v)
-			}
-			value, present = v, true
-			continue
-		}
-		for _, prefix := range []string{"--config=", "-config="} {
-			if strings.HasPrefix(a, prefix) {
-				v := strings.TrimPrefix(a, prefix)
-				if present && v != value {
-					return "", true, fmt.Errorf("conflicting --config values %q and %q", value, v)
-				}
-				value, present = v, true
-			}
-		}
-	}
-	return value, present, nil
-}
-
-func gatewayAdoptReleaseFlag(args []string) bool {
-	for _, a := range args {
-		for _, name := range []string{"--adopt-release", "-adopt-release"} {
-			if a == name {
-				return true
-			}
-			if v, ok := strings.CutPrefix(a, name+"="); ok {
-				return v == "" || v == "true" || v == "1"
-			}
-		}
-	}
-	return false
 }
 
 func defaultGatewayConfigPath() string {
@@ -332,10 +333,11 @@ func resolveGatewayExecutable(exe string, args []string) (string, error) {
 	siblingErr := regularExecutable(sibling)
 	siblingOK := siblingErr == nil
 
-	cfgValue, cfgPresent, err := gatewayConfigFlag(args[1:])
+	flags, err := parseGatewayFlags(args[1:])
 	if err != nil {
 		return "", err
 	}
+	cfgValue, cfgPresent := flags["config"]
 	configPath := ""
 	defaulted := false
 	if cfgPresent {
@@ -361,7 +363,7 @@ func resolveGatewayExecutable(exe string, args []string) (string, error) {
 		}
 	}
 
-	adopt := gatewayAdoptReleaseFlag(args[1:])
+	adopt := flags["adopt-release"] == "true"
 	if adopt {
 		if verb != "setup" {
 			return "", fmt.Errorf("--adopt-release is valid only with gateway setup")

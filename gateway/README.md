@@ -250,12 +250,20 @@ argv, written to config, echoed, or placed in logs or audit. OpenAI tunnel
 creation and restricted key issuance remain operator-controlled Platform steps.
 
 Approved components are discovered from the running executable's versioned
-release layout (`bin/`, `trusted/`), and the backend and tunnel-client are
-accepted only against the compiled-in pins. Hashing an arbitrary discovered
-binary never grants approval; a changed identity is refused. The derived launch
-manifest, private directories and pre-existing metadata-only audit file are
-created automatically from the verified layout. Setup is idempotent: a retry
-keeps an existing valid config, credential and audit history unchanged.
+release layout (`bin/`, `trusted/`): the same-release backend is
+the release `mpm-mcp` executable (legacy packaged releases that carry
+`trusted/mpm-mcp` remain
+usable), and the backend and official tunnel client are accepted only against
+the compiled-in pins. The build script stamps the exact same-release
+`mpm-mcp` digest and identity into the gateway's compiled backend pin; an
+unstamped module build has an empty pin and fails closed. `mpm-gateway
+version --json` reports the compiled gateway build identity, backend pin and
+official tunnel-client pin. Hashing an arbitrary discovered binary never
+grants approval; a changed identity is refused. The derived launch manifest,
+private directories and pre-existing metadata-only audit file are created
+automatically from the verified layout. Setup is idempotent: a retry keeps an
+existing valid config, credential and audit history unchanged. Ordinary setup
+on an existing config never rewrites its pinned manifest to another release.
 `--adopt-from PATH` explicitly migrates an existing approved config into the
 stable default location without replacing its secrets, audit history or
 approvals. A corrupt or untrusted existing config is never overwritten.
@@ -263,15 +271,20 @@ approvals. A corrupt or untrusted existing config is never overwritten.
 `setup --adopt-release` explicitly adopts the **running release layout** for
 an existing valid config (for example after installing a combined release
 while an older separately pinned gateway remains approved). It verifies the
-running release's approved assets against the compiled pins, updates only the
-release-scoped paths (`backend.binary`, `tunnel.client_executable`,
+running gateway's compiled pins and same-release `mpm-mcp` executable, updates only
+the release-scoped paths (`backend.binary`, `tunnel.client_executable`,
 `managed.launcher_path`, `managed.manifest_path`, `managed.config_path`),
 preserves the tunnel id, credential reference, audit path/history, mode,
-identity, limits, correspondence and permitted operations, writes
-`.pre-adopt-release` backups of the config and manifest (never overwriting
-existing rollback material), and never starts or enables the service. Rollback
+identity, limits, correspondence and permitted operations, stages new config
+and manifest files before replacing either, writes 0600 `.pre-adopt-release`
+backups (never overwriting existing rollback material), rolls back on failure
+and leaves a fail-closed `.adopt-release-transaction` marker plus preserved
+backups if interrupted. It never starts or enables the service. Rollback
 restores those backups and the previous release pointer; no automatic restart
-or repinning occurs.
+or repinning occurs. Conflicting duplicate `--adopt-release` flags, invalid
+boolean values and unexpected positional arguments are refused before
+mutation by both the MPM delegation layer and the gateway's direct `setup`
+parser.
 
 Setup never starts or enables the service. `doctor` checks the full preflight,
 and `status` reports process, local MCP readiness and remote tunnel

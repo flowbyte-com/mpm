@@ -1,10 +1,13 @@
 # Gateway consolidation into MPM (issue #315)
 
-**Status:** implementation on `feat/gateway-consolidation`, awaiting independent
-review. No merge, installation, deployment, activation change, live
-configuration change or old-repository archival performed.
+**Status:** implementation on `feat/gateway-consolidation` (PR #316), addressing
+the four independent-review blockers, awaiting delta review. No merge,
+installation, deployment, activation change, live configuration change or
+old-repository archival performed.
 
-**Commission:** Omega `msg-3532bf853ebdaff4` (manual execution authorised).
+**Commission:** Omega `msg-3532bf853ebdaff4` and delta correction commission
+`msg-d77b41959ba429f0`; independent review decision
+`5a0fd3c33d7f2eca` (REQUEST CHANGES).
 **Baselines:** MPM canonical main
 `5c6f424b56aa60957887c463ab6f56b6c3306b93` / tree
 `0b429b5822cb7a1ad2de123eec9c1c73d1d63c94`; gateway canonical main
@@ -23,29 +26,58 @@ configuration change or old-repository archival performed.
 
 ## Build, release packaging and lifecycle
 
-- `make build` builds `mpm-gateway` beside the core binaries using
-  `scripts/build-gateway-binary.sh` and the shared repository provenance.
-- Combined release bundles carry `bin/mpm-gateway` and `trusted/`:
-  `launch-sandbox.py` (from `gateway/scripts/launch-sandbox.py`),
-  `mpm-mcp` and `tunnel-client-official`. The latter two are copied only from
-  an explicit approved-assets directory (`MPM_GATEWAY_APPROVED_ASSETS` or
-  `--gateway-approved-assets`) and verified against the compiled pins in
-  `gateway/internal/version/version.go` by
-  `scripts/stage_gateway_trusted_assets.py`. Missing, substituted, symlinked
-  or malformed assets fail closed.
+- `make build` builds the same-release `mpm-mcp` backend and `mpm-gateway`
+  beside the core binaries using `scripts/build-gateway-binary.sh`. The
+  script verifies the backend's build identity, stamps its exact SHA-256 and
+  reported version into the gateway as compiled pins alongside the shared
+  repository version/commit/short-commit/dirty/build-type/built-at provenance,
+  and verifies the built gateway's `version --json` read-back. A direct
+  unstamped gateway-module build carries an empty backend pin and fails
+  closed.
+- Combined release bundles carry `bin/mpm-gateway`, the same-release
+  `bin/mpm-mcp` backend (no duplicate `trusted/mpm-mcp` asset), and
+  `trusted/{launch-sandbox.py,tunnel-client-official,gateway-release.json}`.
+  The sandbox launcher comes from `gateway/scripts/launch-sandbox.py`. The
+  official OpenAI tunnel client is an explicitly versioned v0.0.23 dependency:
+  `scripts/fetch_gateway_tunnel_client.py` deterministically acquires the
+  exact official release archive, verifies pinned archive/executable SHA-256
+  digests, extracts only the regular `tunnel-client` member and writes it
+  atomically (or accepts an explicit verified executable/archive path); no
+  credentials are used. `scripts/stage_gateway_trusted_assets.py` verifies
+  the candidate `bin/mpm-mcp` digest against the gateway binary's compiled
+  backend pin, verifies the tunnel client against source and compiled pins,
+  and writes the release-generated digest manifest
+  `trusted/gateway-release.json`. Missing, substituted, symlinked or
+  malformed inputs fail closed.
+- Default non-bundle `./install.sh` now stages the same `trusted/` assets into
+  `$PREFIX/trusted` through the same helper as the versioned bundle path;
+  `scripts/assemble-release-bundle.sh` and GoBuilder use the same staging
+  path, and the tagged release workflow explicitly fetches/verifies the
+  official tunnel client with no undefined repository variable or old-local-
+  release path. Shell and Go candidate validators require the gateway binary,
+  same-release backend, trusted launcher/tunnel assets and matching manifest;
+  pre-consolidation installed releases remain valid rollback targets.
 - `mpm gateway` delegation resolves a sibling `mpm-gateway`, or (when the
   sibling is absent) the operator config's `managed.manifest_path` manifest
   after verifying the manifest's `gateway_binary` SHA-256. A sibling/manifest
   mismatch is an ambiguity refusal for normal operations; `stop` remains
   available against the approved manifest and explicit
   `setup --adopt-release` selects the running release. No `PATH`, glob or
-  latest-release search is used.
+  latest-release search is used. Boolean adoption flags use Go parsing
+  semantics; invalid values, unexpected positional arguments and conflicting
+  duplicate flags are refused before delegation (and by the direct gateway
+  `setup` parser) before any mutation.
 - `mpm gateway setup --adopt-release` explicitly adopts a combined release's
-  layout for an existing valid configuration: verifies pins, updates only
-  release-scoped paths, preserves tunnel/credential/audit/identity/allowlist
-  settings, writes 0600 `.pre-adopt-release` config and manifest backups, and
-  never starts or enables the service. Restoring those backups and the
-  previous release pointer is the rollback path.
+  layout for an existing valid configuration, including a transition from an
+  older config's compiled pins: it verifies the running gateway's pins and
+  same-release `bin/mpm-mcp`, updates only release-scoped paths, preserves
+  tunnel/credential/audit/identity/allowlist settings, stages new config and
+  manifest files before replacing either, writes 0600 `.pre-adopt-release`
+  config/manifest backups, rolls back on failure and leaves a fail-closed
+  `.adopt-release-transaction` marker plus preserved backups if interrupted.
+  It never starts or enables the service; restoring backups and the previous
+  release pointer is the rollback path. Ordinary `setup` never rewrites an
+  existing config's pinned manifest to another release.
 - The gateway's separate executable, sealed launcher/sandbox, fixed Omega
   identity, 23-operation allowlist, metadata-only audit, credential-reference
   isolation and exact pins are preserved. Gateway #9 remote activation
@@ -55,18 +87,30 @@ configuration change or old-repository archival performed.
 
 - Root CI uses Go 1.27.5 and runs `make test-gateway` and
   `make test-gateway-race` in the gate job; the full integrated gates remain
-  the canonical 7-job workflow. Release workflow uses Go 1.27.5 and passes
-  `MPM_GATEWAY_APPROVED_ASSETS` from explicit repository configuration.
-- Tests cover: approved-assets staging success/refusal/symlinks/paths with
-  spaces; shell and Go bundle validation of `bin/mpm-gateway` and `trusted/`;
-  baseline-to-new CLI resolution (combined sibling, separately pinned
-  manifest, missing/tampered/ambiguous/paths with spaces); CLI/MCP forwarding
-  and no implicit activation; `--adopt-release` config/manifest/credential/
-  audit preservation, idempotence, backup restore and refusal on changed
-  assets; updated installer/updater/rollback fixtures; gateway module unit and
-  race suites.
-- No schema, migration, activation, scheduler, #314 cursor behavior change,
-  remote activation (#9) or unrelated cleanup was performed.
+  the canonical 7-job workflow. Release workflow uses Go 1.27.5, explicitly
+  fetches/verifies the official tunnel client v0.0.23 and passes it to the
+  assembler with no repository variable. Release-acceptance CI installs
+  bubblewrap so its real sealed-launcher integration test runs.
+- Tests cover: deterministic tunnel-client acquisition (local fixture HTTP,
+  archive verification and tampered/symlink/missing refusals); same-release
+  backend pin/version provenance with real `make build` artifacts; manifest
+  generation/matching and missing/tampered/symlinked asset refusals in both
+  shell and Go validators; default non-bundle installer trusted staging and
+  failure preservation; clean-checkout bundle assembly; baseline-to-new CLI
+  resolution (combined sibling, separately pinned manifest,
+  missing/tampered/ambiguous/paths with spaces); CLI/MCP forwarding and no
+  implicit activation; conflict/invalid boolean flag parsing including the
+  `--adopt-release --adopt-release=false` repro and reverse order;
+  `--adopt-release` config/manifest/credential/audit preservation, idempotence,
+  backup restore, changed-pin adoption, permission failures at manifest and
+  config writes leaving the prior pair intact, transaction-marker refusal and
+  ordinary-setup non-repin; updated installer/updater/rollback fixtures;
+  gateway module unit and race suites; real disposable gateway/backend path
+  proving versioned `check:v2` cursor delivery/continuation and legacy cursor
+  refusal.
+- No schema, migration, activation, scheduler, #314 backend behavior
+  regression, remote activation (#9), production config/service/credential
+  access or unrelated cleanup was performed.
 
 ## Production boundary
 

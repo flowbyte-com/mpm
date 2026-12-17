@@ -32,7 +32,7 @@ func newGuidedFixture(t *testing.T) guidedFixture {
 	}
 	files := map[string]string{
 		filepath.Join(bin, "mpm-gateway"):                "gateway fixture bytes",
-		filepath.Join(trusted, "mpm-mcp"):                "backend fixture bytes",
+		filepath.Join(bin, "mpm-mcp"):                    "backend fixture bytes",
 		filepath.Join(trusted, "launch-sandbox.py"):      "launcher fixture bytes",
 		filepath.Join(trusted, "tunnel-client-official"): "client fixture bytes",
 	}
@@ -60,7 +60,7 @@ func newGuidedFixture(t *testing.T) guidedFixture {
 		release: release,
 		exe:     filepath.Join(bin, "mpm-gateway"),
 		pins: install.Pins{
-			BackendSHA256:      sum(filepath.Join(trusted, "mpm-mcp")),
+			BackendSHA256:      sum(filepath.Join(bin, "mpm-mcp")),
 			TunnelClientSHA256: sum(filepath.Join(trusted, "tunnel-client-official")),
 		},
 		state: state, pilot: pilot,
@@ -245,7 +245,7 @@ func TestGuidedSetupRefusesChangedApprovalAndLiteralCredential(t *testing.T) {
 	f := newGuidedFixture(t)
 	o := f.options()
 	testCredential(&o, "sk-value")
-	backend := filepath.Join(f.release, "trusted", "mpm-mcp")
+	backend := filepath.Join(f.release, "bin", "mpm-mcp")
 	if err := os.WriteFile(backend, []byte("substituted backend"), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -321,7 +321,7 @@ func copyReleaseForTest(t *testing.T, srcRelease, dstRelease string) string {
 	t.Helper()
 	for _, rel := range []string{
 		"bin/mpm-gateway",
-		"trusted/mpm-mcp",
+		"bin/mpm-mcp",
 		"trusted/launch-sandbox.py",
 		"trusted/tunnel-client-official",
 	} {
@@ -376,7 +376,7 @@ func TestGuidedSetupAdoptReleasePreservesStateAndBacksUp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Backend.Binary != filepath.Join(newRelease, "trusted", "mpm-mcp") ||
+	if cfg.Backend.Binary != filepath.Join(newRelease, "bin", "mpm-mcp") ||
 		cfg.Tunnel.ClientExecutable != filepath.Join(newRelease, "trusted", "tunnel-client-official") ||
 		cfg.Managed.LauncherPath != filepath.Join(newRelease, "trusted", "launch-sandbox.py") ||
 		cfg.Managed.ConfigPath != first.ConfigPath ||
@@ -460,13 +460,213 @@ func TestGuidedSetupAdoptReleasePreservesStateAndBacksUp(t *testing.T) {
 	if err != nil {
 		t.Fatalf("restored pre-adoption config invalid: %v", err)
 	}
-	if restored.Backend.Binary != filepath.Join(old.release, "trusted", "mpm-mcp") ||
+	if restored.Backend.Binary != filepath.Join(old.release, "bin", "mpm-mcp") ||
 		restored.Tunnel.ClientExecutable != filepath.Join(old.release, "trusted", "tunnel-client-official") {
 		t.Fatalf("restored config did not return to the prior release paths: %+v", restored)
 	}
 	restoredManifest, _ := os.ReadFile(filepath.Join(old.state, "launch-manifest.json"))
 	if string(restoredManifest) != string(oldManifest) {
 		t.Fatal("restored manifest differs from the pre-adoption manifest")
+	}
+}
+
+func TestGuidedSetupAdoptReleaseHandlesChangedPinsExplicitly(t *testing.T) {
+	old := newGuidedFixture(t)
+	firstOpts := old.options()
+	testCredential(&firstOpts, "sk-adopt-new-pin")
+	first, err := GuidedSetup(firstOpts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldConfig, _ := os.ReadFile(first.ConfigPath)
+	oldManifest, _ := os.ReadFile(filepath.Join(old.state, "launch-manifest.json"))
+
+	// Build a distinct next release whose same-release backend bytes differ,
+	// so the new gateway's compiled pin differs from the old config's pin.
+	newRelease := filepath.Join(t.TempDir(), "next release with spaces")
+	newExe := copyReleaseForTest(t, old.release, newRelease)
+	newBackendBytes := []byte("next release backend fixture bytes")
+	newBackendPath := filepath.Join(newRelease, "bin", "mpm-mcp")
+	if err := os.WriteFile(newBackendPath, newBackendBytes, 0700); err != nil {
+		t.Fatal(err)
+	}
+	newBackendSum, err := install.Digest(newBackendPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newPins := install.Pins{
+		BackendSHA256:      newBackendSum,
+		TunnelClientSHA256: old.pins.TunnelClientSHA256,
+	}
+	if newBackendSum == old.pins.BackendSHA256 {
+		t.Fatal("fixture must change the backend digest")
+	}
+
+	adopt := firstOpts
+	adopt.Exe = newExe
+	adopt.AdoptRelease = true
+	adopt.pinsOverride = newPins
+	res, err := GuidedSetup(adopt)
+	if err != nil {
+		t.Fatalf("explicit adoption across changed pins failed closed unexpectedly: %v", err)
+	}
+	if res.Action != "adopted-release" {
+		t.Fatalf("adoption action = %s", res.Action)
+	}
+	cfg, err := config.Load(first.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Backend.Binary != newBackendPath || cfg.Backend.SHA256 != newBackendSum {
+		t.Fatalf("adopted config backend = %s/%s, want %s/%s", cfg.Backend.Binary, cfg.Backend.SHA256, newBackendPath, newBackendSum)
+	}
+	if cfg.Tunnel.ID != old.options().TunnelID || cfg.Identity.AgentID != "omega" || len(cfg.Operations) != 23 {
+		t.Fatalf("adoption changed preserved authority: %+v", cfg)
+	}
+	gotConfig, _ := os.ReadFile(first.ConfigPath + ".pre-adopt-release")
+	if string(gotConfig) != string(oldConfig) {
+		t.Fatal("pre-adoption config backup differs from old config")
+	}
+	gotManifest, _ := os.ReadFile(filepath.Join(old.state, "launch-manifest.json") + ".pre-adopt-release")
+	if string(gotManifest) != string(oldManifest) {
+		t.Fatal("pre-adoption manifest backup differs from old manifest")
+	}
+}
+
+func TestGuidedSetupOrdinarySetupDoesNotRepointManifest(t *testing.T) {
+	old := newGuidedFixture(t)
+	o := old.options()
+	testCredential(&o, "sk-ordinary-no-repin")
+	first, err := GuidedSetup(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldConfig, _ := os.ReadFile(first.ConfigPath)
+	oldManifestPath := filepath.Join(old.state, "launch-manifest.json")
+	oldManifest, _ := os.ReadFile(oldManifestPath)
+
+	newRelease := filepath.Join(t.TempDir(), "new installed release with spaces")
+	newExe := copyReleaseForTest(t, old.release, newRelease)
+	ordinary := old.options()
+	ordinary.Exe = newExe
+	ordinary.AdoptRelease = false
+	res, err := GuidedSetup(ordinary)
+	if err != nil {
+		t.Fatalf("ordinary setup on a same-pin config failed: %v", err)
+	}
+	if res.Action != "unchanged" {
+		t.Fatalf("ordinary setup action = %s, want unchanged", res.Action)
+	}
+	if got, _ := os.ReadFile(first.ConfigPath); string(got) != string(oldConfig) {
+		t.Fatal("ordinary setup rewrote the existing config")
+	}
+	if got, _ := os.ReadFile(oldManifestPath); string(got) != string(oldManifest) {
+		t.Fatal("ordinary setup rewrote the pinned launch manifest to another release")
+	}
+}
+
+func TestGuidedSetupAdoptReleasePermissionFailuresLeavePairIntact(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission-failure test requires non-root filesystem semantics")
+	}
+	for _, mode := range []string{"manifest-write", "config-write"} {
+		t.Run(mode, func(t *testing.T) {
+			old := newGuidedFixture(t)
+			o := old.options()
+			testCredential(&o, "sk-adopt-permission")
+			separateManifestDir := filepath.Join(t.TempDir(), "separate manifest dir")
+			o.OverrideManifest = filepath.Join(separateManifestDir, "launch-manifest.json")
+			first, err := GuidedSetup(o)
+			if err != nil {
+				t.Fatal(err)
+			}
+			configDir := filepath.Dir(first.ConfigPath)
+			manifestPath := o.OverrideManifest
+			manifestDir := filepath.Dir(manifestPath)
+			configBefore, _ := os.ReadFile(first.ConfigPath)
+			manifestBefore, _ := os.ReadFile(manifestPath)
+
+			newRelease := filepath.Join(t.TempDir(), "permission next release")
+			newExe := copyReleaseForTest(t, old.release, newRelease)
+			newBackendPath := filepath.Join(newRelease, "bin", "mpm-mcp")
+			if err := os.WriteFile(newBackendPath, []byte("different next backend bytes"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			newBackendSum, _ := install.Digest(newBackendPath)
+			adopt := o
+			adopt.OverrideManifest = ""
+			adopt.Exe = newExe
+			adopt.AdoptRelease = true
+			adopt.pinsOverride = install.Pins{
+				BackendSHA256:      newBackendSum,
+				TunnelClientSHA256: old.pins.TunnelClientSHA256,
+			}
+
+			readonlyDir := manifestDir
+			if mode == "config-write" {
+				readonlyDir = configDir
+			}
+			if err := os.Chmod(readonlyDir, 0500); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = os.Chmod(readonlyDir, 0700) }()
+			_, err = GuidedSetup(adopt)
+			if err == nil {
+				t.Fatalf("adoption with read-only %s unexpectedly succeeded", mode)
+			}
+			if got, _ := os.ReadFile(first.ConfigPath); string(got) != string(configBefore) {
+				t.Fatal("failed adoption changed the existing config")
+			}
+			if got, _ := os.ReadFile(manifestPath); string(got) != string(manifestBefore) {
+				t.Fatal("failed adoption changed the existing manifest")
+			}
+			for _, p := range []string{
+				manifestPath + ".adopt-release-transaction",
+				first.ConfigPath + ".adopt-release-transaction",
+				first.ConfigPath + ".pre-adopt-release",
+				manifestPath + ".pre-adopt-release",
+			} {
+				if _, err := os.Lstat(p); err == nil {
+					t.Fatalf("failed adoption left transaction/backup state at %s", p)
+				}
+			}
+			for _, dir := range []string{configDir, manifestDir} {
+				leftovers, _ := filepath.Glob(filepath.Join(dir, ".gateway-setup-*"))
+				if len(leftovers) != 0 {
+					t.Fatalf("failed adoption left staging files in %s: %v", dir, leftovers)
+				}
+			}
+		})
+	}
+}
+
+func TestGuidedSetupAdoptReleaseRefusesExistingTransactionMarker(t *testing.T) {
+	old := newGuidedFixture(t)
+	o := old.options()
+	testCredential(&o, "sk-adopt-marker")
+	first, err := GuidedSetup(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldConfig, _ := os.ReadFile(first.ConfigPath)
+	oldManifest, _ := os.ReadFile(filepath.Join(old.state, "launch-manifest.json"))
+	marker := first.ConfigPath + ".adopt-release-transaction"
+	if err := os.WriteFile(marker, []byte("{\"version\":1}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	newRelease := filepath.Join(t.TempDir(), "marker next release")
+	newExe := copyReleaseForTest(t, old.release, newRelease)
+	adopt := o
+	adopt.Exe = newExe
+	adopt.AdoptRelease = true
+	if _, err := GuidedSetup(adopt); err == nil || !strings.Contains(err.Error(), "unfinished adoption transaction marker") {
+		t.Fatalf("existing adoption marker not refused fail-closed: %v", err)
+	}
+	if got, _ := os.ReadFile(first.ConfigPath); string(got) != string(oldConfig) {
+		t.Fatal("marker refusal changed config")
+	}
+	if got, _ := os.ReadFile(filepath.Join(old.state, "launch-manifest.json")); string(got) != string(oldManifest) {
+		t.Fatal("marker refusal changed manifest")
 	}
 }
 
@@ -491,7 +691,7 @@ func TestGuidedSetupAdoptReleaseRefusesMissingOrChangedAssets(t *testing.T) {
 
 	newRelease := filepath.Join(t.TempDir(), "new release")
 	newExe := copyReleaseForTest(t, old.release, newRelease)
-	if err := os.WriteFile(filepath.Join(newRelease, "trusted", "mpm-mcp"), []byte("substituted"), 0700); err != nil {
+	if err := os.WriteFile(filepath.Join(newRelease, "bin", "mpm-mcp"), []byte("substituted"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	adopt := old.options()

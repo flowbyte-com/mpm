@@ -4,20 +4,24 @@ package version
 // Defaults when built without ldflags (dev builds). Release builds stamp
 // these via -X github.com/flowbyte-com/mpm-gateway/internal/version.X=...
 var (
-	Version = "0.1.0-dev"
-	Commit  = "unknown"
-	BuiltAt = "unknown"
+	Version     = "0.1.0-dev"
+	Commit      = "unknown"
+	ShortCommit = "unknown"
+	Dirty       = "unknown"
+	BuildType   = "development"
+	BuiltAt     = "unknown"
 )
 
 // BackendPinnedSHA256 is the pinned mpm-mcp backend digest this gateway
-// release was verified against. Updated per release by the build script
-// after doctor --verify-backend passes.
-const BackendPinnedSHA256 = "7305012058aeaaeb891944b1060fd4aa725f1792b2c583475ce9857c74179eb6"
+// release was built and verified against. It is stamped at build time from the
+// exact backend binary built from the same MPM source revision (see
+// scripts/build-gateway-binary.sh and internal/update GoBuilder); a direct
+// gateway-module build without that stamp has an empty pin and fails closed.
+var BackendPinnedSHA256 = ""
 
-// BackendPinnedVersion is the human-readable backend version string. RCN-003B1-I
-// re-pinned to an mpm-mcp built from approved MPM head 4fb716b after joint
-// integration found that the older 9f16bfc9 backend lost reference FTS hits.
-const BackendPinnedVersion = "0.1.0-dev+4fb716b15f00"
+// BackendPinnedVersion is the human-readable identity reported by the
+// same-release mpm-mcp backend at build time.
+var BackendPinnedVersion = ""
 
 // TunnelClientPinnedSHA256 is the independently accepted official OpenAI
 // tunnel-client executable digest (Linux amd64, v0.0.23). Guided setup uses

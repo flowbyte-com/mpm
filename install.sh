@@ -547,6 +547,67 @@ backup_raw_binary_if_present() {
     printf '%s\n' "$backup"
 }
 
+# Stage the gateway trusted assets for the DEFAULT (non-bundle) layout.
+#
+# A default install promotes bin/mpm-gateway and bin/mpm-mcp into $PREFIX/bin.
+# The gateway resolves its sandbox launcher and pinned official tunnel-client
+# dependency from the sibling trusted/ directory at $PREFIX/trusted, so the
+# default source install must stage those assets too — not only the versioned
+# bundle path. The staged directory is fully built and verified in a private
+# temporary directory, then swapped into place so a failure leaves the prior
+# trusted material untouched.
+phase_gateway_trusted() {
+    note "GATEWAY TRUSTED ASSETS"
+    install -d -m 0755 "$PREFIX"
+    local stage_root trusted backup=""
+    stage_root="$(mktemp -d "$PREFIX/.mpm-trusted-stage.XXXXXX")" || \
+        die "could not create a private staging directory under $PREFIX" 3
+    chmod 0755 "$stage_root"
+    if ! python3 "$PROJECT_ROOT/scripts/stage_gateway_trusted_assets.py" \
+            --source-root "$PROJECT_ROOT" \
+            --bundle "$PREFIX" \
+            --gateway-binary "$(build_dir)/mpm-gateway" \
+            --backend-binary "$(build_dir)/mpm-mcp" \
+            --trusted-dir "$stage_root"; then
+        rm -rf "$stage_root"
+        die "the gateway trusted assets could not be staged for the default install.
+Verify the built same-release mpm-mcp backend and the pinned official
+tunnel-client dependency (supply a verified local copy with
+MPM_GATEWAY_TUNNEL_CLIENT or MPM_GATEWAY_TUNNEL_CLIENT_ARCHIVE, or allow the
+helper to fetch and verify the official release). Nothing in $PREFIX/trusted
+was changed." 3
+    fi
+    trusted="$PREFIX/trusted"
+    if [ -L "$trusted" ]; then
+        rm -rf "$stage_root"
+        die "refusing to replace symlinked gateway trusted directory $trusted" 3
+    fi
+    if [ -e "$trusted" ]; then
+        if [ ! -d "$trusted" ]; then
+            rm -rf "$stage_root"
+            die "gateway trusted path $trusted exists but is not a directory" 3
+        fi
+        backup="$PREFIX/.mpm-trusted-previous.$$"
+        rm -rf "$backup"
+        if ! mv "$trusted" "$backup"; then
+            rm -rf "$stage_root"
+            die "could not preserve previous gateway trusted directory $trusted" 3
+        fi
+    fi
+    if ! mv "$stage_root" "$trusted"; then
+        rm -rf "$trusted" 2>/dev/null || true
+        if [ -n "$backup" ]; then
+            mv "$backup" "$trusted" 2>/dev/null || \
+                warn "could not restore previous trusted directory from $backup"
+        fi
+        die "could not commit gateway trusted assets to $trusted" 3
+    fi
+    if [ -n "$backup" ]; then
+        rm -rf "$backup" 2>/dev/null || warn "left previous trusted directory at $backup"
+    fi
+    log "  gateway trusted assets staged under $trusted (tunnel client, launcher, release manifest)"
+}
+
 phase_binaries() {
     note "BINARIES"
 
@@ -963,19 +1024,24 @@ nothing. Nothing was activated." 3
 
     # ---- gateway trusted assets and launcher ----
     #
-    # The gateway executable in bin/ is built from the imported nested module,
-    # but its compiled pins refer to the approved backend and tunnel client
-    # bytes that cannot be rebuilt from current source. Stage those exact
-    # approved bytes from MPM_GATEWAY_APPROVED_ASSETS (or an explicit path)
-    # and verify them against the compiled pins; fail closed if absent or
-    # substituted. The sandbox launcher comes from the imported gateway tree.
+    # The gateway executable in bin/ is built from the imported nested module
+    # with the same-release bin/mpm-mcp backend's exact digest stamped as its
+    # compiled backend pin. Stage the verified official tunnel-client
+    # dependency and the sandbox launcher from the imported gateway tree,
+    # verify the same-release backend against the gateway's compiled pin, and
+    # write trusted/gateway-release.json. With no explicit verified
+    # tunnel-client path/archive (MPM_GATEWAY_TUNNEL_CLIENT /
+    # MPM_GATEWAY_TUNNEL_CLIENT_ARCHIVE), the helper deterministically fetches
+    # the official versioned release. Missing, substituted, symlinked or
+    # malformed inputs fail closed.
     if ! rb_stage_gateway_trusted_assets "$PROJECT_ROOT" "$candidate"; then
         rm -rf "$candidate"
         die "the gateway trusted assets could not be staged into the candidate bundle.
-A combined release without the approved gateway backend/tunnel-client bytes and
-sandbox launcher cannot support mpm gateway setup/start. Export
-MPM_GATEWAY_APPROVED_ASSETS to the trusted/ directory of an approved gateway
-release and retry. Nothing was activated." 3
+A combined release without the verified official tunnel-client bytes and
+sandbox launcher cannot support mpm gateway setup/start. Supply a verified
+local copy with MPM_GATEWAY_TUNNEL_CLIENT (executable) or
+MPM_GATEWAY_TUNNEL_CLIENT_ARCHIVE (official v0.0.23 archive), or allow the
+helper to fetch and verify the official release. Nothing was activated." 3
     fi
 
     # ---- the build identity ----
@@ -1923,6 +1989,7 @@ mode_install() {
         phase_bundle
     else
         phase_binaries
+        phase_gateway_trusted
     fi
     phase_symlinks
     phase_data_dir
@@ -2103,13 +2170,21 @@ mode_uninstall() {
         fi
     done
 
-    # All five current-layout binaries under $PREFIX/bin/.
-    for bin in mpm mpm-mcp mpm-scheduler mpm-critic mpm-telemetry; do
+    # All installed default-layout binaries under $PREFIX/bin/.
+    for bin in mpm mpm-gateway mpm-mcp mpm-scheduler mpm-critic mpm-telemetry; do
         if [ -f "$PREFIX/bin/$bin" ]; then
             rm -f "$PREFIX/bin/$bin"
             log "  removed $PREFIX/bin/$bin"
         fi
     done
+
+    # Generated gateway trusted assets from the default install layout. A
+    # checkout's own gateway/ source tree is untouched; only the generated
+    # trusted/ directory carrying the gateway release manifest is removed.
+    if [ -f "$PREFIX/trusted/gateway-release.json" ] && [ ! -L "$PREFIX/trusted" ]; then
+        rm -rf "$PREFIX/trusted"
+        log "  removed $PREFIX/trusted"
+    fi
 
     # Legacy wrapper + mpm.real artefacts from older installs.
     for pat in "$PREFIX/bin/mpm.real" "$PREFIX/bin/mpm.pre-wrapper."*; do

@@ -125,7 +125,15 @@ func Discover(exe string, pins Pins) (*Layout, error) {
 		return nil, fmt.Errorf("install: trusted component directory missing: %s", trustedDir)
 	}
 
-	backend := filepath.Join(trustedDir, backendName)
+	// The consolidated release builds the backend from the same canonical
+	// source revision as the core binaries and carries it at bin/mpm-mcp;
+	// the gateway's compiled pin is stamped from that exact build. Older
+	// separately packaged releases carried trusted/mpm-mcp, so retain that
+	// path as the fallback when the same-release bin/mpm-mcp is absent.
+	backend := filepath.Join(releaseDir, binDirName, backendName)
+	if _, err := os.Lstat(backend); os.IsNotExist(err) {
+		backend = filepath.Join(trustedDir, backendName)
+	}
 	launcher := filepath.Join(trustedDir, launcherName)
 	client := filepath.Join(trustedDir, tunnelClientName)
 	for _, p := range []string{real, backend, launcher, client} {

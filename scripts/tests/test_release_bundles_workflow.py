@@ -55,6 +55,13 @@ class ReleaseBundlesWorkflowTest(unittest.TestCase):
         self.assertIn("config/runtime-assets.json", text)
         self.assertIn("host-asset declaration", text)
 
+    def test_fetches_and_verifies_official_tunnel_client_without_repo_variable(self):
+        text = WORKFLOW.read_text()
+        self.assertIn("scripts/fetch_gateway_tunnel_client.py", text)
+        self.assertIn("--gateway-tunnel-client", text)
+        self.assertNotIn("MPM_GATEWAY_APPROVED_ASSETS", text)
+        self.assertNotIn("vars.MPM_GATEWAY", text)
+
     def test_assembler_is_the_only_producer(self):
         text = WORKFLOW.read_text()
         self.assertIn("scripts/assemble-release-bundle.sh", text)
