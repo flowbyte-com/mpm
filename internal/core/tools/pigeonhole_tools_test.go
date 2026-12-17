@@ -1,7 +1,9 @@
 package tools
 
 import (
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -491,5 +493,82 @@ func TestPigeonholeToolSlice1CheckPeek(t *testing.T) {
 		if m["id"] == idLong && !pigeonToolNilPtr(m["read_at"]) {
 			t.Fatalf("peek recorded a read: %+v", m)
 		}
+	}
+}
+
+// TestPigeonholeToolCheckLegacyCursorRejectedAndVersioned pins the MCP
+// check surface at the cursor upgrade boundary: a legacy unversioned
+// ascending cursor is an actionable pigeonhole_invalid refusal, while a
+// fresh check issues a versioned check:v2 cursor (at most 128 bytes) that
+// walks every message exactly once.
+func TestPigeonholeToolCheckLegacyCursorRejectedAndVersioned(t *testing.T) {
+	dm := newTestDMForTools(t)
+	const project = "cpj-aaaaaaaaaaaaaaab"
+	pigeonToolsProject(t, dm, project)
+	db := dm.SQLDB()
+	for i := 1; i <= 25; i++ {
+		id := fmt.Sprintf("msg-%016x", i)
+		if _, err := db.Exec(`INSERT INTO pigeonhole_messages
+			(id, project_id, sender, recipient, subject, body, idempotency_key, created_at)
+			VALUES (?, ?, 'omega', 'delta', ?, 'body', ?, ?)`,
+			id, project, fmt.Sprintf("msg %d", i), id, int64(1000+i)); err != nil {
+			t.Fatalf("seed %s: %v", id, err)
+		}
+	}
+
+	// Exact baseline d377c34c ascending cursor for the 25-message fixture.
+	legacy := "MTAxMDptc2ctMDAwMDAwMDAwMDAwMDAwYQ"
+	bad := pigeonToolCall(t, dm, "check", map[string]interface{}{
+		"project_id": project, "address": "delta", "limit": 10, "cursor": legacy,
+	})
+	if bad["success"] != false || bad["reason"] != "pigeonhole_invalid" {
+		t.Fatalf("legacy cursor = %+v", bad)
+	}
+	msg, _ := bad["error"].(string)
+	if !strings.Contains(msg, "legacy unversioned check cursor") ||
+		!strings.Contains(msg, "restart from a fresh check without a cursor") {
+		t.Fatalf("legacy cursor refusal lacks actionable guidance: %q", msg)
+	}
+
+	cursor := ""
+	seen := map[string]bool{}
+	pages := 0
+	for {
+		if pages > 10 {
+			t.Fatal("versioned walk did not terminate")
+		}
+		params := map[string]interface{}{"project_id": project, "address": "delta", "limit": 10}
+		if cursor != "" {
+			params["cursor"] = cursor
+		}
+		page := pigeonToolCall(t, dm, "check", params)
+		if page["success"] != true {
+			t.Fatalf("check = %+v", page)
+		}
+		for _, raw := range page["messages"].([]interface{}) {
+			id := raw.(map[string]interface{})["id"].(string)
+			if seen[id] {
+				t.Fatalf("duplicate %s in versioned walk", id)
+			}
+			seen[id] = true
+		}
+		pages++
+		if page["truncated"] != true {
+			if page["next_cursor"] != "" {
+				t.Fatalf("final page carried cursor: %+v", page)
+			}
+			break
+		}
+		cursor, _ = page["next_cursor"].(string)
+		if len(cursor) == 0 || len(cursor) > 128 {
+			t.Fatalf("check cursor length=%d, want 1..128", len(cursor))
+		}
+		decoded, err := base64.RawURLEncoding.DecodeString(cursor)
+		if err != nil || !strings.HasPrefix(string(decoded), "check:v2:") {
+			t.Fatalf("check cursor %q is not versioned check:v2", cursor)
+		}
+	}
+	if pages != 3 || len(seen) != 25 {
+		t.Fatalf("versioned walk pages=%d unique=%d, want 3 and 25", pages, len(seen))
 	}
 }

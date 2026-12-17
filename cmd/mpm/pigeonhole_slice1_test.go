@@ -258,7 +258,7 @@ func TestPigeonholeSlice1CLIMCPParityAndPagination(t *testing.T) {
 	}
 
 	// Gateway-compatible pagination on 105 messages: default limit returns
-	// the newest 20; the original untagged cursor reaches all 105 with a
+	// the newest 20; the versioned cursor reaches all 105 with a
 	// full final page and no duplicates/loss.
 	firstDefault := cliCheck("--project", project, "--address", "alpha", "--json")
 	dm := firstDefault["messages"].([]interface{})
@@ -275,11 +275,16 @@ func TestPigeonholeSlice1CLIMCPParityAndPagination(t *testing.T) {
 		t.Fatalf("page 1 of 105 = len %d metadata %+v", len(p1Msgs), p1)
 	}
 	cursor, _ := p1["next_cursor"].(string)
+	if len(cursor) > 128 {
+		t.Fatalf("check cursor is %d bytes, want at most 128", len(cursor))
+	}
 	rawCursor, err := base64.RawURLEncoding.DecodeString(cursor)
 	if err != nil {
 		t.Fatalf("cursor is not base64url: %v", err)
 	}
-	if strings.Split(string(rawCursor), ":")[0] != "1006" {
+	if parts := strings.Split(string(rawCursor), ":"); len(parts) != 4 ||
+		parts[0] != "check" || parts[1] != "v2" || parts[2] != "1006" ||
+		parts[3] != slice1MsgID(1006) {
 		t.Fatalf("cursor payload = %q", rawCursor)
 	}
 	p2 := cliCheck("--project", project, "--address", "alpha", "--limit", "100", "--cursor", cursor, "--json")
@@ -315,5 +320,152 @@ func TestPigeonholeSlice1CLIMCPParityAndPagination(t *testing.T) {
 	}
 	if p2["counts"].(map[string]interface{})["total"] != float64(105) {
 		t.Fatalf("alpha counts = %+v", p2["counts"])
+	}
+}
+
+// TestPigeonholeSlice1LegacyCursorRejectionCLIMCPParity is the CLI/MCP
+// parity regression for the cursor upgrade boundary. It seeds the exact
+// 25-message fixture from the independent review, presents the baseline
+// d377c34c untagged ascending cursor through both surfaces, and requires
+// the same fail-closed pigeonhole_invalid refusal with actionable restart
+// guidance before any pagination occurs. A fresh check then issues a
+// versioned check:v2 cursor (at most 128 bytes) that both surfaces accept
+// and that reaches every message exactly once.
+func TestPigeonholeSlice1LegacyCursorRejectionCLIMCPParity(t *testing.T) {
+	const project = "cpj-aaaaaaaaaaaaaaab"
+	ws := pigeonWorkspace(t, project)
+	db, err := sql.Open("sqlite3", filepath.Join(ws, "src", "db", "mpm.db")+"?_busy_timeout=5000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	for i := 1; i <= 25; i++ {
+		slice1SeedRow(t, db, slice1MsgID(i), project, "omega", "delta",
+			fmt.Sprintf("msg %d", i), "b", nil, int64(1000+i), nil, nil)
+	}
+
+	// Baseline d377c34c generated this cursor from its first ascending page
+	// (rows ...0001..000a, limit 10): base64url("1010:msg-000000000000000a").
+	legacy := "MTAxMDptc2ctMDAwMDAwMDAwMDAwMDAwYQ"
+	rawLegacy, err := base64.RawURLEncoding.DecodeString(legacy)
+	if err != nil || string(rawLegacy) != "1010:"+slice1MsgID(10) {
+		t.Fatalf("legacy baseline cursor fixture drifted: %q, %v", rawLegacy, err)
+	}
+
+	cliOut, errOut, code := pigeonRun(t, ws, "pigeonhole", "check",
+		"--project", project, "--address", "delta", "--limit", "10",
+		"--cursor", legacy, "--json")
+	if code == 0 {
+		t.Fatalf("CLI accepted legacy ascending cursor: %s %s", cliOut, errOut)
+	}
+	cliErr := pigeonJSON(t, cliOut)
+	mcpCall := func(action string, params map[string]interface{}) map[string]interface{} {
+		t.Helper()
+		encoded, err := json.Marshal(map[string]interface{}{"action": action, "params": params})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, errOut, code := pigeonRun(t, ws, "call", "mpm_pigeonhole", "--payload", string(encoded))
+		if code != 0 {
+			t.Fatalf("MCP %s: rc=%d %s %s", action, code, out, errOut)
+		}
+		return pigeonJSON(t, out)
+	}
+	mcpErr := mcpCall("check", map[string]interface{}{
+		"project_id": project, "address": "delta", "limit": 10, "cursor": legacy,
+	})
+	if cliErr["success"] != false || mcpErr["success"] != false ||
+		cliErr["reason"] != "pigeonhole_invalid" || mcpErr["reason"] != "pigeonhole_invalid" {
+		t.Fatalf("legacy cursor refusal = CLI %+v MCP %+v", cliErr, mcpErr)
+	}
+	if !reflect.DeepEqual(cliErr, mcpErr) {
+		t.Fatalf("CLI/MCP legacy refusal diverged:\nCLI=%+v\nMCP=%+v", cliErr, mcpErr)
+	}
+	refusal, _ := cliErr["error"].(string)
+	if !strings.Contains(refusal, "legacy unversioned check cursor") ||
+		!strings.Contains(refusal, "restart from a fresh check without a cursor") {
+		t.Fatalf("legacy refusal lacks actionable restart guidance: %q", refusal)
+	}
+
+	// Restarting from a fresh check works on both surfaces and issues a
+	// versioned cursor bounded well under the gateway's 128-byte limit.
+	cliFreshOut, errOut, code := pigeonRun(t, ws, "pigeonhole", "check",
+		"--project", project, "--address", "delta", "--limit", "10", "--json")
+	if code != 0 {
+		t.Fatalf("fresh CLI check: rc=%d %s %s", code, cliFreshOut, errOut)
+	}
+	cliFresh := pigeonJSON(t, cliFreshOut)
+	if cliFresh["truncated"] != true || cliFresh["count"] != float64(10) {
+		t.Fatalf("fresh check first page = %+v", cliFresh)
+	}
+	cursor, _ := cliFresh["next_cursor"].(string)
+	if len(cursor) == 0 || len(cursor) > 128 {
+		t.Fatalf("fresh check cursor length=%d, want 1..128", len(cursor))
+	}
+	rawCursor, err := base64.RawURLEncoding.DecodeString(cursor)
+	if err != nil || !strings.HasPrefix(string(rawCursor), "check:v2:") {
+		t.Fatalf("fresh check cursor %q is not a versioned check:v2 cursor", cursor)
+	}
+	seen := map[string]bool{}
+	addPage := func(page map[string]interface{}) {
+		t.Helper()
+		for _, raw := range page["messages"].([]interface{}) {
+			id := raw.(map[string]interface{})["id"].(string)
+			if seen[id] {
+				t.Fatalf("duplicate message %s in fresh walk", id)
+			}
+			seen[id] = true
+		}
+	}
+	addPage(cliFresh)
+	if cliFresh["messages"].([]interface{})[0].(map[string]interface{})["id"] != slice1MsgID(25) ||
+		cliFresh["messages"].([]interface{})[9].(map[string]interface{})["id"] != slice1MsgID(16) {
+		t.Fatalf("fresh first page order = %+v", cliFresh["messages"])
+	}
+	mcpFresh := mcpCall("check", map[string]interface{}{
+		"project_id": project, "address": "delta", "limit": 10,
+	})
+	if !reflect.DeepEqual(cliFresh, mcpFresh) {
+		t.Fatalf("CLI/MCP fresh check diverged:\nCLI=%+v\nMCP=%+v", cliFresh, mcpFresh)
+	}
+	for {
+		cliNextOut, errOut, code := pigeonRun(t, ws, "pigeonhole", "check",
+			"--project", project, "--address", "delta", "--limit", "10",
+			"--cursor", cursor, "--json")
+		if code != 0 {
+			t.Fatalf("CLI continuation: rc=%d %s %s", code, cliNextOut, errOut)
+		}
+		cliNext := pigeonJSON(t, cliNextOut)
+		mcpNext := mcpCall("check", map[string]interface{}{
+			"project_id": project, "address": "delta", "limit": 10, "cursor": cursor,
+		})
+		if !reflect.DeepEqual(cliNext, mcpNext) {
+			t.Fatalf("CLI/MCP cursor continuation diverged:\nCLI=%+v\nMCP=%+v", cliNext, mcpNext)
+		}
+		addPage(cliNext)
+		if cliNext["truncated"] != true {
+			if cliNext["next_cursor"] != "" {
+				t.Fatalf("final page carried cursor: %+v", cliNext)
+			}
+			break
+		}
+		nextCursor, _ := cliNext["next_cursor"].(string)
+		if len(nextCursor) == 0 || len(nextCursor) > 128 {
+			t.Fatalf("continuation cursor length=%d, want 1..128", len(nextCursor))
+		}
+		decoded, err := base64.RawURLEncoding.DecodeString(nextCursor)
+		if err != nil || !strings.HasPrefix(string(decoded), "check:v2:") {
+			t.Fatalf("continuation cursor %q is not a versioned check:v2 cursor", nextCursor)
+		}
+		cursor = nextCursor
+	}
+	if len(seen) != 25 {
+		t.Fatalf("fresh versioned walk saw %d unique messages, want 25", len(seen))
+	}
+	for i := 1; i <= 25; i++ {
+		if !seen[slice1MsgID(i)] {
+			t.Fatalf("fresh versioned walk omitted %s", slice1MsgID(i))
+		}
 	}
 }

@@ -551,9 +551,21 @@ func receipt(m *Message, duplicate bool) *SendResult {
 
 // ── check, read, ack, address ─────────────────────────────────────────────
 
-// cursor is the opaque base64url form of `<created_at>:<id>`.
+// checkCursorPrefix versions the newest-first check cursor. The pre-upgrade
+// ascending check issued an untagged base64url("<created_at>:<id>") cursor;
+// flipping the traversal direction made that legacy cursor indistinguishable
+// from a descending one, so a legacy cursor is now refused instead of being
+// silently reinterpreted.
+const (
+	checkCursorPrefix       = "check:v2:"
+	legacyCheckCursorDetail = "legacy unversioned check cursor is incompatible with newest-first ordering; restart from a fresh check without a cursor and use the versioned next_cursor it returns"
+)
+
+// cursor is the opaque base64url form of
+// `check:v2:<created_at>:<id>`, a versioned newest-first position.
 func encodeCursor(createdAt int64, id string) string {
-	return base64.RawURLEncoding.EncodeToString([]byte(strconv.FormatInt(createdAt, 10) + ":" + id))
+	raw := checkCursorPrefix + strconv.FormatInt(createdAt, 10) + ":" + id
+	return base64.RawURLEncoding.EncodeToString([]byte(raw))
 }
 
 func decodeCursor(cursor string) (int64, string, error) {
@@ -564,15 +576,28 @@ func decodeCursor(cursor string) (int64, string, error) {
 	if err != nil {
 		return 0, "", invalidf("invalid cursor")
 	}
-	parts := strings.SplitN(string(raw), ":", 2)
-	if len(parts) != 2 || !ValidMessageID(parts[1]) {
-		return 0, "", invalidf("invalid cursor")
+	decoded := string(raw)
+	if after, ok := strings.CutPrefix(decoded, checkCursorPrefix); ok {
+		parts := strings.Split(after, ":")
+		if len(parts) != 2 || !ValidMessageID(parts[1]) {
+			return 0, "", invalidf("invalid cursor")
+		}
+		createdAt, err := strconv.ParseInt(parts[0], 10, 64)
+		if err != nil || createdAt <= 0 {
+			return 0, "", invalidf("invalid cursor")
+		}
+		return createdAt, parts[1], nil
 	}
-	createdAt, err := strconv.ParseInt(parts[0], 10, 64)
-	if err != nil || createdAt <= 0 {
-		return 0, "", invalidf("invalid cursor")
+	// The old ascending backend (and the unreleased unversioned descending
+	// head) issued base64url("<created_at>:<msg-id>"). Reject that exact
+	// legacy shape fail-closed with restart guidance; never apply it to the
+	// descending keyset. Any other shape is simply invalid.
+	if parts := strings.Split(decoded, ":"); len(parts) == 2 && ValidMessageID(parts[1]) {
+		if createdAt, err := strconv.ParseInt(parts[0], 10, 64); err == nil && createdAt > 0 {
+			return 0, "", invalidf("%s", legacyCheckCursorDetail)
+		}
 	}
-	return createdAt, parts[1], nil
+	return 0, "", invalidf("invalid cursor")
 }
 
 // checkStateClause maps a requested view to its SQL predicate and canonical
@@ -633,6 +658,8 @@ func mailboxCountsQuery(db *sql.DB, projectID, address string) (MailboxCounts, e
 // snapshots. Continuation returns only rows strictly older than that key,
 // so a page walk never repeats or drops an older eligible message; new
 // arrivals that sort before the cursor are discovered by a fresh check.
+// Check cursors are versioned; a legacy unversioned cursor is refused
+// fail-closed with restart-from-fresh-check guidance.
 func (s *Store) Check(p CheckParams) (*CheckPage, error) {
 	if !ValidProjectID(p.ProjectID) {
 		return nil, invalidf("project_id must be a cpj- id")

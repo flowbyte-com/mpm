@@ -285,15 +285,20 @@ func TestCheckPaginationNewestFirstIdenticalTimestampsAndFullFinalPage(t *testin
 		if page.NextCursor == "" {
 			t.Fatal("truncated page carried no cursor")
 		}
-		// The check cursor keeps its original untagged base64url form.
+		// The check cursor is a versioned base64url
+		// `check:v2:<created_at>:<id>` position.
 		raw, err := base64.RawURLEncoding.DecodeString(page.NextCursor)
 		if err != nil {
 			t.Fatalf("cursor is not base64url: %v", err)
 		}
 		parts := strings.Split(string(raw), ":")
 		last := page.Messages[len(page.Messages)-1]
-		if len(parts) != 2 || parts[0] != "1000" || parts[1] != last.ID {
+		if len(parts) != 4 || parts[0] != "check" || parts[1] != "v2" ||
+			parts[2] != "1000" || parts[3] != last.ID {
 			t.Fatalf("cursor %q does not encode %+v", string(raw), last)
+		}
+		if len(page.NextCursor) > 128 {
+			t.Fatalf("check cursor is %d bytes, want at most 128", len(page.NextCursor))
 		}
 		cursor = page.NextCursor
 	}
@@ -454,6 +459,111 @@ func TestCheckPaginationOver100AndConcurrentArrivalContract(t *testing.T) {
 		msgID(204), msgID(203), msgID(202), msgID(201),
 	}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("fresh check after arrivals = %v, want %v", got, want)
+	}
+}
+
+// TestCheckCursorUpgradeRejectsLegacyAscending walks the exact
+// baseline-to-head cursor upgrade boundary. Baseline d377c34c issued the
+// untagged ascending cursor base64url("1010:msg-000000000000000a") for the
+// 25-message fixture below; head b5358c3e silently reinterpreted that cursor
+// as a descending position, returning 9 already-seen rows with
+// truncated:false and omitting the 15 unseen rows. The legacy cursor must
+// now fail closed with restart guidance, and a fresh versioned walk must
+// reach every row exactly once.
+func TestCheckCursorUpgradeRejectsLegacyAscending(t *testing.T) {
+	s, dm, _ := histStore(t)
+	testProject(t, dm, projHist)
+	db := dm.SQLDB()
+
+	for i := 1; i <= 25; i++ {
+		insertStateRow(t, db, msgID(i), projHist, "omega", "delta",
+			fmt.Sprintf("msg %d", i), "b", nil, int64(1000+i), nil, nil)
+	}
+
+	legacyRaw := "1010:" + msgID(10)
+	legacyCursor := base64.RawURLEncoding.EncodeToString([]byte(legacyRaw))
+	if legacyCursor != "MTAxMDptc2ctMDAwMDAwMDAwMDAwMDAwYQ" {
+		t.Fatalf("legacy baseline cursor fixture drifted: %q", legacyCursor)
+	}
+
+	before := rowSnapshot(t, db)
+	page, err := s.Check(CheckParams{
+		ProjectID: projHist, Address: "delta", Limit: 10, Cursor: legacyCursor,
+	})
+	if page != nil || !IsCode(err, CodeInvalid) {
+		t.Fatalf("legacy ascending cursor returned page %+v, err %v; want fail-closed invalid", page, err)
+	}
+	if !strings.Contains(err.Error(), "legacy unversioned check cursor") ||
+		!strings.Contains(err.Error(), "restart from a fresh check without a cursor") {
+		t.Fatalf("legacy cursor refusal lacks actionable restart guidance: %v", err)
+	}
+	// Any other well-formed legacy unversioned position is refused the same way.
+	otherLegacy := base64.RawURLEncoding.EncodeToString([]byte("1001:" + msgID(1)))
+	if page, err := s.Check(CheckParams{
+		ProjectID: projHist, Address: "delta", Limit: 10, Cursor: otherLegacy,
+	}); page != nil || !IsCode(err, CodeInvalid) ||
+		!strings.Contains(err.Error(), "restart from a fresh check without a cursor") {
+		t.Fatalf("other legacy cursor returned page %+v, err %v", page, err)
+	}
+	// Other operations' cursors remain operation-scoped and invalid for check.
+	sentCursor := encodeListCursor(cursorSent, 1010, msgID(10))
+	if page, err := s.Check(CheckParams{
+		ProjectID: projHist, Address: "delta", Limit: 10, Cursor: sentCursor,
+	}); page != nil || !IsCode(err, CodeInvalid) {
+		t.Fatalf("sent cursor on check returned page %+v, err %v", page, err)
+	}
+	badVersion := base64.RawURLEncoding.EncodeToString([]byte("check:v3:1010:" + msgID(10)))
+	if page, err := s.Check(CheckParams{
+		ProjectID: projHist, Address: "delta", Limit: 10, Cursor: badVersion,
+	}); page != nil || !IsCode(err, CodeInvalid) {
+		t.Fatalf("unknown check cursor version returned page %+v, err %v", page, err)
+	}
+
+	// Restarting from a fresh check works: versioned cursors walk all 25
+	// messages newest first with no repeats or omissions and stay well
+	// inside the gateway's 128-byte opaque cursor bound.
+	cursor := ""
+	var got []string
+	pages := 0
+	for {
+		if pages > 10 {
+			t.Fatal("fresh versioned walk did not terminate")
+		}
+		p, err := s.Check(CheckParams{
+			ProjectID: projHist, Address: "delta", Limit: 10, Cursor: cursor,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, messageIDs(p.Messages)...)
+		pages++
+		if !p.Truncated {
+			if p.NextCursor != "" {
+				t.Fatalf("final page carried cursor: %+v", p)
+			}
+			break
+		}
+		if len(p.NextCursor) > 128 {
+			t.Fatalf("check cursor is %d bytes, want at most 128", len(p.NextCursor))
+		}
+		decoded, err := base64.RawURLEncoding.DecodeString(p.NextCursor)
+		if err != nil || !strings.HasPrefix(string(decoded), "check:v2:") {
+			t.Fatalf("check cursor %q is not a versioned check:v2 position", p.NextCursor)
+		}
+		cursor = p.NextCursor
+	}
+	if pages != 3 || len(got) != 25 {
+		t.Fatalf("fresh walk pages=%d rows=%d, want 3 and 25", pages, len(got))
+	}
+	for i, id := range got {
+		if want := msgID(25 - i); id != want {
+			t.Fatalf("fresh walk[%d]=%s, want %s", i, id, want)
+		}
+	}
+
+	// The refusal is pure observation: no row changed.
+	if after := rowSnapshot(t, db); !reflect.DeepEqual(before, after) {
+		t.Fatalf("check with legacy cursor mutated state:\nbefore=%v\nafter=%v", before, after)
 	}
 }
 

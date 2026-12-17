@@ -668,6 +668,9 @@ a runtime or triggers execution.
            Ordinary check defaults to outstanding (unacknowledged), aliases
            --state unacked, and reports whole-mailbox split counts for the four
            read/ack state combinations plus new_mail, outstanding and unread.
+           Check cursors are versioned positions; a legacy unversioned cursor
+           is refused with pigeonhole_invalid: discard it and restart from a
+           fresh check without --cursor.
   read     fetch one message and record first-read attribution
              --id <msg-id> --address <addr> [--json]
   ack      explicitly confirm receipt (once)

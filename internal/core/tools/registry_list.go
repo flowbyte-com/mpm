@@ -1139,7 +1139,7 @@ Use when: you need to leave an addressed message for another stable agent addres
 						"since":          {"type": "number", "description": "check filter: inclusive lower bound on created_at in unix seconds; negative is invalid."},
 						"max_preview_bytes":{"type": "number", "description": "peek preview bound: default 1024, maximum 8192 bytes, UTF-8-safe; larger values clamp, negative is invalid."},
 						"limit":          {"type": "number", "description": "Page size. check/sent/history: default 20, maximum 100; conversation: default 50, maximum 100. Larger values clamp; negative is invalid."},
-						"cursor":         {"type": "string", "description": "An opaque next_cursor from the previous page. Cursors are operation-scoped: sent, history and conversation refuse a cursor issued by another operation; check keeps its original format."}
+						"cursor":         {"type": "string", "description": "An opaque next_cursor from the previous page, at most 128 bytes. Cursors are operation-scoped: sent, history and conversation refuse a cursor issued by another operation and keep their existing kind-tagged formats. check issues versioned check:v2 descending cursors and refuses a legacy unversioned check cursor fail-closed with restart-from-fresh-check guidance."}
 					},
 					"additionalProperties": false
 				}

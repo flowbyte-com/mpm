@@ -3459,9 +3459,28 @@ Lists are newest first (`created_at DESC, id DESC`); a conversation is
 chronological (`created_at ASC, id ASC`). The id is the stable tie-breaker,
 so equal-second timestamps or a clock change may place a parent after its
 child; `root_id` is authoritative and page one is not guaranteed to start
-with the root row. Cursors are operation-scoped base64url positions, not
-authenticated tokens and not frozen snapshots; the `check` cursor keeps its
-original untagged `<created_at>:<id>` format.
+with the root row. `sent`, `history` and `conversation` cursors remain the
+operation-scoped base64url `<kind>:<created_at>:<id>` positions, not
+authenticated tokens and not frozen snapshots. The newest-first `check`
+cursor is versioned: base64url `check:v2:<created_at>:<id>`, an opaque
+position of at most 66 bytes (inside the gateway's 128-byte opaque-cursor
+bound). A legacy unversioned `check` cursor — base64url
+`<created_at>:<id>`, issued by the pre-upgrade ascending backend or an
+unversioned descending build — is rejected fail-closed with
+`pigeonhole_invalid` and guidance to discard it and restart from a fresh
+`check` without a cursor; it is never reinterpreted as a descending
+position. A cursor issued by another operation remains invalid for `check`
+and vice versa.
+
+A `check` walk in progress across an upgrade must restart from a fresh
+`check` without a cursor. A gateway/backend pinned to an older mpm release
+continues to serve its old ascending `check` and legacy unversioned cursors
+until separately deployed; source changes alone do not update a pinned
+gateway. The original `check` JSON fields (`project_id`, `address`,
+`messages`, `count`, `next_cursor`, `truncated`) stay wire-compatible with
+the additive `state`/`counts`, but callers must not carry an old backend's
+cursor into an upgraded backend or assume newest-first ordering from an
+unmodified pinned backend.
 
 `check` pagination is a newest-first keyset walk. Its cursor names the last
 row already returned, and continuation returns only rows strictly lower in
