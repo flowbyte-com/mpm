@@ -94,7 +94,7 @@ func NewRouter() *CommandRouter {
 		"lesson":     {Name: "lesson", Description: "Manage lessons", MinArgs: 1},
 		"memory":     {Name: "memory", Description: "Manage memories", MinArgs: 1},
 		"assignment": {Name: "assignment", Description: "Manage assignments (inbox|show|history|deliver|claim|delegate|record-review|handoff|create-project|create-root|record-approval)", MinArgs: 1, Help: printAssignmentHelp},
-		"pigeonhole": {Name: "pigeonhole", Description: "Durable project-scoped addressed correspondence (send|check|read|ack|reply|address|sent|history|show|conversation)", MinArgs: 1, Help: printPigeonholeHelp},
+		"pigeonhole": {Name: "pigeonhole", Description: "Durable project-scoped addressed correspondence (send|check|read|ack|reply|address|sent|history|show|conversation|peek)", MinArgs: 1, Help: printPigeonholeHelp},
 
 		// Pigeonholes 003 — persistent, framework-neutral agent orientation.
 		"orientation": {Name: "orientation", Description: "Persistent, framework-neutral agent orientation (configure|list|revoke|resolve)", MinArgs: 1, Help: printOrientationHelp},
@@ -972,7 +972,7 @@ var commandsWithSubcommandDispatch = map[string]bool{
 	"work":        true, // status|show|clear|promote|item
 	"session":     true, // add|search|show|shred|list
 	"assignment":  true, // inbox|show|history|deliver|claim|delegate|handoff
-	"pigeonhole":  true, // send|check|read|ack|reply|address|sent|history|show|conversation
+	"pigeonhole":  true, // send|check|read|ack|reply|address|sent|history|show|conversation|peek
 	"orientation": true, // configure|list|revoke|resolve
 	"engineering": true, // publish
 	"handoff":     true, // write|read|list|shred
@@ -1077,7 +1077,7 @@ var subcommandHelpOwners = map[string]bool{
 	"pigeonhole send": true, "pigeonhole check": true, "pigeonhole read": true,
 	"pigeonhole ack": true, "pigeonhole reply": true, "pigeonhole address": true,
 	"pigeonhole sent": true, "pigeonhole history": true,
-	"pigeonhole show": true, "pigeonhole conversation": true,
+	"pigeonhole show": true, "pigeonhole conversation": true, "pigeonhole peek": true,
 	// Pigeonholes 003: each verb short-circuits on a help token before
 	// opening a database.
 	"orientation configure": true, "orientation list": true,
@@ -1494,7 +1494,7 @@ var opsSubcommandDescs = []struct {
 	{"lesson", "Lesson operations"},
 	{"session", "Session operations"},
 	{"assignment", "Assignment operations — inbox, deliver, claim, delegate, review, operator gate"},
-	{"pigeonhole", "Durable project-scoped addressed correspondence — send, check, read, ack, reply, address, sent, history, show, conversation"},
+	{"pigeonhole", "Durable project-scoped addressed correspondence — send, check, read, ack, reply, address, sent, history, show, conversation, peek"},
 	{"orientation", "Persistent, framework-neutral agent orientation — configure, list, revoke, resolve"},
 	{"memory", "Memory operations"},
 	{"reference", "Reference library"},

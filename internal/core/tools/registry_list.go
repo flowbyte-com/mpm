@@ -1118,25 +1118,28 @@ Authority boundary: creating a project, creating a root and recording an operato
 	{
 		Name: "mpm_pigeonhole",
 		Description: `Durable, project-scoped addressed correspondence (Pigeonholes 002).
-Use when: you need to leave an addressed message for another stable agent address in the same project, to check your own inbox at session start, or to reconstruct correspondence you already sent or acknowledged. A message is correspondence, not authority: no action creates an assignment, claims a lease, creates an attempt, approves a merge, launches a runtime or triggers execution. There is no broadcast, multi-recipient send, delete, import/export or host-file action. Call check at session start rather than polling; check is pure and does not mark messages read. read records first-read attribution; ack explicitly confirms receipt and is not assignment acceptance. sent lists what you sent with the recipient's read/ack status; history lists acknowledged incoming mail; show returns a full message to its SENDER only and never marks it read; conversation traverses the reply_to thread (envelopes only, never bodies) and is bounded by depth and a total node budget. All four are query-only: they never mark read, acknowledge or mutate. The stable address is (project_id, address) and is independent of session, process, framework, model and provider. Addresses are caller-supplied labels in a single-operator trust domain, not authenticated identities.`,
+Use when: you need to leave an addressed message for another stable agent address in the same project, to check your own inbox at session start, or to reconstruct correspondence you already sent or acknowledged. A message is correspondence, not authority: no action creates an assignment, claims a lease, creates an attempt, approves a merge, launches a runtime or triggers execution. There is no broadcast, multi-recipient send, delete, import/export or host-file action. Call check at session start rather than polling; check is pure and does not mark messages read. check lists newest first with deterministic pagination, returns whole-mailbox split counts for all four read/ack combinations and optional state/sender/subject/reference/since filters. peek returns metadata plus a bounded non-consuming body preview (default 1024, max 8192 bytes, explicit body_truncated) scoped to exact project_id/address and never changes read/ack state. read records first-read attribution; ack explicitly confirms receipt and is not assignment acceptance. sent lists what you sent with the recipient's read/ack status; history lists acknowledged incoming mail; show returns a full message to its SENDER only and never marks it read; conversation traverses the reply_to thread (envelopes only, never bodies) and is bounded by depth and a total node budget. The query-only actions never mark read, acknowledge or mutate. The stable address is (project_id, address) and is independent of session, process, framework, model and provider. Addresses are caller-supplied labels in a single-operator trust domain, not authenticated identities.`,
 		Schema: json.RawMessage(`{
 			"type": "object",
 			"properties": {
-				"action": {"type": "string", "enum": ["send","check","read","ack","reply","address","sent","history","show","conversation"]},
+				"action": {"type": "string", "enum": ["send","check","read","ack","reply","address","sent","history","show","conversation","peek"]},
 				"params": {
 					"type": "object",
 					"properties": {
-						"project_id":     {"type": "string", "description": "Exact cpj- project id. Required by send, check, address, sent and history."},
-						"sender":         {"type": "string", "description": "The caller-supplied sender label. Required by send and reply."},
+						"project_id":     {"type": "string", "description": "Exact cpj- project id. Required by send, check, address, sent, history and peek (exact project scope)."},
+						"sender":         {"type": "string", "description": "The caller-supplied sender label. Required by send and reply; optional exact sender filter for check."},
 						"recipient":      {"type": "string", "description": "The caller-supplied recipient label. Required by send."},
-						"subject":        {"type": "string", "description": "1..200 UTF-8 bytes and not whitespace-only. Required by send; optional for reply (defaults to Re: <original subject>)."},
+						"subject":        {"type": "string", "description": "1..200 UTF-8 bytes and not whitespace-only. Required by send; optional for reply (defaults to Re: <original subject>); optional ASCII case-insensitive substring filter for check."},
 						"body":           {"type": "string", "description": "Message body, at most 65536 bytes. A body or a reference is required."},
-						"reference":      {"type": "string", "description": "An opaque pointer (issue URL, mpm:// URI, file/log path). MPM never fetches or resolves it. A body or a reference is required."},
+						"reference":      {"type": "string", "description": "An opaque pointer (issue URL, mpm:// URI, file/log path). MPM never fetches or resolves it. A body or a reference is required; optional exact reference filter for check."},
 						"idempotency_key":{"type": "string", "description": "1..128 bytes and not whitespace-only. Required by send and reply; identical retries return the same durable receipt, conflicts are refused."},
-						"message_id":     {"type": "string", "description": "A msg- message id. Required by read, ack, reply, show and conversation."},
-						"address":        {"type": "string", "description": "The caller-supplied mailbox label. Required by check, read, ack, address, sent, history, show and conversation."},
+						"message_id":     {"type": "string", "description": "A msg- message id. Required by read, ack, reply, show, conversation and peek."},
+						"address":        {"type": "string", "description": "The caller-supplied mailbox label. Required by check, read, ack, address, sent, history, show, conversation and peek; peek requires the address be a participant in the exact project."},
+						"state":          {"type": "string", "description": "check view: outstanding (default; alias unacked), unread, or an exact read/ack combination unread_unacknowledged, read_unacknowledged, unread_acknowledged, read_acknowledged."},
+						"since":          {"type": "number", "description": "check filter: inclusive lower bound on created_at in unix seconds; negative is invalid."},
+						"max_preview_bytes":{"type": "number", "description": "peek preview bound: default 1024, maximum 8192 bytes, UTF-8-safe; larger values clamp, negative is invalid."},
 						"limit":          {"type": "number", "description": "Page size. check/sent/history: default 20, maximum 100; conversation: default 50, maximum 100. Larger values clamp; negative is invalid."},
-						"cursor":         {"type": "string", "description": "An opaque next_cursor from the previous page. Cursors are operation-scoped: sent, history and conversation refuse a cursor issued by another operation."}
+						"cursor":         {"type": "string", "description": "An opaque next_cursor from the previous page. Cursors are operation-scoped: sent, history and conversation refuse a cursor issued by another operation; check keeps its original format."}
 					},
 					"additionalProperties": false
 				}

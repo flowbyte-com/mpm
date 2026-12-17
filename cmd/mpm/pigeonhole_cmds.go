@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -50,11 +51,13 @@ func handlePigeonhole(args []string) int {
 		return runPigeonholeVerb(rest, pigeonholeShowVerb)
 	case "conversation":
 		return runPigeonholeVerb(rest, pigeonholeConversationVerb)
+	case "peek":
+		return runPigeonholeVerb(rest, pigeonholePeekVerb)
 	case "help", "-h", "--help":
 		printPigeonholeHelp()
 		return 0
 	default:
-		usererror.Error("mpm pigeonhole: unknown verb %q (available: send, check, read, ack, reply, address, sent, history, show, conversation)", sub)
+		usererror.Error("mpm pigeonhole: unknown verb %q (available: send, check, read, ack, reply, address, sent, history, show, conversation, peek)", sub)
 		return 1
 	}
 }
@@ -77,6 +80,11 @@ type pigeonholeFlags struct {
 	limit          int
 	limitSet       bool
 	cursor         string
+	state          string
+	since          int64
+	sinceSet       bool
+	maxPreview     int
+	maxPreviewSet  bool
 }
 
 // pigeonholeVerbFn runs one verb against the shared service.
@@ -221,6 +229,32 @@ func parsePigeonholeFlags(args []string) (*pigeonholeFlags, error) {
 				return nil, err
 			}
 			f.cursor = v
+		case "--state":
+			v, err := take()
+			if err != nil {
+				return nil, err
+			}
+			f.state = v
+		case "--since":
+			v, err := take()
+			if err != nil {
+				return nil, err
+			}
+			n, err := strconv.ParseInt(v, 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("--since must be an integer (unix seconds), got %q", v)
+			}
+			f.since, f.sinceSet = n, true
+		case "--max-preview-bytes":
+			v, err := take()
+			if err != nil {
+				return nil, err
+			}
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				return nil, fmt.Errorf("--max-preview-bytes must be an integer, got %q", v)
+			}
+			f.maxPreview, f.maxPreviewSet = n, true
 		default:
 			return nil, fmt.Errorf("unknown flag: %s", arg)
 		}
@@ -295,11 +329,20 @@ func pigeonholeCheckVerb(store *pigeonhole.Store, f *pigeonholeFlags) (interface
 	if f.limitSet {
 		limit = f.limit
 	}
+	since := int64(0)
+	if f.sinceSet {
+		since = f.since
+	}
 	page, err := store.Check(pigeonhole.CheckParams{
 		ProjectID: f.projectID,
 		Address:   f.address,
 		Limit:     limit,
 		Cursor:    f.cursor,
+		State:     f.state,
+		Sender:    f.from,
+		Subject:   f.subject,
+		Reference: f.reference,
+		Since:     since,
 	})
 	if err != nil {
 		return nil, err
@@ -308,11 +351,26 @@ func pigeonholeCheckVerb(store *pigeonhole.Store, f *pigeonholeFlags) (interface
 		"success":     true,
 		"project_id":  page.ProjectID,
 		"address":     page.Address,
+		"state":       page.State,
 		"messages":    page.Messages,
 		"count":       page.Count,
 		"next_cursor": page.NextCursor,
 		"truncated":   page.Truncated,
+		"counts":      pigeonholeCountsMap(page.Counts),
 	}, nil
+}
+
+func pigeonholeCountsMap(c pigeonhole.MailboxCounts) map[string]interface{} {
+	return map[string]interface{}{
+		"total":                 c.Total,
+		"new_mail":              c.NewMail,
+		"outstanding":           c.Outstanding,
+		"unread":                c.Unread,
+		"unread_unacknowledged": c.UnreadUnacknowledged,
+		"read_unacknowledged":   c.ReadUnacknowledged,
+		"unread_acknowledged":   c.UnreadAcknowledged,
+		"read_acknowledged":     c.ReadAcknowledged,
+	}
 }
 
 func pigeonholeReadVerb(store *pigeonhole.Store, f *pigeonholeFlags) (interface{}, error) {
@@ -372,6 +430,7 @@ func pigeonholeAddressVerb(store *pigeonhole.Store, f *pigeonholeFlags) (interfa
 		"address":      res.Address,
 		"project_live": res.ProjectLive,
 		"outstanding":  res.Outstanding,
+		"counts":       pigeonholeCountsMap(res.Counts),
 	}, nil
 }
 
@@ -427,6 +486,32 @@ func pigeonholeConversationVerb(store *pigeonhole.Store, f *pigeonholeFlags) (in
 	})
 }
 
+func pigeonholePeekVerb(store *pigeonhole.Store, f *pigeonholeFlags) (interface{}, error) {
+	maxPreview := 0
+	if f.maxPreviewSet {
+		maxPreview = f.maxPreview
+	}
+	res, err := store.Peek(pigeonhole.PeekParams{
+		ProjectID:       f.projectID,
+		Address:         f.address,
+		MessageID:       f.messageID,
+		MaxPreviewBytes: maxPreview,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return map[string]interface{}{
+		"success":        true,
+		"project_id":     res.ProjectID,
+		"address":        res.Address,
+		"message":        res.Message,
+		"body_preview":   res.BodyPreview,
+		"body_bytes":     res.BodyBytes,
+		"preview_bytes":  res.PreviewBytes,
+		"body_truncated": res.BodyTruncated,
+	}, nil
+}
+
 // renderPigeonhole prints the human form. The empty inbox is exactly
 // "GTFO"; JSON and MCP never contain that literal. The Pigeonholes 002
 // views are not inboxes and deliberately print explicit prose instead of
@@ -470,6 +555,21 @@ func renderPigeonhole(out interface{}) int {
 		}
 		return 0
 	case map[string]interface{}:
+		if preview, ok := v["body_preview"].(string); ok {
+			if msg, ok := v["message"].(pigeonhole.PeekMessage); ok {
+				fmt.Printf("%s  %s -> %s\n", msg.ID, msg.Sender, msg.Recipient)
+				fmt.Printf("subject: %s\n", msg.Subject)
+				if msg.Reference != nil {
+					fmt.Printf("reference: %s\n", *msg.Reference)
+				}
+				fmt.Printf("created: %s\n", formatPigeonholeTime(msg.CreatedAt))
+			}
+			fmt.Printf("preview: %v of %v bytes (truncated=%v)\n", v["preview_bytes"], v["body_bytes"], v["body_truncated"])
+			if preview != "" {
+				fmt.Println(preview)
+			}
+			return 0
+		}
 		if page, ok := v["messages"].([]pigeonhole.Envelope); ok {
 			if len(page) == 0 {
 				fmt.Println("GTFO")
@@ -477,6 +577,11 @@ func renderPigeonhole(out interface{}) int {
 			}
 			for _, e := range page {
 				fmt.Printf("%s  %-16s  %s  (%s)\n", e.ID, e.Sender, e.Subject, formatPigeonholeTime(e.CreatedAt))
+			}
+			if c, ok := v["counts"].(map[string]interface{}); ok {
+				fmt.Printf("outstanding=%v  unread=%v  new_mail=%v  read_unacknowledged=%v  unread_acknowledged=%v  read_acknowledged=%v\n",
+					c["outstanding"], c["unread"], c["new_mail"], c["read_unacknowledged"],
+					c["unread_acknowledged"], c["read_acknowledged"])
 			}
 			return 0
 		}
@@ -555,9 +660,14 @@ a runtime or triggers execution.
              --project <cpj-id> --from <addr> --to <addr> --subject <text>
              [--body <text> | --body-file <path>] [--reference <ptr>]
              --idempotency-key <key> [--json]
-  check    list unacknowledged envelopes (read-only; never marks read)
+  check    list inbox envelopes newest first (read-only; never marks read)
              --project <cpj-id> --address <addr>
+             [--state <outstanding|unread|unread_unacknowledged|read_unacknowledged|unread_acknowledged|read_acknowledged>]
+             [--from <addr>] [--subject <text>] [--reference <ptr>] [--since <unix-seconds>]
              [--limit N] [--cursor <opaque>] [--json]
+           Ordinary check defaults to outstanding (unacknowledged), aliases
+           --state unacked, and reports whole-mailbox split counts for the four
+           read/ack state combinations plus new_mail, outstanding and unread.
   read     fetch one message and record first-read attribution
              --id <msg-id> --address <addr> [--json]
   ack      explicitly confirm receipt (once)
@@ -581,12 +691,17 @@ a runtime or triggers execution.
            reconstruct the thread around one message, oldest first
              --id <msg-id> --address <addr>
              [--limit N] [--cursor <opaque>] [--json]
+  peek     preview one message body without marking read or acknowledging
+             --project <cpj-id> --address <participant> --id <msg-id>
+             [--max-preview-bytes N] [--json]
+           Default preview 1024 bytes, maximum 8192, UTF-8-safe; JSON reports
+           body_preview, body_bytes, preview_bytes and body_truncated.
 
 The empty human inbox prints exactly: GTFO
 JSON and MCP return an empty typed "messages" array and never GTFO.
-sent, history and conversation are query-only views of the same rows:
-they never mark read, acknowledge or mutate. An empty one prints explicit
-prose, not GTFO, because it is not an inbox.
+check, peek, sent, history, show and conversation are query-only views of
+the same rows: they never mark read, acknowledge or mutate. An empty
+non-check view prints explicit prose, not GTFO, because it is not an inbox.
 The address is a caller-supplied label in the existing single-operator
 trust domain; it is not authenticated identity.`)
 	return 0

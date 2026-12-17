@@ -100,6 +100,44 @@ func validateSend(p SendParams) error {
 	return validateKey(p.IdempotencyKey)
 }
 
+// truncatePreviewBytes truncates s to at most limit UTF-8 bytes without
+// splitting a rune. A limit smaller than the first rune yields the empty
+// string (still valid UTF-8); the explicit BodyTruncated boolean reports
+// the omission, so previews never exceed their byte bound.
+func truncatePreviewBytes(s string, limit int) string {
+	if len(s) <= limit {
+		return s
+	}
+	if limit <= 0 {
+		return ""
+	}
+	prev := 0
+	for i := range s {
+		if i == 0 {
+			continue
+		}
+		if i > limit {
+			return s[:prev]
+		}
+		prev = i
+	}
+	return s[:prev]
+}
+
+// escapeLike escapes LIKE wildcard and escape characters for a substring
+// filter using ESCAPE '\'.
+func escapeLike(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch r {
+		case '\\', '%', '_':
+			b.WriteRune('\\')
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
 // truncateSubjectBytes truncates s to at most limit UTF-8 bytes without
 // splitting a rune. The result is never empty if s is not.
 func truncateSubjectBytes(s string, limit int) string {
@@ -537,8 +575,64 @@ func decodeCursor(cursor string) (int64, string, error) {
 	return createdAt, parts[1], nil
 }
 
-// Check lists unacknowledged envelopes in stable (created_at, id) order.
-// It is pure: never read, ack, delete or mutate.
+// checkStateClause maps a requested view to its SQL predicate and canonical
+// name. The four combination views are mutually exclusive; outstanding
+// (alias unacked) and unread are the two explicit grouped views.
+func checkStateClause(state string) (canonical, clause string, err error) {
+	switch state {
+	case "", CheckStateOutstanding, "unacked":
+		return CheckStateOutstanding, " AND acknowledged_at IS NULL", nil
+	case CheckStateUnread:
+		return CheckStateUnread, " AND read_at IS NULL", nil
+	case CheckStateUnreadUnacknowledged:
+		return CheckStateUnreadUnacknowledged, " AND read_at IS NULL AND acknowledged_at IS NULL", nil
+	case CheckStateReadUnacknowledged:
+		return CheckStateReadUnacknowledged, " AND read_at IS NOT NULL AND acknowledged_at IS NULL", nil
+	case CheckStateUnreadAcknowledged:
+		return CheckStateUnreadAcknowledged, " AND read_at IS NULL AND acknowledged_at IS NOT NULL", nil
+	case CheckStateReadAcknowledged:
+		return CheckStateReadAcknowledged, " AND read_at IS NOT NULL AND acknowledged_at IS NOT NULL", nil
+	default:
+		return "", "", invalidf("state must be outstanding (or unacked), unread, unread_unacknowledged, read_unacknowledged, unread_acknowledged or read_acknowledged")
+	}
+}
+
+// mailboxCountsQuery computes the whole exact-(project, address) mailbox
+// split by read and acknowledgement state. SQLite SUM over an empty set
+// returns NULL, so every aggregate is wrapped in COALESCE.
+func mailboxCountsQuery(db *sql.DB, projectID, address string) (MailboxCounts, error) {
+	var c MailboxCounts
+	var uu, ru, ua, ra int
+	err := db.QueryRow(`SELECT COUNT(*),
+			COALESCE(SUM(CASE WHEN read_at IS NULL AND acknowledged_at IS NULL THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN read_at IS NOT NULL AND acknowledged_at IS NULL THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN read_at IS NULL AND acknowledged_at IS NOT NULL THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN read_at IS NOT NULL AND acknowledged_at IS NOT NULL THEN 1 ELSE 0 END), 0)
+		FROM pigeonhole_messages
+		WHERE project_id = ? AND recipient = ?`,
+		projectID, address).Scan(&c.Total, &uu, &ru, &ua, &ra)
+	if err != nil {
+		return MailboxCounts{}, fmt.Errorf("pigeonhole: count mailbox states: %w", err)
+	}
+	c.UnreadUnacknowledged = uu
+	c.ReadUnacknowledged = ru
+	c.UnreadAcknowledged = ua
+	c.ReadAcknowledged = ra
+	c.NewMail = uu
+	c.Outstanding = uu + ru
+	c.Unread = uu + ua
+	return c, nil
+}
+
+// Check lists inbox envelopes newest first (created_at DESC, id DESC) with
+// a deterministic id tie-breaker. It is pure: never read, ack, delete or
+// mutate. The default state is outstanding (unacknowledged); explicit
+// states expose unread and all four read/ack combinations.
+//
+// Cursors are keyset positions naming the last returned row, not frozen
+// snapshots. Continuation returns only rows strictly older than that key,
+// so a page walk never repeats or drops an older eligible message; new
+// arrivals that sort before the cursor are discovered by a fresh check.
 func (s *Store) Check(p CheckParams) (*CheckPage, error) {
 	if !ValidProjectID(p.ProjectID) {
 		return nil, invalidf("project_id must be a cpj- id")
@@ -548,6 +642,22 @@ func (s *Store) Check(p CheckParams) (*CheckPage, error) {
 	}
 	if p.Limit < 0 {
 		return nil, invalidf("limit must not be negative")
+	}
+	if len([]byte(p.Sender)) > MaxAddressBytes {
+		return nil, invalidf("sender filter must be at most %d bytes", MaxAddressBytes)
+	}
+	if len([]byte(p.Subject)) > MaxSubjectBytes {
+		return nil, invalidf("subject filter must be at most %d bytes", MaxSubjectBytes)
+	}
+	if len([]byte(p.Reference)) > MaxReferenceBytes {
+		return nil, invalidf("reference filter must be at most %d bytes", MaxReferenceBytes)
+	}
+	if p.Since < 0 {
+		return nil, invalidf("since must not be negative")
+	}
+	canonicalState, stateClause, err := checkStateClause(p.State)
+	if err != nil {
+		return nil, err
 	}
 	limit := p.Limit
 	if limit == 0 {
@@ -561,15 +671,32 @@ func (s *Store) Check(p CheckParams) (*CheckPage, error) {
 		return nil, err
 	}
 
-	query := `SELECT id, sender, subject, created_at, reply_to, read_at
+	query := `SELECT id, sender, subject, created_at, reply_to, read_at, read_by,
+			acknowledged_at, acknowledged_by
 		FROM pigeonhole_messages
-		WHERE project_id = ? AND recipient = ? AND acknowledged_at IS NULL`
+		WHERE project_id = ? AND recipient = ?` + stateClause
 	args := []interface{}{p.ProjectID, p.Address}
 	if afterID != "" {
-		query += ` AND (created_at > ? OR (created_at = ? AND id > ?))`
+		query += ` AND (created_at < ? OR (created_at = ? AND id < ?))`
 		args = append(args, afterAt, afterAt, afterID)
 	}
-	query += ` ORDER BY created_at ASC, id ASC LIMIT ?`
+	if p.Sender != "" {
+		query += ` AND sender = ?`
+		args = append(args, p.Sender)
+	}
+	if p.Subject != "" {
+		query += ` AND subject LIKE ? ESCAPE '\'`
+		args = append(args, "%"+escapeLike(p.Subject)+"%")
+	}
+	if p.Reference != "" {
+		query += ` AND reference = ?`
+		args = append(args, p.Reference)
+	}
+	if p.Since > 0 {
+		query += ` AND created_at >= ?`
+		args = append(args, p.Since)
+	}
+	query += ` ORDER BY created_at DESC, id DESC LIMIT ?`
 	args = append(args, limit+1)
 
 	rows, err := s.db.SQLDB().Query(query, args...)
@@ -581,23 +708,22 @@ func (s *Store) Check(p CheckParams) (*CheckPage, error) {
 	page := &CheckPage{
 		ProjectID: p.ProjectID,
 		Address:   p.Address,
+		State:     canonicalState,
 		Messages:  make([]Envelope, 0, limit),
 	}
 	for rows.Next() {
 		var e Envelope
-		var replyTo sql.NullString
-		var readAt sql.NullInt64
-		if err := rows.Scan(&e.ID, &e.Sender, &e.Subject, &e.CreatedAt, &replyTo, &readAt); err != nil {
+		var replyTo, readBy, ackBy sql.NullString
+		var readAt, ackAt sql.NullInt64
+		if err := rows.Scan(&e.ID, &e.Sender, &e.Subject, &e.CreatedAt, &replyTo,
+			&readAt, &readBy, &ackAt, &ackBy); err != nil {
 			return nil, fmt.Errorf("pigeonhole: scan inbox: %w", err)
 		}
-		if replyTo.Valid {
-			v := replyTo.String
-			e.ReplyTo = &v
-		}
-		if readAt.Valid {
-			v := readAt.Int64
-			e.ReadAt = &v
-		}
+		e.ReplyTo = nullStringPtr(replyTo)
+		e.ReadAt = nullIntPtr(readAt)
+		e.ReadBy = nullStringPtr(readBy)
+		e.AcknowledgedAt = nullIntPtr(ackAt)
+		e.AcknowledgedBy = nullStringPtr(ackBy)
 		page.Messages = append(page.Messages, e)
 	}
 	if err := rows.Err(); err != nil {
@@ -610,6 +736,11 @@ func (s *Store) Check(p CheckParams) (*CheckPage, error) {
 		page.NextCursor = encodeCursor(last.CreatedAt, last.ID)
 	}
 	page.Count = len(page.Messages)
+	counts, err := mailboxCountsQuery(s.db.SQLDB(), p.ProjectID, p.Address)
+	if err != nil {
+		return nil, err
+	}
+	page.Counts = counts
 	return page, nil
 }
 
@@ -729,19 +860,16 @@ func (s *Store) Address(projectID, address string) (*AddressStatus, error) {
 	if err != nil {
 		return nil, fmt.Errorf("pigeonhole: read project: %w", err)
 	}
-	var outstanding int
-	if err := s.db.SQLDB().QueryRow(
-		`SELECT COUNT(*) FROM pigeonhole_messages
-		  WHERE project_id = ? AND recipient = ? AND acknowledged_at IS NULL`,
-		projectID, address,
-	).Scan(&outstanding); err != nil {
-		return nil, fmt.Errorf("pigeonhole: count outstanding: %w", err)
+	counts, err := mailboxCountsQuery(s.db.SQLDB(), projectID, address)
+	if err != nil {
+		return nil, err
 	}
 	return &AddressStatus{
 		ProjectID:   projectID,
 		Address:     address,
 		ProjectLive: !deleted.Valid,
-		Outstanding: outstanding,
+		Outstanding: counts.Outstanding,
+		Counts:      counts,
 	}, nil
 }
 
@@ -762,19 +890,11 @@ func (s *Store) Hint(projectID, address string) (*Hint, error) {
 	if err != nil {
 		return nil, err
 	}
-	var outstanding int
-	if err := s.db.SQLDB().QueryRow(
-		`SELECT COUNT(*) FROM pigeonhole_messages
-		  WHERE project_id = ? AND recipient = ? AND acknowledged_at IS NULL`,
-		projectID, address,
-	).Scan(&outstanding); err != nil {
-		return nil, fmt.Errorf("pigeonhole: count outstanding hint: %w", err)
-	}
 	hint := &Hint{
 		Checked:        true,
 		ProjectID:      projectID,
 		Address:        address,
-		Unacknowledged: outstanding,
+		Unacknowledged: page.Counts.Outstanding,
 		Messages:       make([]Envelope, 0, MaxHintMessages),
 		Truncated:      len(page.Messages) > MaxHintMessages,
 	}
@@ -785,4 +905,63 @@ func (s *Store) Hint(projectID, address string) (*Hint, error) {
 		hint.Messages = append(hint.Messages, e)
 	}
 	return hint, nil
+}
+
+// Peek returns one message's metadata plus a bounded UTF-8-safe body
+// preview without recording read or acknowledgement. It is exact
+// (project_id, address) scoped: the message must belong to the project and
+// the address must be its sender or recipient. It never mutates any row.
+func (s *Store) Peek(p PeekParams) (*PeekResult, error) {
+	if !ValidProjectID(p.ProjectID) {
+		return nil, invalidf("project_id must be a cpj- id")
+	}
+	if !validAddress(p.Address) {
+		return nil, invalidf("address must be 1..%d bytes", MaxAddressBytes)
+	}
+	if !ValidMessageID(p.MessageID) {
+		return nil, invalidf("message_id must be a msg- id")
+	}
+	if p.MaxPreviewBytes < 0 {
+		return nil, invalidf("max_preview_bytes must not be negative")
+	}
+	previewLimit := p.MaxPreviewBytes
+	if previewLimit == 0 {
+		previewLimit = DefaultPreviewBytes
+	}
+	if previewLimit > MaxPreviewBytes {
+		previewLimit = MaxPreviewBytes
+	}
+
+	m, err := getMessageDB(s.db.SQLDB(), p.MessageID)
+	if err != nil {
+		return nil, err
+	}
+	if m == nil || m.ProjectID != p.ProjectID ||
+		(p.Address != m.Sender && p.Address != m.Recipient) {
+		return nil, notFound("no message is visible to that project and address")
+	}
+	preview := truncatePreviewBytes(m.Body, previewLimit)
+	return &PeekResult{
+		Success:   true,
+		ProjectID: p.ProjectID,
+		Address:   p.Address,
+		Message: PeekMessage{
+			ID:             m.ID,
+			ProjectID:      m.ProjectID,
+			Sender:         m.Sender,
+			Recipient:      m.Recipient,
+			Subject:        m.Subject,
+			Reference:      m.Reference,
+			ReplyTo:        m.ReplyTo,
+			CreatedAt:      m.CreatedAt,
+			ReadAt:         m.ReadAt,
+			ReadBy:         m.ReadBy,
+			AcknowledgedAt: m.AcknowledgedAt,
+			AcknowledgedBy: m.AcknowledgedBy,
+		},
+		BodyPreview:   preview,
+		BodyBytes:     len([]byte(m.Body)),
+		PreviewBytes:  len([]byte(preview)),
+		BodyTruncated: len([]byte(m.Body)) > previewLimit,
+	}, nil
 }

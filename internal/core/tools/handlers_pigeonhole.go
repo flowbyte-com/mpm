@@ -19,8 +19,9 @@ import (
 	"github.com/flowbyte-com/mpm-core/pigeonhole"
 )
 
-// handleMpmPigeonhole dispatches the ten correspondence actions: the six
-// lifecycle verbs and the four query-only history views.
+// handleMpmPigeonhole dispatches the eleven correspondence actions: the
+// six lifecycle verbs, the four query-only history views and the bounded,
+// non-consuming peek preview.
 func handleMpmPigeonhole(dm mpminternal.CoreDB, _ mpminternal.ActiveContext, payload map[string]interface{}) (interface{}, error) {
 	params, err := extractParamsOrFail("mpm_pigeonhole", payload)
 	if err != nil {
@@ -55,11 +56,20 @@ func handleMpmPigeonhole(dm mpminternal.CoreDB, _ mpminternal.ActiveContext, pay
 			ProjectID: pigeonholeString(params, "project_id"),
 			Address:   pigeonholeString(params, "address"),
 			Cursor:    pigeonholeString(params, "cursor"),
+			State:     pigeonholeString(params, "state"),
+			Sender:    pigeonholeString(params, "sender"),
+			Subject:   pigeonholeString(params, "subject"),
+			Reference: pigeonholeString(params, "reference"),
 		}
 		if n, present, err := pigeonholeInt(params, "limit"); err != nil {
 			return pigeonholeRefusal(err)
 		} else if present {
 			p.Limit = n
+		}
+		if n, present, err := pigeonholeInt64(params, "since"); err != nil {
+			return pigeonholeRefusal(err)
+		} else if present {
+			p.Since = n
 		}
 		page, err := store.Check(p)
 		if err != nil {
@@ -68,22 +78,27 @@ func handleMpmPigeonhole(dm mpminternal.CoreDB, _ mpminternal.ActiveContext, pay
 		messages := make([]interface{}, 0, len(page.Messages))
 		for _, e := range page.Messages {
 			messages = append(messages, map[string]interface{}{
-				"id":         e.ID,
-				"sender":     e.Sender,
-				"subject":    e.Subject,
-				"created_at": float64(e.CreatedAt),
-				"reply_to":   e.ReplyTo,
-				"read_at":    e.ReadAt,
+				"id":              e.ID,
+				"sender":          e.Sender,
+				"subject":         e.Subject,
+				"created_at":      float64(e.CreatedAt),
+				"reply_to":        e.ReplyTo,
+				"read_at":         e.ReadAt,
+				"read_by":         e.ReadBy,
+				"acknowledged_at": e.AcknowledgedAt,
+				"acknowledged_by": e.AcknowledgedBy,
 			})
 		}
 		return map[string]interface{}{
 			"success":     true,
 			"project_id":  page.ProjectID,
 			"address":     page.Address,
+			"state":       page.State,
 			"messages":    messages,
 			"count":       float64(page.Count),
 			"next_cursor": page.NextCursor,
 			"truncated":   page.Truncated,
+			"counts":      pigeonholeCountsDoc(page.Counts),
 		}, nil
 
 	case "read":
@@ -151,6 +166,41 @@ func handleMpmPigeonhole(dm mpminternal.CoreDB, _ mpminternal.ActiveContext, pay
 			"address":      status.Address,
 			"project_live": status.ProjectLive,
 			"outstanding":  float64(status.Outstanding),
+			"counts":       pigeonholeCountsDoc(status.Counts),
+		}, nil
+
+	case "peek":
+		p := pigeonhole.PeekParams{
+			ProjectID: pigeonholeString(params, "project_id"),
+			Address:   pigeonholeString(params, "address"),
+			MessageID: pigeonholeString(params, "message_id"),
+		}
+		if n, present, err := pigeonholeInt(params, "max_preview_bytes"); err != nil {
+			return pigeonholeRefusal(err)
+		} else if present {
+			p.MaxPreviewBytes = n
+		}
+		res, err := store.Peek(p)
+		if err != nil {
+			return pigeonholeRefusal(err)
+		}
+		return map[string]interface{}{
+			"success":    true,
+			"project_id": res.ProjectID,
+			"address":    res.Address,
+			"message": map[string]interface{}{
+				"id": res.Message.ID, "project_id": res.Message.ProjectID,
+				"sender": res.Message.Sender, "recipient": res.Message.Recipient,
+				"subject": res.Message.Subject, "reference": res.Message.Reference,
+				"reply_to": res.Message.ReplyTo, "created_at": float64(res.Message.CreatedAt),
+				"read_at": res.Message.ReadAt, "read_by": res.Message.ReadBy,
+				"acknowledged_at": res.Message.AcknowledgedAt,
+				"acknowledged_by": res.Message.AcknowledgedBy,
+			},
+			"body_preview":   res.BodyPreview,
+			"body_bytes":     float64(res.BodyBytes),
+			"preview_bytes":  float64(res.PreviewBytes),
+			"body_truncated": res.BodyTruncated,
 		}, nil
 
 	case "sent":
@@ -279,7 +329,20 @@ func handleMpmPigeonhole(dm mpminternal.CoreDB, _ mpminternal.ActiveContext, pay
 		}, nil
 
 	default:
-		return nil, fmt.Errorf("unknown action %q for mpm_pigeonhole. Valid actions include send, check, read, ack, reply, address, sent, history, show, conversation", action)
+		return nil, fmt.Errorf("unknown action %q for mpm_pigeonhole. Valid actions include send, check, read, ack, reply, address, sent, history, show, conversation, peek", action)
+	}
+}
+
+func pigeonholeCountsDoc(c pigeonhole.MailboxCounts) map[string]interface{} {
+	return map[string]interface{}{
+		"total":                 float64(c.Total),
+		"new_mail":              float64(c.NewMail),
+		"outstanding":           float64(c.Outstanding),
+		"unread":                float64(c.Unread),
+		"unread_unacknowledged": float64(c.UnreadUnacknowledged),
+		"read_unacknowledged":   float64(c.ReadUnacknowledged),
+		"unread_acknowledged":   float64(c.UnreadAcknowledged),
+		"read_acknowledged":     float64(c.ReadAcknowledged),
 	}
 }
 
@@ -322,6 +385,12 @@ func pigeonholeString(params map[string]interface{}, key string) string {
 // pigeonholeInt parses a JSON-shaped number, distinguishing absent from
 // malformed.
 func pigeonholeInt(params map[string]interface{}, key string) (int, bool, error) {
+	n, present, err := pigeonholeInt64(params, key)
+	return int(n), present, err
+}
+
+// pigeonholeInt64 is the 64-bit form used for unix-second bounds.
+func pigeonholeInt64(params map[string]interface{}, key string) (int64, bool, error) {
 	raw, present := params[key]
 	if !present || raw == nil {
 		return 0, false, nil
@@ -337,7 +406,7 @@ func pigeonholeInt(params map[string]interface{}, key string) (int, bool, error)
 	default:
 		return 0, true, pigeonholeInvalidf("%s must be an integer, got %T", key, raw)
 	}
-	n := int(f)
+	n := int64(f)
 	if float64(n) != f {
 		return 0, true, pigeonholeInvalidf("%s must be an integer, got %v", key, f)
 	}
