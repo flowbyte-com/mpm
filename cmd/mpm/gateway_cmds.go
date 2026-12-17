@@ -94,6 +94,19 @@ var gatewayBoolFlags = map[string]bool{
 	"adopt-release": true, "help": true,
 }
 
+// gatewayFlagLabel renders the canonical operator-facing spelling of a
+// delegated flag for parse diagnostics.
+func gatewayFlagLabel(name string) string {
+	switch name {
+	case "config":
+		return "--config"
+	case "adopt-release":
+		return "--adopt-release"
+	default:
+		return "--" + name
+	}
+}
+
 // parseGatewayFlags parses the delegated flag surface with Go flag semantics:
 // boolean flags accept bare form or =<bool> parsed by strconv.ParseBool, and
 // string flags accept --name value or --name=value. It rejects unknown flags,
@@ -133,7 +146,7 @@ func parseGatewayFlags(args []string) (map[string]string, error) {
 			} else {
 				b, err := strconv.ParseBool(value)
 				if err != nil {
-					return nil, fmt.Errorf("invalid boolean value %q for --%s", value, name)
+					return nil, fmt.Errorf("invalid boolean value %q for %s", value, gatewayFlagLabel(name))
 				}
 				if b {
 					value = "true"
@@ -143,13 +156,13 @@ func parseGatewayFlags(args []string) (map[string]string, error) {
 			}
 		} else if !hasEq {
 			if i+1 >= len(args) {
-				return nil, fmt.Errorf("--%s requires a value", name)
+				return nil, fmt.Errorf("%s requires a value", gatewayFlagLabel(name))
 			}
 			i++
 			value = args[i]
 		}
 		if prev, seen := values[name]; seen && prev != value {
-			return nil, fmt.Errorf("conflicting duplicate flag --%s values %q and %q", name, prev, value)
+			return nil, fmt.Errorf("conflicting duplicate flag %s values %q and %q", gatewayFlagLabel(name), prev, value)
 		}
 		values[name] = value
 	}
