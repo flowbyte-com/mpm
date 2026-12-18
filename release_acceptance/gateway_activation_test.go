@@ -403,7 +403,12 @@ exit 42
 		t.Fatalf("refusals unexpectedly wrote rows: count=%d, want 1", got)
 	}
 
-	// Explicit approved model+variant pair selected per request.
+	// Explicit approved model+variant pair selected per request. Ensure
+	// receipt 1 has an earlier durable created_at second than receipt 2 so
+	// the default-pair group is deterministically first in the scheduler's
+	// created_at/id queue order (the later 1-launch re-arm budget only
+	// admits one group).
+	time.Sleep(1100 * time.Millisecond)
 	msg2 := sendMessage("activation-msg-2")
 	_, req2 := activationGatewayOK(t, sess, "omega_activation_request", map[string]interface{}{
 		"message_id": msg2, "target": "charlie", "reason": "commission review 2",
@@ -511,7 +516,8 @@ exit 42
 	}
 	if final1 == nil {
 		stopScheduler()
-		t.Fatalf("scheduler did not complete launch within timeout; stderr=%s", schedOut.String())
+		diagText, _ := sess.callTool(t, "omega_activation_status", map[string]interface{}{"receipt": receipt1})
+		t.Fatalf("scheduler did not complete launch within timeout; status=%s stderr=%s", diagText, schedOut.String())
 	}
 	stopScheduler()
 
