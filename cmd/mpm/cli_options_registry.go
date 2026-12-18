@@ -171,6 +171,8 @@ func init() {
 		// refused by the router before the verb ran.
 		"orientation": {"json", "j", "agent", "project", "address", "session-id",
 			"current", "limit", "project-dir"},
+		// Issue #317 local operator activation arming/status/disarm.
+		"activation": {"config", "max-launches", "max-inflight", "min-interval-seconds", "max-queue", "json", "j"},
 		// Continuity 001 PR 2. The vocabulary is the flag registrations
 		// in cmd/mpm/assignment_cmds.go; the drift test derives it
 		// from that source, so the two cannot disagree.
@@ -434,6 +436,7 @@ var cliOptionSubcommandFamilies = map[string]bool{
 	"assignment":  true,
 	"pigeonhole":  true,
 	"orientation": true,
+	"activation":  true,
 	"skill":       true, "ops": true, "call": true, "kb": true, "topic": true,
 	"reference": true, "memory": true, "mode": true, "persona": true,
 	"integration": true, "self-heal": true, "why": true, "config": true,

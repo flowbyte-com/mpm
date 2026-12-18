@@ -41,6 +41,8 @@ const (
 	OutcomeCorrespondenceRead    = "correspondence_read"
 	OutcomeCorrespondenceChecked = "correspondence_checked"
 	OutcomeCorrespondenceAddress = "correspondence_address"
+	OutcomeActivationRequested   = "activation_requested"
+	OutcomeActivationStatus      = "activation_status"
 )
 
 var categories = map[string]struct{}{
@@ -207,6 +209,8 @@ func (l *Logger) Record(e Entry) error {
 		OutcomeCorrespondenceSent: true, OutcomeCorrespondenceReplied: true,
 		OutcomeCorrespondenceRead: true, OutcomeCorrespondenceChecked: true,
 		OutcomeCorrespondenceAddress: true,
+		OutcomeActivationRequested:   true,
+		OutcomeActivationStatus:      true,
 	}[e.Outcome]; !ok {
 		e.Outcome = ""
 	}

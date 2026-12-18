@@ -1,0 +1,371 @@
+// cmd/mpm/activation_cmds.go — issue #317 local operator arming surface.
+//
+// `mpm activation arm|status|disarm` is the smallest supported operator-only
+// interface over the existing activation launch config, system_config limits,
+// sanitised approved policy snapshot and explicit bounded lifetime launch
+// budget. It is not exposed as an agent/MCP tool and never provides remote
+// enable/config/budget reset.
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+
+	"github.com/flowbyte-com/mpm-core/activationlaunch"
+	"github.com/flowbyte-com/mpm-core/usererror"
+)
+
+func activationHelpToken(s string) bool {
+	return s == "help" || s == "-h" || s == "--help"
+}
+
+func handleActivation(args []string) int {
+	if len(args) == 0 {
+		printActivationHelp()
+		return 0
+	}
+	for _, a := range args {
+		if activationHelpToken(a) {
+			printActivationHelp()
+			return 0
+		}
+	}
+	switch args[0] {
+	case "arm":
+		return handleActivationArm(args[1:])
+	case "status":
+		return handleActivationStatusCmd(args[1:])
+	case "disarm":
+		return handleActivationDisarm(args[1:])
+	default:
+		usererror.Error("mpm activation: unknown verb %q (available: arm, status, disarm)", args[0])
+		return 1
+	}
+}
+
+type activationArmFlags struct {
+	configPath         string
+	maxLaunches        int64
+	maxLaunchesSet     bool
+	maxInflight        int
+	maxInflightSet     bool
+	minIntervalSeconds int
+	minIntervalSet     bool
+	maxQueue           int
+	maxQueueSet        bool
+	json               bool
+}
+
+func parseActivationArmFlags(args []string) (*activationArmFlags, error) {
+	f := &activationArmFlags{
+		configPath:         activationlaunch.DefaultConfigPath(),
+		maxInflight:        activationlaunch.DefaultMaxInflight,
+		minIntervalSeconds: activationlaunch.DefaultMinIntervalSeconds,
+		maxQueue:           activationlaunch.DefaultMaxQueue,
+	}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		name, inline, hasInline := strings.Cut(arg, "=")
+		take := func() (string, error) {
+			if hasInline {
+				return inline, nil
+			}
+			if i+1 >= len(args) {
+				return "", fmt.Errorf("%s requires a value", name)
+			}
+			i++
+			return args[i], nil
+		}
+		parseInt := func(label, raw string) (int64, error) {
+			n, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil {
+				return 0, fmt.Errorf("%s must be an integer, got %q", label, raw)
+			}
+			return n, nil
+		}
+		switch name {
+		case "--json", "-j":
+			f.json = true
+		case "--config":
+			v, err := take()
+			if err != nil {
+				return nil, err
+			}
+			if strings.TrimSpace(v) == "" {
+				return nil, fmt.Errorf("--config must not be empty")
+			}
+			f.configPath = v
+		case "--max-launches":
+			v, err := take()
+			if err != nil {
+				return nil, err
+			}
+			n, err := parseInt("--max-launches", v)
+			if err != nil {
+				return nil, err
+			}
+			f.maxLaunches, f.maxLaunchesSet = n, true
+		case "--max-inflight":
+			v, err := take()
+			if err != nil {
+				return nil, err
+			}
+			n, err := parseInt("--max-inflight", v)
+			if err != nil {
+				return nil, err
+			}
+			f.maxInflight, f.maxInflightSet = int(n), true
+		case "--min-interval-seconds":
+			v, err := take()
+			if err != nil {
+				return nil, err
+			}
+			n, err := parseInt("--min-interval-seconds", v)
+			if err != nil {
+				return nil, err
+			}
+			f.minIntervalSeconds, f.minIntervalSet = int(n), true
+		case "--max-queue":
+			v, err := take()
+			if err != nil {
+				return nil, err
+			}
+			n, err := parseInt("--max-queue", v)
+			if err != nil {
+				return nil, err
+			}
+			f.maxQueue, f.maxQueueSet = int(n), true
+		default:
+			return nil, fmt.Errorf("unknown flag: %s", arg)
+		}
+	}
+	return f, nil
+}
+
+type activationStatusFlags struct {
+	configPath string
+	json       bool
+}
+
+func parseActivationStatusFlags(args []string) (*activationStatusFlags, error) {
+	f := &activationStatusFlags{configPath: activationlaunch.DefaultConfigPath()}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		name, inline, hasInline := strings.Cut(arg, "=")
+		take := func() (string, error) {
+			if hasInline {
+				return inline, nil
+			}
+			if i+1 >= len(args) {
+				return "", fmt.Errorf("%s requires a value", name)
+			}
+			i++
+			return args[i], nil
+		}
+		switch name {
+		case "--json", "-j":
+			f.json = true
+		case "--config":
+			v, err := take()
+			if err != nil {
+				return nil, err
+			}
+			if strings.TrimSpace(v) == "" {
+				return nil, fmt.Errorf("--config must not be empty")
+			}
+			f.configPath = v
+		default:
+			return nil, fmt.Errorf("unknown flag: %s", arg)
+		}
+	}
+	return f, nil
+}
+
+func handleActivationArm(args []string) int {
+	f, err := parseActivationArmFlags(args)
+	if err != nil {
+		usererror.Error("mpm activation arm: %v", err)
+		return 1
+	}
+	if !f.maxLaunchesSet {
+		usererror.Error("mpm activation arm: --max-launches is required (explicit bounded lifetime launch budget)")
+		return 1
+	}
+	if f.maxInflightSet && (f.maxInflight < 1 || f.maxInflight > activationlaunch.MaxPilotInflight) {
+		usererror.Error("mpm activation arm: --max-inflight must be 1..%d", activationlaunch.MaxPilotInflight)
+		return 1
+	}
+	if f.maxQueueSet && (f.maxQueue < 1 || f.maxQueue > activationlaunch.MaxPilotQueue) {
+		usererror.Error("mpm activation arm: --max-queue must be 1..%d", activationlaunch.MaxPilotQueue)
+		return 1
+	}
+	if f.minIntervalSet && (f.minIntervalSeconds < 0 || f.minIntervalSeconds > activationlaunch.MaxPilotMinInterval) {
+		usererror.Error("mpm activation arm: --min-interval-seconds must be 0..%d", activationlaunch.MaxPilotMinInterval)
+		return 1
+	}
+	cfg, err := activationlaunch.LoadConfig(f.configPath)
+	if err != nil {
+		usererror.Error("mpm activation arm: %v", err)
+		return 1
+	}
+	dm := getDBConcrete()
+	if dm == nil {
+		usererror.Error("database unavailable")
+		return 1
+	}
+	status, err := activationlaunch.ArmPilot(dm, cfg, activationlaunch.ArmParams{
+		MaxTotalLaunches:   f.maxLaunches,
+		MaxInflight:        f.maxInflight,
+		MinIntervalSeconds: f.minIntervalSeconds,
+		MaxQueue:           f.maxQueue,
+	})
+	if err != nil {
+		usererror.Error("mpm activation arm: %v", err)
+		return 1
+	}
+	return renderActivationOperatorStatus("arm", f.configPath, status, true, f.json)
+}
+
+func handleActivationDisarm(args []string) int {
+	jsonOut := false
+	for _, a := range args {
+		switch a {
+		case "--json", "-j":
+			jsonOut = true
+		default:
+			usererror.Error("mpm activation disarm: unknown option %q", a)
+			return 1
+		}
+	}
+	dm := getDBConcrete()
+	if dm == nil {
+		usererror.Error("database unavailable")
+		return 1
+	}
+	status, err := activationlaunch.DisarmPilot(dm)
+	if err != nil {
+		usererror.Error("mpm activation disarm: %v", err)
+		return 1
+	}
+	return renderActivationOperatorStatus("disarm", activationlaunch.DefaultConfigPath(), status, false, jsonOut)
+}
+
+func handleActivationStatusCmd(args []string) int {
+	f, err := parseActivationStatusFlags(args)
+	if err != nil {
+		usererror.Error("mpm activation status: %v", err)
+		return 1
+	}
+	ro, err := getDBReadOnly()
+	if err != nil || ro == nil {
+		usererror.Error("mpm activation status: database unavailable: %v", err)
+		return 1
+	}
+	defer ro.Close()
+	status, matches, err := activationlaunch.ReadPilotStatusForOperator(ro, f.configPath)
+	if err != nil {
+		usererror.Error("mpm activation status: %v", err)
+		return 1
+	}
+	return renderActivationOperatorStatus("status", f.configPath, status, matches, f.json)
+}
+
+func renderActivationOperatorStatus(command, configPath string, status activationlaunch.PilotStatus, configMatches bool, jsonOut bool) int {
+	choices := map[string]activationlaunch.ApprovedTarget{}
+	if status.ApprovedChoices != nil {
+		choices = status.ApprovedChoices.Targets
+	}
+	if jsonOut {
+		doc := map[string]interface{}{
+			"success":                     true,
+			"command":                     command,
+			"config_path":                 configPath,
+			"config_matches_armed_policy": configMatches,
+			"enabled":                     status.Enabled,
+			"policy_source":               status.PolicySource,
+			"policy_valid":                status.PolicyValid,
+			"max_inflight":                status.MaxInflight,
+			"min_interval_seconds":        status.MinIntervalSeconds,
+			"max_queue":                   status.MaxQueue,
+			"max_total_launches":          status.MaxTotalLaunches,
+			"armed_at":                    status.ArmedAt,
+			"budget":                      status.Budget,
+			"approved_choices":            choices,
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(doc); err != nil {
+			usererror.Error("json encode failed: %v", err)
+			return 1
+		}
+		return 0
+	}
+	fmt.Printf("activation pilot (%s): %s\n", command, enabledLabel(status.Enabled))
+	fmt.Printf("  config:                 %s\n", configPath)
+	fmt.Printf("  config matches armed:   %t\n", configMatches)
+	fmt.Printf("  policy source/valid:    %s / %t\n", status.PolicySource, status.PolicyValid)
+	fmt.Printf("  limits:                 max_inflight=%d min_interval_seconds=%d max_queue=%d max_total_launches=%d\n",
+		status.MaxInflight, status.MinIntervalSeconds, status.MaxQueue, status.MaxTotalLaunches)
+	fmt.Printf("  budget:                 used=%d/%d requests=%d launches=%d remaining=%d exhausted=%t\n",
+		status.Budget.Used, status.Budget.MaxTotalLaunches, status.Budget.RequestsAdmitted,
+		status.Budget.LaunchesPerformed, status.Budget.Remaining, status.Budget.Exhausted)
+	if len(choices) > 0 {
+		fmt.Println("  approved choices:")
+		for target, t := range choices {
+			fmt.Printf("    %s default=%s#%s\n", target, t.Default.Model, t.Default.Variant)
+			for _, ch := range t.ApprovedChoices {
+				fmt.Printf("      - %s#%s\n", ch.Model, ch.Variant)
+			}
+		}
+	}
+	return 0
+}
+
+func enabledLabel(enabled bool) string {
+	if enabled {
+		return "ENABLED"
+	}
+	return "DISABLED (safe default)"
+}
+
+func printActivationHelp() int {
+	fmt.Println(`mpm activation — local operator-only bounded pilot arming
+
+The scheduler-owned activation handler is disabled by default. The operator
+edits ONE strict local launch config (activation-launch.json, mode 0600),
+containing the approved workspace/agent/timeout per target and explicit
+approved model+native-variant choices with exactly one default per target,
+then arms the bounded pilot once. Omega can then submit exact-message
+activation requests and read status remotely through the trusted gateway;
+there is no remote enable/disable/config/budget-reset operation.
+
+  arm        validate the config and atomically enable the armed pilot
+               --config <path>           launch config path (default
+                                         $MPM_ACTIVATION_LAUNCH_CONFIG or
+                                         <MPM data root>/activation-launch.json)
+               --max-launches <N>        REQUIRED explicit lifetime budget
+                                         (1..1000) for this armed pilot
+               [--max-inflight <N>]      default 1 (1..32)
+               [--min-interval-seconds <N>] default 60 (0..86400)
+               [--max-queue <N>]         default 50 (1..1000)
+               [--json]
+  status     read-only status of limits, budget, approved choices/defaults
+               [--config <path>] [--json]
+  disarm     safe local kill switch: set activation.enabled=0 (no new claims;
+             does not kill an already-running session, reset budgets, or
+             mutate the activation ledger/occupancy); [--json]
+
+The armed policy snapshot contains only target names and approved
+model/variant pairs/defaults in system_config; workspace paths, prompts and
+binaries never enter remote status/audit. Re-run arm after editing the launch
+config; the scheduler fails closed if the live config differs from the armed
+snapshot. Models without configurable thinking are represented by their
+explicit approved default pair only; unsupported/conflicting pairs fail
+closed. Native variant "default" omits #variant in argv; other approved
+variants pass provider/model#variant and are verified by exact runtime
+session readback.`)
+	return 0
+}

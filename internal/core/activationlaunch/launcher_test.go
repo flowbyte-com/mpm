@@ -134,7 +134,11 @@ case "$*" in
     sid=$(cat "$state_dir/session")
     ag=$(cat "$state_dir/agent")
     md=$(cat "$state_dir/model" 2>/dev/null)
+    variant="default"
     if [ -n "$md" ]; then
+      case "$md" in
+        *"#"*) variant="${md#*#}"; md="${md%%#*}";;
+      esac
       case "$md" in
         */*) prov="${md%%/*}"; mid="${md#*/}";;
         *) prov="test"; mid="$md";;
@@ -148,12 +152,14 @@ case "$*" in
     resp_dir="$workspace"
     resp_prov="$prov"
     resp_mid="$mid"
+    resp_variant="$variant"
     if [ -f "$state_dir/override_id" ]; then resp_id=$(cat "$state_dir/override_id"); fi
     if [ -f "$state_dir/override_agent" ]; then resp_agent=$(cat "$state_dir/override_agent"); fi
     if [ -f "$state_dir/override_dir" ]; then resp_dir=$(cat "$state_dir/override_dir"); fi
     if [ -f "$state_dir/override_provider" ]; then resp_prov=$(cat "$state_dir/override_provider"); fi
     if [ -f "$state_dir/override_model" ]; then resp_mid=$(cat "$state_dir/override_model"); fi
-    printf '{"data":[{"id":"%s","agent":"%s","model":{"id":"%s","providerID":"%s"},"outcome":"%s","location":{"directory":"%s"},"permissions":[]}]}\n' "$resp_id" "$resp_agent" "$resp_mid" "$resp_prov" "$outcome" "$resp_dir"
+    if [ -f "$state_dir/override_variant" ]; then resp_variant=$(cat "$state_dir/override_variant"); fi
+    printf '{"data":[{"id":"%s","agent":"%s","model":{"id":"%s","providerID":"%s","variant":"%s"},"outcome":"%s","location":{"directory":"%s"},"permissions":[]}]}\n' "$resp_id" "$resp_agent" "$resp_mid" "$resp_prov" "$resp_variant" "$outcome" "$resp_dir"
     exit 0;;
   *"run"*)
     if [ -f "$state_dir/run_delay" ]; then
@@ -366,7 +372,7 @@ func TestLauncherConfigValidationStrictFailClosed(t *testing.T) {
 		t.Fatal("unknown top-level config field accepted")
 	}
 	if err := os.WriteFile(path, []byte(fmt.Sprintf(
-		`{"targets":{"alpha":{"workspace":%q,"agent":"build","timeout_seconds":5}}}`,
+		`{"targets":{"alpha":{"workspace":%q,"agent":"build","model":"test/model","timeout_seconds":5}}}`,
 		workspace)), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -574,8 +580,8 @@ func TestLauncherAmbiguousAndFailureOutcomes(t *testing.T) {
 
 func TestLauncherConfigTargetNamesAndDefaultPrompt(t *testing.T) {
 	cfg := Config{Targets: map[string]Target{
-		"charlie": {Workspace: t.TempDir(), Agent: "build", TimeoutSeconds: 5},
-		"alpha":   {Workspace: t.TempDir(), Agent: "build", TimeoutSeconds: 5},
+		"charlie": {Workspace: t.TempDir(), Agent: "build", Model: "test/model", TimeoutSeconds: 5},
+		"alpha":   {Workspace: t.TempDir(), Agent: "build", Model: "test/model", TimeoutSeconds: 5},
 	}}
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)

@@ -56,11 +56,16 @@ func queryProps() map[string]interface{} {
 }
 
 var (
-	idPattern        = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
-	recordIDPattern  = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
-	messageIDPattern = regexp.MustCompile(`^msg-[0-9a-f]{16}$`)
-	typedRefPattern  = regexp.MustCompile(`^mpm://(memory|work|lesson|theory|blob|assignment|handoff)/[A-Za-z0-9_-]{1,128}$`)
-	httpsRefPattern  = regexp.MustCompile(`^https://[^\s<>]+$`)
+	idPattern                = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+	recordIDPattern          = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+	messageIDPattern         = regexp.MustCompile(`^msg-[0-9a-f]{16}$`)
+	typedRefPattern          = regexp.MustCompile(`^mpm://(memory|work|lesson|theory|blob|assignment|handoff)/[A-Za-z0-9_-]{1,128}$`)
+	httpsRefPattern          = regexp.MustCompile(`^https://[^\s<>]+$`)
+	activationProjectPattern = regexp.MustCompile(`^cpj-[0-9a-f]{16}$`)
+	activationRequestPattern = regexp.MustCompile(`^req-[0-9a-f]{16}$`)
+	activationTargetPattern  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
+	activationModelPattern   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:/+=@~-]{0,255}$`)
+	activationVariantPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
 )
 
 const (
@@ -111,6 +116,21 @@ var Ops = []Op{
 		"reference":       strProp("Typed institutional reference (mpm://… or https://…)."),
 		"idempotency_key": strProp("Stable retry key (1..128 bytes)."),
 	}, Required: []string{"message_id", "idempotency_key"}},
+	// Issue #317 bounded remote activation. Request is fixed to the trusted
+	// Omega project identity; target and exact message provenance are checked
+	// by the backend ledger transaction. Status is read-only and may carry an
+	// omitted receipt to read the armed pilot's approved choices/defaults.
+	{Name: "omega_activation_request", Description: "Submit one exact-message activation request for a registered target in the fixed Omega project, optionally selecting an operator-approved model+native-variant pair (omit both for the target default). Refusals write no activation row.", BackendTool: "mpm_activation", BackendAction: "request", Props: map[string]interface{}{
+		"message_id":      strProp("Durable msg-<16 hex> identifier of an existing pending Omega-sent message addressed to target."),
+		"target":          strProp("Operator-registered logical target (alpha/charlie initially; omega is reserved and refused)."),
+		"reason":          strProp("Bounded request reason (1..128 bytes)."),
+		"idempotency_key": strProp("Stable retry key (1..128 bytes); conflicting reuse is refused."),
+		"model":           strProp("Optional operator-approved provider/model from status readback; must be supplied with variant."),
+		"variant":         strProp("Optional operator-approved native OpenCode model variant (e.g. default, low, high, max); must be supplied with model."),
+	}, Required: []string{"message_id", "target", "reason", "idempotency_key"}},
+	{Name: "omega_activation_status", Description: "Read-only bounded activation status: armed pilot limits/budget and approved model+variant choices/defaults, or the exact request/attempt identity, receipt and truthful queued barriers for a req- receipt.", BackendTool: "mpm_activation", BackendAction: "status", Props: map[string]interface{}{
+		"receipt": strProp("Optional exact req-<16 hex> receipt; omit to read armed pilot policy, approved choices/defaults and budget."),
+	}, Required: []string{}},
 }
 
 var opByName = func() map[string]Op {
@@ -318,6 +338,68 @@ func validatedCursor(args map[string]interface{}) (string, error) {
 		return "", fmt.Errorf("cursor out of range")
 	}
 	return s, nil
+}
+
+const fixedActivationProjectID = "cpj-f2fe1ca0fc4475d6"
+
+// fixedActivationProject returns the trusted fixed Omega project identity.
+// Activation operations never accept a caller-supplied project identity and
+// refuse to run under a config whose fixed identity is absent or drifted.
+func fixedActivationProject(cfg *config.Config) (string, error) {
+	if cfg == nil || cfg.Identity.AgentID != "omega" || cfg.Identity.Address != "omega" ||
+		cfg.Identity.ProjectID != fixedActivationProjectID {
+		return "", fmt.Errorf("activation requires the fixed trusted Omega/project identity")
+	}
+	return cfg.Identity.ProjectID, nil
+}
+
+func validatedActivationTarget(a map[string]interface{}, cfg *config.Config) (string, error) {
+	v, _ := a["target"].(string)
+	if !activationTargetPattern.MatchString(v) || noControl(v) != nil {
+		return "", fmt.Errorf("target must be a bounded registered agent label")
+	}
+	if strings.EqualFold(v, "omega") {
+		return "", fmt.Errorf("target omega is reserved and cannot be activated")
+	}
+	// Reuse the operator's existing correspondence recipient boundary: a
+	// target outside the trusted allowlist can never be activated remotely.
+	if cfg == nil {
+		return "", fmt.Errorf("target is not in the trusted recipient allowlist")
+	}
+	approved := false
+	for _, r := range cfg.Correspondence.AllowedRecipients {
+		if r == v {
+			approved = true
+			break
+		}
+	}
+	if !approved {
+		return "", fmt.Errorf("target is not in the trusted recipient allowlist")
+	}
+	return v, nil
+}
+
+func validatedActivationPair(a map[string]interface{}) (model, variant string, supplied bool, err error) {
+	mRaw, mPresent := a["model"]
+	vRaw, vPresent := a["variant"]
+	if !mPresent && !vPresent {
+		return "", "", false, nil
+	}
+	if mPresent != vPresent || mRaw == nil || vRaw == nil {
+		return "", "", false, fmt.Errorf("model and variant must be supplied together; omit both for the target default")
+	}
+	m, ok := mRaw.(string)
+	if !ok || !activationModelPattern.MatchString(m) || noControl(m) != nil || strings.Contains(m, "#") {
+		return "", "", false, fmt.Errorf("model must be a bounded provider/model without a variant suffix")
+	}
+	if i := strings.Index(m, "/"); i <= 0 || i >= len(m)-1 {
+		return "", "", false, fmt.Errorf("model must be a provider/model reference")
+	}
+	v, ok := vRaw.(string)
+	if !ok || !activationVariantPattern.MatchString(v) || noControl(v) != nil {
+		return "", "", false, fmt.Errorf("variant must be a bounded native model variant token")
+	}
+	return m, v, true, nil
 }
 
 // ValidateAndTranslate checks args against the op schema and returns the
@@ -608,6 +690,78 @@ func ValidateAndTranslate(op string, args map[string]interface{}, cfg *config.Co
 		}
 		if hasRef {
 			params["reference"] = reference
+		}
+		return BackendCall{Tool: o.BackendTool, Action: o.BackendAction, Params: params}, nil
+	case "omega_activation_request":
+		a := takeOnly(args, "message_id", "target", "reason", "idempotency_key", "model", "variant",
+			"project_id", "sender", "address", "owner", "native_session_id", "epoch", "receipt", "workspace", "agent", "provider", "prompt")
+		for _, k := range []string{"project_id", "sender", "address", "owner", "native_session_id", "epoch", "receipt", "workspace", "agent", "provider", "prompt"} {
+			if _, present := a[k]; present {
+				return BackendCall{}, fmt.Errorf("%s is fixed or controlled by trusted activation configuration/ledger and cannot be supplied", k)
+			}
+		}
+		if err := rejectUnknown(a); err != nil {
+			return BackendCall{}, err
+		}
+		projectID, err := fixedActivationProject(cfg)
+		if err != nil {
+			return BackendCall{}, err
+		}
+		messageID, err := validatedMessageID(a, "message_id")
+		if err != nil {
+			return BackendCall{}, err
+		}
+		target, err := validatedActivationTarget(a, cfg)
+		if err != nil {
+			return BackendCall{}, err
+		}
+		reason, err := validatedText(a, "reason", 128, true)
+		if err != nil {
+			return BackendCall{}, err
+		}
+		key, err := validatedText(a, "idempotency_key", maxKeyBytes, true)
+		if err != nil {
+			return BackendCall{}, err
+		}
+		model, variant, supplied, err := validatedActivationPair(a)
+		if err != nil {
+			return BackendCall{}, err
+		}
+		params := map[string]interface{}{
+			"project_id": projectID, "target": target, "message_id": messageID,
+			"reason": reason, "idempotency_key": key,
+		}
+		if supplied {
+			params["model"] = model
+			params["variant"] = variant
+		}
+		return BackendCall{Tool: o.BackendTool, Action: o.BackendAction, Params: params}, nil
+	case "omega_activation_status":
+		a := takeOnly(args, "receipt", "project_id", "sender", "owner", "target", "message_id", "address")
+		for _, k := range []string{"project_id", "sender", "owner", "target", "message_id", "address"} {
+			if _, present := a[k]; present {
+				return BackendCall{}, fmt.Errorf("%s is fixed or controlled by trusted activation configuration/ledger and cannot be supplied", k)
+			}
+		}
+		if err := rejectUnknown(a); err != nil {
+			return BackendCall{}, err
+		}
+		projectID, err := fixedActivationProject(cfg)
+		if err != nil {
+			return BackendCall{}, err
+		}
+		params := map[string]interface{}{"project_id": projectID}
+		if v, present := a["receipt"]; present && v != nil {
+			s, ok := v.(string)
+			if !ok {
+				return BackendCall{}, fmt.Errorf("receipt must be a string")
+			}
+			if s != "" {
+				if !activationRequestPattern.MatchString(s) {
+					return BackendCall{}, fmt.Errorf("receipt must be a req-<16 hex> identifier")
+				}
+				params["receipt"] = s
+			}
 		}
 		return BackendCall{Tool: o.BackendTool, Action: o.BackendAction, Params: params}, nil
 	default:

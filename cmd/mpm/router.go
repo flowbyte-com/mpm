@@ -98,6 +98,7 @@ func NewRouter() *CommandRouter {
 
 		// Pigeonholes 003 — persistent, framework-neutral agent orientation.
 		"orientation": {Name: "orientation", Description: "Persistent, framework-neutral agent orientation (configure|list|revoke|resolve)", MinArgs: 1, Help: printOrientationHelp},
+		"activation":  {Name: "activation", Description: "Local operator-only bounded activation pilot arming (arm|status|disarm)", MinArgs: 1, Help: printActivationHelp},
 
 		// Ingest / cascade / migrate
 		"ingest":  {Name: "ingest", Description: "Import from external SQLite"},
@@ -488,6 +489,8 @@ func (r *CommandRouter) Execute(args []string) int {
 		return handlePigeonhole(args[1:])
 	case "orientation":
 		return handleOrientation(args[1:])
+	case "activation":
+		return handleActivation(args[1:])
 	case "lesson":
 		return handleLesson(args[1:])
 	case "hint":
@@ -713,6 +716,8 @@ func (r *CommandRouter) handleHelp(args []string) int {
 		helpFunc = printPigeonholeHelp
 	case "orientation":
 		helpFunc = printOrientationHelp
+	case "activation":
+		helpFunc = printActivationHelp
 	case "gateway":
 		helpFunc = printGatewayHelp
 	case "challenge":
@@ -865,6 +870,8 @@ func (r *CommandRouter) handleCommandHelp(name string, cmd *Command) int {
 		helpFunc = printPigeonholeHelp
 	case "orientation":
 		helpFunc = printOrientationHelp
+	case "activation":
+		helpFunc = printActivationHelp
 	case "gateway":
 		helpFunc = printGatewayHelp
 	case "challenge":
@@ -974,6 +981,7 @@ var commandsWithSubcommandDispatch = map[string]bool{
 	"assignment":  true, // inbox|show|history|deliver|claim|delegate|handoff
 	"pigeonhole":  true, // send|check|read|ack|reply|address|sent|history|show|conversation|peek
 	"orientation": true, // configure|list|revoke|resolve
+	"activation":  true, // arm|status|disarm
 	"engineering": true, // publish
 	"handoff":     true, // write|read|list|shred
 	"lesson":      true, // add|show|list|search|shred
@@ -1082,6 +1090,7 @@ var subcommandHelpOwners = map[string]bool{
 	// opening a database.
 	"orientation configure": true, "orientation list": true,
 	"orientation revoke": true, "orientation resolve": true,
+	"activation arm": true, "activation status": true, "activation disarm": true,
 
 	// config — profile/component/capability print their own sub-pages;
 	// detect-embedding is the RETIRED probe, which must keep exiting
@@ -1496,6 +1505,7 @@ var opsSubcommandDescs = []struct {
 	{"assignment", "Assignment operations — inbox, deliver, claim, delegate, review, operator gate"},
 	{"pigeonhole", "Durable project-scoped addressed correspondence — send, check, read, ack, reply, address, sent, history, show, conversation, peek"},
 	{"orientation", "Persistent, framework-neutral agent orientation — configure, list, revoke, resolve"},
+	{"activation", "Local operator-only bounded activation pilot arming — arm, status, disarm"},
 	{"memory", "Memory operations"},
 	{"reference", "Reference library"},
 	{"wake", "Show last session context"},

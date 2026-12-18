@@ -33,13 +33,14 @@ import (
 )
 
 const (
-	ActivationEnabledKey         = "activation.enabled"
-	ActivationMaxInflightKey     = "activation.max_inflight"
-	ActivationMinIntervalKey     = "activation.min_interval_seconds"
-	ActivationMaxQueueKey        = "activation.max_queue"
-	defaultActivationMaxInflight = 1
-	defaultActivationMinInterval = 60
-	defaultActivationMaxQueue    = 50
+	ActivationEnabledKey          = activationlaunch.ConfigKeyEnabled
+	ActivationMaxInflightKey      = activationlaunch.ConfigKeyMaxInflight
+	ActivationMinIntervalKey      = activationlaunch.ConfigKeyMinIntervalSeconds
+	ActivationMaxQueueKey         = activationlaunch.ConfigKeyMaxQueue
+	ActivationMaxTotalLaunchesKey = activationlaunch.ConfigKeyMaxTotalLaunches
+	defaultActivationMaxInflight  = activationlaunch.DefaultMaxInflight
+	defaultActivationMinInterval  = activationlaunch.DefaultMinIntervalSeconds
+	defaultActivationMaxQueue     = activationlaunch.DefaultMaxQueue
 )
 
 // ActivationTickHandler runs one bounded activation handler pass per tick
@@ -83,6 +84,7 @@ func (h *ActivationTickHandler) TickHandler() func(ctx context.Context) error {
 		}
 		launcher := h.launcher
 		allowlist := h.allowlist
+		var selectionResolver func(target, requestedModel, requestedVariant string) (string, string, error)
 		if launcher == nil {
 			cfgPath := activationlaunch.DefaultConfigPath()
 			cfg, cfgErr := activationlaunch.LoadConfig(cfgPath)
@@ -91,7 +93,36 @@ func (h *ActivationTickHandler) TickHandler() func(ctx context.Context) error {
 					"config_path", cfgPath, "err", cfgErr)
 				return nil
 			}
-			prodLauncher, newErr := activationlaunch.New(h.dm, cfg)
+			// Production claiming requires the operator-armed sanitised policy
+			// snapshot (written only by `mpm activation arm`). A legacy/manual
+			// enabled flag without an arm snapshot, or a live config edited
+			// without re-arming, fails closed rather than silently launching
+			// under an unauthorised or stale policy.
+			armed, present, aerr := activationlaunch.LoadArmedPolicy(h.dm)
+			if aerr != nil {
+				h.logger.Error("activation handler could not read the armed operator policy; refusing to claim", "err", aerr)
+				return nil
+			}
+			if !present {
+				h.logger.Error("activation handler is enabled without an operator-armed policy snapshot; run `mpm activation arm`; refusing to claim")
+				return nil
+			}
+			configMatches, matchErr := activationlaunch.ConfigMatchesArmed(h.dm, cfg, armed)
+			if matchErr != nil {
+				h.logger.Error("activation handler could not verify the armed operator configuration; refusing to claim", "err", matchErr)
+				return nil
+			}
+			if !configMatches {
+				h.logger.Error("activation launch config differs from the armed operator configuration; run `mpm activation arm` to re-arm; refusing to claim",
+					"config_path", cfgPath)
+				return nil
+			}
+			pcfg := cfg.Policy()
+			selectionResolver = func(target, requestedModel, requestedVariant string) (string, string, error) {
+				ch, err := pcfg.ResolveSelection(target, requestedModel, requestedVariant)
+				return ch.Model, ch.Variant, err
+			}
+			prodLauncher, newErr := activationlaunch.NewWithConfigPath(h.dm, cfg, cfgPath)
 			if newErr != nil {
 				h.logger.Error("activation handler could not initialize its production launcher; refusing to claim",
 					"config_path", cfgPath, "err", newErr)
@@ -100,6 +131,11 @@ func (h *ActivationTickHandler) TickHandler() func(ctx context.Context) error {
 			launcher = prodLauncher
 			// The narrow configured target keys are the production allowlist.
 			allowlist = cfg.TargetNames()
+		}
+		settings := activationlaunch.LoadPilotSettings(h.dm)
+		if settings.MaxTotalLaunches <= 0 {
+			h.logger.Error("activation handler is enabled without an explicit bounded lifetime launch budget; run `mpm activation arm`; refusing to claim")
+			return nil
 		}
 		maxInflight := h.dm.GetConfigInt(ActivationMaxInflightKey, defaultActivationMaxInflight)
 		if maxInflight < 1 {
@@ -125,14 +161,18 @@ func (h *ActivationTickHandler) TickHandler() func(ctx context.Context) error {
 			allowlist = []string{"alpha", "charlie"}
 		}
 		opts := core.ActivationSchedulerOptions{
-			Owner:             core.ActivationSchedulerOwner,
-			MaxInflight:       maxInflight,
-			MinLaunchInterval: time.Duration(minIntervalSec) * time.Second,
-			MaxQueue:          maxQueue,
-			TargetAllowlist:   allowlist,
-			Now:               nowFn,
-			Probe:             probe,
-			Launcher:          launcher,
+			Owner:              core.ActivationSchedulerOwner,
+			MaxInflight:        maxInflight,
+			MinLaunchInterval:  time.Duration(minIntervalSec) * time.Second,
+			MaxQueue:           maxQueue,
+			TargetAllowlist:    allowlist,
+			Now:                nowFn,
+			Probe:              probe,
+			Launcher:           launcher,
+			SelectionResolver:  selectionResolver,
+			MaxTotalLaunches:   settings.MaxTotalLaunches,
+			BudgetBaseRequests: settings.BudgetBaseRequests,
+			BudgetBaseLaunches: settings.BudgetBaseLaunches,
 		}
 		report, err := core.RunActivationScheduler(ctx, h.dm, opts)
 		if err != nil {

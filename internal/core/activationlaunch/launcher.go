@@ -38,17 +38,34 @@ import (
 	"github.com/flowbyte-com/mpm-core/projectbinding"
 )
 
+type operatorPolicyFence struct {
+	settings PilotSettings
+}
+
 // Launcher is the production OpenCode ActivationLauncher.
 type Launcher struct {
-	dm        core.CoreDB
-	cfg       Config
-	opencode  string
-	stateBase string
+	dm         core.CoreDB
+	cfg        Config
+	opencode   string
+	stateBase  string
+	configPath string
+	fence      *operatorPolicyFence
 }
 
 // New validates the configuration, resolves the OpenCode binary and builds
 // the production launcher. Errors here are pre-launch configuration faults.
+// If an explicit operator launch-config path is present in the environment,
+// it is also used for the fresh pre-spawn policy fence.
 func New(dm core.CoreDB, cfg Config) (*Launcher, error) {
+	return NewWithConfigPath(dm, cfg, os.Getenv(EnvConfigPath))
+}
+
+// NewWithConfigPath is New for the production scheduler, which owns the
+// exact live launch-config path it read at tick start. When an armed policy
+// snapshot exists, LaunchActivation rechecks the current armed snapshot,
+// pilot settings/enabled flag, full config digest and live config file
+// before any spawn preparation and again immediately before spawn.
+func NewWithConfigPath(dm core.CoreDB, cfg Config, configPath string) (*Launcher, error) {
 	if dm == nil {
 		return nil, errors.New("activation launcher: database is required")
 	}
@@ -67,12 +84,65 @@ func New(dm core.CoreDB, cfg Config) (*Launcher, error) {
 		return nil, fmt.Errorf("activation launcher: %w", err)
 	}
 	base := filepath.Join(config.GetMPMDir(), "opencode", "activations")
-	return &Launcher{
-		dm:        dm,
-		cfg:       cfg,
-		opencode:  resolved,
-		stateBase: base,
-	}, nil
+	l := &Launcher{
+		dm:         dm,
+		cfg:        cfg,
+		opencode:   resolved,
+		stateBase:  base,
+		configPath: configPath,
+	}
+	// Production claiming always has an operator-armed snapshot. When it is
+	// present, capture the settings/enabled state at launcher construction so
+	// the pre-spawn fence can refuse a later disarm/settings/policy/config
+	// change after claim. Direct legacy launcher unit seams without an armed
+	// snapshot keep the original tick-snapshot behavior.
+	_, present, aerr := LoadArmedPolicy(dm)
+	if aerr != nil {
+		return nil, fmt.Errorf("activation launcher: armed operator policy unreadable: %w", aerr)
+	}
+	if present {
+		l.fence = &operatorPolicyFence{settings: LoadPilotSettings(dm)}
+	}
+	return l, nil
+}
+
+// currentOperatorConfig re-verifies the current local operator policy/settings
+// and live config before any spawn. It fails closed if the pilot was disarmed,
+// its settings changed/re-armed, the armed policy/digest changed, or the live
+// config file was edited/replaced/unavailable since the launcher snapshot.
+func (l *Launcher) currentOperatorConfig() (Config, error) {
+	if l.fence == nil {
+		return l.cfg, nil
+	}
+	settings := LoadPilotSettings(l.dm)
+	if !settings.Enabled {
+		return Config{}, errors.New("operator activation is disabled")
+	}
+	if settings != l.fence.settings {
+		return Config{}, errors.New("operator activation settings changed after claim")
+	}
+	armed, present, err := LoadArmedPolicy(l.dm)
+	if err != nil {
+		return Config{}, errors.New("operator armed policy snapshot is unreadable")
+	}
+	if !present {
+		return Config{}, errors.New("operator activation is no longer armed")
+	}
+	matches, err := ConfigMatchesArmed(l.dm, l.cfg, armed)
+	if err != nil || !matches {
+		return Config{}, errors.New("operator approved policy or config digest changed after claim")
+	}
+	if strings.TrimSpace(l.configPath) != "" {
+		liveCfg, err := LoadConfig(l.configPath)
+		if err != nil {
+			return Config{}, errors.New("current operator launch config is unavailable or invalid")
+		}
+		if ConfigDigest(liveCfg) != ConfigDigest(l.cfg) || !PolicyMatches(l.cfg, liveCfg.Policy()) {
+			return Config{}, errors.New("current operator launch config changed after claim")
+		}
+		return liveCfg, nil
+	}
+	return l.cfg, nil
 }
 
 func resolveExecutable(name string) (string, error) {
@@ -101,8 +171,7 @@ func (l *Launcher) LaunchActivation(ctx context.Context, req core.ActivationLaun
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	tcfg, ok := l.cfg.Targets[req.Target]
-	if !ok {
+	if _, ok := l.cfg.Targets[req.Target]; !ok {
 		return core.ActivationLaunchResult{}, notStarted("target is not in the operator launch allowlist")
 	}
 	if !core.ValidOrientationProjectID(req.ProjectID) {
@@ -119,6 +188,26 @@ func (l *Launcher) LaunchActivation(ctx context.Context, req core.ActivationLaun
 	}
 	if req.OccupancyID == "" || req.OccupancyEpoch < 1 {
 		return core.ActivationLaunchResult{}, notStarted("exact-owner occupancy fence is required")
+	}
+	// Fresh current-policy fence before any spawn preparation: verify the
+	// current armed policy/digest, pilot enabled/settings and live operator
+	// config still match the tick snapshot captured when the claim began.
+	currentCfg, fenceErr := l.currentOperatorConfig()
+	if fenceErr != nil {
+		return core.ActivationLaunchResult{}, notStarted("operator policy fence: " + fenceErr.Error())
+	}
+	tcfg, ok := currentCfg.Targets[req.Target]
+	if !ok {
+		return core.ActivationLaunchResult{}, notStarted("target is not in the current operator launch allowlist")
+	}
+	// Revalidate the selected model+native-variant pair against the fresh
+	// current operator policy immediately before any spawn preparation. A
+	// legacy empty selection resolves to the current operator default; an
+	// explicit pair must still be approved exactly. Unsupported/conflicting
+	// choices fail closed as a pre-launch refusal.
+	selection, selErr := currentCfg.Policy().ResolveSelection(req.Target, req.SelectedModel, req.SelectedVariant)
+	if selErr != nil {
+		return core.ActivationLaunchResult{}, notStarted("approved model/variant selection is not valid: " + selErr.Error())
 	}
 
 	// Re-verify the workspace is the exact canonical directory now (the
@@ -155,7 +244,7 @@ func (l *Launcher) LaunchActivation(ctx context.Context, req core.ActivationLaun
 	rt, err := oc.NewRuntime(oc.Config{
 		Root:          root,
 		OpenCodeBin:   l.opencode,
-		Model:         tcfg.Model,
+		Model:         ModelArg(selection),
 		AllowedAgents: []string{tcfg.Agent},
 		Timeout:       tcfg.Timeout(),
 	})
@@ -169,10 +258,18 @@ func (l *Launcher) LaunchActivation(ctx context.Context, req core.ActivationLaun
 		return core.ActivationLaunchResult{}, notStarted("context cancelled before runtime spawn")
 	}
 	// Re-check immediately before spawn after the bounded agent verification
-	// command. If the occupancy fence was released/changed concurrently, do
-	// not launch blind.
+	// command. If the occupancy fence was released/changed concurrently, or
+	// the operator disarmed/re-armed/edited config after claim, do not launch
+	// blind; revalidate the selected pair against the fresh current policy.
 	if err := l.verifyOccupancyFence(req); err != nil {
 		return core.ActivationLaunchResult{}, err
+	}
+	freshCfg, fenceErr := l.currentOperatorConfig()
+	if fenceErr != nil {
+		return core.ActivationLaunchResult{}, notStarted("operator policy fence: " + fenceErr.Error())
+	}
+	if _, selErr := freshCfg.Policy().ResolveSelection(req.Target, req.SelectedModel, req.SelectedVariant); selErr != nil {
+		return core.ActivationLaunchResult{}, notStarted("approved model/variant selection is not valid: " + selErr.Error())
 	}
 
 	prompt := tcfg.Prompt(req.Target)
@@ -212,14 +309,28 @@ func (l *Launcher) LaunchActivation(ctx context.Context, req core.ActivationLaun
 	if filepath.Clean(state.Location.Directory) != tcfg.Workspace {
 		return core.ActivationLaunchResult{}, errors.New("activation launch outcome is ambiguous: runtime reported a different workspace directory")
 	}
-	if tcfg.Model != "" && !modelMatches(tcfg.Model, state.Model) {
+	if !modelMatches(selection.Model, state.Model) {
 		return core.ActivationLaunchResult{}, errors.New("activation launch outcome is ambiguous: runtime reported a different model")
 	}
+	if state.Model.Variant != selection.Variant {
+		return core.ActivationLaunchResult{}, errors.New("activation launch outcome is ambiguous: runtime reported a different model variant")
+	}
+	effectiveModel := state.Model.ID
+	if state.Model.ProviderID != "" && effectiveModel != "" {
+		effectiveModel = state.Model.ProviderID + "/" + effectiveModel
+	}
+	effectiveVariant := state.Model.Variant
 	switch state.Outcome {
 	case "succeeded":
-		return core.ActivationLaunchResult{State: core.ActivationLaunchSucceeded}, nil
+		return core.ActivationLaunchResult{
+			State:          core.ActivationLaunchSucceeded,
+			EffectiveModel: effectiveModel, EffectiveVariant: effectiveVariant,
+		}, nil
 	case "failed", "interrupted":
-		return core.ActivationLaunchResult{State: core.ActivationLaunchFailed}, nil
+		return core.ActivationLaunchResult{
+			State:          core.ActivationLaunchFailed,
+			EffectiveModel: effectiveModel, EffectiveVariant: effectiveVariant,
+		}, nil
 	case "":
 		return core.ActivationLaunchResult{}, errors.New("activation launch outcome is ambiguous: runtime reported no terminal session outcome")
 	default:

@@ -3080,6 +3080,11 @@ func handleReadWakeContext(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, 
 		// resolution, a typed refusal, an operational failure and a
 		// budget-induced omission.
 		"orientation": data.Orientation,
+		// Issue #317: trusted host-session <-> scheduler activation
+		// correlation (matched/none/unverified/ambiguous) with exact
+		// ledger request/attempt/receipt identity. Always present; never
+		// sourced from caller-supplied ids/receipts.
+		"activation": data.Activation,
 		// Active directive set in headline form and any per-read failures
 		// (issue #299): always present, non-nil arrays.
 		"active_directives": data.ActiveDirectives,

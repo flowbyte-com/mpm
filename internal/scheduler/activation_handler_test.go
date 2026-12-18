@@ -58,6 +58,20 @@ func seedSchedulerActivationFixture(t *testing.T, dm *core.DatabaseManager) (str
 	return project, reqID
 }
 
+func enableSchedulerActivation(t *testing.T, dm *core.DatabaseManager, budget int64) {
+	t.Helper()
+	for key, raw := range map[string]string{
+		ActivationEnabledKey:                         "1",
+		ActivationMaxTotalLaunchesKey:                fmt.Sprintf("%d", budget),
+		activationlaunch.ConfigKeyBudgetBaseRequests: "0",
+		activationlaunch.ConfigKeyBudgetBaseLaunches: "0",
+	} {
+		if _, err := dm.SaveSystemConfig(key, raw, raw, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestActivationTickHandlerDisabledByDefault(t *testing.T) {
 	dm := core.NewTestDM(t)
 	_, reqID := seedSchedulerActivationFixture(t, dm)
@@ -89,9 +103,7 @@ func TestActivationTickHandlerDisabledByDefault(t *testing.T) {
 func TestActivationTickHandlerEnabledWithoutLauncherFailsClosed(t *testing.T) {
 	dm := core.NewTestDM(t)
 	_, reqID := seedSchedulerActivationFixture(t, dm)
-	if _, err := dm.SaveSystemConfig(ActivationEnabledKey, "1", "1", ""); err != nil {
-		t.Fatal(err)
-	}
+	enableSchedulerActivation(t, dm, 100)
 	// No production launcher configuration exists for this fixture.
 	t.Setenv(activationlaunch.EnvConfigPath, filepath.Join(t.TempDir(), "absent-activation-launch.json"))
 	h := NewActivationTickHandler(dm, testLogger())
@@ -154,7 +166,7 @@ case "$*" in
   *"session.list"*)
     sid=$(cat "$state_dir/session" 2>/dev/null)
     ag=$(cat "$state_dir/agent" 2>/dev/null)
-    printf '{"data":[{"id":"%s","agent":"%s","model":{"id":"build-model","providerID":"test"},"outcome":"succeeded","location":{"directory":"%s"},"permissions":[]}]}\n' "$sid" "$ag" "$workspace"
+    printf '{"data":[{"id":"%s","agent":"%s","model":{"id":"model","providerID":"test","variant":"default"},"outcome":"succeeded","location":{"directory":"%s"},"permissions":[]}]}\n' "$sid" "$ag" "$workspace"
     exit 0;;
 esac
 exit 42
@@ -166,7 +178,7 @@ exit 42
 	cfgBody, err := json.Marshal(activationlaunch.Config{
 		OpenCodeBin: bin,
 		Targets: map[string]activationlaunch.Target{
-			"charlie": {Workspace: workspace, Agent: "build", TimeoutSeconds: 5},
+			"charlie": {Workspace: workspace, Agent: "build", Model: "test/model", TimeoutSeconds: 5},
 		},
 	})
 	if err != nil {
@@ -176,8 +188,16 @@ exit 42
 		t.Fatal(err)
 	}
 	t.Setenv(activationlaunch.EnvConfigPath, cfgPath)
-	if _, err := dm.SaveSystemConfig(ActivationEnabledKey, "1", "1", ""); err != nil {
-		t.Fatal(err)
+	cfgObj := activationlaunch.Config{
+		OpenCodeBin: bin,
+		Targets: map[string]activationlaunch.Target{
+			"charlie": {Workspace: workspace, Agent: "build", Model: "test/model", TimeoutSeconds: 5},
+		},
+	}
+	if _, err := activationlaunch.ArmPilot(dm, cfgObj, activationlaunch.ArmParams{
+		MaxTotalLaunches: 100, MinIntervalSeconds: 0, MaxInflight: 1, MaxQueue: 50,
+	}); err != nil {
+		t.Fatalf("arm production fixture: %v", err)
 	}
 	handler := NewActivationTickHandler(dm, testLogger())
 	handler.now = func() time.Time { return time.Unix(2_000_000_000, 0) }
@@ -235,9 +255,7 @@ func readTestFile(t *testing.T, path string) string {
 func TestActivationTickHandlerEnabledThroughRealSchedulerTick(t *testing.T) {
 	dm := core.NewTestDM(t)
 	project, reqID := seedSchedulerActivationFixture(t, dm)
-	if _, err := dm.SaveSystemConfig(ActivationEnabledKey, "1", "1", ""); err != nil {
-		t.Fatal(err)
-	}
+	enableSchedulerActivation(t, dm, 100)
 	var calls atomic.Int32
 	var got core.ActivationLaunchRequest
 	launcher := core.ActivationLauncherFunc(func(_ context.Context, req core.ActivationLaunchRequest) (core.ActivationLaunchResult, error) {
@@ -287,9 +305,7 @@ func TestActivationTickHandlerConcurrentTicksSingleLaunch(t *testing.T) {
 	}
 	defer dm.Close()
 	_, reqID := seedSchedulerActivationFixture(t, dm)
-	if _, err := dm.SaveSystemConfig(ActivationEnabledKey, "1", "1", ""); err != nil {
-		t.Fatal(err)
-	}
+	enableSchedulerActivation(t, dm, 100)
 	var calls atomic.Int32
 	launcher := core.ActivationLauncherFunc(func(context.Context, core.ActivationLaunchRequest) (core.ActivationLaunchResult, error) {
 		calls.Add(1)

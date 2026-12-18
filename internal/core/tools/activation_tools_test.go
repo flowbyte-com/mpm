@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -11,8 +12,41 @@ import (
 
 const activationToolProject = "cpj-bbbbbbbbbbbbbbbb"
 
+// setActivationTestPolicy installs a disposable strict launch config with
+// approved model+variant choices/defaults for both narrow targets and points
+// the activation policy loader at it.
+func setActivationTestPolicy(t *testing.T) string {
+	t.Helper()
+	ws := t.TempDir()
+	cfgPath := filepath.Join(t.TempDir(), "activation-launch.json")
+	body := `{
+  "targets": {
+    "alpha": {
+      "workspace": "` + ws + `", "agent": "build", "timeout_seconds": 30,
+      "approved_choices": [
+        {"model":"test/model","variant":"default","default":true},
+        {"model":"test/model","variant":"max"}
+      ]
+    },
+    "charlie": {
+      "workspace": "` + ws + `", "agent": "build", "timeout_seconds": 30,
+      "approved_choices": [
+        {"model":"test/model","variant":"default","default":true},
+        {"model":"test/model","variant":"max"}
+      ]
+    }
+  }
+}`
+	if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MPM_ACTIVATION_LAUNCH_CONFIG", cfgPath)
+	return cfgPath
+}
+
 func activationFixture(t *testing.T) (*mpminternal.DatabaseManager, string) {
 	t.Helper()
+	setActivationTestPolicy(t)
 	dm := newTestDMForTools(t)
 	if _, err := dm.SQLDB().Exec(`INSERT OR IGNORE INTO projects (id) VALUES (?)`, activationToolProject); err != nil {
 		t.Fatal(err)
@@ -164,6 +198,7 @@ func TestActivationProvenanceRefusals(t *testing.T) {
 }
 
 func TestActivationClaimFenceAndRestart(t *testing.T) {
+	setActivationTestPolicy(t)
 	// File-backed DB so a second manager models a real process restart.
 	path := filepath.Join(t.TempDir(), "activation.db")
 	dm, err := mpminternal.NewDatabaseManager(path)

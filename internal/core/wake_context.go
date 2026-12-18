@@ -210,6 +210,13 @@ type WakeContextData struct {
 	// failure and a budget-induced omission, so a shed or failed
 	// resolution is never reported as an empty mailbox.
 	Orientation WakeContextOrientation `json:"orientation"`
+	// Activation is the read-only scheduler-launch/session/receipt
+	// correlation for this host session (issue #317). Always present;
+	// status is matched | none | unverified | ambiguous. It is derived
+	// only from the host-supplied framework session id matched against
+	// scheduler-owned activation_attempts rows. Caller-supplied receipts
+	// or ids are never accepted, and a manual session sees status=none.
+	Activation WakeContextActivation `json:"activation"`
 	// ActiveDirectives is the active directive set in bounded headline
 	// form (issue #299). Always present as a non-nil array. Headlines are
 	// discovery only; the full current directive text is read at bootstrap
@@ -799,6 +806,11 @@ func (dm *DatabaseManager) gatherWakeContext(markHandoffRead bool) (WakeContextD
 	// callers see the new contract while v3 callers keep working.
 	data.MPMSessionID = CurrentMPMSessionID()
 	data.FrameworkSessionID = os.Getenv("MPM_PROVENANCE_FRAMEWORK_SESSION_ID")
+	activationCorrelation, activationErr := dm.gatherWakeActivationCorrelation(data.FrameworkSessionID)
+	if activationErr != nil {
+		appendWakeReadFailure(&data, "activation", activationErr)
+	}
+	data.Activation = activationCorrelation
 	if data.MPMSessionID != "" {
 		// SessionID alias = MPMSessionID when the latter is active.
 		// Back-compat: v3 callers that only read SessionID still see
@@ -1537,6 +1549,9 @@ func formatWakeContext(d WakeContextData) string {
 	// pointed at, and how much mail is waiting.
 	if d.Orientation.Status != "" {
 		lines = append(lines, formatWakeOrientation(d.Orientation))
+	}
+	if d.Activation.Status != "" {
+		lines = append(lines, formatWakeActivation(d.Activation))
 	}
 	if d.ActiveDirectives != nil {
 		lines = append(lines, fmt.Sprintf("**Active Directives (%d):** headlines are discovery, not full instruction text — at bootstrap, before substantive work, read the active directives in full with `mpm_context` action `read_directives` (CLI: `mpm call mpm_context --payload '{\"action\":\"read_directives\"}'`); skip a redundant read only if the full current text was already delivered this session", len(d.ActiveDirectives)))

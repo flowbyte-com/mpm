@@ -4,6 +4,8 @@ import (
 	"testing"
 
 	"github.com/mark3labs/mcp-go/mcp"
+
+	"github.com/flowbyte-com/mpm-gateway/internal/audit"
 )
 
 func TestBackendEnvelopeFailed(t *testing.T) {
@@ -25,5 +27,17 @@ func TestCorrespondenceMessageIDIsDurableOnly(t *testing.T) {
 	}
 	if got := correspondenceMessageID(mcp.NewToolResultText(`{"message_id":"attacker supplied"}`)); got != "" {
 		t.Fatalf("non-durable id accepted: %q", got)
+	}
+}
+
+func TestActivationOutcomeForAllowlist(t *testing.T) {
+	if outcomeFor("omega_activation_request", false) != "" || outcomeFor("omega_activation_status", false) != "" {
+		t.Fatal("refused activation operation must not record a success outcome")
+	}
+	if got := outcomeFor("omega_activation_request", true); got != audit.OutcomeActivationRequested {
+		t.Fatalf("request outcome = %q", got)
+	}
+	if got := outcomeFor("omega_activation_status", true); got != audit.OutcomeActivationStatus {
+		t.Fatalf("status outcome = %q", got)
 	}
 }

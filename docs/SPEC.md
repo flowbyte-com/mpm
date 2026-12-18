@@ -76,6 +76,7 @@ Every section is self-contained enough to read in isolation. This document is th
    - 6.19 [Agent Orientation (persistent, framework-neutral)](#619-agent-orientation-persistent-framework-neutral)
    - 6.20 [Workspace-derived project addressing](#620-workspace-derived-project-addressing)
    - 6.21 [Gateway consolidation (issue #315)](#621-gateway-consolidation-issue-315)
+   - 6.22 [Bounded Omega remote activation (issue #317)](#622-bounded-omega-remote-activation-issue-317)
 7. [Core Stability](#7-core-stability)
 8. [CLI Reference](#8-cli-reference)
 9. [Runtime Services](#9-runtime-services)
@@ -3676,6 +3677,28 @@ of the 32 KB wake budget, because it is entirely recoverable through the
 resolver; a shed field says so and names the recovery path. Orientation
 introduces no new handoff consumption.
 
+The full wake payload (`read_wake_context` JSON and prose) also carries the
+always-present typed `activation` field for truthful scheduler-launch
+identity correlation (issue #317). Its `status` is `matched`, `none`,
+`unverified` or `ambiguous`. It is derived only by matching the host
+adapter-supplied `MPM_PROVENANCE_FRAMEWORK_SESSION_ID` against exact
+scheduler-owned `activation_attempts` rows (owner `mpm-scheduler`, matching
+request/project/target/epoch) and returns a bounded list of exact
+`receipt`, `message_id`, `attempt_id`, `owner`, `epoch`, `request_state` and
+`attempt_state` pairs. A manual session with a different host identity sees
+`none`; a missing host identity is `unverified`; conflicting rows or a
+foreign owner are `ambiguous` with an empty request list. The same
+correlation is rendered in the system-prompt prose as an explicit
+`**Activation:**` line (`scheduler-launched by mpm-scheduler` with the exact
+receipt/attempt/epoch data, `none`, `unverified` or `ambiguous`). Correlation
+is never sourced from caller-supplied receipt/message/session ids, self-
+assertion or wrapper fields, never lets a manual session impersonate a
+scheduler receipt, and grants no authority beyond the active commission.
+Matched launch correlation also does not prove commissioned work completed:
+the native session outcome is the process-level result, and durable agent
+report/review evidence remains separate. The compact projection does not
+carry the activation block.
+
 The wake payload also carries two always-present, non-nil arrays:
 
 - `active_directives` — the active directive set (scope-filtered by the
@@ -3849,7 +3872,8 @@ recovery path if rollback is incomplete). The versioned bundle path, updater
 GoBuilder and tagged release workflow all use the same staging helper. The
 manifest is release provenance checked by packaging validators, not an
 independent approval authority; the gateway keeps its sealed launcher,
-sandbox boundary, fixed Omega identity, 23-operation allowlist, credential
+sandbox boundary, fixed Omega identity, 25-operation allowlist (§6.22 adds the two
+reviewed activation operations), credential
 reference isolation, metadata-only audit and compiled executable pins.
 
 `mpm gateway` delegation resolves the executable in this order: a sibling
@@ -3891,8 +3915,10 @@ not archived or deleted by this change. `mpm gateway` parses
 unexpected positional arguments and conflicting duplicate flags before
 delegation (the gateway's direct `setup` parser applies the same conflict
 refusal). Existing live gateway/backend pins remain until a later explicit
-operator-approved installation; gateway #9 remote activation operations are
-not added here. A pre-consolidation pinned gateway backend is unchanged and
+operator-approved installation; the #315 consolidation itself added no
+gateway #9 remote activation operations (issue #317 adds only the two
+reviewed operations in §6.22). A pre-consolidation pinned gateway backend is
+unchanged and
 continues the old ascending `check` and unversioned cursor behavior until it
 is explicitly upgraded; the §6.18 cursor upgrade contract (versioned
 `check:v2` cursors and fail-closed rejection of legacy unversioned check
@@ -3909,6 +3935,197 @@ releases valid rollback targets. `release_acceptance` drives the actual built
 candidate binaries through the sealed launcher and verifies the compiled backend
 pin/provenance plus versioned `check:v2` acceptance and legacy cursor refusal
 through the real gateway/backend path.
+
+### 6.22 Bounded Omega remote activation (issue #317)
+
+Issue #317 completes the narrow remote activation surface over the existing
+`mpm_activation` ledger, scheduler and OpenCode launcher. There is **no second
+scheduler, registry or execution mechanism**: Omega commissions work through
+ordinary pigeonhole correspondence, submits one exact-message activation
+request, receives a durable `req-` receipt, and reads exact status. Local
+operator authority remains required to arm and disarm the pilot; there is no
+remote enable/disable/config/reset/budget-override operation.
+
+#### Local operator arming, policy and budget
+
+The operator edits ONE strict mode-0600 launch config (default
+`$MPM_ACTIVATION_LAUNCH_CONFIG` or `<MPM data root>/activation-launch.json`)
+and arms locally through the operator-only CLI (not an MCP/tool action). The
+config object actually read must be a regular non-symlink file with exact
+permission mode `0600`: `LoadConfig` opens with `O_NOFOLLOW|O_NONBLOCK` and
+validates the opened descriptor with `fstat` before reading, so a symlink
+swap cannot redirect the read and a FIFO/device/directory/unreadable/read
+error fails closed without hanging or enabling state. Every arm, request,
+status-policy, scheduler and pre-spawn path shares that loader/refusal; the
+local operator `status` command returns a non-zero error rather than
+presenting an unsafe config object as a validated status. Remote status
+readback uses the armed DB snapshot and remains independent of whether the
+host launch-config file is visible inside the confined gateway.
+
+```sh
+mpm activation arm --config <activation-launch.json> --max-launches <N> \
+  [--max-inflight <N>] [--min-interval-seconds <N>] [--max-queue <N>] [--json]
+mpm activation status [--config <activation-launch.json>] [--json]
+mpm activation disarm [--json]
+```
+
+`arm` validates the config and atomically records `activation.enabled=1`,
+bounded `max_inflight` (default 1, 1..32), `min_interval_seconds` (default 60,
+0..86400), `max_queue` (default 50, 1..1000), the explicit required
+`max_total_launches` (1..1000), the arm timestamp, the current ledger baseline
+counts and the **sanitised approved policy** (target names plus approved
+model+variant pairs/defaults only) in existing `system_config`. Workspace
+paths, agent commands, prompts, binaries and environment are never in the
+sanitised policy snapshot or remote readback. `disarm` is the safe local kill
+switch: it sets `activation.enabled=0` only, preserving limits, armed policy,
+budget baseline and ledger/occupancy rows; new claims stop on the next tick
+and an in-flight session is not killed. Default remains disabled. Re-running
+`arm` after an intentional config edit is an explicit local operator action.
+
+Config target fields are unchanged for workspace/agent/timeout/prompt, and
+each target now declares either legacy `"model"` (plus optional `"variant"`,
+normalised to that single approved choice, variant `"default"` when omitted)
+or a new `"approved_choices"` list of exact `{model, variant, default:true}`
+pairs with exactly one default per target:
+
+```json
+{
+  "opencode_bin": "/optional/exact/opencode",
+  "targets": {
+    "charlie": {
+      "workspace": "/exact/operator/registered/workspace",
+      "agent": "build",
+      "timeout_seconds": 600,
+      "approved_choices": [
+        {"model": "provider/model", "variant": "default", "default": true},
+        {"model": "provider/model", "variant": "max"}
+      ]
+    }
+  }
+}
+```
+
+Model and variant combinations
+are approved only as exact pairs; independent model/variant allowlists are not
+supported. Native OpenCode v2.6.3 semantics are used: the model argument is
+`provider/model` for native variant `"default"` and
+`provider/model#variant` for any other operator-approved native variant. No
+arbitrary reasoning values, invented flags, provider/env/credential/prompt/
+workspace/agent overrides or direct provider calls are introduced.
+
+The scheduler handler still reads the live launch config each tick. It
+requires the operator-armed policy snapshot and a matching digest of the
+complete strict launch config (targets/choices plus workspace, agent,
+timeout, prompt and optional runtime binary); a legacy manual enable without
+an armed snapshot or any live config edit that is not re-armed fails closed
+and claims nothing. The production launcher also carries a narrow fresh
+pre-spawn fence: before spawn preparation and again immediately before the
+runtime launch it rechecks the current pilot enabled flag/settings, current
+armed policy snapshot and full config digest, reads the live config through
+the strict loader and requires it to match the claim snapshot, and re-validates
+the selected pair against that current policy. A local `disarm`, live config
+edit/replacement, or re-arm landing after claim and before spawn is therefore
+refused as a definite pre-spawn failure (request/attempt `failed`, occupancy
+released, no runtime spawn). Request admission resolves the approved policy
+and pilot settings through the admission write transaction, so a concurrent
+re-arm cannot commit a request under a superseded selection policy or stale
+admission limits (the current snapshot is used or `WithTx` restarts on
+snapshot contention). Remaining boundary, stated explicitly: this is a
+pre-spawn fence, not cancellation of already-running processes/sessions.
+Once a runtime session has spawned, `disarm` stops subsequent claims and
+status remains truthful, but the existing session is not killed or claimed to
+be cancelled. The lifetime budget is measured relative to the arm
+baseline and bound to
+`max(requests admitted, distinct scheduler launches)` (requests/attempts are
+durable in `activation_requests`/`activation_attempts`); admission refuses
+`budget_exhausted` and `queue_full` atomically inside the request transaction
+without writing an epoch/request row, and the claim transaction independently
+refuses a launch past the budget. There is no automatic retry, release or
+reconcile path beyond the existing fenced scheduler semantics.
+
+#### Per-request model + native-variant selection and migration
+
+`mpm_activation request` and the gateway request may supply optional `model`
+and `variant` together, or omit both for the target's operator-approved
+default; one alone, an unapproved pair or invalid syntax fails closed with no
+row written. Idempotency keys bind the requested selection as well as message,
+target and reason: an identical retry returns the durable receipt/state and
+persisted settings, while any conflicting reuse is refused
+`idempotency_conflict`. A retry remains bound to the original receipt even if
+later policy/readback eligibility changes.
+
+A narrowly additive migration (`activation_selection_v1`) adds
+`requested_model`, `requested_variant`, `selected_model`, `selected_variant`,
+`effective_model` and `effective_variant` to `activation_requests`, and
+`selected_model`, `selected_variant`, `effective_model` and
+`effective_variant` to `activation_attempts`; the pinned S1 DDL is untouched
+and legacy rows default to empty values, resolving through the current
+operator default at claim. Selection is revalidated against current policy
+before claim and again in the production launcher before spawn; a stale pair
+marks the queued request/attempt `unavailable` (`selection_unavailable`) with
+no launch. The launcher passes the discrete native model argv and verifies
+the runtime session's own exact `model.id`, `model.providerID` and
+`model.variant` readback; a different, missing or unverifiable variant is an
+ambiguous fail-closed outcome (never a silent downgrade or substitution).
+Requested/selected/effective settings persist on the exact request and
+attempt rows.
+
+#### Remote gateway contract and readback
+
+The gateway adds only two reviewed operations to its exact allowlist:
+
+- `omega_activation_request` — arguments `message_id`, `target`, `reason`,
+  `idempotency_key`, optional `model` + `variant` pair. Fixed Omega identity
+  and project come only from trusted launch configuration; the target must be
+  on the existing correspondence recipient allowlist, must not be `omega`
+  (case-insensitive), and backend provenance requires an existing pending
+  Omega-sent message in the fixed project addressed to the resolved target.
+  Caller-supplied sender/address/project/owner/session/epoch/receipt/workspace/
+  agent/provider/prompt or unknown fields are refused before any backend call.
+- `omega_activation_status` — arguments only optional `receipt` (`req-…`).
+  With no receipt it returns bounded pilot readback: enabled/disabled,
+  policy source/validity, limits, budget and approved targets/choices/defaults
+  (never workspace/agent/prompt/binary/environment). With a receipt it returns
+  exact `req-` receipt, target/message/project, epoch, state, requested/
+  selected/effective settings, attempt count/records (bounded), latest exact
+  attempt id/owner/native session id, honest queued `barriers`/`barrier`, and
+  explicit `completion_scope: "native_session_outcome_only"` with
+  `commissioned_work_verified: false`. Pilot enablement (enabled/disabled),
+  gateway refusals and request/attempt states (queued/running/succeeded/
+  failed/stale/unavailable) are exposed honestly. For a queued request,
+  `barriers`/`barrier` are the dispatch barriers of that already-queued
+  request (`disabled`, `occupancy_active`, `target_inflight`,
+  `inflight_cap`, `min_interval`, `budget_unset`, `budget_exhausted`,
+  `policy_unavailable`, `target_not_allowed`, `selection_unavailable`,
+  `not_registered`, and `queue_limit` only when queued rows exceed the
+  dispatch batch cap); they do not falsely block dispatch at exactly
+  `max_queue`. `admission_barriers`/`admission_barrier` separately report
+  what would refuse a NEW request for that target now, including
+  `queue_limit` when queued count is at `>= max_queue`, plus policy/target and
+  lifetime budget admission saturation. A queued row whose persisted
+  selection is empty (legacy pre-selection row) resolves the current target's
+  approved default exactly as the scheduler does; `selection_unavailable` is
+  reported only when no valid current target default/pair exists. A backend
+  `success:false` refusal remains a
+  gateway refusal; it is never reported as a queued/delivered success.
+
+Status/audit remain metadata-only: gateway audit records only the operation,
+bounded outcome (`activation_requested`/`activation_status`), timing and byte
+counts, never workspace/config paths, choices, reasons, message bodies,
+prompts or native session ids. Process/native-session success is explicitly
+not proof that commissioned work completed; the agent's durable report and
+independent review evidence remain the separate proof.
+
+**Connector exposure gate.** New operations do not widen an existing deployed
+gateway automatically. After an operator-approved release installation, the
+operator must add `omega_activation_request` and `omega_activation_status` to
+that gateway config's explicit `permitted_operations` allowlist, run
+`mpm gateway doctor`/restart, and refresh the connector/plugin tool schema
+from the gateway's advertised `tools/list` so the remote published tools
+expose the two new schemas. Existing `setup --adopt-release` preserves
+`permitted_operations`; it does not silently widen an approved allowlist. No
+production config, plugin/manifest or live activation is modified by source
+implementation or synthetic acceptance.
 
 ## 7. Core Stability
 
@@ -4871,6 +5088,7 @@ scheduler can keep invoking the binary directly.
 
 Top-level commands registered in `cmd/mpm/router.go`. Subcommand surfaces (e.g. `mpm kb memory list`, `mpm ops gc`) are dispatched via `handlers_*.go` and documented manually in the subsections above. Regenerate this block with `go run ./cmd/gen-cli`.
 
+- **`activation`** — Local operator-only bounded activation pilot arming (arm|status|disarm)
 - **`add`** — Persist knowledge (prefix content with '-- ' if it starts with '-')
 - **`assignment`** — Manage assignments (inbox|show|history|deliver|claim|delegate|record-review|handoff|create-project|create-root|record-approval)
 - **`backup`** — Export database to SQL dump (optional path arg)
@@ -4909,13 +5127,16 @@ Top-level commands registered in `cmd/mpm/router.go`. Subcommand surfaces (e.g. 
 - **`list-skills`** — List skills (scope: all|local|shared)
 - **`ls`** — List memories
 - **`maintain`** — Run self-maintenance sweep
+- **`maintenance`** — Reviewed maintenance manifest workflow
 - **`memory`** — Manage memories
 - **`migrate`** — Import from markdown/JSON (alias to ingest for non-SQLite sources)
 - **`mode`** — Manage modes
 - **`onboard`** — Guided setup and verification of an MPM installation
 - **`ops`** — Engine-room operations (maintenance, diagnostics)
+- **`orientation`** — Persistent, framework-neutral agent orientation (configure|list|revoke|resolve)
 - **`patch-memory`** — Patch memory metadata
 - **`persona`** — Manage personas
+- **`pigeonhole`** — Durable project-scoped addressed correspondence (send|check|read|ack|reply|address|sent|history|show|conversation|peek)
 - **`promote`** — Mark as durable (exempt from decay)
 - **`propose_theory`** — Propose hypothesis
 - **`provenance`** — Show artifact provenance (mpm provenance help for subcommands)
@@ -4938,7 +5159,7 @@ Top-level commands registered in `cmd/mpm/router.go`. Subcommand surfaces (e.g. 
 - **`set-weight`** — Set stored weight 0–100 (decay/LTM/provenance; does not affect current retrieval ranking — see §6.3)
 - **`show`** — Show memory details
 - **`shred`** — Remove memory from active state (hard delete + cascades; not byte erasure)
-- **`skill`** — Skill CRUD + workshop (form | refine)
+- **`skill`** — Skill CRUD, workshop, package import/export and the read-only package surface
 - **`snooze`** — Suppress from recall (temporary)
 - **`stats`** — Show memory statistics
 - **`status`** — Show system status (incl. lesson proposals awaiting operator review)
