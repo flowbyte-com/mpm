@@ -443,8 +443,17 @@ PYHASH
 rb_stage_gateway_trusted_assets() {
     local source_root="$1" bundle_dir="$2"
     local helper="$source_root/scripts/stage_gateway_trusted_assets.py"
+    local platform_helper="$source_root/scripts/lib/gateway_platform.py"
     if [ ! -f "$helper" ]; then
         rb_err "the gateway trusted-asset staging helper is missing at $helper"
+        return 1
+    fi
+    if [ ! -f "$platform_helper" ]; then
+        rb_err "the gateway platform check helper is missing at $platform_helper"
+        return 1
+    fi
+    if ! python3 "$platform_helper"; then
+        rb_err "unsupported platform: gateway trusted assets require Linux x86_64; refusing before staging or download"
         return 1
     fi
     if ! python3 "$helper" --source-root "$source_root" --bundle "$bundle_dir"; then

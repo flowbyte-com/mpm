@@ -203,7 +203,11 @@ control, log or support export may contain one.
   operations and correspondence allowlist, stages both files before replacing
   either, writes 0600 `.pre-adopt-release` backups, rolls back on failure,
   leaves a fail-closed `.adopt-release-transaction` marker plus backups if
-  interrupted, and never starts or enables the service. The prior release and
-  backups remain the explicit rollback path. Ordinary `setup` never rewrites
-  an existing config's pinned manifest to another release, and conflicting
-  duplicate `--adopt-release` flags are refused before mutation.
+  interrupted, and never starts or enables the service. An interrupted marker
+  blocks ordinary setup, `setup --adopt-release` (including an already-matching
+  unchanged retry), `doctor`, preflight, `start` and `restart` before side
+  effects, while `stop` remains available; the marker is never silently
+  cleared. The prior release and backups remain the explicit rollback path.
+  Ordinary `setup` never rewrites an existing config's pinned manifest to
+  another release, and conflicting duplicate `--adopt-release` flags are
+  refused before mutation.

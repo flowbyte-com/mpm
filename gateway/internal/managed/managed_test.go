@@ -322,3 +322,94 @@ func TestLogsRedactsCredentials(t *testing.T) {
 		t.Fatalf("credential not redacted: %s", got)
 	}
 }
+
+func TestDoctorAndPreflightRefuseInterruptedAdoptionMarker(t *testing.T) {
+	o := setupOptions(t)
+	if err := os.WriteFile(strings.TrimPrefix(o.CredentialRef, "file:"), []byte("key"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Setup(o); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(o.ConfigPath)
+	var cfg config.Config
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	marker := o.ConfigPath + ".adopt-release-transaction"
+	if err := os.WriteFile(marker, []byte("{\"version\":1}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	checks := Doctor(&cfg)
+	found := false
+	for _, c := range checks {
+		if c.Name == "adoption.transaction" {
+			found = true
+			if c.Status != "FAIL" || !strings.Contains(c.Detail, marker) ||
+				!strings.Contains(c.Detail, "recoverable") ||
+				!strings.Contains(c.Detail, "stop remains available") {
+				t.Fatalf("adoption.transaction check = %+v", c)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("doctor omitted adoption.transaction check")
+	}
+	err := Preflight(&cfg)
+	if err == nil || !strings.Contains(err.Error(), "unfinished adoption transaction marker") ||
+		!strings.Contains(err.Error(), marker) {
+		t.Fatalf("preflight did not fail closed on marker: %v", err)
+	}
+	if err := Start(&cfg); err == nil || !strings.Contains(err.Error(), "unfinished adoption transaction marker") {
+		t.Fatalf("start did not fail closed on marker: %v", err)
+	}
+	if _, err := os.Lstat(cfg.Managed.RuntimeDir); err == nil {
+		t.Fatal("start created runtime state despite the marker refusal")
+	}
+	if err := Restart(&cfg); err == nil || !strings.Contains(err.Error(), "unfinished adoption transaction marker") {
+		t.Fatalf("restart did not fail closed on marker: %v", err)
+	}
+	if _, err := os.Lstat(cfg.Managed.RuntimeDir); err == nil {
+		t.Fatal("restart created runtime state despite the marker refusal")
+	}
+	if _, err := os.Lstat(marker); err != nil {
+		t.Fatalf("marker was silently cleared: %v", err)
+	}
+}
+
+func TestStopRemainsAvailableWithInterruptedAdoptionMarker(t *testing.T) {
+	o := setupOptions(t)
+	if err := os.WriteFile(strings.TrimPrefix(o.CredentialRef, "file:"), []byte("key"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Setup(o); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(o.ConfigPath)
+	var cfg config.Config
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	marker := o.ConfigPath + ".adopt-release-transaction"
+	if err := os.WriteFile(marker, []byte("{\"version\":1}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fakeBin := t.TempDir()
+	logPath := filepath.Join(fakeBin, "systemctl.log")
+	stub := filepath.Join(fakeBin, "systemctl")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + strconv.Quote(logPath) + "\nexit 0\n"
+	if err := os.WriteFile(stub, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBin+":"+os.Getenv("PATH"))
+	if err := Stop(&cfg); err != nil {
+		t.Fatalf("stop with adoption marker failed: %v", err)
+	}
+	got, _ := os.ReadFile(logPath)
+	if !strings.Contains(string(got), "stop") {
+		t.Fatalf("stop did not invoke systemctl stop: %q", got)
+	}
+	if _, err := os.Lstat(marker); err != nil {
+		t.Fatalf("stop cleared adoption marker: %v", err)
+	}
+}

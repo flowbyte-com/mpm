@@ -2,6 +2,7 @@ package managed
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -667,6 +668,225 @@ func TestGuidedSetupAdoptReleaseRefusesExistingTransactionMarker(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(filepath.Join(old.state, "launch-manifest.json")); string(got) != string(oldManifest) {
 		t.Fatal("marker refusal changed manifest")
+	}
+}
+
+func TestGuidedSetupRefusesTransactionMarkerOnUnchangedAndOrdinarySetup(t *testing.T) {
+	f := newGuidedFixture(t)
+	o := f.options()
+	testCredential(&o, "sk-marker-unchanged")
+	first, err := GuidedSetup(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldConfig, _ := os.ReadFile(first.ConfigPath)
+	oldManifestPath := filepath.Join(f.state, "launch-manifest.json")
+	oldManifest, _ := os.ReadFile(oldManifestPath)
+	marker := first.ConfigPath + ".adopt-release-transaction"
+	if err := os.WriteFile(marker, []byte("{\"version\":1}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Ordinary setup on an existing already-matching config must refuse.
+	if _, err := GuidedSetup(o); err == nil || !strings.Contains(err.Error(), "unfinished adoption transaction marker") {
+		t.Fatalf("ordinary setup ignored adoption marker: %v", err)
+	}
+	// Explicit --adopt-release on an already-matching config (the unchanged
+	// retry branch) must refuse too, without clearing the marker.
+	unchangedAdopt := o
+	unchangedAdopt.AdoptRelease = true
+	if _, err := GuidedSetup(unchangedAdopt); err == nil || !strings.Contains(err.Error(), "unfinished adoption transaction marker") {
+		t.Fatalf("unchanged adopt-release ignored adoption marker: %v", err)
+	}
+	if got, _ := os.ReadFile(first.ConfigPath); string(got) != string(oldConfig) {
+		t.Fatal("marker refusal changed config")
+	}
+	if got, _ := os.ReadFile(oldManifestPath); string(got) != string(oldManifest) {
+		t.Fatal("marker refusal changed manifest")
+	}
+	if _, err := os.Lstat(marker); err != nil {
+		t.Fatalf("marker was silently cleared or removed: %v", err)
+	}
+	if _, err := os.Lstat(first.ConfigPath + ".pre-adopt-release"); err == nil {
+		t.Fatal("marker refusal created adoption backup material")
+	}
+}
+
+func newChangedAdoption(t *testing.T, overrideManifest bool) (guidedFixture, GuidedOptions, string, string) {
+	t.Helper()
+	old := newGuidedFixture(t)
+	o := old.options()
+	testCredential(&o, "sk-adopt-rename")
+	if overrideManifest {
+		o.OverrideManifest = filepath.Join(t.TempDir(), "separate manifest dir", "launch-manifest.json")
+	}
+	first, err := GuidedSetup(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifestPath := o.OverrideManifest
+	if manifestPath == "" {
+		manifestPath = filepath.Join(old.state, "launch-manifest.json")
+	}
+	newRelease := filepath.Join(t.TempDir(), "rename next release with spaces")
+	newExe := copyReleaseForTest(t, old.release, newRelease)
+	newBackendPath := filepath.Join(newRelease, "bin", "mpm-mcp")
+	if err := os.WriteFile(newBackendPath, []byte("different next backend for rename tests"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	newBackendSum, err := install.Digest(newBackendPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adopt := o
+	adopt.OverrideManifest = ""
+	adopt.Exe = newExe
+	adopt.AdoptRelease = true
+	adopt.pinsOverride = install.Pins{
+		BackendSHA256:      newBackendSum,
+		TunnelClientSHA256: old.pins.TunnelClientSHA256,
+	}
+	return old, adopt, first.ConfigPath, manifestPath
+}
+
+func TestGuidedSetupAdoptReleaseManifestRenameFailureLeavesPairUnchanged(t *testing.T) {
+	_, adopt, configPath, manifestPath := newChangedAdoption(t, false)
+	configBefore, _ := os.ReadFile(configPath)
+	manifestBefore, _ := os.ReadFile(manifestPath)
+	origRename := renameStagedFile
+	t.Cleanup(func() { renameStagedFile = origRename })
+	renameStagedFile = func(old, new string) error {
+		if new == manifestPath {
+			return errors.New("injected manifest rename failure")
+		}
+		return origRename(old, new)
+	}
+	_, err := GuidedSetup(adopt)
+	if err == nil {
+		t.Fatal("adoption with manifest rename failure unexpectedly succeeded")
+	}
+	if !strings.Contains(err.Error(), "prior config and manifest unchanged") {
+		t.Fatalf("manifest rename failure error = %v", err)
+	}
+	if got, _ := os.ReadFile(configPath); string(got) != string(configBefore) {
+		t.Fatal("manifest rename failure changed config")
+	}
+	if got, _ := os.ReadFile(manifestPath); string(got) != string(manifestBefore) {
+		t.Fatal("manifest rename failure changed manifest")
+	}
+	for _, p := range []string{
+		configPath + ".adopt-release-transaction",
+		configPath + ".pre-adopt-release",
+		manifestPath + ".pre-adopt-release",
+	} {
+		if _, err := os.Lstat(p); err == nil {
+			t.Fatalf("manifest rename failure left transaction material at %s", p)
+		}
+	}
+	for _, dir := range []string{filepath.Dir(configPath), filepath.Dir(manifestPath)} {
+		leftovers, _ := filepath.Glob(filepath.Join(dir, ".gateway-setup-*"))
+		if len(leftovers) != 0 {
+			t.Fatalf("manifest rename failure left staging files in %s: %v", dir, leftovers)
+		}
+	}
+}
+
+func TestGuidedSetupAdoptReleaseConfigRenameFailureRollsBackManifest(t *testing.T) {
+	_, adopt, configPath, manifestPath := newChangedAdoption(t, false)
+	configBefore, _ := os.ReadFile(configPath)
+	manifestBefore, _ := os.ReadFile(manifestPath)
+	origRename := renameStagedFile
+	t.Cleanup(func() { renameStagedFile = origRename })
+	renameStagedFile = func(old, new string) error {
+		if new == configPath {
+			return errors.New("injected config rename failure")
+		}
+		return origRename(old, new)
+	}
+	_, err := GuidedSetup(adopt)
+	if err == nil {
+		t.Fatal("adoption with config rename failure unexpectedly succeeded")
+	}
+	if !strings.Contains(err.Error(), "prior config and manifest restored") ||
+		strings.Contains(err.Error(), "unchanged") {
+		t.Fatalf("config rename failure error claimed wrong outcome: %v", err)
+	}
+	if got, _ := os.ReadFile(configPath); string(got) != string(configBefore) {
+		t.Fatal("config rename failure did not restore config")
+	}
+	if got, _ := os.ReadFile(manifestPath); string(got) != string(manifestBefore) {
+		t.Fatal("config rename failure did not roll back already-renamed manifest")
+	}
+	if st, err := os.Stat(configPath); err != nil || st.Mode().Perm() != 0600 {
+		t.Fatalf("restored config mode = %v, %v; want 0600", st, err)
+	}
+	if st, err := os.Stat(manifestPath); err != nil || st.Mode().Perm() != 0600 {
+		t.Fatalf("restored manifest mode = %v, %v; want 0600", st, err)
+	}
+	for _, p := range []string{
+		configPath + ".adopt-release-transaction",
+		configPath + ".pre-adopt-release",
+		manifestPath + ".pre-adopt-release",
+	} {
+		if _, err := os.Lstat(p); err == nil {
+			t.Fatalf("config rename rollback left transaction material at %s", p)
+		}
+	}
+	for _, dir := range []string{filepath.Dir(configPath), filepath.Dir(manifestPath)} {
+		leftovers, _ := filepath.Glob(filepath.Join(dir, ".gateway-setup-*"))
+		if len(leftovers) != 0 {
+			t.Fatalf("config rename rollback left staging files in %s: %v", dir, leftovers)
+		}
+	}
+}
+
+func TestGuidedSetupAdoptReleaseIncompleteRollbackPreservesRecoveryMaterial(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission-failure test requires non-root filesystem semantics")
+	}
+	_, adopt, configPath, manifestPath := newChangedAdoption(t, true)
+	manifestDir := filepath.Dir(manifestPath)
+	origRename := renameStagedFile
+	t.Cleanup(func() {
+		renameStagedFile = origRename
+		_ = os.Chmod(manifestDir, 0700)
+	})
+	renameStagedFile = func(old, new string) error {
+		if new == configPath {
+			// The manifest rename already succeeded; prevent rollback from
+			// rewriting the manifest so the incomplete-recovery path runs.
+			if err := os.Chmod(manifestDir, 0500); err != nil {
+				return err
+			}
+			return errors.New("injected config rename failure")
+		}
+		return origRename(old, new)
+	}
+	_, err := GuidedSetup(adopt)
+	if err == nil {
+		t.Fatal("adoption with incomplete rollback unexpectedly succeeded")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "rollback incomplete") ||
+		!strings.Contains(msg, "recovery marker") ||
+		!strings.Contains(msg, "preserved") {
+		t.Fatalf("incomplete rollback did not report preserved recovery state: %v", err)
+	}
+	if strings.Contains(msg, "prior config and manifest restored") ||
+		strings.Contains(msg, "prior config and manifest unchanged") {
+		t.Fatalf("incomplete rollback made a false restored/unchanged claim: %v", err)
+	}
+	for _, p := range []string{
+		configPath + ".adopt-release-transaction",
+		configPath + ".pre-adopt-release",
+		manifestPath + ".pre-adopt-release",
+	} {
+		if _, statErr := os.Lstat(p); statErr != nil {
+			t.Fatalf("incomplete rollback did not preserve %s: %v", p, statErr)
+		}
+	}
+	if got, _ := os.ReadFile(configPath); string(got) == "" {
+		t.Fatal("incomplete rollback lost the config")
 	}
 }
 

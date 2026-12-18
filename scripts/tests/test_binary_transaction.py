@@ -504,11 +504,11 @@ class TestServiceOrdering(TransactionBase):
     def test_install_sh_restarts_service_only_after_binary_phase(self):
         install = (REPO_ROOT / "install.sh").read_text()
         service_at = install.index("\n    phase_service\n")
-        # The binary promotion has two forms: the checkout-style
-        # phase_binaries, and the versioned-bundle phase_bundle. Both must
-        # precede the service phase: a restart onto a rolled-back or mixed
-        # release is exactly what this prevents.
-        for marker in ("\n        phase_binaries\n", "\n        phase_bundle\n"):
+        # The promotion has two forms: the default checkout-style
+        # phase_default_install, and the versioned-bundle phase_bundle. Both
+        # must precede the service phase: a restart onto a rolled-back or
+        # mixed release is exactly what this prevents.
+        for marker in ("\n        phase_default_install\n", "\n        phase_bundle\n"):
             self.assertLess(
                 install.index(marker), service_at,
                 f"{marker.strip()} must run before phase_service; a restart "

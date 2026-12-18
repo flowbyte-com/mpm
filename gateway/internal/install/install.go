@@ -246,7 +246,9 @@ func AtomicWrite(path string, raw []byte) error {
 	if err := os.Rename(tmpName, path); err != nil {
 		return err
 	}
-	return os.Chmod(path, 0600)
+	// tmp.Chmod(0600) established the final mode before the rename; rename is
+	// the commit point and has no post-rename chmod that could fail ambiguously.
+	return nil
 }
 
 // DefaultStateDir is the stable per-user location for operator-owned gateway

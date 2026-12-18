@@ -34,6 +34,12 @@ import sys
 import tempfile
 from pathlib import Path
 
+_SCRIPT_DIR = Path(__file__).resolve().parent
+_LIB_DIR = _SCRIPT_DIR / "lib"
+if str(_LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(_LIB_DIR))
+import gateway_platform  # noqa: E402
+
 TUNNEL_PIN_PATTERN = re.compile(
     r'TunnelClientPinnedSHA256\s*=\s*"([0-9a-f]{64})"'
 )
@@ -251,6 +257,9 @@ def main() -> int:
         help="explicit verified official v0.0.23 archive zip (or set MPM_GATEWAY_TUNNEL_CLIENT_ARCHIVE)",
     )
     args = ap.parse_args()
+    refusal = gateway_platform.platform_refusal()
+    if refusal:
+        fail(refusal)
     explicit_client = args.tunnel_client
     explicit_archive = args.tunnel_client_archive
     if explicit_client is not None and explicit_archive is not None:

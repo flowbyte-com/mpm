@@ -32,6 +32,12 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
+_SCRIPT_DIR = Path(__file__).resolve().parent
+_LIB_DIR = _SCRIPT_DIR / "lib"
+if str(_LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(_LIB_DIR))
+import gateway_platform  # noqa: E402
+
 TUNNEL_CLIENT_VERSION = "0.0.23"
 TUNNEL_CLIENT_URL = (
     "https://github.com/openai/tunnel-client/releases/download/"
@@ -162,6 +168,9 @@ def extract_verified(
     expected_archive_sha: str | None = None,
     expected_executable_sha: str | None = None,
 ) -> str:
+    refusal = gateway_platform.platform_refusal()
+    if refusal:
+        fail(refusal)
     if expected_archive_sha is None:
         expected_archive_sha = TUNNEL_CLIENT_ARCHIVE_SHA256
     if expected_executable_sha is None:
@@ -214,6 +223,9 @@ def fetch_tunnel_client(
     source_root: Path | None = None,
     archive: Path | None = None,
 ) -> str:
+    refusal = gateway_platform.platform_refusal()
+    if refusal:
+        fail(refusal)
     if source_root is not None:
         verify_source_pin(source_root)
     if archive is not None:
@@ -249,6 +261,9 @@ def main() -> int:
         help="explicit local copy of the exact official archive (offline path)",
     )
     args = ap.parse_args()
+    refusal = gateway_platform.platform_refusal()
+    if refusal:
+        fail(refusal)
     out = Path(args.out)
     if out.exists() and (out.is_symlink() or not out.is_file()):
         fail(f"output {out} exists but is not a regular non-symlink file")

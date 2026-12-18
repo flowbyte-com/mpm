@@ -177,6 +177,13 @@ func Doctor(cfg *config.Config) []Check {
 		return out
 	}
 	add("mode", "PASS", cfg.Mode)
+	if cfg.Managed.ConfigPath == "" {
+		add("adoption.transaction", "FAIL", "managed.config_path is required to check for an interrupted adoption transaction")
+	} else if err := adoptionMarkerProblem(cfg.Managed.ConfigPath); err != nil {
+		add("adoption.transaction", "FAIL", err.Error())
+	} else {
+		add("adoption.transaction", "PASS", "no interrupted adoption transaction marker")
+	}
 	if cfg.Managed.ConfigPath == "" || !filepath.IsAbs(cfg.Managed.ConfigPath) {
 		add("config.canonical_path", "FAIL", "managed.config_path must be absolute")
 	} else if _, cerr := config.Load(cfg.Managed.ConfigPath); cerr != nil {
@@ -271,6 +278,9 @@ func Preflight(cfg *config.Config) error {
 	if cfg == nil {
 		return fmt.Errorf("preflight: config unavailable")
 	}
+	if err := adoptionMarkerProblem(cfg.Managed.ConfigPath); err != nil {
+		return fmt.Errorf("preflight: %w", err)
+	}
 	if _, err := config.Load(cfg.Managed.ConfigPath); err != nil {
 		return fmt.Errorf("preflight: canonical config unreadable: %w", err)
 	}
@@ -320,6 +330,29 @@ func configPathOf(cfg *config.Config) string {
 		return cfg.Managed.ConfigPath
 	}
 	return "/etc/mpm-gateway/gateway.json"
+}
+
+const adoptReleaseMarkerSuffix = ".adopt-release-transaction"
+
+func adoptReleaseMarkerPath(configPath string) string {
+	return configPath + adoptReleaseMarkerSuffix
+}
+
+// adoptionMarkerProblem reports an interrupted adoption transaction. The
+// marker is never cleared automatically: the operator must recover from the
+// preserved backups (or inspect and remove the marker) before setup or service
+// start proceeds. Stop remains available because it performs no preflight.
+func adoptionMarkerProblem(configPath string) error {
+	if configPath == "" {
+		return nil
+	}
+	marker := adoptReleaseMarkerPath(configPath)
+	if _, err := os.Lstat(marker); err == nil {
+		return fmt.Errorf("an unfinished adoption transaction marker exists at %s; the prior config and manifest are recoverable from the preserved .pre-adopt-release backups. Restore them or inspect and remove the marker before retrying; gateway stop remains available", marker)
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("cannot inspect adoption transaction marker %s: %v", marker, err)
+	}
+	return nil
 }
 
 func shellQuote(s string) string {
@@ -768,6 +801,12 @@ func startLocked(cfg *config.Config, announce bool) error {
 // Start enforces a single instance and validates every requirement before any
 // service side effect.
 func Start(cfg *config.Config) error {
+	if cfg == nil {
+		return fmt.Errorf("start: config unavailable")
+	}
+	if err := adoptionMarkerProblem(cfg.Managed.ConfigPath); err != nil {
+		return fmt.Errorf("start: %w", err)
+	}
 	return withInstanceLock(cfg, 0, func() error { return startLocked(cfg, false) })
 }
 
@@ -795,6 +834,12 @@ func Stop(cfg *config.Config) error {
 
 // Restart performs a stop/start gap under one instance lock.
 func Restart(cfg *config.Config) error {
+	if cfg == nil {
+		return fmt.Errorf("restart: config unavailable")
+	}
+	if err := adoptionMarkerProblem(cfg.Managed.ConfigPath); err != nil {
+		return fmt.Errorf("restart: %w", err)
+	}
 	return withInstanceLock(cfg, serviceWait(cfg), func() error {
 		if err := stopLocked(cfg); err != nil {
 			return err

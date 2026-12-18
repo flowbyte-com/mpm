@@ -104,6 +104,7 @@ class AssemblerTest(unittest.TestCase):
     def test_refuses_unsupported_platforms(self):
         text = ASSEMBLER.read_text()
         self.assertIn("Linux x86_64", text)
+        self.assertIn("scripts/lib/gateway_platform.py", text)
 
 
 if __name__ == "__main__":

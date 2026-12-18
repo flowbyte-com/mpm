@@ -247,6 +247,8 @@ class InstallCompletionReporting(_StdErrSurvivalBase):
         # The REAL promotion library, so the test exercises the shipped
         # code rather than a copy of it.
         shutil.copy2(PROMOTION_LIB, self.project / "scripts" / "lib" / "binary_transaction.sh")
+        shutil.copy2(REPO_ROOT / "scripts" / "lib" / "gateway_platform.py",
+                     self.project / "scripts" / "lib" / "gateway_platform.py")
         shutil.copy2(REPO_ROOT / "scripts" / "stage_gateway_trusted_assets.py",
                      self.project / "scripts" / "stage_gateway_trusted_assets.py")
         shutil.copy2(REPO_ROOT / "scripts" / "fetch_gateway_tunnel_client.py",

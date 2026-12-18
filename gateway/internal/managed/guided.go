@@ -337,6 +337,7 @@ func adoptReleaseOnExisting(o GuidedOptions, p guidedPaths, l *install.Layout, e
 	if o.AdoptFrom != "" {
 		return nil, fmt.Errorf("setup: --adopt-release and --adopt-from are mutually exclusive")
 	}
+	marker := adoptReleaseMarkerPath(p.configPath)
 	if existing.Managed.ManifestPath != "" {
 		mp, err := filepath.Abs(existing.Managed.ManifestPath)
 		if err != nil {
@@ -382,12 +383,6 @@ func adoptReleaseOnExisting(o GuidedOptions, p guidedPaths, l *install.Layout, e
 	}
 	newRaw = append(newRaw, '\n')
 
-	marker := p.configPath + ".adopt-release-transaction"
-	if _, err := os.Lstat(marker); err == nil {
-		return nil, fmt.Errorf("setup: an unfinished adoption transaction marker exists at %s; the prior config and manifest are recoverable from the preserved .pre-adopt-release backups. Restore them or inspect and remove the marker before retrying", marker)
-	} else if !os.IsNotExist(err) {
-		return nil, fmt.Errorf("setup: inspect adoption transaction marker: %w", err)
-	}
 	if st, err := os.Lstat(p.configPath); err != nil {
 		return nil, fmt.Errorf("setup: inspect existing config for backup: %w", err)
 	} else if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
@@ -555,6 +550,11 @@ func writeAdoptMarker(marker string, txn adoptTransaction) error {
 		}
 		return fmt.Errorf("setup: create adoption transaction marker %s: %w", marker, err)
 	}
+	if err := f.Chmod(0600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(marker)
+		return fmt.Errorf("setup: chmod adoption transaction marker %s: %w", marker, err)
+	}
 	if _, err := f.Write(raw); err != nil {
 		_ = f.Close()
 		_ = os.Remove(marker)
@@ -569,7 +569,7 @@ func writeAdoptMarker(marker string, txn adoptTransaction) error {
 		_ = os.Remove(marker)
 		return fmt.Errorf("setup: close adoption transaction marker %s: %w", marker, err)
 	}
-	return os.Chmod(marker, 0600)
+	return nil
 }
 
 // stageAtomicFile writes raw to a 0600 temporary file in path's directory and
@@ -608,11 +608,14 @@ func stageAtomicFile(path string, raw []byte) (string, error) {
 	return tmpName, nil
 }
 
+// renameStagedFile is the rename step of a staged adoption commit; the staged
+// file already carries its final 0600 mode, so rename is the entire commit and
+// has no ambiguous post-rename operation. Tests may substitute it to simulate
+// rename failures and verify rollback.
+var renameStagedFile = os.Rename
+
 func commitStagedFile(staged, path string) error {
-	if err := os.Rename(staged, path); err != nil {
-		return err
-	}
-	return os.Chmod(path, 0600)
+	return renameStagedFile(staged, path)
 }
 
 func restoreAdoptedPath(path, backup string, existed bool) error {
@@ -726,6 +729,11 @@ func backupFileExclusive(path string) (string, error) {
 		}
 		return "", fmt.Errorf("setup: create adoption backup %s: %w", backup, err)
 	}
+	if err := f.Chmod(0600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(backup)
+		return "", fmt.Errorf("setup: chmod adoption backup %s: %w", backup, err)
+	}
 	if _, err := f.Write(raw); err != nil {
 		_ = f.Close()
 		_ = os.Remove(backup)
@@ -740,9 +748,6 @@ func backupFileExclusive(path string) (string, error) {
 		_ = os.Remove(backup)
 		return "", fmt.Errorf("setup: close adoption backup %s: %w", backup, err)
 	}
-	if err := os.Chmod(backup, 0600); err != nil {
-		return "", fmt.Errorf("setup: chmod adoption backup %s: %w", backup, err)
-	}
 	return backup, nil
 }
 
@@ -756,6 +761,9 @@ func GuidedSetup(o GuidedOptions) (result *GuidedResult, retErr error) {
 	}
 	if p.defaultCfg && strings.Contains(filepath.ToSlash(p.configPath), "/releases/") {
 		return nil, fmt.Errorf("setup: default config must live outside versioned release directories")
+	}
+	if err := adoptionMarkerProblem(p.configPath); err != nil {
+		return nil, fmt.Errorf("setup: %w", err)
 	}
 	pinSet := o.pinSet()
 	l, err := approvedLayout(o, pinSet)

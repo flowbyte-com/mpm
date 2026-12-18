@@ -284,7 +284,14 @@ restores those backups and the previous release pointer; no automatic restart
 or repinning occurs. Conflicting duplicate `--adopt-release` flags, invalid
 boolean values and unexpected positional arguments are refused before
 mutation by both the MPM delegation layer and the gateway's direct `setup`
-parser.
+parser. An interrupted adoption marker is fail-closed for ordinary setup,
+`setup --adopt-release` (including an already-matching unchanged retry), and
+the `doctor`/preflight/`start`/`restart` lifecycle paths before side effects or
+service-manager calls; the diagnostic names the marker and recovery path and
+never silently clears it. `stop` remains available. The tunnel client and
+trusted-asset acquisition/staging paths support Linux x86_64 only and refuse
+other operating systems or architectures before downloading or changing an
+installation.
 
 Setup never starts or enables the service. `doctor` checks the full preflight,
 and `status` reports process, local MCP readiness and remote tunnel

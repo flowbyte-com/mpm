@@ -19,6 +19,7 @@ import tempfile
 import threading
 import unittest
 import zipfile
+from unittest import mock
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -197,6 +198,45 @@ class FetchTunnelClientTest(unittest.TestCase):
             self.mod.fetch_tunnel_client(out, self.source)
         self.assertIn("archive", err.getvalue())
         self.assertFalse(out.exists())
+
+    def test_unsupported_os_refused_before_download_or_output(self):
+        out = self._tmp / "unsupported-os-out"
+        err = io.StringIO()
+        calls = []
+        self.mod.download_archive = lambda *a, **k: calls.append("download")
+        with mock.patch("platform.system", return_value="Darwin"), \
+             mock.patch("platform.machine", return_value="x86_64"):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(err):
+                self.mod.fetch_tunnel_client(out, self.source)
+        self.assertEqual(calls, [], "unsupported OS attempted a download")
+        self.assertFalse(out.exists())
+        self.assertIn("unsupported platform Darwin x86_64", err.getvalue())
+        self.assertIn("Linux x86_64", err.getvalue())
+
+    def test_unsupported_architecture_refuses_supplied_archive_path(self):
+        out = self._tmp / "unsupported-arch-out"
+        err = io.StringIO()
+        with mock.patch("platform.system", return_value="Linux"), \
+             mock.patch("platform.machine", return_value="aarch64"):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(err):
+                self.mod.fetch_tunnel_client(base_out := out, self.source, archive=self.archive)
+        self.assertFalse(base_out.exists())
+        self.assertIn("unsupported platform Linux aarch64", err.getvalue())
+        self.assertIn("Linux x86_64", err.getvalue())
+
+    def test_supported_platform_accepted_under_platform_mock(self):
+        self.mod.TUNNEL_CLIENT_VERSION = "0.0.23"
+        self.mod.TUNNEL_CLIENT_EXECUTABLE_SHA256 = self.exec_sha
+        self.mod.TUNNEL_CLIENT_ARCHIVE_SHA256 = self.archive_sha
+        out = self._tmp / "supported-out" / "tunnel-client-official"
+        with mock.patch("platform.system", return_value="Linux"), \
+             mock.patch("platform.machine", return_value="x86_64"), \
+             mock.patch.object(self.mod, "download_archive",
+                               side_effect=AssertionError("unexpected download")), \
+             mock.patch.object(self.mod, "extract_verified", return_value=self.exec_sha) as extract:
+            digest = self.mod.fetch_tunnel_client(out, self.source, archive=self.archive)
+        self.assertEqual(digest, self.exec_sha)
+        extract.assert_called_once_with(self.archive, out)
 
     def test_explicit_archive_path_is_verified_without_network(self):
         self.mod.TUNNEL_CLIENT_VERSION = "0.0.23"

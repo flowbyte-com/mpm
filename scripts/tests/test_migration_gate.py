@@ -122,6 +122,9 @@ def setup_gateway_test_assets(project: Path):
         'const TunnelClientPinnedVersion = "0.0.23"\n'
     )
     (gateway / "scripts" / "launch-sandbox.py").write_text("#!/usr/bin/env python3\n")
+    (project / "scripts" / "lib").mkdir(parents=True, exist_ok=True)
+    shutil.copy(REPO_ROOT / "scripts" / "lib" / "gateway_platform.py",
+                project / "scripts" / "lib" / "gateway_platform.py")
     shutil.copy(REPO_ROOT / "scripts" / "stage_gateway_trusted_assets.py",
                 project / "scripts" / "stage_gateway_trusted_assets.py")
     shutil.copy(REPO_ROOT / "scripts" / "fetch_gateway_tunnel_client.py",

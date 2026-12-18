@@ -3829,20 +3829,28 @@ the pinned archive and executable SHA-256 digests, extracts the regular
 An explicit verified executable (`MPM_GATEWAY_TUNNEL_CLIENT` /
 `--tunnel-client`) or exact archive copy (`MPM_GATEWAY_TUNNEL_CLIENT_ARCHIVE`
 / `--tunnel-client-archive`) is also accepted after the same verification.
-`scripts/stage_gateway_trusted_assets.py` verifies the candidate
+Acquisition, staging and affected source-install paths enforce one Linux
+x86_64 platform policy (`scripts/lib/gateway_platform.py`) before any download
+or installation change, including when an explicit asset/archive path is
+supplied; other operating systems or architectures are refused with a clear
+unsupported-platform error (no additional architecture is supported in this
+slice). `scripts/stage_gateway_trusted_assets.py` verifies the candidate
 same-release `mpm-mcp` executable digest against the gateway binary's compiled
 backend pin and the
 verified tunnel-client digest against the source and compiled pins, copies the
 launcher from `gateway/scripts/launch-sandbox.py`, and writes the
 release-generated digest manifest `trusted/gateway-release.json`; missing,
 substituted, symlinked or malformed inputs fail closed. Default source
-installs stage the same `trusted/` assets into `$PREFIX/trusted`, and the
-versioned bundle path, updater GoBuilder and tagged release workflow all use
-the same staging helper. The manifest is release provenance checked by
-packaging validators, not an independent approval authority; the gateway keeps
-its sealed launcher, sandbox boundary, fixed Omega identity, 23-operation
-allowlist, credential reference isolation, metadata-only audit and compiled
-executable pins.
+installs stage and verify the complete binaries plus the same `trusted/` assets
+into `$PREFIX/trusted` before promotion, then commit binaries and trusted
+assets as one recoverable transaction: a staging/promotion failure leaves the
+prior pair unchanged (or preserves explicit rollback material and reports the
+recovery path if rollback is incomplete). The versioned bundle path, updater
+GoBuilder and tagged release workflow all use the same staging helper. The
+manifest is release provenance checked by packaging validators, not an
+independent approval authority; the gateway keeps its sealed launcher,
+sandbox boundary, fixed Omega identity, 23-operation allowlist, credential
+reference isolation, metadata-only audit and compiled executable pins.
 
 `mpm gateway` delegation resolves the executable in this order: a sibling
 the `mpm-gateway` sibling in the running release; otherwise the operator config's
@@ -3867,10 +3875,17 @@ service. Ordinary `setup` on an existing config never rewrites its launch
 manifest to another release. Adoption stages new config and manifest files
 before touching either target, writes 0600 `.pre-adopt-release` backups of the
 existing config and manifest, and commits the pair with rollback on failure;
-an interrupted transaction leaves an explicit fail-closed
+staged files carry their final 0600 mode before the rename commit, so there is
+no post-rename chmod step that could fail ambiguously or be reported as an
+unchanged pair. An interrupted transaction leaves an explicit fail-closed
 `gateway.json.adopt-release-transaction` marker plus the preserved backups for
-operator recovery. Successful adoption keeps the backups; rollback restores
-those backups and the previous release pointer. The old gateway release is
+operator recovery. That marker is checked by ordinary setup, `setup
+--adopt-release` (including an already-matching unchanged retry), `doctor`,
+preflight, `start` and `restart` before any side effect or service-manager
+call; the diagnostic names the marker and recovery path and the marker is
+never silently cleared. `stop` remains available. Successful adoption keeps
+the backups; rollback restores those backups and the previous release pointer.
+The old gateway release is
 not archived or deleted by this change. `mpm gateway` parses
 `--adopt-release` with Go boolean-flag semantics and rejects invalid values,
 unexpected positional arguments and conflicting duplicate flags before

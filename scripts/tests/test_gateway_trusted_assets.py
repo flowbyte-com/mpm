@@ -11,13 +11,18 @@ missing/wrong-digest/symlink refusals and manifest contents with disposable
 fixtures only; no network, operator install or credential is used.
 """
 
+import contextlib
 import hashlib
+import importlib.util
+import io
 import json
 import os
+import sys
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 STAGER = REPO_ROOT / "scripts" / "stage_gateway_trusted_assets.py"
@@ -149,6 +154,58 @@ class GatewayTrustedAssetsTest(unittest.TestCase):
         self.assertEqual(manifest["tunnel_client"]["version"], "0.0.23")
         self.assertEqual(manifest["launcher"]["sha256"], sha(self.launcher_bytes))
         self.assertEqual(manifest["launcher"]["path"], "trusted/launch-sandbox.py")
+
+    def _load_stager(self):
+        spec = importlib.util.spec_from_file_location(
+            "stage_gateway_trusted_assets_testmod", STAGER
+        )
+        mod = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_unsupported_platform_refused_even_with_supplied_asset_path(self):
+        mod = self._load_stager()
+        trusted = self.bundle / "trusted"
+        trusted.mkdir(parents=True)
+        (trusted / "preexisting").write_text("prior material\n")
+        err = io.StringIO()
+        argv = [
+            "stage_gateway_trusted_assets.py",
+            "--source-root", str(self.source),
+            "--bundle", str(self.bundle),
+            "--tunnel-client", str(self.tunnel),
+        ]
+        with mock.patch("platform.system", return_value="Linux"), \
+             mock.patch("platform.machine", return_value="aarch64"), \
+             mock.patch.object(sys, "argv", argv), \
+             contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as raised:
+                mod.main()
+        self.assertEqual(raised.exception.code, 1)
+        self.assertIn("unsupported platform Linux aarch64", err.getvalue())
+        self.assertIn("Linux x86_64", err.getvalue())
+        self.assertEqual((trusted / "preexisting").read_text(), "prior material\n")
+        self.assertFalse((trusted / "gateway-release.json").exists())
+
+    def test_unsupported_os_refused_with_supplied_asset_path(self):
+        mod = self._load_stager()
+        err = io.StringIO()
+        argv = [
+            "stage_gateway_trusted_assets.py",
+            "--source-root", str(self.source),
+            "--bundle", str(self.bundle),
+            "--tunnel-client", str(self.tunnel),
+        ]
+        with mock.patch("platform.system", return_value="Darwin"), \
+             mock.patch("platform.machine", return_value="x86_64"), \
+             mock.patch.object(sys, "argv", argv), \
+             contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as raised:
+                mod.main()
+        self.assertEqual(raised.exception.code, 1)
+        self.assertIn("unsupported platform Darwin x86_64", err.getvalue())
+        self.assertFalse((self.bundle / "trusted").exists())
 
     def test_explicit_flag_overrides_environment(self):
         r = self.run_stager(

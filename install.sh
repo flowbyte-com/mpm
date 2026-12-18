@@ -280,6 +280,19 @@ detect_os() {
     fi
 }
 
+# Single platform policy for the gateway trusted assets and the official
+# tunnel client. Refuses unsupported OS/architecture before building,
+# downloading or changing an installation.
+check_gateway_platform() {
+    local helper="${PROJECT_ROOT:-$SCRIPT_DIR}/scripts/lib/gateway_platform.py"
+    if [ ! -f "$helper" ]; then
+        die "gateway platform check helper missing at $helper; refusing to continue" 1
+    fi
+    if ! python3 "$helper"; then
+        die "unsupported platform: gateway trusted assets require Linux x86_64; nothing was built or changed" 1
+    fi
+}
+
 # Detect the init system. systemd is the only supported init; the
 # legacy `--system` install path that wrote to /etc/systemd/system
 # has been removed (see agent_installation/INSTALL.md for host-specific
@@ -397,6 +410,7 @@ check_prereqs() {
 preflight() {
     note "PREFLIGHT"
     resolve_user_home
+    check_gateway_platform
     log "target user:  $USER_NAME"
     log "project:      $PROJECT_ROOT"
     log "prefix:       $PREFIX"
@@ -547,19 +561,44 @@ backup_raw_binary_if_present() {
     printf '%s\n' "$backup"
 }
 
-# Stage the gateway trusted assets for the DEFAULT (non-bundle) layout.
-#
-# A default install promotes bin/mpm-gateway and bin/mpm-mcp into $PREFIX/bin.
-# The gateway resolves its sandbox launcher and pinned official tunnel-client
-# dependency from the sibling trusted/ directory at $PREFIX/trusted, so the
-# default source install must stage those assets too — not only the versioned
-# bundle path. The staged directory is fully built and verified in a private
-# temporary directory, then swapped into place so a failure leaves the prior
-# trusted material untouched.
-phase_gateway_trusted() {
-    note "GATEWAY TRUSTED ASSETS"
+# Validate every default-install binary candidate before any promotion or
+# trusted-asset staging. SAME-FILE IS AN ERROR, NOT A SKIP: build output must
+# be a scratch directory distinct from $PREFIX/bin.
+validate_default_binaries() {
+    local bin src dst
+    for bin in $BT_BINARIES; do
+        src="$(build_dir)/$bin"
+        dst="$PREFIX/bin/$bin"
+        if [ ! -f "$src" ]; then
+            die "build did not produce $src (run make build first)" 2
+        fi
+        if [ "$src" -ef "$dst" ]; then
+            die "refusing to install $bin: build output and install target are the same file
+  src: $src
+  dst: $dst
+Build output must be a scratch subdirectory of the checkout, separate from the
+install prefix. Something has aliased them (symlinked BUILD_DIR, or a checkout
+whose .build/ points at the install) — fix that rather than letting the
+installer report a deployment that did not happen." 2
+        fi
+    done
+}
+
+# Default (non-bundle) source install: stage and verify the complete binaries
+# and gateway trusted assets before promotion, then commit them as ONE
+# recoverable unit. A missing tunnel client, a staging failure, or a failure
+# promoting either the binaries or trusted/assets restores the prior pair (or,
+# on a first install, removes what was newly created); an incomplete rollback
+# preserves the rollback directory and reports the explicit recovery command.
+phase_default_install() {
+    note "BINARIES AND GATEWAY TRUSTED ASSETS"
+
+    load_promotion_lib || exit 2
+    check_gateway_platform
+    validate_default_binaries
+
     install -d -m 0755 "$PREFIX"
-    local stage_root trusted backup=""
+    local stage_root trc=0
     stage_root="$(mktemp -d "$PREFIX/.mpm-trusted-stage.XXXXXX")" || \
         die "could not create a private staging directory under $PREFIX" 3
     chmod 0755 "$stage_root"
@@ -574,38 +613,43 @@ phase_gateway_trusted() {
 Verify the built same-release mpm-mcp backend and the pinned official
 tunnel-client dependency (supply a verified local copy with
 MPM_GATEWAY_TUNNEL_CLIENT or MPM_GATEWAY_TUNNEL_CLIENT_ARCHIVE, or allow the
-helper to fetch and verify the official release). Nothing in $PREFIX/trusted
-was changed." 3
+helper to fetch and verify the official release). Nothing in $PREFIX/bin or
+$PREFIX/trusted was changed." 3
     fi
-    trusted="$PREFIX/trusted"
-    if [ -L "$trusted" ]; then
-        rm -rf "$stage_root"
-        die "refusing to replace symlinked gateway trusted directory $trusted" 3
+
+    mpm_promote_release "$(build_dir)" "$PREFIX/bin" "$stage_root" "$PREFIX/trusted" $BT_BINARIES || trc=$?
+    rm -rf "$stage_root" 2>/dev/null || true
+    case "$trc" in
+        0)
+            log "  installed all binaries and gateway trusted assets transactionally"
+            ;;
+        10)
+            # The transaction rolled back cleanly: the previous binaries and
+            # trusted assets are back in place, and the library said so.
+            die "release promotion failed; the previous binaries and gateway trusted assets have been restored to their pre-install state" 3
+            ;;
+        11)
+            # The transaction could not restore the previous state. The
+            # library has printed which paths failed and where the only
+            # recoverable copies are. Never claim a complete restoration.
+            die "release promotion failed and the rollback was INCOMPLETE. Your previous binaries and/or gateway trusted assets are preserved in the rollback directory named above — do NOT delete it. Restore them manually with the recovery command printed above. Nothing else is deployed." 3
+            ;;
+        12)
+            die "release promotion refused before modifying anything (see the error above)" 3
+            ;;
+        *)
+            die "release promotion failed unexpectedly (exit $trc)" 3
+            ;;
+    esac
+
+    # Migrate historical wrapper+real artifacts from older installs only after
+    # the unified promotion succeeded.
+    if [ -f "$PREFIX/bin/mpm.real" ] || [ -f "$PREFIX/bin/mpm.pre-wrapper."* ] 2>/dev/null; then
+        log "  removing legacy wrapper artifacts from prior install"
+        rm -f "$PREFIX/bin/mpm.real"
+        rm -f "$PREFIX/bin/mpm.pre-wrapper."*
     fi
-    if [ -e "$trusted" ]; then
-        if [ ! -d "$trusted" ]; then
-            rm -rf "$stage_root"
-            die "gateway trusted path $trusted exists but is not a directory" 3
-        fi
-        backup="$PREFIX/.mpm-trusted-previous.$$"
-        rm -rf "$backup"
-        if ! mv "$trusted" "$backup"; then
-            rm -rf "$stage_root"
-            die "could not preserve previous gateway trusted directory $trusted" 3
-        fi
-    fi
-    if ! mv "$stage_root" "$trusted"; then
-        rm -rf "$trusted" 2>/dev/null || true
-        if [ -n "$backup" ]; then
-            mv "$backup" "$trusted" 2>/dev/null || \
-                warn "could not restore previous trusted directory from $backup"
-        fi
-        die "could not commit gateway trusted assets to $trusted" 3
-    fi
-    if [ -n "$backup" ]; then
-        rm -rf "$backup" 2>/dev/null || warn "left previous trusted directory at $backup"
-    fi
-    log "  gateway trusted assets staged under $trusted (tunnel client, launcher, release manifest)"
+    log "  installed binaries and gateway trusted assets under $PREFIX/trusted (tunnel client, launcher, release manifest)"
 }
 
 phase_binaries() {
@@ -653,25 +697,10 @@ phase_binaries() {
     # "success printed over a partial install" failure mode this installer
     # already guards against elsewhere.
     #
-    # Checked for all five before promotion begins, not inside the loop, so a
-    # misconfigured BUILD_DIR cannot leave a partial promotion behind.
-    local bin src dst
-    for bin in $BT_BINARIES; do
-        src="$(build_dir)/$bin"
-        dst="$PREFIX/bin/$bin"
-        if [ ! -f "$src" ]; then
-            die "build did not produce $src (run make build first)" 2
-        fi
-        if [ "$src" -ef "$dst" ]; then
-            die "refusing to install $bin: build output and install target are the same file
-  src: $src
-  dst: $dst
-Build output must be a scratch subdirectory of the checkout, separate from the
-install prefix. Something has aliased them (symlinked BUILD_DIR, or a checkout
-whose .build/ points at the install) — fix that rather than letting the
-installer report a deployment that did not happen." 2
-        fi
-    done
+    # Checked for all candidates before promotion begins, not inside the
+    # loop, so a misconfigured BUILD_DIR cannot leave a partial promotion
+    # behind.
+    validate_default_binaries
 
     install -d -m 0755 "$PREFIX/bin"
 
@@ -1983,13 +2012,12 @@ mode_install() {
     phase_schema_preflight
     phase_build
     if [ "$USE_BUNDLE" = "1" ]; then
-        # The bundle layout replaces phase_binaries: the five binaries
+        # The bundle layout replaces phase_default_install: the binaries
         # are promoted into a VERSIONED BUNDLE, not over the top of the
         # directory that also holds the state.
         phase_bundle
     else
-        phase_binaries
-        phase_gateway_trusted
+        phase_default_install
     fi
     phase_symlinks
     phase_data_dir
@@ -2057,19 +2085,21 @@ mode_dry_run() {
     log "  # build output is $(make -C "$PROJECT_ROOT" -s --no-print-directory print-build-dir 2>/dev/null || echo '<BUILD_DIR>')"
     log "  #   (scratch, inside the checkout; distinct from \$PREFIX/bin even when"
     log "  #    the checkout IS \$PREFIX, as in the canonical \$HOME/.mpm install)"
-    log "  # promote all five binaries as ONE TRANSACTION:"
-    log "  #   1. validate every candidate (regular file, executable, readable)"
-    log "  #      — all five, before any installed binary is touched"
-    log "  #   2. stage all five into a private dir under $PREFIX/bin"
+    log "  # default non-bundle install: promote all six binaries plus gateway"
+    log "  # trusted assets as ONE TRANSACTION:"
+    log "  #   1. validate every binary candidate (regular file, executable, readable)"
+    log "  #      and stage/verify the complete gateway trusted assets"
+    log "  #      ($PREFIX/trusted: tunnel client, launcher, release manifest)"
+    log "  #   2. stage all binaries into a private dir under $PREFIX/bin"
     log "  #      (same filesystem, so promotion is rename(2), never a copy)"
-    log "  #   3. back up the currently installed five by rename(2)"
-    log "  #   4. promote each staged binary by rename(2)"
-    log "  #   5. COMMIT (the fifth rename) — then delete rollback material"
-    log "  #   on any failure before step 5: roll every promoted binary back to"
-    log "  #   its exact prior bytes, mode and ownership; remove any promoted"
-    log "  #   binary that had no previous counterpart (first install)"
-    log "  #   promoted, in order: $(load_promotion_lib >/dev/null 2>&1 && printf '%s' "$BT_BINARIES" || printf 'mpm mpm-scheduler mpm-critic mpm-mcp mpm-telemetry')"
-    log "  #   a failed promotion leaves $PREFIX/bin/ exactly as it was"
+    log "  #   3. back up the currently installed binaries and trusted/ by rename(2)"
+    log "  #   4. promote each staged binary, then rename trusted/ into place"
+    log "  #   5. COMMIT (the final trusted-asset rename, or last binary rename when"
+    log "  #      no trusted assets are involved) — then delete rollback material"
+    log "  #   on any failure before step 5: restore the prior binaries AND prior"
+    log "  #   trusted assets (or remove newly created ones on a first install)"
+    log "  #   promoted, in order: $(load_promotion_lib >/dev/null 2>&1 && printf '%s' "$BT_BINARIES" || printf 'mpm mpm-scheduler mpm-critic mpm-mcp mpm-telemetry mpm-gateway') then trusted/"
+    log "  #   a failed promotion leaves $PREFIX/bin/ and $PREFIX/trusted/ as they were"
     log "  (legacy cleanup: rm -f $PREFIX/bin/mpm.real $PREFIX/bin/mpm.pre-wrapper.* from older installs)"
     if [ "$USE_BUNDLE" = "1" ]; then
         log "  # --- VERSIONED RUNTIME BUNDLE (--bundle) ---"

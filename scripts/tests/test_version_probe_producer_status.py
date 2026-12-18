@@ -330,6 +330,8 @@ class ProbeFixture(unittest.TestCase):
         lib.mkdir(parents=True)
         shutil.copy(PROMOTION_LIB, lib / "binary_transaction.sh")
         shutil.copy(BUNDLE_LIB, lib / "runtime_bundle.sh")
+        shutil.copy(REPO_ROOT / "scripts" / "lib" / "gateway_platform.py",
+                    lib / "gateway_platform.py")
 
         stripped = []
         for line in INSTALL_SH.read_text().splitlines():

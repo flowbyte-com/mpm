@@ -136,6 +136,8 @@ class _RootInstallDriver(unittest.TestCase):
         lib_dst = root / "scripts" / "lib" / "binary_transaction.sh"
         lib_dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(lib_src, lib_dst)
+        shutil.copy(REPO_ROOT / "scripts" / "lib" / "gateway_platform.py",
+                    root / "scripts" / "lib" / "gateway_platform.py")
 
     def _drive_phases(
         self,
@@ -363,6 +365,27 @@ class RootInstallerPreflightHostAgnostic(_RootInstallDriver):
             "openclaw", result["stdout"],
             f"preflight output still mentions openclaw:\n{result['stdout']}",
         )
+
+    def test_preflight_refuses_unsupported_platform_before_changes(self):
+        project = self._tmp / "src" / "mpm"
+        self._build_fake_project(project)
+        helper = project / "scripts" / "lib" / "gateway_platform.py"
+        helper.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "print('gateway_platform: unsupported platform TestOS arm64; supported platform is Linux x86_64', file=sys.stderr)\n"
+            "raise SystemExit(1)\n"
+        )
+        prefix = self.home / ".mpm"
+        data_root = self.home / ".mpm"
+        result = self._drive_phases(
+            project, prefix, data_root, bindir=None,
+            phases=["preflight"],
+        )
+        self.assertNotEqual(result["returncode"], 0)
+        self.assertIn("unsupported platform", result["stderr"])
+        self.assertIn("Linux x86_64", result["stderr"])
+        self.assertFalse(prefix.exists(), "preflight platform refusal created the prefix")
 
     def test_preflight_does_not_invoke_openclaw_in_any_state(self):
         """Even with an ``openclaw`` on PATH in any state

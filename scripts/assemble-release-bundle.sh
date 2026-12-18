@@ -74,10 +74,15 @@ case "$TAG" in
   v*.*) ;;
   *) echo "assemble-release-bundle: tag must look like v0.2.0, got '$TAG'" >&2; exit 1 ;;
 esac
-case "$(uname -s)-$(uname -m)" in
-  Linux-x86_64) PLAT="linux_amd64" ;;
-  *) echo "assemble-release-bundle: supported platform is Linux x86_64; refusing to advertise an untested platform" >&2; exit 1 ;;
-esac
+# Single platform policy shared with the installer and official tunnel-client
+# acquisition/staging: supported platform is Linux x86_64.
+PLATFORM_HELPER="$PROJECT_ROOT/scripts/lib/gateway_platform.py"
+[ -f "$PLATFORM_HELPER" ] || { echo "assemble-release-bundle: missing $PLATFORM_HELPER; refusing to advertise an untested platform" >&2; exit 1; }
+if ! python3 "$PLATFORM_HELPER"; then
+  echo "assemble-release-bundle: unsupported platform; supported platform is Linux x86_64; refusing to advertise an untested platform" >&2
+  exit 1
+fi
+PLAT="linux_amd64"
 
 COMMIT="$(bash "$PROJECT_ROOT/scripts/build-provenance.sh" commit)" || exit 1
 TREE="$(git -C "$PROJECT_ROOT" rev-parse "HEAD^{tree}" 2>/dev/null || true)"

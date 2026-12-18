@@ -305,9 +305,12 @@ carries the separate `mpm-gateway` executable, the same-release `mpm-mcp`
 executable in the release `bin/` directory, and supporting assets under `trusted/` (`tunnel-client-official`,
 `launch-sandbox.py`, and the release-generated digest manifest
 `gateway-release.json`). There is no duplicate `trusted/mpm-mcp`. The default
-non-bundle `./install.sh` stages the same `trusted/` assets beside the
-installed binaries in `$PREFIX/trusted` (under the same staging helper the
-bundle path uses).
+non-bundle `./install.sh` stages and verifies the complete binaries plus the
+same `trusted/` assets for `$PREFIX/trusted` before promotion, then commits
+both halves as one recoverable transaction (a missing tunnel client, staging
+failure, or failure promoting either half leaves the prior pair unchanged or
+preserves explicit rollback material). The same staging helper is used by the
+bundle path.
 
 Packaging verifies the built same-release `mpm-mcp` executable digest against the gateway
 binary's compiled backend pin and the official OpenAI tunnel-client executable
@@ -319,7 +322,11 @@ archive), `scripts/fetch_gateway_tunnel_client.py` deterministically downloads
 the official versioned release URL, verifies the pinned archive and executable
 SHA-256 digests, extracts only the regular `tunnel-client` member and writes it
 atomically. No credentials are used; missing, substituted, symlinked or
-malformed bytes fail closed.
+malformed bytes fail closed. Acquisition, staging and source-install paths
+share a single Linux x86_64 platform policy (`scripts/lib/gateway_platform.py`)
+and refuse unsupported operating systems or architectures with a clear error
+before any download or installation change, including when an explicit asset
+path is supplied; other architectures are not supported in this slice.
 
 An existing separately pinned gateway remains usable after a core-only update
 because `mpm gateway` verifies and uses the operator config's
@@ -336,12 +343,18 @@ mpm gateway setup --adopt-release
 This verifies the running gateway's compiled backend/tunnel pins and the
 same-release `mpm-mcp` executable against the existing config, updates only
 release-scoped paths, preserves tunnel/credential/audit/identity/allowlist
-settings, stages new config and manifest files before replacing either, writes
-0600 `.pre-adopt-release` backups, rolls back on failure and leaves a
-fail-closed `.adopt-release-transaction` marker plus preserved backups if
-interrupted. It never starts or enables the service. Ordinary `setup` never
-rewrites an existing config's pinned manifest to another release, and
-conflicting duplicate `--adopt-release` flags are refused before delegation.
+settings, stages new config and manifest files before replacing either (with
+their final 0600 mode established before the rename commit), writes 0600
+`.pre-adopt-release` backups, rolls back on failure and leaves a fail-closed
+`.adopt-release-transaction` marker plus preserved backups if interrupted. An
+interrupted marker is refused by ordinary setup, `setup --adopt-release`
+(including an already-matching unchanged retry), `doctor`, preflight, `start`
+and `restart` before side effects or service-manager calls, with the marker and
+recovery path named explicitly; the marker is never silently cleared and
+`stop` remains available. It never starts or enables the service. Ordinary
+`setup` never rewrites an existing config's pinned manifest to another release,
+and conflicting duplicate `--adopt-release` flags are refused before
+delegation.
 To roll back a successful adoption, restore those backups and the previous
 release pointer; old gateway releases remain preserved and are not archived or
 deleted here.
@@ -797,9 +810,13 @@ are never touched by an upgrade.
 #### Binary promotion is transactional
 
 The runtime binaries — `mpm`, `mpm-gateway`, `mpm-mcp`, `mpm-scheduler`,
-`mpm-critic`, `mpm-telemetry` — are promoted as **one transaction**. Both
-`./install.sh` and `make install` use the same implementation
-(`scripts/lib/binary_transaction.sh`):
+`mpm-critic`, `mpm-telemetry` — are promoted as **one transaction** by both
+`./install.sh` and `make install` using the same implementation
+(`scripts/lib/binary_transaction.sh`). The default `./install.sh` additionally
+includes the gateway `trusted/` assets in that same transaction: it stages and
+verifies the complete binaries and trusted assets before promotion, backs up
+and promotes both halves together, and commits them as one recoverable unit
+(the final trusted-asset rename is the commit point when assets are present):
 
 1. Every candidate is validated (regular file, readable, executable) **before**
    any installed binary is touched.
@@ -838,7 +855,9 @@ Promotion is serialised per install prefix with `flock` on
 lock is released by the kernel when the process exits, including on a crash.
 
 **Scope — what this does and does not promise.** Only the binary promotion
-is transactional. The installer performs other work after the commit point
+(and, for the default `./install.sh`, the paired gateway trusted-asset
+promotion) is transactional. The installer performs other work after the
+commit point
 (PATH symlinks, runtime-asset reconciliation, the systemd unit,
 `daemon-reload`, service start). If one of *those* fails, the binaries are
 already committed and are **not** rolled back; the installer reports the later

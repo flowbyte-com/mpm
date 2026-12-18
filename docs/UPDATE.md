@@ -64,7 +64,10 @@ explicit verified copy via `MPM_GATEWAY_TUNNEL_CLIENT` /
 symlinked or malformed inputs. The bundle validator requires the `mpm-gateway`
 binary, same-release `mpm-mcp` executable, trusted supporting assets and matching
 manifest for candidates while pre-consolidation installed releases remain
-valid rollback targets. The operator config and live pins are never rewritten
+valid rollback targets. Tunnel acquisition/staging enforces the same Linux
+x86_64 platform policy (`scripts/lib/gateway_platform.py`) before any download
+or installation change and refuses unsupported OS/architecture with a clear
+error (including supplied asset paths). The operator config and live pins are never rewritten
 by an update. If a combined release is installed while an older separately
 pinned gateway manifest still names different bytes, normal `mpm gateway`
 operations fail closed as ambiguous; `mpm gateway stop` still uses the approved
@@ -331,8 +334,9 @@ separately. The full procedure is in `agent_installation/INSTALL.md`.
 
 - Signature verification of release artifacts (checksum + attestation
   today; the seam exists).
-- Platforms beyond Linux x86_64 (the assembler refuses the rest rather
-  than advertising them).
+- Platforms beyond Linux x86_64 (the shared platform policy refuses the rest
+  at acquisition, staging and source-install entry points before downloading
+  or changing an installation; the assembler refuses to advertise them).
 - Per-leaf option vocabularies for family subcommands (out of scope).
 - Automatic background updates (explicitly not offered: updates are
   operator-initiated so the operator sees the stale-process report).

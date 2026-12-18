@@ -68,6 +68,15 @@
 #                                     by accident, and it is ignored unless
 #                                     the value is a non-negative integer.
 #
+#   MPM_INSTALL_TEST_FAIL_TRUSTED_PROMOTE=1
+#                                     when a combined binaries+trusted
+#                                     promotion is used, fail after every
+#                                     binary was promoted and before the
+#                                     trusted asset directory is renamed
+#                                     into place. Used to pin the combined
+#                                     rollback matrix; never set in
+#                                     production.
+#
 # CONCURRENCY
 #
 # Promotion is serialised per destination directory with flock(2) on
@@ -254,7 +263,11 @@ _bt_tx_signal() {
     trap '' INT TERM
     if [ "$_BT_TX_ACTIVE" -eq 1 ] && [ "$_BT_TX_COMMITTED" -eq 0 ] \
        && [ -n "$_bt_tx_rollback_dir" ]; then
-        bt_err "interrupted by SIG$signame; restoring the previous binary set"
+        if [ -n "${_BT_TX_TRUSTED_DEST:-}" ]; then
+            bt_err "interrupted by SIG$signame; restoring the previous binaries and gateway trusted assets"
+        else
+            bt_err "interrupted by SIG$signame; restoring the previous binary set"
+        fi
         _bt_rollback "$_bt_tx_bin_dir" "$_bt_tx_rollback_dir" "${_bt_tx_binaries[@]}" || rrc=$?
         if [ "$rrc" -eq 0 ]; then
             # Restoration succeeded, so the rollback directory is empty and
@@ -273,7 +286,11 @@ _bt_tx_signal() {
     # An incomplete restoration is the more serious outcome, so it wins the
     # exit code; the rollback directory is left in place for manual recovery.
     if [ "$rrc" -ne 0 ]; then
-        bt_err "interrupted and rollback incomplete; previous binaries are preserved for manual recovery"
+        if [ -n "${_BT_TX_TRUSTED_DEST:-}" ]; then
+            bt_err "interrupted and rollback incomplete; previous binaries and/or gateway trusted assets are preserved for manual recovery"
+        else
+            bt_err "interrupted and rollback incomplete; previous binaries are preserved for manual recovery"
+        fi
         exit 11
     fi
     exit "$signum"
@@ -286,6 +303,31 @@ _bt_tx_signal() {
 # rollback result is known.
 _bt_report_failure() {
     bt_err "binary promotion failed"
+}
+
+# Validate a staged trusted-asset directory before any destination is touched.
+# The staging helper already read-back verified every digest; this transaction
+# check guarantees the complete directory is present and non-symlinked before
+# it can participate in the promotion.
+_bt_validate_trusted_stage() {
+    local stage="$1" rel p
+    if [ -L "$stage" ] || [ ! -d "$stage" ]; then
+        bt_err "gateway trusted staging path is not a regular directory: $stage"
+        return 12
+    fi
+    for rel in launch-sandbox.py tunnel-client-official; do
+        p="$stage/$rel"
+        if [ -L "$p" ] || [ ! -f "$p" ] || [ ! -s "$p" ] || [ ! -x "$p" ]; then
+            bt_err "staged gateway trusted asset is missing, empty, symlinked or not executable: $p"
+            return 12
+        fi
+    done
+    p="$stage/gateway-release.json"
+    if [ -L "$p" ] || [ ! -f "$p" ] || [ ! -s "$p" ]; then
+        bt_err "staged gateway release manifest is missing, empty or symlinked: $p"
+        return 12
+    fi
+    return 0
 }
 
 # ---------- rollback ----------
@@ -315,6 +357,13 @@ _bt_report_failure() {
 # from the filesystem's point of view, and treating it as (a) deleted binaries
 # that were never at risk. Tracking the set explicitly separates them.
 _BT_PROMOTED_NAMES=()
+
+# Optional gateway trusted-asset directory promoted in the same transaction as
+# the binaries. _BT_TX_TRUSTED_DEST is the destination path, and
+# _BT_TX_TRUSTED_PROMOTED records whether this transaction moved the new
+# directory into place (a first install has no old counterpart to restore).
+_BT_TX_TRUSTED_DEST=""
+_BT_TX_TRUSTED_PROMOTED=0
 
 _bt_was_promoted() {
     local want="$1" n
@@ -362,11 +411,49 @@ _bt_rollback() {
         fi
     done
 
+    if [ -n "${_BT_TX_TRUSTED_DEST:-}" ]; then
+        local trusted_dest="$_BT_TX_TRUSTED_DEST" trusted_backup="$rollback_dir/trusted"
+        if [ -e "$trusted_backup" ] || [ -L "$trusted_backup" ]; then
+            # The old trusted directory was moved aside by the backup step.
+            # Remove any newly promoted directory at the destination, then
+            # restore the prior directory. This also restores the old trusted
+            # directory when the failure happened after backup but before the
+            # trusted promotion itself.
+            if [ -e "$trusted_dest" ] || [ -L "$trusted_dest" ]; then
+                if rm -rf "$trusted_dest" 2>/dev/null; then
+                    removed=$((removed + 1))
+                else
+                    bt_err "ROLLBACK FAILED: could not remove newly promoted $trusted_dest"
+                    failed=1
+                fi
+            fi
+            if mv -f "$trusted_backup" "$trusted_dest" 2>/dev/null; then
+                restored=$((restored + 1))
+                _BT_TX_TRUSTED_PROMOTED=0
+            else
+                bt_err "ROLLBACK FAILED: could not restore $trusted_dest"
+                failed=1
+            fi
+        elif [ "${_BT_TX_TRUSTED_PROMOTED:-0}" -eq 1 ]; then
+            if rm -rf "$trusted_dest" 2>/dev/null; then
+                removed=$((removed + 1))
+                _BT_TX_TRUSTED_PROMOTED=0
+            else
+                bt_err "ROLLBACK FAILED: could not remove newly installed $trusted_dest"
+                failed=1
+            fi
+        fi
+    fi
+
     if [ "$failed" -ne 0 ]; then
         bt_err "rollback incomplete: $restored restored, $removed removed, restoration errors above"
         bt_err "rollback material is preserved at $rollback_dir — do NOT delete it;"
         bt_err "it holds the only recoverable copy of your previous binaries."
-        bt_err "recover manually with:  for b in $rollback_dir/*; do mv -f \"\$b\" \"$bin_dir/\"; done"
+        if [ -n "${_BT_TX_TRUSTED_DEST:-}" ]; then
+            bt_err "recover manually with: for b in $rollback_dir/*; do if [ \"\$(basename \"\$b\")\" = trusted ]; then mv -f \"\$b\" \"$_BT_TX_TRUSTED_DEST\"; else mv -f \"\$b\" \"$bin_dir/\"; fi; done"
+        else
+            bt_err "recover manually with:  for b in $rollback_dir/*; do mv -f \"\$b\" \"$bin_dir/\"; done"
+        fi
         return 11
     fi
 
@@ -374,16 +461,41 @@ _bt_rollback() {
     # Emitted here rather than by each caller so the statement cannot drift
     # between install.sh and the Makefile, and so it is only ever printed
     # after restoration has actually been confirmed to succeed.
-    bt_err "binary promotion failed; previous binary set restored"
+    if [ -n "${_BT_TX_TRUSTED_DEST:-}" ]; then
+        bt_err "binary and gateway trusted asset promotion failed; previous binary set and gateway trusted assets restored"
+    else
+        bt_err "binary promotion failed; previous binary set restored"
+    fi
     return 0
 }
 
 # ---------- the transaction ----------
 #
 # mpm_promote_binaries <build_dir> <bin_dir> [binary names...]
+#
+# mpm_promote_release <build_dir> <bin_dir> <trusted_stage_dir> <trusted_dest_dir>
+#                      [binary names...]
+#
+# The release form promotes the binaries and the already-staged, verified
+# gateway trusted-asset directory as ONE recoverable transaction. The trusted
+# directory is renamed into place last; a failure before that commit restores
+# the prior binary set and the prior trusted directory (or removes newly
+# created ones on a first install).
 mpm_promote_binaries() {
     local build_dir="$1" bin_dir="$2"
     shift 2
+    _bt_promote_entry "$build_dir" "$bin_dir" "" "" "$@"
+}
+
+mpm_promote_release() {
+    local build_dir="$1" bin_dir="$2" trusted_stage="$3" trusted_dest="$4"
+    shift 4
+    _bt_promote_entry "$build_dir" "$bin_dir" "$trusted_stage" "$trusted_dest" "$@"
+}
+
+_bt_promote_entry() {
+    local build_dir="$1" bin_dir="$2" trusted_stage="$3" trusted_dest="$4"
+    shift 4
     local binaries=("$@")
     if [ "${#binaries[@]}" -eq 0 ]; then
         # shellcheck disable=SC2206
@@ -397,7 +509,7 @@ mpm_promote_binaries() {
 
     _bt_lock "$bin_dir" || return $?
     local rc=0
-    _bt_promote_transaction "$build_dir" "$bin_dir" "${binaries[@]}" || rc=$?
+    _bt_promote_transaction "$build_dir" "$bin_dir" "$trusted_stage" "$trusted_dest" "${binaries[@]}" || rc=$?
     # Every exit path — validation refusal, staged/backup failure, a rolled
     # back transaction, or a commit — returns through here, so restoring the
     # caller's traps in one place is what keeps this library from leaking a
@@ -409,8 +521,8 @@ mpm_promote_binaries() {
 }
 
 _bt_promote_transaction() {
-    local build_dir="$1" bin_dir="$2"
-    shift 2
+    local build_dir="$1" bin_dir="$2" trusted_stage="$3" trusted_dest="$4"
+    shift 4
     local binaries=("$@")
     local stage_dir="" rollback_dir=""
     local bin promoted=0 have_old=0
@@ -419,9 +531,31 @@ _bt_promote_transaction() {
     # shell (or the installer's two promotion surfaces) never inherits the
     # previous one's promoted set.
     _BT_PROMOTED_NAMES=()
+    _BT_TX_TRUSTED_DEST=""
+    _BT_TX_TRUSTED_PROMOTED=0
+
+    if [ -n "$trusted_stage" ] && [ -z "$trusted_dest" ]; then
+        bt_err "trusted destination directory is required with a trusted staging directory"
+        return 12
+    fi
+    if [ -z "$trusted_stage" ] && [ -n "$trusted_dest" ]; then
+        bt_err "trusted staging directory is required with a trusted destination directory"
+        return 12
+    fi
 
     # --- validate every candidate before touching the destination ---
     _bt_validate_candidates "$build_dir" "${binaries[@]}" || return 12
+    if [ -n "$trusted_dest" ]; then
+        _bt_validate_trusted_stage "$trusted_stage" || return 12
+        if [ -L "$trusted_dest" ]; then
+            bt_err "refusing to replace symlinked gateway trusted directory $trusted_dest"
+            return 12
+        fi
+        if [ -e "$trusted_dest" ] && [ ! -d "$trusted_dest" ]; then
+            bt_err "gateway trusted destination exists but is not a directory: $trusted_dest"
+            return 12
+        fi
+    fi
 
     if [ ! -d "$bin_dir" ]; then
         mkdir -p "$bin_dir" || { bt_err "cannot create $bin_dir"; return 12; }
@@ -456,6 +590,8 @@ _bt_promote_transaction() {
     _bt_tx_rollback_dir="$rollback_dir"
     _bt_tx_stage_dir="$stage_dir"
     _bt_tx_binaries=("${binaries[@]}")
+    _BT_TX_TRUSTED_DEST="$trusted_dest"
+    _BT_TX_TRUSTED_PROMOTED=0
     _BT_TX_ACTIVE=1
     _BT_TX_COMMITTED=0
     trap '_bt_tx_signal INT 2' INT
@@ -472,6 +608,13 @@ _bt_promote_transaction() {
             return 12
         fi
     done
+    if [ -n "$trusted_dest" ]; then
+        if ! mv "$trusted_stage" "$stage_dir/trusted"; then
+            bt_err "failed to stage gateway trusted assets from $trusted_stage"
+            rm -rf "$stage_dir" "$rollback_dir"
+            return 12
+        fi
+    fi
     bt_log "  staged ${#binaries[@]} binaries in $stage_dir"
 
     # --- backup every existing destination binary ---
@@ -484,14 +627,33 @@ _bt_promote_transaction() {
                 # Some binaries are already out of the destination and in the
                 # rollback directory. Put them back before giving up, or a
                 # backup failure becomes a second, worse kind of corruption.
-                _bt_rollback "$bin_dir" "$rollback_dir" "${binaries[@]}" || true
-                rm -rf "$stage_dir" "$rollback_dir" 2>/dev/null || true
+                local brc=0
+                _bt_rollback "$bin_dir" "$rollback_dir" "${binaries[@]}" || brc=$?
+                rm -rf "$stage_dir" 2>/dev/null || true
+                if [ "$brc" -ne 0 ]; then
+                    return 11
+                fi
+                rm -rf "$rollback_dir" 2>/dev/null || true
                 return 12
             fi
             have_old=$((have_old + 1))
         fi
     done
-    [ "$have_old" -gt 0 ] && bt_log "  backed up $have_old existing binaries"
+    if [ -n "$trusted_dest" ] && { [ -e "$trusted_dest" ] || [ -L "$trusted_dest" ]; }; then
+        if ! mv -f "$trusted_dest" "$rollback_dir/trusted"; then
+            bt_err "failed to back up gateway trusted directory $trusted_dest"
+            local tbrc=0
+            _bt_rollback "$bin_dir" "$rollback_dir" "${binaries[@]}" || tbrc=$?
+            rm -rf "$stage_dir" 2>/dev/null || true
+            if [ "$tbrc" -ne 0 ]; then
+                return 11
+            fi
+            rm -rf "$rollback_dir" 2>/dev/null || true
+            return 12
+        fi
+        have_old=$((have_old + 1))
+    fi
+    [ "$have_old" -gt 0 ] && bt_log "  backed up $have_old existing paths"
 
     # --- promote ---
     # The tick is evaluated BEFORE each promotion, so fail_after=N fires once
@@ -502,8 +664,8 @@ _bt_promote_transaction() {
     for bin in "${binaries[@]}"; do
         _bt_tick "$promoted" || {
             _bt_report_failure
-            _bt_rollback "$bin_dir" "$rollback_dir" "${binaries[@]}"
-            local rrc=$?
+            local rrc=0
+            _bt_rollback "$bin_dir" "$rollback_dir" "${binaries[@]}" || rrc=$?
             # After a SUCCESSFUL rollback the rollback directory is empty —
             # its contents are back in the destination — so it is safe to
             # remove. After a FAILED rollback it holds the only recoverable
@@ -516,8 +678,8 @@ _bt_promote_transaction() {
         if ! mv -f "$stage_dir/$bin" "$bin_dir/$bin"; then
             bt_err "failed to promote $bin to $bin_dir/$bin"
             _bt_report_failure
-            _bt_rollback "$bin_dir" "$rollback_dir" "${binaries[@]}"
-            local prc=$?
+            local prc=0
+            _bt_rollback "$bin_dir" "$rollback_dir" "${binaries[@]}" || prc=$?
             [ "$prc" -eq 0 ] && rm -rf "$rollback_dir" 2>/dev/null
             rm -rf "$stage_dir" 2>/dev/null || true
             [ "$prc" -eq 0 ] && prc=10
@@ -528,26 +690,64 @@ _bt_promote_transaction() {
         bt_log "  promoted $bin_dir/$bin"
     done
 
-    # --- COMMIT ---
+    # --- final pre-commit tick ---
     # One final tick, so a failure can be injected at the boundary where all
-    # five have been promoted but the transaction is not yet committed. That
-    # state is the one most likely to be mishandled (a caller could easily
-    # treat "everything is in place" as "nothing left to undo"), and it must
-    # roll back like any other pre-commit failure.
+    # binaries have been promoted but the transaction is not yet committed.
     _bt_tick "$promoted" || {
         _bt_report_failure
-        _bt_rollback "$bin_dir" "$rollback_dir" "${binaries[@]}"
-        local crc=$?
+        local crc=0
+        _bt_rollback "$bin_dir" "$rollback_dir" "${binaries[@]}" || crc=$?
         [ "$crc" -eq 0 ] && rm -rf "$rollback_dir" 2>/dev/null
         rm -rf "$stage_dir" 2>/dev/null || true
         [ "$crc" -eq 0 ] && crc=10
         return "$crc"
     }
 
-    # The fifth rename above was the commit point. From here the release is
-    # the new one and is not rolled back. Mark it committed BEFORE the
-    # cleanup below so a signal arriving during cleanup cannot resurrect a
-    # rollback of an already-committed release.
+    # --- promote the gateway trusted assets as the final commit step ---
+    if [ -n "$trusted_dest" ]; then
+        if [ "${MPM_INSTALL_TEST_FAIL_TRUSTED_PROMOTE-}" = "1" ]; then
+            bt_err "MPM_INSTALL_TEST_FAIL_TRUSTED_PROMOTE=1: injected failure before promoting gateway trusted assets"
+            _bt_report_failure
+            local trrc=0
+            _bt_rollback "$bin_dir" "$rollback_dir" "${binaries[@]}" || trrc=$?
+            [ "$trrc" -eq 0 ] && rm -rf "$rollback_dir" 2>/dev/null
+            rm -rf "$stage_dir" 2>/dev/null || true
+            [ "$trrc" -eq 0 ] && trrc=10
+            return "$trrc"
+        fi
+        if [ -e "$trusted_dest" ] || [ -L "$trusted_dest" ]; then
+            bt_err "gateway trusted destination unexpectedly present before promotion: $trusted_dest"
+            _bt_report_failure
+            local urc=0
+            _bt_rollback "$bin_dir" "$rollback_dir" "${binaries[@]}" || urc=$?
+            [ "$urc" -eq 0 ] && rm -rf "$rollback_dir" 2>/dev/null
+            rm -rf "$stage_dir" 2>/dev/null || true
+            [ "$urc" -eq 0 ] && urc=10
+            return "$urc"
+        fi
+        # Mark the trusted path as promoted before the rename so a signal
+        # delivered immediately after rename(2) still rolls back the newly
+        # installed directory (rename is atomic; on failure the destination
+        # is still absent/prior and rollback restores the backup).
+        _BT_TX_TRUSTED_PROMOTED=1
+        if ! mv "$stage_dir/trusted" "$trusted_dest"; then
+            bt_err "failed to promote gateway trusted assets to $trusted_dest"
+            _bt_report_failure
+            local trfrc=0
+            _bt_rollback "$bin_dir" "$rollback_dir" "${binaries[@]}" || trfrc=$?
+            [ "$trfrc" -eq 0 ] && rm -rf "$rollback_dir" 2>/dev/null
+            rm -rf "$stage_dir" 2>/dev/null || true
+            [ "$trfrc" -eq 0 ] && trfrc=10
+            return "$trfrc"
+        fi
+        bt_log "  promoted $trusted_dest"
+    fi
+
+    # The trusted rename above (or the final binary rename when no trusted
+    # assets are part of the transaction) was the commit point. From here the
+    # release is the new one and is not rolled back. Mark it committed BEFORE
+    # cleanup so a signal arriving during cleanup cannot resurrect a rollback
+    # of an already-committed release.
     _BT_TX_COMMITTED=1
     _BT_TX_ACTIVE=0
     _bt_tx_restore_traps
@@ -561,5 +761,7 @@ _bt_promote_transaction() {
         bt_warn "remove it manually once you are satisfied with the install:  rm -rf $rollback_dir"
     fi
     bt_log "  promotion committed: $promoted binaries"
+    _BT_TX_TRUSTED_DEST=""
+    _BT_TX_TRUSTED_PROMOTED=0
     return 0
 }
