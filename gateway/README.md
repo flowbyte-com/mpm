@@ -300,7 +300,8 @@ backend because it performs no preflight.
 
 ## Fixed-Omega correspondence `[IMPLEMENTED — RCN-003B2]`
 
-In addition to the 18 institutional read operations, the gateway exposes five
+In addition to the 18 institutional read operations and the two bounded
+activation operations in the next section, the gateway exposes five
 narrowly typed correspondence operations through the same allowlist mechanism:
 
 | Operation | Purpose |
@@ -322,6 +323,68 @@ Each send/reply requires an idempotency key; identical retries return the same
 durable `msg-` receipt. A backend `success:false` envelope is never reported as
 a delivery. Audit records only message IDs and bounded outcomes, never message
 contents or credentials. Reading a message confers no authority or instruction.
+
+## Bounded remote activation — issue #317 `[IMPLEMENTED]`
+
+Two reviewed typed operations reuse the existing `mpm_activation` ledger,
+scheduler, occupancy/epoch fencing and sealed backend:
+
+| Operation | Purpose |
+|---|---|
+| `omega_activation_request` | Request one exact activated target from an existing pending Omega-sent message, optionally selecting an exact locally approved `model`+`variant` pair (omit both for the target default). |
+| `omega_activation_status` | Read-only bounded pilot policy/budget/approved-choice readback when `receipt` is omitted; with a `req-` receipt read exact state, requested/selected/effective settings, attempt/native-session identity and truthful queued barriers. |
+
+Fixed Omega/project identity and the correspondence recipient allowlist are
+trusted launch config; the target must be allowlisted and never `omega`
+(case-insensitive). Caller overrides of sender, project, address, owner,
+native session, epoch, receipt, workspace, agent, provider or prompt are
+refused, as are model/variant supplied alone or invalid IDs. The backend
+transactionally verifies the exact pending Omega-origin message, enforces
+atomic queue and lifetime-budget admission, and persists requested/selected/
+effective model+variant provenance on the exact request/attempt. The gateway
+never exposes enable/disable/config/budget reset, arbitrary execution or
+occupancy release/reconcile.
+
+Local operator authority remains separate and CLI-only:
+
+```sh
+mpm activation arm --config <activation-launch.json> --max-launches <N> \
+  [--max-inflight <N>] [--min-interval-seconds <N>] [--max-queue <N>] [--json]
+mpm activation status [--config <activation-launch.json>] [--json]
+mpm activation disarm [--json]
+```
+
+`arm` validates the strict launch config (including exact approved
+model+variant choices/defaults per target), writes the bounded limits, budget
+baseline and sanitised approved policy snapshot to the workspace
+`system_config` store, and enables the schedule. The live gateway backend can
+therefore expose approved choices/defaults from the sealed DB even though the
+launch config file is not mounted; the host scheduler still reads the live
+config each tick and fails closed if its approved policy or complete operator
+config digest (including workspace, agent, timeout, prompt or binary) differs
+from the armed snapshot.
+`disarm` is the safe local kill switch (`activation.enabled=0` only; it does
+not kill an in-flight session or reset budgets). Default remains disabled.
+Queued status reports barriers such as `disabled`, `occupancy_active`,
+`inflight_cap`, `min_interval`, `budget_exhausted` and selection/policy
+unavailability; native session success is exposed with
+`completion_scope:"native_session_outcome_only"` and
+`commissioned_work_verified:false`, never as proof the commissioned work or
+report/review completed.
+
+Audit records only metadata outcomes `activation_requested` and
+`activation_status`; no workspace/config path, model/choices, reason, body,
+prompt or native session id is logged.
+
+**Operator exposure step after an approved release installation:** existing
+gateway configs with an explicit `permitted_operations` list do not gain the
+new operations automatically (and `setup --adopt-release` preserves that
+list). The operator must add `omega_activation_request` and
+`omega_activation_status`, run `mpm gateway doctor`, restart the gateway, and
+refresh the published connector/plugin tool schema from the gateway
+`tools/list` schema so the two operations are exposed remotely. Source
+acceptance does not perform deployment, config mutation, connector update or
+live activation.
 
 ## Gates (run before any change)
 

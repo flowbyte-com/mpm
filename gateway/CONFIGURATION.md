@@ -79,7 +79,7 @@ would reject them today). Implementation is required before use.
 | `mode` | Exactly `synthetic_pilot` or `authorised_live`; operator-approved, never implicit, never caller-selectable. |
 | `workspace_root` / `db_path` | Synthetic mode: disposable pilot root with the accepted `config.Validate` semantics. Live mode: exact root `/home/v/.mpm` and DB `/home/v/.mpm/src/db/mpm.db` (plus WAL/SHM sidecars and the locking directory); no secondary store or replica. |
 | `fixed_identity` | `agent_id=omega`, `project_id=cpj-f2fe1ca0fc4475d6`, `address=omega`; trusted launch configuration, not caller input. |
-| `permitted_operations` | Exact allowlist of gateway operations; unknown operations and backend tool names refused. |
+| `permitted_operations` | Exact allowlist of gateway operations; unknown operations and backend tool names refused. `setup` writes all 25 reviewed operations (including `omega_activation_request` and `omega_activation_status`). An existing explicit allowlist is not widened automatically by `setup --adopt-release`: after an approved release installation the operator adds the two activation names, runs `mpm gateway doctor` and restarts, then refreshes the connector/plugin tool schema from gateway `tools/list` to publish them. |
 | `audit_path` / `log_path` | Metadata-only append-only audit (0600, inside the authorised root) and bounded operational log; no credentials or contents. |
 
 Shared verb flags (target): `--config PATH` required for every operational
@@ -160,6 +160,42 @@ Target additions: report `mode` and `fixed_identity`, tunnel-client
 `doctor --explain`, credential-reference presence (value never displayed),
 explicit `MPM_EXPOSE_ALL_TOOLS` check, and live-mode root/DB identity plus
 minimal-path checks. Structured/JSON envelope and exit codes 0/1/2. [IMPLEMENTED — RCN-003B1-O]
+
+## Bounded remote activation configuration (issue #317)
+
+The gateway's two reviewed activation operations (`omega_activation_request`,
+`omega_activation_status`) require no new gateway config keys: Omega identity,
+project and the correspondence recipient allowlist remain the trusted source.
+The operator's activation launch config and local arming are separate MPM
+core state:
+
+```sh
+mpm activation arm --config <activation-launch.json> --max-launches <N> \
+  [--max-inflight <N>] [--min-interval-seconds <N>] [--max-queue <N>] [--json]
+mpm activation status [--config <activation-launch.json>] [--json]
+mpm activation disarm [--json]
+```
+
+`arm` validates the strict operator launch config and writes the explicit
+bounded lifetime budget, limits and a sanitised approved model+variant policy
+snapshot (target names and exact default/approved pairs only; no workspace,
+agent, prompt or binary) to the existing `system_config` store in the
+workspace database. This DB snapshot is deliberately what lets the confined
+live gateway backend read approved choices/defaults without mounting the
+launch config file. The host scheduler still reads the live launch config on
+each tick and refuses to claim if its approved policy or complete operator
+config digest differs from the armed snapshot (or if no arm snapshot exists);
+re-run `arm` after an intentional config change. `disarm` sets
+`activation.enabled=0` only and preserves policy, limits, budget baseline and
+ledger/occupancy rows.
+
+There is no remote config/enable/disable/budget-reset operation, and
+`setup --adopt-release` never edits `permitted_operations` or activation
+state. Existing live gateway configs carrying an explicit 23-operation
+allowlist stay unchanged until the operator deliberately adds
+`omega_activation_request` and `omega_activation_status` after the separately
+approved installation and connector schema refresh. See MPM SPEC §6.22 and
+`TOOL-CONTRACT.md` for the full contract and refusal catalogue.
 
 ## Never in configuration
 

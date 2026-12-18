@@ -3386,6 +3386,14 @@ func (dm *DatabaseManager) initUnifiedSchema() error {
 		return fmt.Errorf("activation occupancy migration failed: %w", err)
 	}
 
+	// Issue #317: additive model/variant selection provenance on the
+	// existing activation request/attempt rows. The pinned S1/S2 DDL is
+	// untouched; pre-existing rows receive empty defaults.
+	if err := MigrateActivationSelection(tx); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("activation selection migration failed: %w", err)
+	}
+
 	// Continuity 001 recovery: the immutable supersession lineage.
 	//
 	// Same reasoning again: local-only, created here rather than in

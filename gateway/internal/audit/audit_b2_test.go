@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -50,5 +51,40 @@ func TestCorrespondenceAuditMetadataIsBounded(t *testing.T) {
 	}
 	if rows[1].Outcome != "" || rows[1].MessageID != "" {
 		t.Fatalf("unallowlisted outcome or non-message-id leaked: %+v", rows[1])
+	}
+}
+
+func TestActivationAuditOutcomesAreMetadataOnly(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "audit.jsonl")
+	log, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	for _, outcome := range []string{OutcomeActivationRequested, OutcomeActivationStatus} {
+		if err := log.Record(Entry{
+			Operation: "omega_activation_request",
+			OK:        true,
+			Outcome:   outcome,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("audit lines = %d", len(lines))
+	}
+	for i, want := range []string{OutcomeActivationRequested, OutcomeActivationStatus} {
+		var got Entry
+		if err := json.Unmarshal([]byte(lines[i]), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Outcome != want || got.Operation != "omega_activation_request" || got.MessageID != "" {
+			t.Fatalf("audit row %d = %+v", i, got)
+		}
 	}
 }

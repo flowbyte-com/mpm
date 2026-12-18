@@ -129,6 +129,10 @@ type SessionTime struct {
 type SessionModel struct {
 	ID         string `json:"id"`
 	ProviderID string `json:"providerID"`
+	// Variant is the native OpenCode model variant the runtime actually
+	// selected (for example "default", "low", "high", "max"). It is
+	// reported by the runtime's own session state; MPM never invents it.
+	Variant string `json:"variant"`
 }
 
 // SessionLocation is where the session ran.

@@ -62,8 +62,8 @@ func TestSetupWritesSecureConfigWithoutLiteralCredentials(t *testing.T) {
 	if cfg.Mode != config.ModeSyntheticPilot || !cfg.Backend.ExposeAllTools {
 		t.Fatal("setup did not record mode/tool invariant")
 	}
-	if len(cfg.Operations) != 23 || !strings.Contains(string(raw), `"mpm_search_memories"`) || strings.Contains(string(raw), "omega_search_memories") {
-		t.Fatalf("configured allowlist drifted from the 18-operation policy: %v", cfg.Operations)
+	if len(cfg.Operations) != 25 || !strings.Contains(string(raw), `"mpm_search_memories"`) || strings.Contains(string(raw), "omega_search_memories") {
+		t.Fatalf("configured allowlist drifted from the 25-operation policy: %v", cfg.Operations)
 	}
 }
 

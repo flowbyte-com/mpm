@@ -120,6 +120,15 @@ func (l *Launcher) LaunchActivation(ctx context.Context, req core.ActivationLaun
 	if req.OccupancyID == "" || req.OccupancyEpoch < 1 {
 		return core.ActivationLaunchResult{}, notStarted("exact-owner occupancy fence is required")
 	}
+	// Revalidate the selected model+native-variant pair against the CURRENT
+	// operator policy immediately before any spawn preparation. A legacy
+	// empty selection resolves to the current operator default; an explicit
+	// pair must still be approved exactly. Unsupported/conflicting choices
+	// fail closed as a pre-launch refusal.
+	selection, selErr := l.cfg.Policy().ResolveSelection(req.Target, req.SelectedModel, req.SelectedVariant)
+	if selErr != nil {
+		return core.ActivationLaunchResult{}, notStarted("approved model/variant selection is not valid: " + selErr.Error())
+	}
 
 	// Re-verify the workspace is the exact canonical directory now (the
 	// filesystem may have changed since config load).
@@ -155,7 +164,7 @@ func (l *Launcher) LaunchActivation(ctx context.Context, req core.ActivationLaun
 	rt, err := oc.NewRuntime(oc.Config{
 		Root:          root,
 		OpenCodeBin:   l.opencode,
-		Model:         tcfg.Model,
+		Model:         ModelArg(selection),
 		AllowedAgents: []string{tcfg.Agent},
 		Timeout:       tcfg.Timeout(),
 	})
@@ -212,14 +221,28 @@ func (l *Launcher) LaunchActivation(ctx context.Context, req core.ActivationLaun
 	if filepath.Clean(state.Location.Directory) != tcfg.Workspace {
 		return core.ActivationLaunchResult{}, errors.New("activation launch outcome is ambiguous: runtime reported a different workspace directory")
 	}
-	if tcfg.Model != "" && !modelMatches(tcfg.Model, state.Model) {
+	if !modelMatches(selection.Model, state.Model) {
 		return core.ActivationLaunchResult{}, errors.New("activation launch outcome is ambiguous: runtime reported a different model")
 	}
+	if state.Model.Variant != selection.Variant {
+		return core.ActivationLaunchResult{}, errors.New("activation launch outcome is ambiguous: runtime reported a different model variant")
+	}
+	effectiveModel := state.Model.ID
+	if state.Model.ProviderID != "" && effectiveModel != "" {
+		effectiveModel = state.Model.ProviderID + "/" + effectiveModel
+	}
+	effectiveVariant := state.Model.Variant
 	switch state.Outcome {
 	case "succeeded":
-		return core.ActivationLaunchResult{State: core.ActivationLaunchSucceeded}, nil
+		return core.ActivationLaunchResult{
+			State:          core.ActivationLaunchSucceeded,
+			EffectiveModel: effectiveModel, EffectiveVariant: effectiveVariant,
+		}, nil
 	case "failed", "interrupted":
-		return core.ActivationLaunchResult{State: core.ActivationLaunchFailed}, nil
+		return core.ActivationLaunchResult{
+			State:          core.ActivationLaunchFailed,
+			EffectiveModel: effectiveModel, EffectiveVariant: effectiveVariant,
+		}, nil
 	case "":
 		return core.ActivationLaunchResult{}, errors.New("activation launch outcome is ambiguous: runtime reported no terminal session outcome")
 	default:

@@ -94,6 +94,36 @@ or author, recipient/address checks, idempotency keys and audit categories
 They are **not part of the RCN-003B1 implementation** and are not callable
 at head `fd611b3`. Do not treat them as available.
 
+## Bounded remote activation — issue #317 [IMPLEMENTED]
+
+Two reviewed operations extend the exact allowlist (25 operations total with
+the operations above):
+
+| Operation | Backend facility | Constraint |
+|---|---|---|
+| `omega_activation_request` | `mpm_activation` / `request` | Fixed trusted Omega/project identity; `target` must also be on the configured correspondence recipient allowlist and must not be `omega` (case-insensitive); exact pending Omega-sent message provenance is checked transactionally by the backend. Optional `model` + `variant` must be supplied together and match an exact locally armed operator-approved pair; omit both for the target default. No sender/address/project/owner/session/epoch/receipt/workspace/agent/provider/prompt overrides or unknown fields. Refusals write no activation row. |
+| `omega_activation_status` | `mpm_activation` / `status` | Read-only; only optional `req-<16 hex>` `receipt`. Omit receipt for pilot readback (enabled/disabled, policy validity, limits, budget and approved targets/model+variant choices/defaults — never workspace/agent/prompt/binary/env). With a receipt: exact request identity/state/epoch, requested/selected/effective settings, bounded attempt records, latest exact attempt/owner/native session id, truthful queued `barriers`/`barrier`, and `completion_scope:"native_session_outcome_only"` with `commissioned_work_verified:false`. |
+
+Local operator authority is separate and CLI-only: `mpm activation arm`,
+`mpm activation status` and `mpm activation disarm` (see MPM SPEC §6.22). The
+gateway never exposes enable/disable/config/budget-reset, arbitrary model
+choices, reasoning parameters, provider/env/credential/workspace/prompt/agent
+overrides, occupancy release/reconcile, direct spawn or automatic retries.
+Queued barriers surface disabled, occupancy, caps/interval, policy/selection
+availability, registration, queue and budget blocks honestly; process/native
+session success never marks commissioned work verified. Audit outcomes
+`activation_requested` and `activation_status` are metadata-only; no choices,
+receipts, native session ids, workspace paths, reasons, bodies or prompts are
+logged.
+
+**Deployment exposure gate:** an existing gateway config with an explicit
+`permitted_operations` allowlist does not gain these operations automatically.
+After an operator-approved installation, the operator updates that allowlist
+to include both names, re-runs `mpm gateway doctor` and restarts the gateway,
+then refreshes the published connector/plugin tool schema from the gateway's
+`tools/list` output. `setup --adopt-release` preserves the existing
+`permitted_operations` list; it never silently widens it.
+
 ## Refusal catalogue `[ACCEPTED]`
 
 Unknown operation · backend tool names as operations (`mpm_memory`,
@@ -103,7 +133,11 @@ field · bad ID charset · `limit` 0/negative/fractional/string/over-max ·
 query over the configured maximum · request JSON over the byte cap · result
 over the response byte cap (fail, no truncation) · any direct `serve`
 invocation without launcher proof · any HTTP transport · cancellation before
-completion · missing or failed audit write.
+completion · missing or failed audit write · any activation caller override of
+identity/project/recipient/session/epoch/receipt/workspace/agent/provider/
+prompt · reserved target `omega` (case-insensitive) · model or variant without
+its approved pair · target outside the correspondence recipient allowlist ·
+invalid/unknown receipt or backend activation refusal.
 
 ## Enforcement invariants
 
@@ -136,6 +170,8 @@ generic `mpm call` or backend passthrough, no `mpm_system` administration,
 no arbitrary SQL/shell/filesystem access or credential reads, no knowledge
 writes, no assignment or lease transitions, no decision/theory/lesson
 mutation, no skill activation/execution, no remote identity selection, no
-project ACL, and no native HTTP transport in the confined gateway. See RCN-003
-§07/§08/§17: future capabilities are not smuggled in via parameters, and
-implementation acceptance grants no live connectivity.
+remote enable/config/budget-reset for activation, no arbitrary model/reasoning
+values or provider/env/prompt/workspace/agent overrides, no project ACL, and
+no native HTTP transport in the confined gateway. See RCN-003 §07/§08/§17:
+future capabilities are not smuggled in via parameters, and implementation
+acceptance grants no live connectivity.

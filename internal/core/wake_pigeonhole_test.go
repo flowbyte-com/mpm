@@ -12,8 +12,10 @@ import (
 func TestWakePigeonholesShedFirst(t *testing.T) {
 	data := WakeContextData{
 		ContextVersion: "wake-context-v5",
-		// Just under the cap on its own (~31.7 KB).
-		RecentTopics: []string{strings.Repeat("t", 31<<10)},
+		// Sized so the payload is over the cap with the pigeonhole hint,
+		// but under it once only that hint is shed (the additive activation
+		// block shifts the exact margin from the pre-#317 fixture).
+		RecentTopics: []string{strings.Repeat("t", (31<<10)-64)},
 		Pigeonholes: WakeContextPigeonholes{
 			Checked:   true,
 			ProjectID: "cpj-aaaaaaaaaaaaaaaa",

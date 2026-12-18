@@ -166,8 +166,15 @@ func (s *Server) handle(op string) server.ToolHandlerFunc {
 				false, start, len(rawArgs), 0, "", "backend unavailable: request refused", "")
 		}
 		if backendEnvelopeFailed(res) {
+			refusal := "backend refused: no durable delivery recorded"
+			switch op {
+			case "omega_activation_request":
+				refusal = "backend refused: activation request not accepted"
+			case "omega_activation_status":
+				refusal = "backend refused: activation status unavailable or not found"
+			}
 			return s.finish(transport, reqID, op, call.Tool, call.Action, audit.CategoryRefused,
-				false, start, len(rawArgs), 0, "", "backend refused: no durable delivery recorded", "")
+				false, start, len(rawArgs), 0, "", refusal, "")
 		}
 		messageID := ""
 		if op == "omega_pigeonhole_send" || op == "omega_pigeonhole_reply" {
@@ -253,6 +260,10 @@ func outcomeFor(op string, ok bool) string {
 		return audit.OutcomeCorrespondenceChecked
 	case "omega_pigeonhole_address":
 		return audit.OutcomeCorrespondenceAddress
+	case "omega_activation_request":
+		return audit.OutcomeActivationRequested
+	case "omega_activation_status":
+		return audit.OutcomeActivationStatus
 	}
 	return ""
 }

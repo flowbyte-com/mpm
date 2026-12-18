@@ -64,6 +64,9 @@ const (
 	ActivationReasonOccupancyRegistration = "occupancy_registration_failed"
 	ActivationReasonCancelledBeforeLaunch = "cancelled_before_launch"
 	ActivationReasonRetryLimit            = "retry_limit"
+	ActivationReasonDisabled              = "disabled"
+	ActivationReasonSelectionUnavailable  = "selection_unavailable"
+	ActivationReasonBudgetExhausted       = "budget_exhausted"
 
 	ActivationLaunchRunning   = "running"
 	ActivationLaunchSucceeded = "succeeded"
@@ -83,12 +86,22 @@ type ActivationLaunchRequest struct {
 	RequestIDs      []string
 	OccupancyID     string
 	OccupancyEpoch  int64
+	// SelectedModel/SelectedVariant are the exact operator-approved pair
+	// bound to the claimed request rows (empty only for legacy rows with no
+	// scheduler selection resolver; the production launcher resolves the
+	// current config default before verifying the pair).
+	SelectedModel   string
+	SelectedVariant string
 }
 
 // ActivationLaunchResult is the launcher's reported outcome. Unknown values
-// are treated as an ambiguous attempt hard barrier.
+// are treated as an ambiguous attempt hard barrier. EffectiveModel and
+// EffectiveVariant carry the runtime's own verified model/variant readback
+// and are persisted to the exact request/attempt rows.
 type ActivationLaunchResult struct {
-	State string
+	State            string
+	EffectiveModel   string
+	EffectiveVariant string
 }
 
 // ActivationLauncher is the controlled launch seam. This slice exercises
@@ -117,6 +130,18 @@ type ActivationSchedulerOptions struct {
 	Now               func() time.Time
 	Probe             OccupancySessionProbe
 	Launcher          ActivationLauncher
+	// SelectionResolver resolves/validates the group's selected pair against
+	// current operator policy. Empty inputs resolve the target default.
+	// nil preserves legacy test seams that inject a controlled launcher.
+	SelectionResolver func(target, requestedModel, requestedVariant string) (resolvedModel, resolvedVariant string, err error)
+	// MaxTotalLaunches > 0 enforces an explicit lifetime launch/admission
+	// budget against the durable ledger counts relative to the base counts
+	// captured by the local operator arm step. Zero disables only the
+	// direct-core seam; the production handler always sets an armed budget
+	// and fails closed when it is absent.
+	MaxTotalLaunches   int64
+	BudgetBaseRequests int64
+	BudgetBaseLaunches int64
 }
 
 // ActivationOutcome is a bounded metadata-only report item.
@@ -163,24 +188,34 @@ func (r *ActivationRunReport) add(o ActivationOutcome) {
 }
 
 type activationLedgerRequest struct {
-	ID        string
-	ProjectID string
-	Target    string
-	Requester string
-	State     string
-	Epoch     int64
-	CreatedAt int64
+	ID               string
+	ProjectID        string
+	Target           string
+	Requester        string
+	State            string
+	Epoch            int64
+	CreatedAt        int64
+	RequestedModel   string
+	RequestedVariant string
+	SelectedModel    string
+	SelectedVariant  string
+	EffectiveModel   string
+	EffectiveVariant string
 }
 
 type activationLedgerAttempt struct {
-	ID              string
-	RequestID       string
-	Attempt         int
-	ClaimEpoch      int64
-	Owner           string
-	NativeSessionID string
-	State           string
-	CreatedAt       int64
+	ID               string
+	RequestID        string
+	Attempt          int
+	ClaimEpoch       int64
+	Owner            string
+	NativeSessionID  string
+	State            string
+	CreatedAt        int64
+	SelectedModel    string
+	SelectedVariant  string
+	EffectiveModel   string
+	EffectiveVariant string
 }
 
 type activationOccupancyLiveRow struct {
@@ -195,21 +230,27 @@ type activationOccupancyLiveRow struct {
 }
 
 type activationQueuedGroup struct {
-	ProjectID string
-	Target    string
-	Requests  []activationLedgerRequest
+	ProjectID       string
+	Target          string
+	SelectedModel   string
+	SelectedVariant string
+	Requests        []activationLedgerRequest
 }
 
 type activationClaimedGroup struct {
-	ProjectID       string
-	Target          string
-	Address         string
-	Owner           string
-	NativeSessionID string
-	Requests        []activationLedgerRequest
-	Attempts        []activationLedgerAttempt
-	OccupancyID     string
-	OccupancyEpoch  int64
+	ProjectID        string
+	Target           string
+	Address          string
+	Owner            string
+	NativeSessionID  string
+	SelectedModel    string
+	SelectedVariant  string
+	EffectiveModel   string
+	EffectiveVariant string
+	Requests         []activationLedgerRequest
+	Attempts         []activationLedgerAttempt
+	OccupancyID      string
+	OccupancyEpoch   int64
 }
 
 var errActivationClaimConflict = errors.New("activation: claim conflict")
@@ -293,6 +334,23 @@ func RunActivationScheduler(ctx context.Context, dm CoreDB, opts ActivationSched
 			})
 			continue
 		}
+		if opts.SelectionResolver != nil {
+			rm, rv, serr := opts.SelectionResolver(g.Target, g.SelectedModel, g.SelectedVariant)
+			if serr != nil || (g.SelectedModel != "" && (rm != g.SelectedModel || rv != g.SelectedVariant)) {
+				if err := markQueuedRequestsUnavailable(dm, g.Requests, ActivationReasonSelectionUnavailable); err != nil {
+					if errors.Is(err, errActivationClaimConflict) {
+						continue
+					}
+					return report, err
+				}
+				report.add(ActivationOutcome{
+					ProjectID: g.ProjectID, Target: g.Target, RequestIDs: activationRequestIDs(g.Requests),
+					State: ActivationStateUnavailable, Reason: ActivationReasonSelectionUnavailable,
+				})
+				continue
+			}
+			g.SelectedModel, g.SelectedVariant = rm, rv
+		}
 		address, reason, ok, err := resolveActivationAddress(dm, g.ProjectID, g.Target)
 		if err != nil {
 			return report, err
@@ -339,7 +397,9 @@ func activationAttemptIDs(atts []activationLedgerAttempt) []string {
 
 func loadQueuedActivationGroups(dm CoreDB, maxPerGroup int) ([]activationQueuedGroup, error) {
 	rows, err := dm.QueryTracked(
-		`SELECT id, project_id, target, requester, epoch, created_at
+		`SELECT id, project_id, target, requester, epoch, created_at,
+		        requested_model, requested_variant, selected_model, selected_variant,
+		        effective_model, effective_variant
 		   FROM activation_requests
 		  WHERE requester = 'omega' AND state = 'queued'
 		  ORDER BY created_at ASC, id ASC`)
@@ -351,14 +411,21 @@ func loadQueuedActivationGroups(dm CoreDB, maxPerGroup int) ([]activationQueuedG
 	var order []string
 	for rows.Next() {
 		var r activationLedgerRequest
-		if err := rows.Scan(&r.ID, &r.ProjectID, &r.Target, &r.Requester, &r.Epoch, &r.CreatedAt); err != nil {
+		if err := rows.Scan(
+			&r.ID, &r.ProjectID, &r.Target, &r.Requester, &r.Epoch, &r.CreatedAt,
+			&r.RequestedModel, &r.RequestedVariant, &r.SelectedModel, &r.SelectedVariant,
+			&r.EffectiveModel, &r.EffectiveVariant,
+		); err != nil {
 			return nil, fmt.Errorf("activation scheduler: scan queued request: %w", err)
 		}
 		r.State = ActivationStateQueued
-		key := r.ProjectID + "\x00" + r.Target
+		key := r.ProjectID + "\x00" + r.Target + "\x00" + r.SelectedModel + "\x00" + r.SelectedVariant
 		g := byKey[key]
 		if g == nil {
-			g = &activationQueuedGroup{ProjectID: r.ProjectID, Target: r.Target}
+			g = &activationQueuedGroup{
+				ProjectID: r.ProjectID, Target: r.Target,
+				SelectedModel: r.SelectedModel, SelectedVariant: r.SelectedVariant,
+			}
 			byKey[key] = g
 			order = append(order, key)
 		}
@@ -626,6 +693,8 @@ func processActivationGroup(ctx context.Context, dm CoreDB, opts ActivationSched
 		RequestIDs:      activationRequestIDs(claimed.Requests),
 		OccupancyID:     claimed.OccupancyID,
 		OccupancyEpoch:  claimed.OccupancyEpoch,
+		SelectedModel:   claimed.SelectedModel,
+		SelectedVariant: claimed.SelectedVariant,
 	}
 	result, launchErr := safeLaunchActivation(ctx, opts.Launcher, launchReq)
 	report.Launched++
@@ -657,6 +726,8 @@ func processActivationGroup(ctx context.Context, dm CoreDB, opts ActivationSched
 		})
 		return true, nil
 	}
+	claimed.EffectiveModel = result.EffectiveModel
+	claimed.EffectiveVariant = result.EffectiveVariant
 	switch result.State {
 	case ActivationLaunchSucceeded:
 		if err := activationFinalizeGroup(dm, claimed, ActivationStateSucceeded, ActivationAttemptStateSucceeded, true, "activation succeeded", now); err != nil {
@@ -677,6 +748,9 @@ func processActivationGroup(ctx context.Context, dm CoreDB, opts ActivationSched
 			NativeSessionID: claimed.NativeSessionID, State: ActivationStateFailed, Reason: ActivationReasonLaunchFailed,
 		})
 	case ActivationLaunchRunning:
+		if err := activationRecordEffective(dm, claimed); err != nil {
+			return true, err
+		}
 		report.add(ActivationOutcome{
 			ProjectID: claimed.ProjectID, Target: claimed.Target,
 			RequestIDs: activationRequestIDs(claimed.Requests), AttemptIDs: activationAttemptIDs(claimed.Attempts),
@@ -712,13 +786,20 @@ func claimActivationGroupTx(ctx context.Context, dm CoreDB, opts ActivationSched
 		claimed = nil
 		deferredReason = ""
 		// Re-read queued requests in the write transaction. Coalescing is
-		// bounded by MaxQueue; excess rows remain queued untouched.
+		// bounded by MaxQueue and by the exact selected model/variant pair
+		// so one launch never silently applies one request's selection to a
+		// different request. Legacy empty-selection rows are eligible for
+		// the resolved default group.
 		rows, err := node.QueryTracked(
-			`SELECT id, project_id, target, requester, epoch, created_at
+			`SELECT id, project_id, target, requester, epoch, created_at,
+			        requested_model, requested_variant, selected_model, selected_variant,
+			        effective_model, effective_variant
 			   FROM activation_requests
 			  WHERE requester = 'omega' AND project_id = ? AND target = ? AND state = 'queued'
+			    AND ((selected_model = ? AND selected_variant = ?)
+			         OR (selected_model = '' AND selected_variant = '' AND ? <> ''))
 			  ORDER BY created_at ASC, id ASC LIMIT ?`,
-			g.ProjectID, g.Target, opts.MaxQueue,
+			g.ProjectID, g.Target, g.SelectedModel, g.SelectedVariant, g.SelectedModel, opts.MaxQueue,
 		)
 		if err != nil {
 			return err
@@ -726,7 +807,11 @@ func claimActivationGroupTx(ctx context.Context, dm CoreDB, opts ActivationSched
 		var reqs []activationLedgerRequest
 		for rows.Next() {
 			var r activationLedgerRequest
-			if err := rows.Scan(&r.ID, &r.ProjectID, &r.Target, &r.Requester, &r.Epoch, &r.CreatedAt); err != nil {
+			if err := rows.Scan(
+				&r.ID, &r.ProjectID, &r.Target, &r.Requester, &r.Epoch, &r.CreatedAt,
+				&r.RequestedModel, &r.RequestedVariant, &r.SelectedModel, &r.SelectedVariant,
+				&r.EffectiveModel, &r.EffectiveVariant,
+			); err != nil {
 				rows.Close()
 				return err
 			}
@@ -740,6 +825,38 @@ func claimActivationGroupTx(ctx context.Context, dm CoreDB, opts ActivationSched
 		rows.Close()
 		if len(reqs) == 0 {
 			return errActivationClaimConflict
+		}
+
+		if opts.MaxTotalLaunches > 0 {
+			var totalRequests, totalLaunches int64
+			if err := node.QueryRowTracked(
+				`SELECT COUNT(*) FROM activation_requests`,
+			).Scan(&totalRequests); err != nil {
+				return err
+			}
+			if err := node.QueryRowTracked(
+				`SELECT COUNT(DISTINCT native_session_id) FROM activation_attempts WHERE owner = ?`,
+				opts.Owner,
+			).Scan(&totalLaunches); err != nil {
+				return err
+			}
+			reqUsed := totalRequests - opts.BudgetBaseRequests
+			if reqUsed < 0 {
+				reqUsed = 0
+			}
+			launchUsed := totalLaunches - opts.BudgetBaseLaunches
+			if launchUsed < 0 {
+				launchUsed = 0
+			}
+			// Admission accepts at most MaxTotalLaunches requests (reqUsed is
+			// allowed to equal the cap at claim time). Launches are separately
+			// bounded: once the number of scheduler launches reaches the cap,
+			// no further claim is admitted. reqUsed > cap indicates a bypass
+			// of admission and fails closed.
+			if launchUsed >= opts.MaxTotalLaunches || reqUsed > opts.MaxTotalLaunches {
+				deferredReason = ActivationReasonBudgetExhausted
+				return errActivationClaimConflict
+			}
 		}
 
 		var activeTarget int
@@ -825,16 +942,18 @@ func claimActivationGroupTx(ctx context.Context, dm CoreDB, opts ActivationSched
 			}
 			if _, err := node.ExecTracked(
 				`INSERT INTO activation_attempts
-				 (id, request_id, attempt, claim_epoch, owner, native_session_id, state, created_at)
-				 VALUES (?, ?, 1, ?, ?, ?, 'claimed', ?)`,
+				 (id, request_id, attempt, claim_epoch, owner, native_session_id, state, created_at,
+				  selected_model, selected_variant)
+				 VALUES (?, ?, 1, ?, ?, ?, 'claimed', ?, ?, ?)`,
 				5, attID, r.ID, r.Epoch, opts.Owner, sessionID, nowUnix,
+				g.SelectedModel, g.SelectedVariant,
 			); err != nil {
 				return err
 			}
 			res, err := node.ExecTracked(
-				`UPDATE activation_requests SET state = 'claimed'
+				`UPDATE activation_requests SET state = 'claimed', selected_model = ?, selected_variant = ?
 				  WHERE id = ? AND project_id = ? AND epoch = ? AND state = 'queued'`,
-				5, r.ID, r.ProjectID, r.Epoch,
+				5, g.SelectedModel, g.SelectedVariant, r.ID, r.ProjectID, r.Epoch,
 			)
 			if err != nil {
 				return err
@@ -847,33 +966,37 @@ func claimActivationGroupTx(ctx context.Context, dm CoreDB, opts ActivationSched
 				return errActivationClaimConflict
 			}
 			// Write-path read-back assertions for both rows.
-			var reqState, attState, attSession string
+			var reqState, reqSelectedModel, reqSelectedVariant, attState, attSession string
 			var attEpoch int64
 			if err := node.QueryRowTracked(
-				`SELECT state FROM activation_requests WHERE id = ? AND epoch = ?`, r.ID, r.Epoch,
-			).Scan(&reqState); err != nil {
+				`SELECT state, selected_model, selected_variant FROM activation_requests WHERE id = ? AND epoch = ?`,
+				r.ID, r.Epoch,
+			).Scan(&reqState, &reqSelectedModel, &reqSelectedVariant); err != nil {
 				return err
 			}
-			if reqState != ActivationStateClaimed {
-				return fmt.Errorf("activation scheduler: request read-back %s=%s", r.ID, reqState)
+			if reqState != ActivationStateClaimed || reqSelectedModel != g.SelectedModel || reqSelectedVariant != g.SelectedVariant {
+				return fmt.Errorf("activation scheduler: request read-back mismatch %s=%s/%s/%s", r.ID, reqState, reqSelectedModel, reqSelectedVariant)
 			}
 			if err := node.QueryRowTracked(
-				`SELECT state, native_session_id, claim_epoch FROM activation_attempts WHERE id = ?`,
+				`SELECT state, native_session_id, claim_epoch, selected_model, selected_variant FROM activation_attempts WHERE id = ?`,
 				attID,
-			).Scan(&attState, &attSession, &attEpoch); err != nil {
+			).Scan(&attState, &attSession, &attEpoch, &reqSelectedModel, &reqSelectedVariant); err != nil {
 				return err
 			}
-			if attState != ActivationAttemptStateClaimed || attSession != sessionID || attEpoch != r.Epoch {
+			if attState != ActivationAttemptStateClaimed || attSession != sessionID || attEpoch != r.Epoch ||
+				reqSelectedModel != g.SelectedModel || reqSelectedVariant != g.SelectedVariant {
 				return fmt.Errorf("activation scheduler: attempt read-back mismatch for %s", attID)
 			}
 			at = append(at, activationLedgerAttempt{
 				ID: attID, RequestID: r.ID, Attempt: 1, ClaimEpoch: r.Epoch,
 				Owner: opts.Owner, NativeSessionID: sessionID, State: ActivationAttemptStateClaimed, CreatedAt: nowUnix,
+				SelectedModel: g.SelectedModel, SelectedVariant: g.SelectedVariant,
 			})
 		}
 		claimed = &activationClaimedGroup{
 			ProjectID: g.ProjectID, Target: g.Target, Address: address,
 			Owner: opts.Owner, NativeSessionID: sessionID, Requests: reqs, Attempts: at,
+			SelectedModel: g.SelectedModel, SelectedVariant: g.SelectedVariant,
 		}
 		return nil
 	})
@@ -1003,6 +1126,26 @@ func activationFinalizeGroup(dm CoreDB, g *activationClaimedGroup, reqState, att
 				}
 			}
 		}
+		if g.EffectiveModel != "" || g.EffectiveVariant != "" {
+			for _, r := range g.Requests {
+				if _, err := node.ExecTracked(
+					`UPDATE activation_requests SET effective_model = ?, effective_variant = ?
+					  WHERE id = ? AND project_id = ? AND epoch = ?`,
+					5, g.EffectiveModel, g.EffectiveVariant, r.ID, r.ProjectID, r.Epoch,
+				); err != nil {
+					return err
+				}
+			}
+			for _, a := range g.Attempts {
+				if _, err := node.ExecTracked(
+					`UPDATE activation_attempts SET effective_model = ?, effective_variant = ?
+					  WHERE id = ? AND request_id = ? AND claim_epoch = ?`,
+					5, g.EffectiveModel, g.EffectiveVariant, a.ID, a.RequestID, a.ClaimEpoch,
+				); err != nil {
+					return err
+				}
+			}
+		}
 		if release && g.OccupancyID != "" {
 			res, err := node.ExecTracked(
 				`UPDATE activation_occupancy
@@ -1060,6 +1203,64 @@ func activationFinalizeGroup(dm CoreDB, g *activationClaimedGroup, reqState, att
 			}
 			if state != attState {
 				return fmt.Errorf("activation scheduler: attempt finalize read-back %s=%s", a.ID, state)
+			}
+			if g.EffectiveModel != "" || g.EffectiveVariant != "" {
+				var em, ev string
+				if err := node.QueryRowTracked(
+					`SELECT effective_model, effective_variant FROM activation_attempts WHERE id = ?`, a.ID,
+				).Scan(&em, &ev); err != nil {
+					return err
+				}
+				if em != g.EffectiveModel || ev != g.EffectiveVariant {
+					return fmt.Errorf("activation scheduler: attempt effective read-back mismatch for %s", a.ID)
+				}
+			}
+		}
+		return nil
+	})
+}
+
+// activationRecordEffective persists the launcher's verified effective
+// model/variant readback for a still-running attempt without changing state.
+func activationRecordEffective(dm CoreDB, g *activationClaimedGroup) error {
+	if g.EffectiveModel == "" && g.EffectiveVariant == "" {
+		return nil
+	}
+	return dm.WithTx(func(node DBNode) error {
+		for _, r := range g.Requests {
+			if _, err := node.ExecTracked(
+				`UPDATE activation_requests SET effective_model = ?, effective_variant = ?
+				  WHERE id = ? AND project_id = ? AND epoch = ?`,
+				5, g.EffectiveModel, g.EffectiveVariant, r.ID, r.ProjectID, r.Epoch,
+			); err != nil {
+				return err
+			}
+			var em, ev string
+			if err := node.QueryRowTracked(
+				`SELECT effective_model, effective_variant FROM activation_requests WHERE id = ?`, r.ID,
+			).Scan(&em, &ev); err != nil {
+				return err
+			}
+			if em != g.EffectiveModel || ev != g.EffectiveVariant {
+				return fmt.Errorf("activation scheduler: running request effective read-back mismatch for %s", r.ID)
+			}
+		}
+		for _, a := range g.Attempts {
+			if _, err := node.ExecTracked(
+				`UPDATE activation_attempts SET effective_model = ?, effective_variant = ?
+				  WHERE id = ? AND request_id = ? AND claim_epoch = ?`,
+				5, g.EffectiveModel, g.EffectiveVariant, a.ID, a.RequestID, a.ClaimEpoch,
+			); err != nil {
+				return err
+			}
+			var em, ev string
+			if err := node.QueryRowTracked(
+				`SELECT effective_model, effective_variant FROM activation_attempts WHERE id = ?`, a.ID,
+			).Scan(&em, &ev); err != nil {
+				return err
+			}
+			if em != g.EffectiveModel || ev != g.EffectiveVariant {
+				return fmt.Errorf("activation scheduler: running attempt effective read-back mismatch for %s", a.ID)
 			}
 		}
 		return nil

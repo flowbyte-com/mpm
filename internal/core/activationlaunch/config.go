@@ -1,10 +1,22 @@
-// activationlaunch/config.go — RCN-003B3 operator-controlled launch config.
+// activationlaunch/config.go — RCN-003B3/issue #317 operator-controlled
+// launch configuration.
 //
 // The config is a fixed, strict, operator-owned JSON file. It is not part
 // of the activation request or correspondence: targets, workspaces, agent
-// definitions, models, timeouts and optional bootstrap prompts come only
-// from this file (or the fixed minimal default prompt). A missing or
-// invalid file fails closed: no activation is claimed or launched.
+// definitions, approved model+native-variant choices, timeouts and optional
+// bootstrap prompts come only from this file (or the fixed minimal default
+// prompt). A missing or invalid file fails closed: no activation is claimed
+// or launched.
+//
+// Model selection vocabulary:
+//   - A legacy target with a single `"model"` (and optional `"variant"`)
+//     remains valid; it is normalised to one approved choice whose default
+//     variant is the native model default ("default").
+//   - New targets declare `"approved_choices"`: an explicit list of
+//     model+variant pairs with exactly one marked `"default": true`.
+//     Callers may select only an exact approved pair, or omit both fields
+//     to receive the target default. Model and variant are never separate
+//     unrestricted allowlists.
 package activationlaunch
 
 import (
@@ -33,6 +45,8 @@ const (
 
 	MaxAgentBytes           = 64
 	MaxModelBytes           = 256
+	MaxVariantBytes         = 64
+	MaxApprovedChoices      = 32
 	MaxBootstrapPromptBytes = 4096
 	MaxTimeoutSeconds       = 86400
 )
@@ -40,7 +54,12 @@ const (
 var (
 	allowedTargets = map[string]bool{"alpha": true, "charlie": true}
 	safeAgentRE    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
-	safeModelRE    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:/+=@-]*$`)
+	// Native OpenCode model refs are provider/modelID (model IDs may carry
+	// further slashes, colons, tildes and tag punctuation). A variant is
+	// appended only by the trusted launcher as #variant; callers/operators
+	// never embed '#' in either field.
+	safeModelRE   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:/+=@~-]*$`)
+	safeVariantRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
 )
 
 // Config is the complete operator-controlled activation launch configuration.
@@ -49,13 +68,75 @@ type Config struct {
 	Targets     map[string]Target `json:"targets"`
 }
 
+// ModelChoice is one explicitly approved model + native variant pair.
+// Variant "default" means the native model default (argv omits #variant);
+// any other variant is passed verbatim as provider/model#variant.
+type ModelChoice struct {
+	Model   string `json:"model"`
+	Variant string `json:"variant,omitempty"`
+	Default bool   `json:"default,omitempty"`
+}
+
 // Target is one allowlisted logical target's fixed launch definition.
 type Target struct {
-	Workspace       string `json:"workspace"`
-	Agent           string `json:"agent"`
-	Model           string `json:"model,omitempty"`
-	TimeoutSeconds  int64  `json:"timeout_seconds"`
-	BootstrapPrompt string `json:"bootstrap_prompt,omitempty"`
+	Workspace       string        `json:"workspace"`
+	Agent           string        `json:"agent"`
+	Model           string        `json:"model,omitempty"`
+	Variant         string        `json:"variant,omitempty"`
+	ApprovedChoices []ModelChoice `json:"approved_choices,omitempty"`
+	TimeoutSeconds  int64         `json:"timeout_seconds"`
+	BootstrapPrompt string        `json:"bootstrap_prompt,omitempty"`
+}
+
+// NormalizedVariant returns the canonical variant identifier. Empty means
+// the native model default, represented durably as "default".
+func NormalizedVariant(variant string) string {
+	if variant == "" {
+		return "default"
+	}
+	return variant
+}
+
+// ValidModelRef validates a provider/model identifier without a #variant
+// suffix or control characters. OpenCode's native parser splits provider and
+// model itself; the shape requires a non-empty provider/model pair.
+func ValidModelRef(model string) bool {
+	if len(model) < 3 || len(model) > MaxModelBytes || !safeModelRE.MatchString(model) {
+		return false
+	}
+	i := strings.Index(model, "/")
+	return i > 0 && i < len(model)-1
+}
+
+// ValidVariant validates a native variant token. Values are not hard-coded
+// to a universal list: the operator approves concrete native variants and
+// the launcher verifies the runtime's exact readback.
+func ValidVariant(variant string) bool {
+	if len(variant) < 1 || len(variant) > MaxVariantBytes || !safeVariantRE.MatchString(variant) {
+		return false
+	}
+	return true
+}
+
+// NormalizedChoices returns the target's approved choices after legacy
+// normalisation. It does not validate; callers validate first.
+func (t Target) NormalizedChoices() []ModelChoice {
+	if len(t.ApprovedChoices) == 0 {
+		if t.Model == "" {
+			return nil
+		}
+		return []ModelChoice{{
+			Model:   t.Model,
+			Variant: NormalizedVariant(t.Variant),
+			Default: true,
+		}}
+	}
+	out := make([]ModelChoice, 0, len(t.ApprovedChoices))
+	for _, c := range t.ApprovedChoices {
+		c.Variant = NormalizedVariant(c.Variant)
+		out = append(out, c)
+	}
+	return out
 }
 
 // DefaultConfigPath resolves the operator configuration path: the explicit
@@ -121,8 +202,20 @@ func (c Config) Validate() error {
 		if len(t.Agent) < 1 || len(t.Agent) > MaxAgentBytes || !safeAgentRE.MatchString(t.Agent) {
 			return fmt.Errorf("target %q agent is invalid", target)
 		}
-		if t.Model != "" && (len(t.Model) > MaxModelBytes || !safeModelRE.MatchString(t.Model)) {
-			return fmt.Errorf("target %q model is invalid", target)
+		if len(t.ApprovedChoices) > 0 {
+			if t.Model != "" || t.Variant != "" {
+				return fmt.Errorf("target %q cannot combine legacy model/variant with approved_choices", target)
+			}
+			if len(t.ApprovedChoices) > MaxApprovedChoices {
+				return fmt.Errorf("target %q has more than %d approved choices", target, MaxApprovedChoices)
+			}
+		} else {
+			if t.Model == "" {
+				return fmt.Errorf("target %q requires model or approved_choices with an operator default", target)
+			}
+			if t.Variant != "" && !ValidVariant(t.Variant) {
+				return fmt.Errorf("target %q variant is invalid", target)
+			}
 		}
 		if t.TimeoutSeconds < 1 || t.TimeoutSeconds > MaxTimeoutSeconds {
 			return fmt.Errorf("target %q timeout_seconds must be 1..%d", target, MaxTimeoutSeconds)
@@ -134,6 +227,31 @@ func (c Config) Validate() error {
 			if strings.TrimSpace(t.BootstrapPrompt) == "" || hasPromptControl(t.BootstrapPrompt) {
 				return fmt.Errorf("target %q bootstrap_prompt is empty or has control characters", target)
 			}
+		}
+		choices := t.NormalizedChoices()
+		if len(choices) == 0 {
+			return fmt.Errorf("target %q has no approved model choices", target)
+		}
+		seen := map[string]bool{}
+		defaults := 0
+		for _, ch := range choices {
+			if !ValidModelRef(ch.Model) {
+				return fmt.Errorf("target %q model choice %q is invalid", target, ch.Model)
+			}
+			if !ValidVariant(ch.Variant) {
+				return fmt.Errorf("target %q model %q variant %q is invalid", target, ch.Model, ch.Variant)
+			}
+			key := ch.Model + "#" + ch.Variant
+			if seen[key] {
+				return fmt.Errorf("target %q has duplicate approved choice %s", target, key)
+			}
+			seen[key] = true
+			if ch.Default {
+				defaults++
+			}
+		}
+		if defaults != 1 {
+			return fmt.Errorf("target %q must mark exactly one approved choice default", target)
 		}
 	}
 	return nil
@@ -169,6 +287,138 @@ func (c Config) TargetNames() []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// ApprovedPolicy is the sanitised, remotely read-back property of the
+// operator's launch configuration: only target names and approved
+// model+variant pairs/defaults. It never contains workspace paths, agent
+// commands, prompts, binaries or environment.
+type ApprovedPolicy struct {
+	Version int                       `json:"version"`
+	Targets map[string]ApprovedTarget `json:"targets"`
+}
+
+// ApprovedTarget is one target's approved choices and default.
+type ApprovedTarget struct {
+	Default         ModelChoice   `json:"default"`
+	ApprovedChoices []ModelChoice `json:"approved_choices"`
+}
+
+// Policy returns the canonical, sorted, sanitised approved policy derived
+// from the configuration. Config validation still applies to workspaces and
+// other operator-only fields; callers needing remote-safe metadata use this.
+func (c Config) Policy() ApprovedPolicy {
+	out := ApprovedPolicy{Version: 1, Targets: map[string]ApprovedTarget{}}
+	names := c.TargetNames()
+	for _, name := range names {
+		choices := c.Targets[name].NormalizedChoices()
+		sort.Slice(choices, func(i, j int) bool {
+			if choices[i].Model != choices[j].Model {
+				return choices[i].Model < choices[j].Model
+			}
+			return choices[i].Variant < choices[j].Variant
+		})
+		var def ModelChoice
+		approved := make([]ModelChoice, 0, len(choices))
+		for _, ch := range choices {
+			if ch.Default {
+				def = ModelChoice{Model: ch.Model, Variant: ch.Variant}
+			}
+			approved = append(approved, ModelChoice{Model: ch.Model, Variant: ch.Variant})
+		}
+		out.Targets[name] = ApprovedTarget{Default: def, ApprovedChoices: approved}
+	}
+	return out
+}
+
+// Validate checks the approved-policy snapshot shape without filesystem
+// paths. It is used when loading an armed policy from system_config.
+func (p ApprovedPolicy) Validate() error {
+	if p.Version != 1 || len(p.Targets) == 0 {
+		return errors.New("approved policy version/targets are invalid")
+	}
+	for target, t := range p.Targets {
+		if !allowedTargets[target] {
+			return fmt.Errorf("approved policy target %q is outside the narrow allowlist", target)
+		}
+		if len(t.ApprovedChoices) == 0 || len(t.ApprovedChoices) > MaxApprovedChoices {
+			return fmt.Errorf("approved policy target %q has invalid choice count", target)
+		}
+		if !ValidModelRef(t.Default.Model) || !ValidVariant(t.Default.Variant) {
+			return fmt.Errorf("approved policy target %q default is invalid", target)
+		}
+		seen := map[string]bool{}
+		defaultMatches := 0
+		for _, ch := range t.ApprovedChoices {
+			if !ValidModelRef(ch.Model) || !ValidVariant(ch.Variant) {
+				return fmt.Errorf("approved policy target %q contains an invalid choice", target)
+			}
+			key := ch.Model + "#" + ch.Variant
+			if seen[key] {
+				return fmt.Errorf("approved policy target %q contains a duplicate choice", target)
+			}
+			seen[key] = true
+			if ch.Model == t.Default.Model && ch.Variant == t.Default.Variant {
+				defaultMatches++
+			}
+		}
+		if defaultMatches != 1 {
+			return fmt.Errorf("approved policy target %q default is not one of its approved choices", target)
+		}
+	}
+	return nil
+}
+
+// ResolveSelection resolves optional requested model/variant fields against
+// the policy's exact approved combinations. Omitted pair -> target default.
+// One field alone or an unapproved pair fails closed.
+func (p ApprovedPolicy) ResolveSelection(target, requestedModel, requestedVariant string) (ModelChoice, error) {
+	t, ok := p.Targets[target]
+	if !ok {
+		return ModelChoice{}, fmt.Errorf("target %q is not in the operator approved target list", target)
+	}
+	if requestedModel == "" && requestedVariant == "" {
+		return t.Default, nil
+	}
+	if requestedModel == "" || requestedVariant == "" {
+		return ModelChoice{}, errors.New("model and variant must be supplied together; omit both for the target default")
+	}
+	if !ValidModelRef(requestedModel) || !ValidVariant(requestedVariant) {
+		return ModelChoice{}, errors.New("model or variant has invalid syntax")
+	}
+	for _, ch := range t.ApprovedChoices {
+		if ch.Model == requestedModel && ch.Variant == requestedVariant {
+			return ch, nil
+		}
+	}
+	return ModelChoice{}, fmt.Errorf("model/variant combination is not approved for target %q", target)
+}
+
+// ResolveSelection resolves optional requested model/variant fields against
+// the config's normalised choices.
+func (c Config) ResolveSelection(target, requestedModel, requestedVariant string) (ModelChoice, error) {
+	return c.Policy().ResolveSelection(target, requestedModel, requestedVariant)
+}
+
+// RevalidateSelection checks that an already-persisted selected pair is
+// still an exact approved choice for target in the current policy. Empty
+// selected values are not accepted here (the scheduler resolves legacy
+// rows through ResolveSelection before this check).
+func (p ApprovedPolicy) RevalidateSelection(target, selectedModel, selectedVariant string) (ModelChoice, error) {
+	if selectedModel == "" || selectedVariant == "" {
+		return ModelChoice{}, errors.New("selected model/variant pair is missing")
+	}
+	return p.ResolveSelection(target, selectedModel, selectedVariant)
+}
+
+// ModelArg renders the native OpenCode --model argument for a choice:
+// default selects provider/model; any other approved native variant is
+// passed explicitly as provider/model#variant.
+func ModelArg(choice ModelChoice) string {
+	if choice.Variant == "" || choice.Variant == "default" {
+		return choice.Model
+	}
+	return choice.Model + "#" + choice.Variant
 }
 
 // DefaultBootstrapPrompt is the fixed minimal bootstrap used when the
