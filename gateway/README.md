@@ -369,8 +369,12 @@ not kill an in-flight session or reset budgets). Default remains disabled.
 Queued status reports dispatch barriers such as `disabled`,
 `occupancy_active`, `inflight_cap`, `min_interval`, `budget_exhausted` and
 selection/policy unavailability in `barriers`, and separately reports
-new-request admission saturation (including `queue_limit` at `>= max_queue`)
-in `admission_barriers`; legacy empty selections resolve the current default;
+new-request admission saturation (including `queue_limit` at `>= max_queue`
+and lifetime-budget saturation at `requests_admitted >= max_total_launches`)
+in `admission_barriers`; dispatch `budget_exhausted` mirrors the claim fence
+(launches reaching the cap or admitted requests exceeding it), so admission
+saturation alone does not block the last permitted queued launch. Legacy empty
+selections resolve the current default;
 a fresh pre-spawn fence refuses disarm/config/re-arm changes after claim with
 no runtime spawn. Native session success is exposed with
 `completion_scope:"native_session_outcome_only"` and

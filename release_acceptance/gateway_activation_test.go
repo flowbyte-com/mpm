@@ -445,8 +445,12 @@ exit 42
 	}
 	_, status3 := activationGatewayOK(t, sess, "omega_activation_status", map[string]interface{}{"receipt": receipt3})
 	barriers3, _ := status3["barriers"].([]interface{})
-	if !activationContains(barriers3, "disabled") || !activationContains(barriers3, "budget_exhausted") {
-		t.Fatalf("request 3 barrier readback = %+v", status3)
+	if !activationContains(barriers3, "disabled") || activationContains(barriers3, "budget_exhausted") {
+		t.Fatalf("request 3 dispatch barrier readback = %+v", status3)
+	}
+	admission3, _ := status3["admission_barriers"].([]interface{})
+	if !activationContains(admission3, "budget_exhausted") {
+		t.Fatalf("request 3 admission saturation readback = %+v", status3)
 	}
 	msg4 := sendMessage("activation-msg-4")
 	activationGatewayRefused(t, sess, "omega_activation_request", map[string]interface{}{

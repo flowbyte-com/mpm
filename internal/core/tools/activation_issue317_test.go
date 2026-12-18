@@ -345,8 +345,13 @@ func TestActivationAdmissionBarriersAndBounds(t *testing.T) {
 			t.Fatalf("budget refusal wrote rows: %d", rows)
 		}
 		status := activationCall(t, dm, "status", map[string]interface{}{"receipt": receipt})
-		if !hasString(statusBarriers(t, status), "budget_exhausted") {
-			t.Fatalf("budget barrier missing: %+v", status)
+		barriers := statusBarriers(t, status)
+		if len(barriers) != 0 || status["barrier"] != "" || hasString(barriers, "budget_exhausted") {
+			t.Fatalf("admitted last permitted request falsely dispatch-blocked: %+v", status)
+		}
+		admission := statusAdmissionBarriers(t, status)
+		if !hasString(admission, "budget_exhausted") || status["admission_barrier"] != "budget_exhausted" {
+			t.Fatalf("budget admission saturation missing: %+v", status)
 		}
 		pilot := activationCall(t, dm, "status", map[string]interface{}{})
 		budget := pilot["pilot"].(map[string]interface{})["budget"].(activationlaunch.BudgetStatus)
@@ -514,6 +519,133 @@ func TestActivationAdmissionBarriersAndBounds(t *testing.T) {
 		}
 		if out := activationCall(t, dm, "status", map[string]interface{}{"receipt": receipt, "project_id": "cpj-cccccccccccccccc"}); out["success"] != false || out["reason"] != "not_found" {
 			t.Fatalf("cross-project receipt = %+v", out)
+		}
+	})
+}
+
+func TestActivationDispatchBudgetBarrierMirrorsClaimFence(t *testing.T) {
+	runScheduler := func(t *testing.T, dm *mpminternal.DatabaseManager, launches *int, maxQueue int) mpminternal.ActivationRunReport {
+		t.Helper()
+		settings := activationlaunch.LoadPilotSettings(dm)
+		launcher := mpminternal.ActivationLauncherFunc(func(_ context.Context, req mpminternal.ActivationLaunchRequest) (mpminternal.ActivationLaunchResult, error) {
+			*launches = *launches + 1
+			return mpminternal.ActivationLaunchResult{
+				State:          mpminternal.ActivationLaunchSucceeded,
+				EffectiveModel: req.SelectedModel, EffectiveVariant: req.SelectedVariant,
+			}, nil
+		})
+		report, err := mpminternal.RunActivationScheduler(context.Background(), dm, mpminternal.ActivationSchedulerOptions{
+			Owner: mpminternal.ActivationSchedulerOwner, MaxInflight: 2, MaxQueue: maxQueue,
+			TargetAllowlist: []string{"alpha", "charlie"}, Now: time.Now,
+			Probe: func(string, string, string) (mpminternal.OccupancySessionState, error) {
+				return mpminternal.OccupancySessionAbsent, nil
+			},
+			Launcher:         launcher,
+			MaxTotalLaunches: settings.MaxTotalLaunches, BudgetBaseRequests: settings.BudgetBaseRequests,
+			BudgetBaseLaunches: settings.BudgetBaseLaunches,
+		})
+		if err != nil {
+			t.Fatalf("RunActivationScheduler: %v", err)
+		}
+		return report
+	}
+
+	t.Run("max_two_last_admitted_request_queued_can_dispatch", func(t *testing.T) {
+		dm, messageID, _ := armedActivationFixture(t, activationlaunch.ArmParams{
+			MaxTotalLaunches: 2, MaxInflight: 2, MaxQueue: 5, MinIntervalSeconds: 0,
+		})
+		first := activationCall(t, dm, "request", activationParams(messageID, "max2-first"))
+		if first["success"] != true {
+			t.Fatalf("first request = %+v", first)
+		}
+		launches := 0
+		if report := runScheduler(t, dm, &launches, 5); report.Succeeded != 1 || launches != 1 {
+			t.Fatalf("first launch report=%+v launches=%d", report, launches)
+		}
+
+		second := activationCall(t, dm, "request", activationParams(messageID, "max2-second"))
+		if second["success"] != true {
+			t.Fatalf("second request = %+v", second)
+		}
+		receipt2, _ := second["receipt"].(string)
+		status := activationCall(t, dm, "status", map[string]interface{}{"receipt": receipt2})
+		if status["state"] != "queued" {
+			t.Fatalf("second request state = %+v", status)
+		}
+		barriers := statusBarriers(t, status)
+		if len(barriers) != 0 || status["barrier"] != "" || hasString(barriers, "budget_exhausted") {
+			t.Fatalf("max=2 last admitted request falsely dispatch-blocked: barriers=%v status=%+v", barriers, status)
+		}
+		admission := statusAdmissionBarriers(t, status)
+		if !hasString(admission, "budget_exhausted") || status["admission_barrier"] != "budget_exhausted" {
+			t.Fatalf("max=2 admission saturation not reported: admission=%v status=%+v", admission, status)
+		}
+		budget := status["pilot"].(map[string]interface{})["budget"].(activationlaunch.BudgetStatus)
+		if budget.RequestsAdmitted != 2 || budget.LaunchesPerformed != 1 || !budget.Exhausted {
+			t.Fatalf("max=2 budget readback = %+v", budget)
+		}
+
+		if report := runScheduler(t, dm, &launches, 5); report.Succeeded != 1 || launches != 2 {
+			t.Fatalf("last admitted launch report=%+v launches=%d", report, launches)
+		}
+		final := activationCall(t, dm, "status", map[string]interface{}{"receipt": receipt2})
+		if final["state"] != "succeeded" {
+			t.Fatalf("last admitted request final state = %+v", final)
+		}
+	})
+
+	t.Run("rearm_true_dispatch_budget_exhaustion_blocks_queued", func(t *testing.T) {
+		dm, messageID, cfg := armedActivationFixture(t, activationlaunch.ArmParams{
+			MaxTotalLaunches: 3, MaxInflight: 2, MaxQueue: 5, MinIntervalSeconds: 0,
+		})
+		first := activationCall(t, dm, "request", activationParams(messageID, "rearm-first"))
+		if first["success"] != true {
+			t.Fatalf("first request = %+v", first)
+		}
+		receipt1, _ := first["receipt"].(string)
+		secondParams := activationParams(messageID, "rearm-second")
+		secondParams["model"] = "test/model"
+		secondParams["variant"] = "max"
+		second := activationCall(t, dm, "request", secondParams)
+		receipt2, _ := second["receipt"].(string)
+		if second["success"] != true || receipt2 == "" {
+			t.Fatalf("second request = %+v", second)
+		}
+		// Keep the default-pair group deterministically earlier in queue order.
+		if _, err := dm.SQLDB().Exec(
+			`UPDATE activation_requests SET created_at = created_at - 10 WHERE id = ?`, receipt1,
+		); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := activationlaunch.ArmPilot(dm, cfg, activationlaunch.ArmParams{
+			MaxTotalLaunches: 1, MaxInflight: 2, MaxQueue: 5, MinIntervalSeconds: 0,
+		}); err != nil {
+			t.Fatalf("re-arm activation fixture: %v", err)
+		}
+
+		// Re-arm establishes a fresh baseline over the two already-admitted
+		// rows: before any new launch the queued max-variant row is neither
+		// dispatch-blocked nor admission-saturated.
+		before := activationCall(t, dm, "status", map[string]interface{}{"receipt": receipt2})
+		if hasString(statusBarriers(t, before), "budget_exhausted") ||
+			hasString(statusAdmissionBarriers(t, before), "budget_exhausted") {
+			t.Fatalf("fresh re-arm baseline reported stale budget exhaustion: %+v", before)
+		}
+
+		launches := 0
+		report := runScheduler(t, dm, &launches, 5)
+		if launches != 1 || report.Succeeded != 1 || report.Deferred != 1 {
+			t.Fatalf("re-armed scheduler report=%+v launches=%d", report, launches)
+		}
+		after := activationCall(t, dm, "status", map[string]interface{}{"receipt": receipt2})
+		if after["state"] != "queued" {
+			t.Fatalf("exhausted queued request state = %+v", after)
+		}
+		if barriers := statusBarriers(t, after); !hasString(barriers, "budget_exhausted") {
+			t.Fatalf("true dispatch budget exhaustion missing: %+v", after)
+		}
+		if admission := statusAdmissionBarriers(t, after); !hasString(admission, "budget_exhausted") {
+			t.Fatalf("exhausted admission barrier missing: %+v", after)
 		}
 	})
 }

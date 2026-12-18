@@ -500,8 +500,16 @@ func activationQueuedBarriers(dm mpminternal.CoreDB, projectID, target, selected
 	}
 	if settings.MaxTotalLaunches <= 0 {
 		barriers = append(barriers, "budget_unset")
-	} else if budget, err := activationlaunch.ReadPilotBudget(dm, settings); err == nil && budget.Exhausted {
-		barriers = append(barriers, "budget_exhausted")
+	} else if budget, err := activationlaunch.ReadPilotBudget(dm, settings); err == nil {
+		// Mirror the scheduler claim fence (claimActivationGroupTx): an
+		// already-admitted request is dispatch-blocked by the lifetime budget
+		// only once scheduler launches reach the cap, or admitted requests
+		// exceed the cap (failing closed on an admission bypass). Saturation
+		// at admitted == cap is reported by activationAdmissionBarriers and
+		// must not falsely block the last permitted queued launch.
+		if budget.LaunchesPerformed >= settings.MaxTotalLaunches || budget.RequestsAdmitted > settings.MaxTotalLaunches {
+			barriers = append(barriers, "budget_exhausted")
+		}
 	}
 	orientation, err := mpminternal.ResolveAgentOrientation(dm, mpminternal.OrientationResolveParams{
 		AgentID: target, AgentIDSet: true, ProjectID: projectID, ProjectIDSet: true,
