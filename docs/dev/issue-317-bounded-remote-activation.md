@@ -3,8 +3,10 @@
 **Status:** implementation in focused branch
 `feat/issue-317-bounded-remote-activation` on canonical MPM main
 `f2064c89f16594c18ced3b95fc434af3b465e80a` / tree
-`bab6eee84b1b7bf131ae25c83675fe1a84ba9e71`; awaiting independent exact-head
-review and CI. No merge, installation, deployment, production configuration
+`bab6eee84b1b7bf131ae25c83675fe1a84ba9e71`; focused remediation of
+independent REQUEST CHANGES decision `35012c34fa958980` at reviewed head
+`8aefe517778419b3f18f0d9e4e02f273b58d7b82`, awaiting fresh exact-head CI and
+independent delta review. No merge, installation, deployment, production configuration
 change, connector publication, live activation, provider call, service
 restart or old-repository archival/deletion was performed.
 
@@ -171,22 +173,80 @@ separate).
 
 ## Verification run (disposable only)
 
-- `make build` — all root/gateway binaries built (development dirty stamp).
-- Core/selection/scheduler/wake/tools tests: `go test -tags fts5` for
-  `activationlaunch`, affected `internal/core` root tests, `internal/scheduler`
-  and `internal/core/tools` full package passed; targeted `-race` runs for
-  those packages passed. The observed pre-existing unrelated
-  `TestBuildConfig_CIWiringForIssue14` CI-workflow drift was not modified.
-- Gateway: `go test -tags fts5 -short -count=1 ./...` and targeted `-race`
-  across the gateway module passed.
-- CLI: `cmd/mpm` targeted help/option-registry/subcommand-owner/doctor/activation
-  tests passed (including the fresh built binary `mpm activation` subprocess
-  test).
-- `release_acceptance`: full package passed with FTS5 flags, including
-  `TestGatewayActivationCandidateSealedBoundArmDisarmLaunchStatusAndIdentity`
-  (real sealed launcher + built backend/gateway + local CLI arm/disarm + real
-  scheduler tick + fake native report + wake correlation/audit checks).
-- `make docs-check`: OK (13 checks, 0 errors).
+Original head `8aefe517` verification:
+- `make build` — all root/gateway binaries built.
+- Core/selection/scheduler/wake/tools tests, gateway short+race, `cmd/mpm`
+  targeted tests, full `release_acceptance`, `make docs-check` passed. The
+  observed pre-existing unrelated `TestBuildConfig_CIWiringForIssue14`
+  CI-workflow drift was not modified.
+
+Remediation delta verification (local; exact-head CI tracked separately):
+- `go test -tags fts5 ./internal/testenv -run TestNoUnisolatedMPMSubprocess`
+  — PASS (guard not weakened; scheduler subprocess env explicitly pins
+  `MPM_WORKSPACE`/`HOME`).
+- `internal/core/activationlaunch` full package (including
+  `TestLoadConfigRequiresRegularNonSymlinkMode0600` for 0600/0644/0640/0400/
+  0700/symlink/directory/device/FIFO/unreadable/missing and
+  `TestLauncherFreshOperatorPolicyFenceBeforeSpawn` for disarm, live config
+  edit, mode change, re-arm policy and settings changes before spawn) — PASS,
+  also under `-race`.
+- `internal/core/tools` activation tests including queue-saturation admission
+  vs dispatch separation (and dispatch still succeeding at equality), legacy
+  empty selection default resolution/explicit invalid-default refusal,
+  hook-driven transactional re-arm policy/settings regressions and unsafe
+  config fallback refusals — PASS, also under `-race`.
+- `internal/scheduler` activation tests including deterministic
+  policy/disarm/config/selection fence between claim and launch, unsafe live
+  config refusal and operator-only config digest mismatch — PASS, also under
+  `-race`.
+- Built CLI `cmd/mpm` activation tests including 0644/symlink/FIFO/directory/
+  device/valid-0600 arm and status paths plus help/option/help-owner/doctor
+  targets — PASS.
+- Rebuilt release acceptance full package with FTS5 flags, including the real
+  sealed `TestGatewayActivationCandidateSealedBoundArmDisarmLaunchStatusAndIdentity`
+  — PASS. Gateway short + race suites — PASS. `make docs-check` — OK.
+- Remaining boundary: no cancellation of an already-running native session
+  or spawned process after the pre-spawn fence; disarm stops subsequent
+  claims and preserves truthful state/status, but does not kill in-flight
+  work or claim commissioned-work verification.
+
+## Focused remediation delta (review decision 35012c34)
+
+- **Release-acceptance subprocess isolation:** the scheduler subprocess env in
+  `release_acceptance/gateway_activation_test.go` now explicitly re-states
+  `MPM_WORKSPACE`/`HOME` alongside the isolated child env. Local
+  `TestNoUnisolatedMPMSubprocess` passes without weakening the guard.
+- **Strict launch-config object:** `LoadConfig` now opens with
+  `O_NOFOLLOW|O_NONBLOCK` and validates the opened descriptor (`fstat`) as a
+  regular non-symlink file with exact mode 0600 before reading any bytes.
+  Symlinks, loose modes, directories, FIFOs and devices fail closed promptly;
+  every arm/request/status/scheduler/pre-spawn path shares the loader. Built
+  CLI tests cover 0644, symlink, FIFO, directory, device and valid 0600 with
+  no unintended enable/launch.
+- **Truthful queued status:** `barriers`/`barrier` are dispatch barriers of
+  the already-queued request (no false `queue_limit` block at exactly
+  `max_queue`); new `admission_barriers`/`admission_barrier` report
+  new-request saturation (including `queue_limit` at `queued >= max_queue`)
+  plus policy/target/lifetime-budget admission blocks. Legacy empty persisted
+  selections resolve the current approved target default exactly as the
+  scheduler does; `selection_unavailable` is reported only when no valid
+  current default/pair exists. Tests cover both and prove an at-cap queued
+  request still dispatches.
+- **Current-policy fence and transactional admission:** the production
+  launcher captures the armed settings at construction and, before any spawn
+  preparation and again immediately before runtime spawn, rechecks current
+  pilot enabled/settings, current armed policy/digest, the strict live config
+  file matching the claim snapshot, and re-resolves selection against that
+  current policy. A disarm, live config edit/replacement/re-arm after claim
+  and before launch is refused pre-spawn (request/attempt failed, occupancy
+  released, no runtime spawn). `activationRequest` now resolves policy and
+  loads pilot settings through its admission write transaction so concurrent
+  re-arm cannot commit a request under superseded policy/settings; hook-driven
+  deterministic tests prove both. Boundary: this is a pre-spawn fence only;
+  once a native session has spawned, `disarm` stops subsequent claims and
+  status stays truthful but does not kill or claim to cancel the running
+  session, and the coordinator/reviewer must not infer cancellation of
+  already-spawned work.
 
 ## Production/connector exposure — not performed here
 

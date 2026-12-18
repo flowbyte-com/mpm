@@ -35,9 +35,12 @@ var (
 )
 
 var (
-	errActivationIdempotencyConflict = errors.New("idempotency_conflict")
-	errActivationBudgetExhausted     = errors.New("budget_exhausted")
-	errActivationQueueFull           = errors.New("queue_full")
+	errActivationIdempotencyConflict  = errors.New("idempotency_conflict")
+	errActivationBudgetExhausted      = errors.New("budget_exhausted")
+	errActivationQueueFull            = errors.New("queue_full")
+	errActivationPolicyUnavailable    = errors.New("selection_unavailable")
+	errActivationTargetNotAllowed     = errors.New("target_not_allowed")
+	errActivationSelectionUnavailable = errors.New("unsupported_selection")
 )
 
 type activationRowQuerier interface {
@@ -292,21 +295,9 @@ func activationRequest(dm mpminternal.CoreDB, params map[string]interface{}) (in
 		}, nil
 	}
 
-	// Resolve the operator-approved policy (armed snapshot first, readable
-	// inside the confined gateway backend; else launch config fallback) and
-	// bind the exact selected model+variant pair at request admission.
-	policy, _, err := activationlaunch.ResolvePolicyForRemote(dm, "")
-	if err != nil {
-		return activationRefusal("selection_unavailable", "operator-approved activation policy is unavailable or invalid; no request written")
-	}
-	selected, err := policy.ResolveSelection(target, reqModel, reqVariant)
-	if err != nil {
-		if strings.Contains(err.Error(), "not in the operator approved target list") {
-			return activationRefusal("target_not_allowed", "target is not in the operator approved activation targets; no request written")
-		}
-		return activationRefusal("unsupported_selection", "model/variant combination is not approved for this target; no request written")
-	}
-	settings := activationlaunch.LoadPilotSettings(dm)
+	// Policy/settings are resolved authoritatively inside the write
+	// transaction below, so a concurrent local re-arm cannot leave this
+	// request committing under a superseded approved policy or budget.
 
 	// Resolve the exact recipient through the canonical orientation resolver
 	// before the transaction. It is read-only configuration, never caller input.
@@ -323,7 +314,7 @@ func activationRequest(dm mpminternal.CoreDB, params map[string]interface{}) (in
 	var epoch int64
 	outState := "queued"
 	outRequestedModel, outRequestedVariant := reqModel, reqVariant
-	outSelectedModel, outSelectedVariant := selected.Model, selected.Variant
+	outSelectedModel, outSelectedVariant := "", ""
 	outEffectiveModel, outEffectiveVariant := "", ""
 	err = dm.WithTx(func(node mpminternal.DBNode) error {
 		// Transactional provenance: exact id, fixed project, Omega sender,
@@ -364,6 +355,26 @@ func activationRequest(dm mpminternal.CoreDB, params map[string]interface{}) (in
 			return nil
 		}
 
+		// Re-read the operator-approved policy and pilot settings through
+		// this transaction, then bind the exact selection. A concurrent
+		// re-arm commits either before this snapshot (so its new policy/
+		// settings are used) or forces WithTx to restart on snapshot
+		// contention; a superseded request policy never commits.
+		policy, _, perr := activationlaunch.ResolvePolicyForRemoteNode(node, "")
+		if perr != nil {
+			return errActivationPolicyUnavailable
+		}
+		selected, serr := policy.ResolveSelection(target, reqModel, reqVariant)
+		if serr != nil {
+			if strings.Contains(serr.Error(), "not in the operator approved target list") {
+				return errActivationTargetNotAllowed
+			}
+			return errActivationSelectionUnavailable
+		}
+		settings, serr := activationlaunch.LoadPilotSettingsNode(node)
+		if serr != nil {
+			return fmt.Errorf("activation settings: %w", serr)
+		}
 		// Atomic explicit budget and queue admission bounds. Refusals roll
 		// back this transaction without writing a request row or epoch.
 		exhausted, berr := activationBudgetExhaustedNode(node, settings)
@@ -407,6 +418,7 @@ func activationRequest(dm mpminternal.CoreDB, params map[string]interface{}) (in
 		if err != nil {
 			return fmt.Errorf("insert request: %w", err)
 		}
+		outSelectedModel, outSelectedVariant = selected.Model, selected.Variant
 		inserted, err := res.RowsAffected()
 		if err != nil {
 			return err
@@ -432,6 +444,12 @@ func activationRequest(dm mpminternal.CoreDB, params map[string]interface{}) (in
 	})
 	if err != nil {
 		switch {
+		case errors.Is(err, errActivationPolicyUnavailable):
+			return activationRefusal("selection_unavailable", "operator-approved activation policy is unavailable or invalid; no request written")
+		case errors.Is(err, errActivationTargetNotAllowed):
+			return activationRefusal("target_not_allowed", "target is not in the operator approved activation targets; no request written")
+		case errors.Is(err, errActivationSelectionUnavailable):
+			return activationRefusal("unsupported_selection", "model/variant combination is not approved for this target; no request written")
 		case errors.Is(err, errActivationBudgetExhausted):
 			return activationRefusal("budget_exhausted", "the armed activation pilot lifetime budget is exhausted; no request written")
 		case errors.Is(err, errActivationQueueFull):
@@ -467,6 +485,14 @@ func activationQueuedBarriers(dm mpminternal.CoreDB, projectID, target, selected
 		barriers = append(barriers, "policy_unavailable")
 	} else if _, ok := policy.Targets[target]; !ok {
 		barriers = append(barriers, "target_not_allowed")
+	} else if selectedModel == "" && selectedVariant == "" {
+		// Legacy pre-selection rows resolve the current target default at
+		// claim. Mirror that here; report unavailable only when no valid
+		// current default exists.
+		def, err := policy.ResolveSelection(target, "", "")
+		if err != nil || !activationlaunch.ValidModelRef(def.Model) || !activationlaunch.ValidVariant(def.Variant) {
+			barriers = append(barriers, "selection_unavailable")
+		}
 	} else if selectedModel == "" || selectedVariant == "" {
 		barriers = append(barriers, "selection_unavailable")
 	} else if _, err := policy.RevalidateSelection(target, selectedModel, selectedVariant); err != nil {
@@ -526,6 +552,49 @@ func activationQueuedBarriers(dm mpminternal.CoreDB, projectID, target, selected
 		barriers = append(barriers, "queue_limit")
 	}
 	return barriers
+}
+
+// activationAdmissionBarriers reports reasons a NEW request for this target
+// would be refused at admission right now. Queue saturation is an admission
+// barrier at queued >= max_queue; it is deliberately separate from the
+// dispatch barriers of an already-queued request (which can still be claimed
+// when exactly at the admission cap).
+func activationAdmissionBarriers(dm mpminternal.CoreDB, projectID, target string, settings activationlaunch.PilotSettings, policy activationlaunch.ApprovedPolicy, policyValid bool) []string {
+	barriers := make([]string, 0, 3)
+	if !policyValid {
+		barriers = append(barriers, "policy_unavailable")
+	} else if _, ok := policy.Targets[target]; !ok {
+		barriers = append(barriers, "target_not_allowed")
+	}
+	if settings.MaxTotalLaunches > 0 {
+		if budget, err := activationlaunch.ReadPilotBudget(dm, settings); err == nil && budget.Exhausted {
+			barriers = append(barriers, "budget_exhausted")
+		}
+	}
+	orientation, err := mpminternal.ResolveAgentOrientation(dm, mpminternal.OrientationResolveParams{
+		AgentID: target, AgentIDSet: true, ProjectID: projectID, ProjectIDSet: true,
+	})
+	if err != nil || orientation == nil || !orientation.Success || !orientation.ProjectLive || orientation.Address == "" {
+		barriers = append(barriers, "not_registered")
+	}
+	if settings.MaxQueue > 0 {
+		var queued int
+		if err := dm.QueryRowTracked(
+			`SELECT COUNT(*) FROM activation_requests
+			  WHERE project_id = ? AND requester = ? AND target = ? AND state = 'queued'`,
+			projectID, activationRequester, target,
+		).Scan(&queued); err == nil && queued >= settings.MaxQueue {
+			barriers = append(barriers, "queue_limit")
+		}
+	}
+	return barriers
+}
+
+func activationFirstBarrier(barriers []string) string {
+	if len(barriers) == 0 {
+		return ""
+	}
+	return barriers[0]
 }
 
 func activationStatus(dm mpminternal.CoreDB, params map[string]interface{}) (interface{}, error) {
@@ -667,12 +736,11 @@ func activationStatus(dm mpminternal.CoreDB, params map[string]interface{}) (int
 	}
 	if state == "queued" {
 		barriers := activationQueuedBarriers(dm, projectID, target, selectedModel, selectedVariant, settings, policy, policyValid)
+		admissionBarriers := activationAdmissionBarriers(dm, projectID, target, settings, policy, policyValid)
 		out["barriers"] = barriers
-		if len(barriers) > 0 {
-			out["barrier"] = barriers[0]
-		} else {
-			out["barrier"] = ""
-		}
+		out["barrier"] = activationFirstBarrier(barriers)
+		out["admission_barriers"] = admissionBarriers
+		out["admission_barrier"] = activationFirstBarrier(admissionBarriers)
 	}
 	if policyErr != nil {
 		out["policy_error"] = activationSafePolicyError(policyErr)

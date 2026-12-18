@@ -464,7 +464,14 @@ exit 42
 	schedCmd := exec.Command(schedulerBin,
 		"--interval", "1s", "--heartbeat", "0", "--db", dbPath,
 		"--lock", filepath.Join(workspace, "scheduler.lock"), "--log-level", "error")
-	schedCmd.Env = append(isolatedChildEnv(workspace), "MPM_ACTIVATION_LAUNCH_CONFIG="+activationCfgPath)
+	// Explicitly re-state both isolated pins in the guard-recognized form
+	// (Go os/exec dedups Env with later entries winning); the workspace
+	// helper already sets them and we never inherit ambient operator state.
+	schedCmd.Env = append(isolatedChildEnv(workspace),
+		"MPM_WORKSPACE="+workspace,
+		"HOME="+workspace,
+		"MPM_ACTIVATION_LAUNCH_CONFIG="+activationCfgPath,
+	)
 	var schedOut bytes.Buffer
 	schedCmd.Stdout = &schedOut
 	schedCmd.Stderr = &schedOut

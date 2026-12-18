@@ -30,6 +30,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	core "github.com/flowbyte-com/mpm-core"
@@ -148,14 +149,41 @@ func DefaultConfigPath() string {
 	return filepath.Join(config.GetMPMDir(), DefaultConfigFileName)
 }
 
-// LoadConfig reads and strictly validates a launch configuration.
+// LoadConfig opens, validates and strictly parses a launch configuration.
+//
+// The operator launch config is a strict local file: it must be the exact
+// regular non-symlink object opened here with permission mode 0600. The
+// open uses O_NOFOLLOW|O_NONBLOCK and all validation is performed on the
+// opened descriptor (fstat), never on a path checked before a separate
+// read: a symlink swap cannot redirect the read, and a FIFO/device/
+// directory is rejected without hanging or reading. Any open/stat/read
+// error fails closed. Every arm/request/status/scheduler/pre-spawn caller
+// uses this loader so the same refusal applies everywhere.
 func LoadConfig(path string) (Config, error) {
 	if strings.TrimSpace(path) == "" {
 		return Config{}, errors.New("activation launcher config path is empty")
 	}
-	raw, err := os.ReadFile(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return Config{}, fmt.Errorf("activation launcher config %s must be a regular non-symlink file with mode 0600", path)
+		}
 		return Config{}, fmt.Errorf("activation launcher config %s: %w", path, err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return Config{}, fmt.Errorf("activation launcher config %s: stat: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return Config{}, fmt.Errorf("activation launcher config %s must be a regular non-symlink file with mode 0600", path)
+	}
+	if info.Mode().Perm() != 0o600 {
+		return Config{}, fmt.Errorf("activation launcher config %s must have mode 0600 (got %04o)", path, info.Mode().Perm())
+	}
+	raw, err := io.ReadAll(f)
+	if err != nil {
+		return Config{}, fmt.Errorf("activation launcher config %s: read: %w", path, err)
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()

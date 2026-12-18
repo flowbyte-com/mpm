@@ -44,6 +44,15 @@ func statusBarriers(t *testing.T, status map[string]interface{}) []string {
 	return raw
 }
 
+func statusAdmissionBarriers(t *testing.T, status map[string]interface{}) []string {
+	t.Helper()
+	raw, ok := status["admission_barriers"].([]string)
+	if !ok {
+		t.Fatalf("status admission_barriers missing or wrong type: %#v", status["admission_barriers"])
+	}
+	return raw
+}
+
 func hasString(items []string, want string) bool {
 	for _, s := range items {
 		if s == want {
@@ -346,10 +355,24 @@ func TestActivationAdmissionBarriersAndBounds(t *testing.T) {
 		}
 	})
 
-	t.Run("queue_full_refuses_without_row", func(t *testing.T) {
+	t.Run("queue_full_refuses_without_row_and_keeps_dispatch_unblocked", func(t *testing.T) {
 		dm, messageID, _ := armedActivationFixture(t, activationlaunch.ArmParams{MaxTotalLaunches: 10, MaxQueue: 1, MinIntervalSeconds: 0})
-		if first := activationCall(t, dm, "request", activationParams(messageID, "queue-first")); first["success"] != true {
+		first := activationCall(t, dm, "request", activationParams(messageID, "queue-first"))
+		if first["success"] != true {
 			t.Fatalf("first request = %+v", first)
+		}
+		receipt, _ := first["receipt"].(string)
+		// At exactly max_queue=1 with one queued request: the already-queued
+		// request is dispatchable (no dispatch barrier at equality), while
+		// admission of a NEW request is saturated (admission barrier).
+		status := activationCall(t, dm, "status", map[string]interface{}{"receipt": receipt})
+		barriers := statusBarriers(t, status)
+		if hasString(barriers, "queue_limit") || len(barriers) != 0 || status["barrier"] != "" {
+			t.Fatalf("queued dispatch barriers at equality = %v barrier=%v", barriers, status["barrier"])
+		}
+		admission := statusAdmissionBarriers(t, status)
+		if !hasString(admission, "queue_limit") || status["admission_barrier"] != "queue_limit" {
+			t.Fatalf("admission saturation not reported truthfully: %v barrier=%v", admission, status["admission_barrier"])
 		}
 		second := activationCall(t, dm, "request", activationParams(messageID, "queue-second"))
 		if second["success"] != false || second["reason"] != "queue_full" {
@@ -359,6 +382,24 @@ func TestActivationAdmissionBarriersAndBounds(t *testing.T) {
 		_ = dm.QueryRowTracked(`SELECT COUNT(*) FROM activation_requests`).Scan(&rows)
 		if rows != 1 {
 			t.Fatalf("queue refusal wrote rows: %d", rows)
+		}
+		// The already-queued request still dispatches (no false queue_limit
+		// dispatch block at equality).
+		launcher := mpminternal.ActivationLauncherFunc(func(context.Context, mpminternal.ActivationLaunchRequest) (mpminternal.ActivationLaunchResult, error) {
+			return mpminternal.ActivationLaunchResult{
+				State: mpminternal.ActivationLaunchSucceeded, EffectiveModel: "test/model", EffectiveVariant: "default",
+			}, nil
+		})
+		report, err := mpminternal.RunActivationScheduler(context.Background(), dm, mpminternal.ActivationSchedulerOptions{
+			Owner: mpminternal.ActivationSchedulerOwner, MaxInflight: 2, MaxQueue: 1,
+			TargetAllowlist: []string{"alpha", "charlie"}, Now: time.Now,
+			Probe: func(string, string, string) (mpminternal.OccupancySessionState, error) {
+				return mpminternal.OccupancySessionAbsent, nil
+			},
+			Launcher: launcher,
+		})
+		if err != nil || report.Succeeded != 1 {
+			t.Fatalf("queued request did not dispatch at queue equality: report=%+v err=%v", report, err)
 		}
 	})
 
@@ -475,4 +516,163 @@ func TestActivationAdmissionBarriersAndBounds(t *testing.T) {
 			t.Fatalf("cross-project receipt = %+v", out)
 		}
 	})
+}
+
+func TestActivationStatusLegacyEmptySelectionResolvesDefaultOrRefusesExplicitly(t *testing.T) {
+	dm, messageID, _ := armedActivationFixture(t, activationlaunch.ArmParams{MaxTotalLaunches: 10, MinIntervalSeconds: 0})
+	first := activationCall(t, dm, "request", activationParams(messageID, "legacy-empty-select"))
+	if first["success"] != true {
+		t.Fatalf("request = %+v", first)
+	}
+	receipt, _ := first["receipt"].(string)
+	if _, err := dm.SQLDB().Exec(
+		`UPDATE activation_requests SET selected_model = '', selected_variant = '' WHERE id = ?`, receipt,
+	); err != nil {
+		t.Fatal(err)
+	}
+	status := activationCall(t, dm, "status", map[string]interface{}{"receipt": receipt})
+	barriers := statusBarriers(t, status)
+	if hasString(barriers, "selection_unavailable") {
+		t.Fatalf("legacy empty selection falsely reported unavailable: %v", barriers)
+	}
+	// Explicit refusal when the target has no valid current default.
+	settings := activationlaunch.LoadPilotSettings(dm)
+	badPolicy := activationlaunch.ApprovedPolicy{
+		Version: 1,
+		Targets: map[string]activationlaunch.ApprovedTarget{
+			"charlie": {ApprovedChoices: []activationlaunch.ModelChoice{{Model: "test/model", Variant: "default"}}},
+		},
+	}
+	badBarriers := activationQueuedBarriers(dm, activationToolProject, "charlie", "", "", settings, badPolicy, true)
+	if !hasString(badBarriers, "selection_unavailable") {
+		t.Fatalf("legacy empty selection without valid default not refused: %v", badBarriers)
+	}
+}
+
+type beforeWithTxCoreDB struct {
+	mpminternal.CoreDB
+	before func()
+}
+
+func (h *beforeWithTxCoreDB) WithTx(fn func(mpminternal.DBNode) error) error {
+	if h.before != nil {
+		cb := h.before
+		h.before = nil
+		cb()
+	}
+	return h.CoreDB.WithTx(fn)
+}
+
+func TestActivationRequestAdmissionRechecksSupersededPolicyAndSettingsInTransaction(t *testing.T) {
+	t.Run("default_resolves_new_policy_in_tx", func(t *testing.T) {
+		dm, messageID, cfg := armedActivationFixture(t, activationlaunch.ArmParams{MaxTotalLaunches: 10, MinIntervalSeconds: 0})
+		cfgPath := os.Getenv(activationlaunch.EnvConfigPath)
+		cfg2 := cfg
+		target := cfg.Targets["charlie"]
+		target.ApprovedChoices = []activationlaunch.ModelChoice{{Model: "changed/model", Variant: "default", Default: true}}
+		cfg2.Targets = map[string]activationlaunch.Target{"alpha": cfg.Targets["alpha"], "charlie": target}
+		hook := &beforeWithTxCoreDB{CoreDB: dm, before: func() {
+			raw, err := json.Marshal(cfg2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(cfgPath, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := activationlaunch.ArmPilot(dm, cfg2, activationlaunch.ArmParams{
+				MaxTotalLaunches: 10, MinIntervalSeconds: 0, MaxInflight: 2, MaxQueue: 5,
+			}); err != nil {
+				t.Fatalf("re-arm in hook: %v", err)
+			}
+		}}
+		out := activationCall(t, hook, "request", activationParams(messageID, "tx-rearm-default"))
+		if out["success"] != true || out["selected_model"] != "changed/model" || out["selected_variant"] != "default" {
+			t.Fatalf("request admitted under superseded policy default: %+v", out)
+		}
+	})
+
+	t.Run("old_explicit_pair_refused_after_concurrent_rearm", func(t *testing.T) {
+		dm, messageID, cfg := armedActivationFixture(t, activationlaunch.ArmParams{MaxTotalLaunches: 10, MinIntervalSeconds: 0})
+		cfgPath := os.Getenv(activationlaunch.EnvConfigPath)
+		cfg2 := cfg
+		target := cfg.Targets["charlie"]
+		target.ApprovedChoices = []activationlaunch.ModelChoice{{Model: "changed/model", Variant: "default", Default: true}}
+		cfg2.Targets = map[string]activationlaunch.Target{"alpha": cfg.Targets["alpha"], "charlie": target}
+		hook := &beforeWithTxCoreDB{CoreDB: dm, before: func() {
+			raw, err := json.Marshal(cfg2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(cfgPath, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := activationlaunch.ArmPilot(dm, cfg2, activationlaunch.ArmParams{
+				MaxTotalLaunches: 10, MinIntervalSeconds: 0, MaxInflight: 2, MaxQueue: 5,
+			}); err != nil {
+				t.Fatalf("re-arm in hook: %v", err)
+			}
+		}}
+		params := activationParams(messageID, "tx-rearm-old-pair")
+		params["model"] = "test/model"
+		params["variant"] = "max"
+		out := activationCall(t, hook, "request", params)
+		if out["success"] != false || out["reason"] != "unsupported_selection" {
+			t.Fatalf("request committed obsolete explicit pair after re-arm: %+v", out)
+		}
+		var rows int
+		_ = dm.QueryRowTracked(`SELECT COUNT(*) FROM activation_requests`).Scan(&rows)
+		if rows != 0 {
+			t.Fatalf("superseded policy refusal wrote rows=%d", rows)
+		}
+	})
+
+	t.Run("queue_settings_rechecked_after_concurrent_arm", func(t *testing.T) {
+		dm, messageID, cfg := armedActivationFixture(t, activationlaunch.ArmParams{MaxTotalLaunches: 10, MaxQueue: 5, MinIntervalSeconds: 0})
+		first := activationCall(t, dm, "request", activationParams(messageID, "tx-queue-first"))
+		if first["success"] != true {
+			t.Fatalf("first request = %+v", first)
+		}
+		hook := &beforeWithTxCoreDB{CoreDB: dm, before: func() {
+			if _, err := activationlaunch.ArmPilot(dm, cfg, activationlaunch.ArmParams{
+				MaxTotalLaunches: 10, MinIntervalSeconds: 0, MaxInflight: 2, MaxQueue: 1,
+			}); err != nil {
+				t.Fatalf("re-arm settings in hook: %v", err)
+			}
+		}}
+		out := activationCall(t, hook, "request", activationParams(messageID, "tx-queue-second"))
+		if out["success"] != false || out["reason"] != "queue_full" {
+			t.Fatalf("request committed under superseded queue limit: %+v", out)
+		}
+		var rows int
+		_ = dm.QueryRowTracked(`SELECT COUNT(*) FROM activation_requests`).Scan(&rows)
+		if rows != 1 {
+			t.Fatalf("superseded settings refusal wrote rows=%d", rows)
+		}
+	})
+}
+
+func TestActivationUnsafeFallbackConfigRefusedByRequestAndStatus(t *testing.T) {
+	dm, messageID := activationFixture(t)
+	cfgPath := os.Getenv(activationlaunch.EnvConfigPath)
+	if err := os.Chmod(cfgPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := activationCall(t, dm, "request", activationParams(messageID, "unsafe-config-request"))
+	if out["success"] != false || out["reason"] != "selection_unavailable" {
+		t.Fatalf("request accepted loose config: %+v", out)
+	}
+	var rows int
+	_ = dm.QueryRowTracked(`SELECT COUNT(*) FROM activation_requests`).Scan(&rows)
+	if rows != 0 {
+		t.Fatalf("loose config request wrote rows=%d", rows)
+	}
+	status := activationCall(t, dm, "status", map[string]interface{}{})
+	pilot := status["pilot"].(map[string]interface{})
+	if pilot["policy_valid"] != false {
+		t.Fatalf("status treated loose config as valid policy: %+v", status)
+	}
+	raw, _ := json.Marshal(status)
+	if strings.Contains(string(raw), cfgPath) {
+		t.Fatalf("status leaked config path: %s", raw)
+	}
 }

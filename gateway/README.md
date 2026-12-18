@@ -354,10 +354,11 @@ mpm activation status [--config <activation-launch.json>] [--json]
 mpm activation disarm [--json]
 ```
 
-`arm` validates the strict launch config (including exact approved
-model+variant choices/defaults per target), writes the bounded limits, budget
-baseline and sanitised approved policy snapshot to the workspace
-`system_config` store, and enables the schedule. The live gateway backend can
+`arm` validates the strict launch config (regular non-symlink mode-0600
+object read through the safe descriptor-checked loader, including exact
+approved model+variant choices/defaults per target), writes the bounded
+limits, budget baseline and sanitised approved policy snapshot to the
+workspace `system_config` store, and enables the schedule. The live gateway backend can
 therefore expose approved choices/defaults from the sealed DB even though the
 launch config file is not mounted; the host scheduler still reads the live
 config each tick and fails closed if its approved policy or complete operator
@@ -365,9 +366,13 @@ config digest (including workspace, agent, timeout, prompt or binary) differs
 from the armed snapshot.
 `disarm` is the safe local kill switch (`activation.enabled=0` only; it does
 not kill an in-flight session or reset budgets). Default remains disabled.
-Queued status reports barriers such as `disabled`, `occupancy_active`,
-`inflight_cap`, `min_interval`, `budget_exhausted` and selection/policy
-unavailability; native session success is exposed with
+Queued status reports dispatch barriers such as `disabled`,
+`occupancy_active`, `inflight_cap`, `min_interval`, `budget_exhausted` and
+selection/policy unavailability in `barriers`, and separately reports
+new-request admission saturation (including `queue_limit` at `>= max_queue`)
+in `admission_barriers`; legacy empty selections resolve the current default;
+a fresh pre-spawn fence refuses disarm/config/re-arm changes after claim with
+no runtime spawn. Native session success is exposed with
 `completion_scope:"native_session_outcome_only"` and
 `commissioned_work_verified:false`, never as proof the commissioned work or
 report/review completed.

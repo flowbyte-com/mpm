@@ -122,7 +122,7 @@ func (h *ActivationTickHandler) TickHandler() func(ctx context.Context) error {
 				ch, err := pcfg.ResolveSelection(target, requestedModel, requestedVariant)
 				return ch.Model, ch.Variant, err
 			}
-			prodLauncher, newErr := activationlaunch.New(h.dm, cfg)
+			prodLauncher, newErr := activationlaunch.NewWithConfigPath(h.dm, cfg, cfgPath)
 			if newErr != nil {
 				h.logger.Error("activation handler could not initialize its production launcher; refusing to claim",
 					"config_path", cfgPath, "err", newErr)

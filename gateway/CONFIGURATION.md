@@ -176,7 +176,8 @@ mpm activation status [--config <activation-launch.json>] [--json]
 mpm activation disarm [--json]
 ```
 
-`arm` validates the strict operator launch config and writes the explicit
+`arm` validates the strict operator launch config (regular non-symlink
+mode-0600 file enforced on the opened descriptor) and writes the explicit
 bounded lifetime budget, limits and a sanitised approved model+variant policy
 snapshot (target names and exact default/approved pairs only; no workspace,
 agent, prompt or binary) to the existing `system_config` store in the

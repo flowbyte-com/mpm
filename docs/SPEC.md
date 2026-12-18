@@ -3950,7 +3950,17 @@ remote enable/disable/config/reset/budget-override operation.
 
 The operator edits ONE strict mode-0600 launch config (default
 `$MPM_ACTIVATION_LAUNCH_CONFIG` or `<MPM data root>/activation-launch.json`)
-and arms locally through the operator-only CLI (not an MCP/tool action):
+and arms locally through the operator-only CLI (not an MCP/tool action). The
+config object actually read must be a regular non-symlink file with exact
+permission mode `0600`: `LoadConfig` opens with `O_NOFOLLOW|O_NONBLOCK` and
+validates the opened descriptor with `fstat` before reading, so a symlink
+swap cannot redirect the read and a FIFO/device/directory/unreadable/read
+error fails closed without hanging or enabling state. Every arm, request,
+status-policy, scheduler and pre-spawn path shares that loader/refusal; the
+local operator `status` command returns a non-zero error rather than
+presenting an unsafe config object as a validated status. Remote status
+readback uses the armed DB snapshot and remains independent of whether the
+host launch-config file is visible inside the confined gateway.
 
 ```sh
 mpm activation arm --config <activation-launch.json> --max-launches <N> \
@@ -4008,7 +4018,23 @@ requires the operator-armed policy snapshot and a matching digest of the
 complete strict launch config (targets/choices plus workspace, agent,
 timeout, prompt and optional runtime binary); a legacy manual enable without
 an armed snapshot or any live config edit that is not re-armed fails closed
-and claims nothing. The lifetime budget is measured relative to the arm
+and claims nothing. The production launcher also carries a narrow fresh
+pre-spawn fence: before spawn preparation and again immediately before the
+runtime launch it rechecks the current pilot enabled flag/settings, current
+armed policy snapshot and full config digest, reads the live config through
+the strict loader and requires it to match the claim snapshot, and re-validates
+the selected pair against that current policy. A local `disarm`, live config
+edit/replacement, or re-arm landing after claim and before spawn is therefore
+refused as a definite pre-spawn failure (request/attempt `failed`, occupancy
+released, no runtime spawn). Request admission resolves the approved policy
+and pilot settings through the admission write transaction, so a concurrent
+re-arm cannot commit a request under a superseded selection policy or stale
+admission limits (the current snapshot is used or `WithTx` restarts on
+snapshot contention). Remaining boundary, stated explicitly: this is a
+pre-spawn fence, not cancellation of already-running processes/sessions.
+Once a runtime session has spawned, `disarm` stops subsequent claims and
+status remains truthful, but the existing session is not killed or claimed to
+be cancelled. The lifetime budget is measured relative to the arm
 baseline and bound to
 `max(requests admitted, distinct scheduler launches)` (requests/attempts are
 durable in `activation_requests`/`activation_attempts`); admission refuses
@@ -4066,12 +4092,21 @@ The gateway adds only two reviewed operations to its exact allowlist:
   explicit `completion_scope: "native_session_outcome_only"` with
   `commissioned_work_verified: false`. Pilot enablement (enabled/disabled),
   gateway refusals and request/attempt states (queued/running/succeeded/
-  failed/stale/unavailable) are exposed honestly; queued barriers include
-  `disabled`,
-  `occupancy_active`, `target_inflight`, `inflight_cap`, `min_interval`,
-  `budget_unset`, `budget_exhausted`, `queue_limit`, `policy_unavailable`,
-  `target_not_allowed`, `selection_unavailable` and `not_registered` as
-  applicable. A backend `success:false` refusal remains a
+  failed/stale/unavailable) are exposed honestly. For a queued request,
+  `barriers`/`barrier` are the dispatch barriers of that already-queued
+  request (`disabled`, `occupancy_active`, `target_inflight`,
+  `inflight_cap`, `min_interval`, `budget_unset`, `budget_exhausted`,
+  `policy_unavailable`, `target_not_allowed`, `selection_unavailable`,
+  `not_registered`, and `queue_limit` only when queued rows exceed the
+  dispatch batch cap); they do not falsely block dispatch at exactly
+  `max_queue`. `admission_barriers`/`admission_barrier` separately report
+  what would refuse a NEW request for that target now, including
+  `queue_limit` when queued count is at `>= max_queue`, plus policy/target and
+  lifetime budget admission saturation. A queued row whose persisted
+  selection is empty (legacy pre-selection row) resolves the current target's
+  approved default exactly as the scheduler does; `selection_unavailable` is
+  reported only when no valid current target default/pair exists. A backend
+  `success:false` refusal remains a
   gateway refusal; it is never reported as a queued/delivered success.
 
 Status/audit remain metadata-only: gateway audit records only the operation,

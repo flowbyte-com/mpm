@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -91,21 +92,7 @@ type PilotStatus struct {
 	ApprovedChoices    *ApprovedPolicy `json:"approved_choices,omitempty"`
 }
 
-// LoadPilotSettings reads effective pilot limits/budget baseline.
-func LoadPilotSettings(dm core.CoreDB) PilotSettings {
-	if dm == nil {
-		return PilotSettings{}
-	}
-	s := PilotSettings{
-		Enabled:            dm.GetConfigInt(ConfigKeyEnabled, 0) != 0,
-		MaxInflight:        dm.GetConfigInt(ConfigKeyMaxInflight, DefaultMaxInflight),
-		MinIntervalSeconds: dm.GetConfigInt(ConfigKeyMinIntervalSeconds, DefaultMinIntervalSeconds),
-		MaxQueue:           dm.GetConfigInt(ConfigKeyMaxQueue, DefaultMaxQueue),
-		MaxTotalLaunches:   dm.GetConfigInt64(ConfigKeyMaxTotalLaunches, 0),
-		BudgetBaseRequests: dm.GetConfigInt64(ConfigKeyBudgetBaseRequests, 0),
-		BudgetBaseLaunches: dm.GetConfigInt64(ConfigKeyBudgetBaseLaunches, 0),
-		ArmedAt:            dm.GetConfigInt64(ConfigKeyArmedAt, 0),
-	}
+func normalizePilotSettings(s PilotSettings) PilotSettings {
 	if s.MaxInflight < 1 {
 		s.MaxInflight = DefaultMaxInflight
 	}
@@ -116,6 +103,134 @@ func LoadPilotSettings(dm core.CoreDB) PilotSettings {
 		s.MaxQueue = DefaultMaxQueue
 	}
 	return s
+}
+
+// LoadPilotSettings reads effective pilot limits/budget baseline.
+func LoadPilotSettings(dm core.CoreDB) PilotSettings {
+	if dm == nil {
+		return PilotSettings{}
+	}
+	return normalizePilotSettings(PilotSettings{
+		Enabled:            dm.GetConfigInt(ConfigKeyEnabled, 0) != 0,
+		MaxInflight:        dm.GetConfigInt(ConfigKeyMaxInflight, DefaultMaxInflight),
+		MinIntervalSeconds: dm.GetConfigInt(ConfigKeyMinIntervalSeconds, DefaultMinIntervalSeconds),
+		MaxQueue:           dm.GetConfigInt(ConfigKeyMaxQueue, DefaultMaxQueue),
+		MaxTotalLaunches:   dm.GetConfigInt64(ConfigKeyMaxTotalLaunches, 0),
+		BudgetBaseRequests: dm.GetConfigInt64(ConfigKeyBudgetBaseRequests, 0),
+		BudgetBaseLaunches: dm.GetConfigInt64(ConfigKeyBudgetBaseLaunches, 0),
+		ArmedAt:            dm.GetConfigInt64(ConfigKeyArmedAt, 0),
+	})
+}
+
+type activationConfigQuerier interface {
+	QueryRowTracked(query string, args ...interface{}) *sql.Row
+}
+
+func activationConfigRaw(q activationConfigQuerier, key string) (string, bool, error) {
+	var raw string
+	err := q.QueryRowTracked(`SELECT raw_json FROM system_config WHERE key = ?`, key).Scan(&raw)
+	if err == sql.ErrNoRows {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return raw, true, nil
+}
+
+func activationEnvInt(key string, defaultValue int) int {
+	envKey := "MPM_" + strings.ToUpper(strings.ReplaceAll(key, ".", "_"))
+	if v := os.Getenv(envKey); v != "" {
+		if parsed, err := strconv.Atoi(v); err == nil {
+			return parsed
+		}
+	}
+	return defaultValue
+}
+
+func activationEnvInt64(key string, defaultValue int64) int64 {
+	envKey := "MPM_" + strings.ToUpper(strings.ReplaceAll(key, ".", "_"))
+	if v := os.Getenv(envKey); v != "" {
+		if parsed, err := strconv.ParseInt(v, 10, 64); err == nil {
+			return parsed
+		}
+	}
+	return defaultValue
+}
+
+func activationNodeInt(q activationConfigQuerier, key string, defaultValue int) (int, error) {
+	raw, present, err := activationConfigRaw(q, key)
+	if err != nil {
+		return 0, err
+	}
+	if present && raw != "" {
+		var val int
+		if json.Unmarshal([]byte(raw), &val) == nil {
+			return val, nil
+		}
+	}
+	return activationEnvInt(key, defaultValue), nil
+}
+
+func activationNodeInt64(q activationConfigQuerier, key string, defaultValue int64) (int64, error) {
+	raw, present, err := activationConfigRaw(q, key)
+	if err != nil {
+		return 0, err
+	}
+	if present && raw != "" {
+		var val int64
+		if json.Unmarshal([]byte(raw), &val) == nil {
+			return val, nil
+		}
+	}
+	return activationEnvInt64(key, defaultValue), nil
+}
+
+// LoadPilotSettingsNode reads the effective pilot limits/budget baseline
+// from inside a caller's transaction so admission uses the armed settings
+// current at commit, not a pre-transaction snapshot that a concurrent
+// re-arm may have superseded.
+func LoadPilotSettingsNode(node core.DBNode) (PilotSettings, error) {
+	if node == nil {
+		return PilotSettings{}, errors.New("activation settings: transaction node unavailable")
+	}
+	enabled, err := activationNodeInt(node, ConfigKeyEnabled, 0)
+	if err != nil {
+		return PilotSettings{}, fmt.Errorf("activation settings: %w", err)
+	}
+	maxInflight, err := activationNodeInt(node, ConfigKeyMaxInflight, DefaultMaxInflight)
+	if err != nil {
+		return PilotSettings{}, fmt.Errorf("activation settings: %w", err)
+	}
+	minInterval, err := activationNodeInt(node, ConfigKeyMinIntervalSeconds, DefaultMinIntervalSeconds)
+	if err != nil {
+		return PilotSettings{}, fmt.Errorf("activation settings: %w", err)
+	}
+	maxQueue, err := activationNodeInt(node, ConfigKeyMaxQueue, DefaultMaxQueue)
+	if err != nil {
+		return PilotSettings{}, fmt.Errorf("activation settings: %w", err)
+	}
+	maxLaunches, err := activationNodeInt64(node, ConfigKeyMaxTotalLaunches, 0)
+	if err != nil {
+		return PilotSettings{}, fmt.Errorf("activation settings: %w", err)
+	}
+	baseRequests, err := activationNodeInt64(node, ConfigKeyBudgetBaseRequests, 0)
+	if err != nil {
+		return PilotSettings{}, fmt.Errorf("activation settings: %w", err)
+	}
+	baseLaunches, err := activationNodeInt64(node, ConfigKeyBudgetBaseLaunches, 0)
+	if err != nil {
+		return PilotSettings{}, fmt.Errorf("activation settings: %w", err)
+	}
+	armedAt, err := activationNodeInt64(node, ConfigKeyArmedAt, 0)
+	if err != nil {
+		return PilotSettings{}, fmt.Errorf("activation settings: %w", err)
+	}
+	return normalizePilotSettings(PilotSettings{
+		Enabled: enabled != 0, MaxInflight: maxInflight, MinIntervalSeconds: minInterval,
+		MaxQueue: maxQueue, MaxTotalLaunches: maxLaunches,
+		BudgetBaseRequests: baseRequests, BudgetBaseLaunches: baseLaunches, ArmedAt: armedAt,
+	}), nil
 }
 
 // ReadPilotBudget computes budget usage against the armed baseline.
@@ -165,6 +280,20 @@ func ReadPilotBudget(dm core.CoreDB, s PilotSettings) (BudgetStatus, error) {
 // LoadArmedPolicy returns the sanitised policy snapshot saved by arming.
 // present is false when no arm snapshot exists; malformed stored policy is
 // a hard error (fail closed).
+func decodeArmedPolicyRaw(raw string) (ApprovedPolicy, error) {
+	if strings.TrimSpace(raw) == "" {
+		return ApprovedPolicy{}, errors.New("activation policy: stored snapshot is empty")
+	}
+	var p ApprovedPolicy
+	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		return ApprovedPolicy{}, fmt.Errorf("activation policy: stored snapshot is invalid: %w", err)
+	}
+	if err := p.Validate(); err != nil {
+		return ApprovedPolicy{}, fmt.Errorf("activation policy: stored snapshot refused: %w", err)
+	}
+	return p, nil
+}
+
 func LoadArmedPolicy(dm core.CoreDB) (ApprovedPolicy, bool, error) {
 	if dm == nil {
 		return ApprovedPolicy{}, false, errors.New("activation policy: database unavailable")
@@ -177,15 +306,30 @@ func LoadArmedPolicy(dm core.CoreDB) (ApprovedPolicy, bool, error) {
 		return ApprovedPolicy{}, false, fmt.Errorf("activation policy: read snapshot: %w", err)
 	}
 	raw, _ := cfg["raw_json"].(string)
-	if strings.TrimSpace(raw) == "" {
-		return ApprovedPolicy{}, false, errors.New("activation policy: stored snapshot is empty")
+	p, derr := decodeArmedPolicyRaw(raw)
+	if derr != nil {
+		return ApprovedPolicy{}, false, derr
 	}
-	var p ApprovedPolicy
-	if err := json.Unmarshal([]byte(raw), &p); err != nil {
-		return ApprovedPolicy{}, false, fmt.Errorf("activation policy: stored snapshot is invalid: %w", err)
+	return p, true, nil
+}
+
+// LoadArmedPolicyNode reads the sanitised armed policy snapshot from inside
+// the caller's transaction so request admission never selects under a policy
+// superseded by a concurrent re-arm.
+func LoadArmedPolicyNode(node core.DBNode) (ApprovedPolicy, bool, error) {
+	if node == nil {
+		return ApprovedPolicy{}, false, errors.New("activation policy: transaction node unavailable")
 	}
-	if err := p.Validate(); err != nil {
-		return ApprovedPolicy{}, false, fmt.Errorf("activation policy: stored snapshot refused: %w", err)
+	raw, present, err := activationConfigRaw(node, ConfigKeyPolicy)
+	if err != nil {
+		return ApprovedPolicy{}, false, fmt.Errorf("activation policy: read snapshot: %w", err)
+	}
+	if !present {
+		return ApprovedPolicy{}, false, nil
+	}
+	p, derr := decodeArmedPolicyRaw(raw)
+	if derr != nil {
+		return ApprovedPolicy{}, false, derr
 	}
 	return p, true, nil
 }
@@ -292,6 +436,26 @@ func sortModelChoices(choices []ModelChoice) {
 // readable. The returned source is "armed" or "config_file".
 func ResolvePolicyForRemote(dm core.CoreDB, configPath string) (ApprovedPolicy, string, error) {
 	if p, present, err := LoadArmedPolicy(dm); err != nil {
+		return ApprovedPolicy{}, "invalid", err
+	} else if present {
+		return p, "armed", nil
+	}
+	if strings.TrimSpace(configPath) == "" {
+		configPath = DefaultConfigPath()
+	}
+	cfg, err := LoadConfig(configPath)
+	if err != nil {
+		return ApprovedPolicy{}, "unavailable", err
+	}
+	return cfg.Policy(), "config_file", nil
+}
+
+// ResolvePolicyForRemoteNode is the transaction-scoped sibling of
+// ResolvePolicyForRemote used by request admission. The armed snapshot is
+// read through the caller's tx node; if no armed snapshot exists it falls
+// back to the strict live config file.
+func ResolvePolicyForRemoteNode(node core.DBNode, configPath string) (ApprovedPolicy, string, error) {
+	if p, present, err := LoadArmedPolicyNode(node); err != nil {
 		return ApprovedPolicy{}, "invalid", err
 	} else if present {
 		return p, "armed", nil
@@ -458,17 +622,31 @@ func BuildPilotStatus(dm core.CoreDB, configPath string, policy ApprovedPolicy, 
 // ReadPilotStatusForOperator builds status and also reports whether an
 // armed snapshot is present and whether the live config file matches it.
 func ReadPilotStatusForOperator(dm core.CoreDB, configPath string) (PilotStatus, bool, error) {
+	if dm == nil {
+		return PilotStatus{}, false, errors.New("activation status: database unavailable")
+	}
+	if strings.TrimSpace(configPath) == "" {
+		configPath = DefaultConfigPath()
+	}
+	// The local operator status path shares the strict launch-config object
+	// refusal: an invalid/missing/non-regular/symlink/loose config cannot be
+	// presented as a validated status. Remote readback uses the armed DB
+	// snapshot via BuildPilotStatus and is intentionally independent of the
+	// host launch-config file inside the confined gateway.
+	cfg, cerr := LoadConfig(configPath)
+	if cerr != nil {
+		return PilotStatus{}, false, fmt.Errorf("activation status: %w", cerr)
+	}
+	armed, present, aerr := LoadArmedPolicy(dm)
+	if aerr != nil {
+		return PilotStatus{}, false, fmt.Errorf("activation status: armed operator policy: %w", aerr)
+	}
 	status, err := BuildPilotStatus(dm, configPath, ApprovedPolicy{}, "")
 	if err != nil {
 		return PilotStatus{}, false, err
 	}
 	matches := false
-	if configPath == "" {
-		configPath = DefaultConfigPath()
-	}
-	armed, present, aerr := LoadArmedPolicy(dm)
-	cfg, cerr := LoadConfig(configPath)
-	if aerr == nil && present && cerr == nil {
+	if present {
 		matches, _ = ConfigMatchesArmed(dm, cfg, armed)
 	}
 	return status, matches, nil

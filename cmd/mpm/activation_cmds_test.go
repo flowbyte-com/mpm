@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -139,5 +140,96 @@ func TestActivationHelpIsLocalAndDescriptive(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Fatalf("activation help lacks %q:\n%s", want, out)
 		}
+	}
+}
+
+func TestActivationCLIRejectsUnsafeConfigObjects(t *testing.T) {
+	if mpmBin == "" {
+		t.Skip("mpm binary not built (see TestMain)")
+	}
+	ws := orientWorkspace(t, "cpj-6868686868686868")
+	body := `{
+  "targets": {
+    "charlie": {
+      "workspace": "` + ws + `",
+      "agent": "build",
+      "timeout_seconds": 30,
+      "approved_choices": [
+        {"model":"test/model","variant":"default","default":true}
+      ]
+    }
+  }
+}`
+	validPath := filepath.Join(t.TempDir(), "valid-0600.json")
+	if err := os.WriteFile(validPath, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loosePath := filepath.Join(t.TempDir(), "loose-0644.json")
+	if err := os.WriteFile(loosePath, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(loosePath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	symlinkPath := filepath.Join(t.TempDir(), "activation-symlink.json")
+	if err := os.Symlink(validPath, symlinkPath); err != nil {
+		t.Fatal(err)
+	}
+	fifoPath := filepath.Join(t.TempDir(), "activation-fifo.json")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// An explicit device node path is non-regular too.
+	devicePath := "/dev/null"
+
+	unsafe := []struct {
+		name string
+		path string
+		dir  bool
+	}{
+		{"mode0644", loosePath, false},
+		{"symlink", symlinkPath, false},
+		{"fifo", fifoPath, false},
+		{"directory", t.TempDir(), true},
+		{"device", devicePath, false},
+	}
+	for _, tc := range unsafe {
+		t.Run(tc.name, func(t *testing.T) {
+			out, errOut, code := orientRun(t, ws, nil, "activation", "arm",
+				"--config", tc.path, "--max-launches", "1", "--json")
+			if code == 0 {
+				t.Fatalf("unsafe config %s was accepted: out=%s err=%s", tc.name, out, errOut)
+			}
+			if !strings.Contains(out+errOut, "0600") && !strings.Contains(out+errOut, "regular") {
+				t.Fatalf("unsafe config %s refusal lacks strict file diagnostic: out=%s err=%s", tc.name, out, errOut)
+			}
+			// The operator status path shares the config refusal and cannot
+			// present an invalid object as a validated pilot status.
+			unsafeStatusOut, unsafeStatusErr, unsafeStatusCode := orientRun(t, ws, nil,
+				"activation", "status", "--config", tc.path, "--json")
+			if unsafeStatusCode == 0 {
+				t.Fatalf("status accepted unsafe config %s: out=%s err=%s", tc.name, unsafeStatusOut, unsafeStatusErr)
+			}
+			// Refusal must not enable the pilot or write limits.
+			statusOut, statusErr, statusCode := orientRun(t, ws, nil,
+				"activation", "status", "--config", validPath, "--json")
+			if statusCode != 0 {
+				t.Fatalf("status after %s refusal: rc=%d out=%s err=%s", tc.name, statusCode, statusOut, statusErr)
+			}
+			status := orientJSON(t, statusOut)
+			if status["enabled"] != false || status["max_total_launches"] != float64(0) {
+				t.Fatalf("unsafe config %s mutated armed state: %+v", tc.name, status)
+			}
+		})
+	}
+
+	// The exact valid 0600 regular file is still accepted.
+	armOut, armErr, code := orientRun(t, ws, nil, "activation", "arm",
+		"--config", validPath, "--max-launches", "1", "--json")
+	if code != 0 {
+		t.Fatalf("valid 0600 arm: rc=%d out=%s err=%s", code, armOut, armErr)
+	}
+	if arm := orientJSON(t, armOut); arm["success"] != true || arm["enabled"] != true {
+		t.Fatalf("valid 0600 arm response = %+v", arm)
 	}
 }
