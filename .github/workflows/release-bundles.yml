@@ -42,7 +42,8 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          # gateway/go.mod requires Go 1.27.5; it also builds the root module.
+          go-version: '1.27.5'
 
       - name: Set up Node
         uses: actions/setup-node@v4
@@ -58,10 +59,20 @@ jobs:
       - name: Build the binaries
         run: make build
 
+      - name: Fetch and verify official OpenAI tunnel client v0.0.23
+        run: |
+          mkdir -p dist-gateway-tunnel-client
+          python3 scripts/fetch_gateway_tunnel_client.py \
+            --source-root . \
+            --out dist-gateway-tunnel-client/tunnel-client-official
+
       - name: Assemble the bundle
         run: |
           mkdir -p dist-release
-          bash scripts/assemble-release-bundle.sh --tag "${GITHUB_REF_NAME}" --out dist-release
+          bash scripts/assemble-release-bundle.sh \
+            --tag "${GITHUB_REF_NAME}" \
+            --out dist-release \
+            --gateway-tunnel-client dist-gateway-tunnel-client/tunnel-client-official
           ls -la dist-release
 
       - name: Verify the release artifacts
@@ -101,6 +112,20 @@ jobs:
               "the bundle carries no host-asset declaration; the published archive " \
               "would install an installation whose managed block points at files " \
               "that do not exist"
+          for required in ("bin/mpm-gateway", "trusted/launch-sandbox.py",
+                           "trusted/tunnel-client-official",
+                           "trusted/gateway-release.json"):
+              assert required in names, f"bundle is missing required gateway artifact: {required}"
+          with tarfile.open(archive) as tf:
+              gw_manifest_member = tf.extractfile("trusted/gateway-release.json")
+              assert gw_manifest_member is not None, "bundle has no trusted/gateway-release.json"
+              gw_manifest = json.load(gw_manifest_member)
+          assert gw_manifest.get("version") == 1, "gateway release manifest has wrong version"
+          for section in ("gateway", "backend", "tunnel_client", "launcher"):
+              rec = gw_manifest.get(section) or {}
+              digest = rec.get("sha256", "")
+              assert len(digest) == 64 and all(c in "0123456789abcdef" for c in digest), \
+                  f"gateway release manifest has invalid digest for {section}"
           print(f"verified: {archive} is release {tag} ({rel['commit'][:8]})")
           PY
 

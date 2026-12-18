@@ -115,6 +115,7 @@ Some code changes make a document wrong by construction. This table says which.
 | `internal/telemetry/`, `cmd/mpm-telemetry/`, the telemetry adapter | `docs/SPEC.md`, `docs/SECURITY.md`, `docs/library/2026-08-21-telemetry-binary-design.md` | wire format and the trust boundary |
 | `internal/scheduler/`, `internal/critic/` | `docs/SPEC.md`, `CLAUDE.md` | safety gates and cadence |
 | `cmd/mpm/` | `CLI_AGENT_RULES.md`, `docs/SPEC.md` | the normative CLI contract and the command reference |
+| `gateway/` (imported source, nested module), `scripts/stage_gateway_trusted_assets.py`, `scripts/fetch_gateway_tunnel_client.py`, `scripts/build-gateway-binary.sh`, `release_acceptance/gateway_consolidation_test.go` | `gateway/README.md`, `gateway/CONFIGURATION.md`, `gateway/SECURITY.md`, `docs/SPEC.md` §6.21, `docs/INSTALL.md`, `docs/UPDATE.md` | gateway source provenance, lifecycle, release assets and trust boundaries |
 
 `make docs-check` compares the branch against `DOCS_CHECK_BASE` (default
 `origin/main`) and emits a review finding for each row whose code changed

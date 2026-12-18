@@ -57,11 +57,11 @@ import (
 // self-consistent bundle rather than a shape that merely looks right.
 func writeTestHostAssets(dstDir string) error {
 	files := map[string]string{
-		"agent_installation/MPM_AGENT_INTEGRATION_SNIPPETS.md": "# canonical managed block source\n",
-		"agent_installation/mpm-agent-protocol.md":            "# full behavioural protocol\n",
-		"agent_installation/mpm-opencode/reconcile.json":      "{\"adapter\": \"mpm-opencode\"}\n",
+		"agent_installation/MPM_AGENT_INTEGRATION_SNIPPETS.md":        "# canonical managed block source\n",
+		"agent_installation/mpm-agent-protocol.md":                    "# full behavioural protocol\n",
+		"agent_installation/mpm-opencode/reconcile.json":              "{\"adapter\": \"mpm-opencode\"}\n",
 		"agent_installation/mpm-opencode/templates/AGENTS.md.snippet": "<!-- managed -->\n",
-		"agent_installation/scripts/block_provenance.py":            "# shared module\n",
+		"agent_installation/scripts/block_provenance.py":              "# shared module\n",
 	}
 	manifest := HostAssetManifest{Version: hostAssetManifestVersion, Assets: map[string]HostAssetRecord{}}
 	for rel, content := range files {
@@ -83,7 +83,67 @@ func writeTestHostAssets(dstDir string) error {
 	if err := os.MkdirAll(filepath.Dir(decl), 0755); err != nil {
 		return err
 	}
-	return os.WriteFile(decl, raw, 0644)
+	if err := os.WriteFile(decl, raw, 0644); err != nil {
+		return err
+	}
+	return writeTestGatewayTrusted(dstDir)
+}
+
+// writeTestGatewayTrusted writes minimal executable gateway supporting
+// assets and the release-generated digest manifest so a well-formed candidate
+// bundle satisfies the packaging checks. The same-release backend remains at
+// bin/mpm-mcp. Tests that exercise missing/tampered trusted assets mutate them
+// afterwards.
+func writeTestGatewayTrusted(dstDir string) error {
+	for _, rel := range []string{"launch-sandbox.py", "tunnel-client-official"} {
+		full := filepath.Join(dstDir, "trusted", rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(full, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+			return err
+		}
+	}
+	digests := map[string]string{}
+	for _, rel := range []string{
+		"bin/mpm-gateway", "bin/mpm-mcp", "trusted/tunnel-client-official",
+		"trusted/launch-sandbox.py",
+	} {
+		full := filepath.Join(dstDir, filepath.FromSlash(rel))
+		raw, err := os.ReadFile(full)
+		if err != nil {
+			return err
+		}
+		sum := sha256.Sum256(raw)
+		digests[rel] = hex.EncodeToString(sum[:])
+	}
+	manifest := map[string]interface{}{
+		"version": 1,
+		"gateway": map[string]interface{}{
+			"path": "bin/mpm-gateway", "sha256": digests["bin/mpm-gateway"],
+			"version": "v0.0.0-test", "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		},
+		"backend": map[string]interface{}{
+			"path": "bin/mpm-mcp", "sha256": digests["bin/mpm-mcp"],
+			"version": "fixture-backend",
+		},
+		"tunnel_client": map[string]interface{}{
+			"path": "trusted/tunnel-client-official", "sha256": digests["trusted/tunnel-client-official"],
+			"version": "fixture-tunnel-client",
+		},
+		"launcher": map[string]interface{}{
+			"path": "trusted/launch-sandbox.py", "sha256": digests["trusted/launch-sandbox.py"],
+		},
+	}
+	raw, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return err
+	}
+	full := filepath.Join(dstDir, "trusted", "gateway-release.json")
+	if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
+		return err
+	}
+	return os.WriteFile(full, append(raw, '\n'), 0644)
 }
 
 // writeTestSchemaPreflight writes the bundle's schema preflight.
@@ -132,7 +192,7 @@ func TestTheBundleBuiltFromACheckoutCarriesTheHostAssets(t *testing.T) {
 	dev := sharedDevSource(t)
 
 	dst := filepath.Join(t.TempDir(), "bundle")
-	b := GoBuilder{CacheDir: dev.cache}
+	b := GoBuilder{CacheDir: dev.cache, GatewayTunnelClient: dev.gatewayTunnelClient}
 	if _, err := b.BuildFromCheckout(dev.checkout, dst); err != nil {
 		t.Fatalf("the development build failed: %v", err)
 	}
@@ -188,7 +248,7 @@ func TestTheBundleBuiltFromACheckoutCarriesTheSchemaPreflight(t *testing.T) {
 	dev := sharedDevSource(t)
 
 	dst := filepath.Join(t.TempDir(), "bundle")
-	b := GoBuilder{CacheDir: dev.cache}
+	b := GoBuilder{CacheDir: dev.cache, GatewayTunnelClient: dev.gatewayTunnelClient}
 	if _, err := b.BuildFromCheckout(dev.checkout, dst); err != nil {
 		t.Fatalf("the development build failed: %v", err)
 	}

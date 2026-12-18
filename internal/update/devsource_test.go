@@ -2,10 +2,13 @@ package update
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -58,6 +61,9 @@ type devSourceFixture struct {
 	commit string
 	// branch is a branch in the checkout, for the --branch path.
 	branch string
+	// gatewayTunnelClient is the explicit verified tunnel-client fixture
+	// matched to a fake pin injected into the copied checkout.
+	gatewayTunnelClient string
 	// mpm is the substrate binary built from the checkout. It exists
 	// so a disposable root can be given the substrate's REAL schema:
 	// the smoke checks in an end-to-end update run the actual binary
@@ -154,6 +160,11 @@ func prepareDevSourceIn(tmpDir string) (*devSourceFixture, error) {
 	if err := injectDevSourceFailure("copy"); err != nil {
 		return fail(err)
 	}
+	tunnelClient, err := prepareDevGatewayTunnelFixture(f.checkout, root)
+	if err != nil {
+		return fail(err)
+	}
+	f.gatewayTunnelClient = tunnelClient
 	if err := initFixtureRepo(f.checkout); err != nil {
 		return fail(err)
 	}
@@ -183,6 +194,35 @@ func prepareDevSourceIn(tmpDir string) (*devSourceFixture, error) {
 		return fail(err)
 	}
 	return f, nil
+}
+
+// prepareDevGatewayTunnelFixture writes a verified tunnel-client fixture and
+// rewrites the copied checkout's external tunnel-client pin to match it, so
+// the real gateway-module build and trusted-asset staging run hermetically
+// without network access. The same-release backend pin is not faked: the real
+// GoBuilder stamps the digest of the real mpm-mcp it just built.
+func prepareDevGatewayTunnelFixture(checkout, root string) (string, error) {
+	dir := filepath.Join(root, "gateway-tunnel-fixture")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return "", err
+	}
+	content := []byte("fixture verified official tunnel client bytes\n")
+	sum := sha256.Sum256(content)
+	tunnelPath := filepath.Join(dir, "tunnel-client-official")
+	if err := os.WriteFile(tunnelPath, content, 0755); err != nil {
+		return "", err
+	}
+	versionPath := filepath.Join(checkout, "gateway", "internal", "version", "version.go")
+	raw, err := os.ReadFile(versionPath)
+	if err != nil {
+		return "", err
+	}
+	reClient := regexp.MustCompile(`TunnelClientPinnedSHA256 = "[0-9a-f]{64}"`)
+	text := reClient.ReplaceAllString(string(raw), `TunnelClientPinnedSHA256 = "`+hex.EncodeToString(sum[:])+`"`)
+	if err := os.WriteFile(versionPath, []byte(text), 0644); err != nil {
+		return "", err
+	}
+	return tunnelPath, nil
 }
 
 // copySourceTree copies the repository under test into a scratch
@@ -320,7 +360,7 @@ func TestDevelopmentBuildFromACheckoutProducesTheWholePayload(t *testing.T) {
 	}
 
 	dst := filepath.Join(t.TempDir(), "bundle")
-	b := GoBuilder{CacheDir: dev.cache}
+	b := GoBuilder{CacheDir: dev.cache, GatewayTunnelClient: dev.gatewayTunnelClient}
 	commit, err := b.BuildFromCheckout(dev.checkout, dst)
 	if err != nil {
 		t.Fatalf("the development build failed: %v", err)
@@ -380,7 +420,7 @@ func TestDevelopmentBuildFromALocalCheckoutProducesTheWholePayload(t *testing.T)
 	dev := sharedDevSource(t)
 
 	dst := filepath.Join(t.TempDir(), "bundle")
-	b := GoBuilder{CacheDir: dev.cache}
+	b := GoBuilder{CacheDir: dev.cache, GatewayTunnelClient: dev.gatewayTunnelClient}
 	if _, err := b.BuildFromCheckout(dev.checkout, dst); err != nil {
 		t.Fatalf("the development build failed: %v", err)
 	}
@@ -498,6 +538,9 @@ func writeStubRelease(t *testing.T, dir, rev string) {
 	if err := writeTestPayload(dir); err != nil {
 		t.Fatal(err)
 	}
+	if err := writeTestGatewayTrusted(dir); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // TestUpdateFromALocalCheckoutEndToEnd proves the --from workflow
@@ -515,7 +558,7 @@ func TestUpdateFromALocalCheckoutEndToEnd(t *testing.T) {
 		DataRoot:   root,
 		WantLocal:  dev.checkout,
 		AllowDirty: true,
-		Builder:    GoBuilder{CacheDir: dev.cache},
+		Builder:    GoBuilder{CacheDir: dev.cache, GatewayTunnelClient: dev.gatewayTunnelClient},
 		Services:   &fakeServices{},
 		Now:        func() time.Time { return time.Unix(1700000000, 0).UTC() },
 	}
@@ -571,7 +614,7 @@ func TestUpdateFromABranchEndToEnd(t *testing.T) {
 		// The branch resolves against the fixture's own repository.
 		Remote:     dev.checkout,
 		WantBranch: dev.branch,
-		Builder:    GoBuilder{CacheDir: dev.cache},
+		Builder:    GoBuilder{CacheDir: dev.cache, GatewayTunnelClient: dev.gatewayTunnelClient},
 		Services:   &fakeServices{},
 		Now:        func() time.Time { return time.Unix(1700000000, 0).UTC() },
 	}
@@ -666,7 +709,7 @@ func TestAFailedDevelopmentBuildChangesNothing(t *testing.T) {
 		DataRoot:   root,
 		WantLocal:  broken,
 		AllowDirty: true,
-		Builder:    GoBuilder{CacheDir: dev.cache},
+		Builder:    GoBuilder{CacheDir: dev.cache, GatewayTunnelClient: dev.gatewayTunnelClient},
 		Services:   services,
 		Now:        func() time.Time { return time.Unix(1700000000, 0).UTC() },
 	}

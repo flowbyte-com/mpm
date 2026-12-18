@@ -173,7 +173,7 @@ class _InstallDriver(unittest.TestCase):
     install.sh functions in a child bash, assert on the result."""
 
     # The canonical binary set, in the order install.sh declares it.
-    BINARIES = ("mpm", "mpm-scheduler", "mpm-critic", "mpm-mcp", "mpm-telemetry")
+    BINARIES = ("mpm", "mpm-scheduler", "mpm-critic", "mpm-mcp", "mpm-telemetry", "mpm-gateway")
     DAEMONS = ("mpm-scheduler", "mpm-critic", "mpm-mcp", "mpm-telemetry")
     # Only these two get a PATH link.
     LINKED = ("mpm", "mpm-mcp")

@@ -46,6 +46,9 @@ SCHED_BINARY := mpm-scheduler
 CRITIC_BINARY := mpm-critic
 TELEMETRY_BINARY := mpm-telemetry
 UPDATE_BINARY := mpm-update
+# Gateway is a separate executable built from the nested gateway/ Go module
+# (imported with full history for issue #315); it lives beside mpm in bin/.
+GATEWAY_BINARY := mpm-gateway
 # The linter is run with `go run ./cmd/mpm-lint`, so it is not installed
 # as a binary — but it IS an MPM binary a reviewer can run, and it reads
 # the repository's own source. The reviewer's isolation covers it.
@@ -334,7 +337,8 @@ build: assert-build-dir-safe
 	CGO_CFLAGS=$(CGO_CFLAGS) CGO_LDFLAGS=$(CGO_LDFLAGS) $(GO) build -tags fts5 $(BUILD_LDFLAGS) -o $(BUILD_DIR)/$(CRITIC_BINARY) ./cmd/mpm-critic
 	CGO_CFLAGS=$(CGO_CFLAGS) CGO_LDFLAGS=$(CGO_LDFLAGS) $(GO) build -tags fts5 $(BUILD_LDFLAGS) -o $(BUILD_DIR)/$(TELEMETRY_BINARY) ./cmd/mpm-telemetry
 	CGO_CFLAGS=$(CGO_CFLAGS) CGO_LDFLAGS=$(CGO_LDFLAGS) $(GO) build -tags fts5 $(BUILD_LDFLAGS) -o $(BUILD_DIR)/$(UPDATE_BINARY) ./cmd/mpm-update
-	@echo "🤖 Built $(BUILD_DIR)/$(BINARY_NAME), $(BUILD_DIR)/$(MCP_BINARY), $(BUILD_DIR)/$(SCHED_BINARY), $(BUILD_DIR)/$(CRITIC_BINARY), $(BUILD_DIR)/$(TELEMETRY_BINARY), and $(BUILD_DIR)/$(UPDATE_BINARY) (mpm-alpha)"
+	@GO_BIN="$(GO)" bash scripts/build-gateway-binary.sh "$(BUILD_DIR)/$(GATEWAY_BINARY)" "$(BUILD_DIR)/$(MCP_BINARY)"
+	@echo "🤖 Built $(BUILD_DIR)/$(BINARY_NAME), $(BUILD_DIR)/$(MCP_BINARY), $(BUILD_DIR)/$(SCHED_BINARY), $(BUILD_DIR)/$(CRITIC_BINARY), $(BUILD_DIR)/$(TELEMETRY_BINARY), $(BUILD_DIR)/$(UPDATE_BINARY), and $(BUILD_DIR)/$(GATEWAY_BINARY) (mpm-alpha)"
 
 # Print the ABSOLUTE resolved build output directory, one line, nothing else.
 #
@@ -445,7 +449,7 @@ install: build refresh-installed install-runtime-assets install-reviewer-agent
 	    exit 1; \
 	  fi; \
 	  echo "    (deployed $(BUILD_DIR)/ to $(PREFIX)/bin/)"'
-	@echo "✓ Installed binaries at $(PREFIX)/bin/: $(BINARY_NAME) $(MCP_BINARY) $(SCHED_BINARY) $(CRITIC_BINARY) $(TELEMETRY_BINARY)"
+	@echo "✓ Installed binaries at $(PREFIX)/bin/: $(BINARY_NAME) $(MCP_BINARY) $(SCHED_BINARY) $(CRITIC_BINARY) $(TELEMETRY_BINARY) $(GATEWAY_BINARY)"
 	@echo ""
 	@echo "ℹ  For the full user install (PATH symlinks + systemd unit),"
 	@echo "    run: ./install.sh"
@@ -649,6 +653,16 @@ test: build
 	$(MAKE) test-scripts
 	$(MAKE) test-bench
 	$(MAKE) test-agent-installation
+	$(MAKE) test-gateway
+
+# Nested gateway module tests (Go 1.27.5 per gateway/go.mod; GOTOOLCHAIN=auto
+# lets a core toolchain select the module-required toolchain without changing
+# the root module's go directive).
+.PHONY: test-gateway test-gateway-race
+test-gateway:
+	cd gateway && CGO_CFLAGS=$(CGO_CFLAGS) CGO_LDFLAGS=$(CGO_LDFLAGS) GOTOOLCHAIN=auto $(GO) test -tags fts5 -short -count=1 ./...
+test-gateway-race:
+	cd gateway && CGO_CFLAGS=$(CGO_CFLAGS) CGO_LDFLAGS=$(CGO_LDFLAGS) GOTOOLCHAIN=auto $(GO) test -tags fts5 -short -race -count=1 ./internal/...
 
 # Run the pre-commit subset of internal/core tests with the same FTS5 flag
 # discipline as `make test`. The pre-commit hook invokes this target rather
@@ -1457,6 +1471,7 @@ test-race: build
 	$(MAKE) test-scripts
 	$(MAKE) test-bench
 	$(MAKE) test-agent-installation
+	$(MAKE) test-gateway-race
 
 # Run golangci-lint (advisory only — does not gate CI).
 # Install: go install github.com/golangci/golangci-lint/cmd/golangci-lint@latest

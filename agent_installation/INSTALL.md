@@ -180,8 +180,10 @@ machine-facing interface; they do not include MPM itself.
 
 A working MPM install consists of:
 
-1. **Five binaries in `$HOME/.mpm/bin/`** (or reachable on `$PATH`):
-   `mpm`, `mpm-mcp`, `mpm-scheduler`, `mpm-critic`, `mpm-telemetry`.
+1. **Runtime binaries in `$HOME/.mpm/bin/`** (or reachable on `$PATH`):
+   `mpm`, `mpm-gateway`, `mpm-mcp`, `mpm-scheduler`, `mpm-critic`,
+   `mpm-telemetry` (the gateway is optional and managed through
+   `mpm gateway`).
 2. **A working database** at `$HOME/.mpm/src/db/mpm.db` (or wherever
    `MPM_DB_PATH` / `MPM_WORKSPACE` resolves).
 3. **The `mpm-mcp` stdio server** reachable by spawning the binary

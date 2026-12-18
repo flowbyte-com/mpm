@@ -3,11 +3,13 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
 func gatewayTestBundle(t *testing.T, script string) (string, string) {
 	t.Helper()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	dir := t.TempDir()
 	exe := filepath.Join(dir, "mpm")
 	if err := os.WriteFile(exe, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
@@ -23,6 +25,56 @@ func gatewayTestBundle(t *testing.T, script string) (string, string) {
 }
 
 const gatewayRecorder = "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$MPM_TEST_RECORD\"\nexit 0\n"
+
+func TestGatewayAdoptReleaseBoolFlagParsingAndConflicts(t *testing.T) {
+	exe, record := gatewayTestBundle(t, gatewayRecorder)
+	t.Setenv("MPM_TEST_RECORD", record)
+
+	accepted := [][]string{
+		{"setup", "--adopt-release"},
+		{"setup", "--adopt-release=true"},
+		{"setup", "--adopt-release=1"},
+		{"setup", "-adopt-release"},
+		{"setup", "--adopt-release=false"},
+		{"setup", "--adopt-release", "--adopt-release=true"},
+		{"setup", "--adopt-release=false", "--adopt-release=0"},
+	}
+	for _, args := range accepted {
+		if err := validateGatewayArgs("setup", args[1:]); err != nil {
+			t.Fatalf("valid gateway flags %v refused: %v", args, err)
+		}
+	}
+	conflicting := [][]string{
+		{"setup", "--adopt-release", "--adopt-release=false"},
+		{"setup", "--adopt-release=false", "--adopt-release"},
+		{"setup", "--adopt-release=1", "--adopt-release=0"},
+		{"setup", "-adopt-release", "--adopt-release=false"},
+	}
+	for _, args := range conflicting {
+		err := validateGatewayArgs("setup", args[1:])
+		if err == nil || !strings.Contains(err.Error(), "conflicting duplicate flag --adopt-release") {
+			t.Fatalf("conflicting adoption flags %v not refused consistently: %v", args, err)
+		}
+		if code := gatewayCommand(exe, args); code == 0 {
+			t.Fatalf("gatewayCommand accepted conflicting adoption flags %v", args)
+		}
+		if _, err := os.Stat(record); !os.IsNotExist(err) {
+			t.Fatalf("conflicting adoption flags %v launched the gateway sibling", args)
+		}
+	}
+	for _, args := range [][]string{
+		{"setup", "--adopt-release=maybe"},
+		{"setup", "--adopt-release="},
+		{"setup", "--adopt-release", "false"},
+	} {
+		if code := gatewayCommand(exe, args); code == 0 {
+			t.Fatalf("invalid adoption flag form %v accepted", args)
+		}
+		if _, err := os.Stat(record); !os.IsNotExist(err) {
+			t.Fatalf("invalid adoption flag form %v launched sibling", args)
+		}
+	}
+}
 
 func TestGatewayHelpDoesNotLaunchSibling(t *testing.T) {
 	exe, record := gatewayTestBundle(t, gatewayRecorder)
@@ -56,6 +108,7 @@ func TestGatewayDelegatesVerbsAndFlags(t *testing.T) {
 		{[]string{"setup", "--tunnel-id", "tunnel_0123456789abcdef0123456789abcdef", "--mode", "synthetic_pilot"}, "setup\n--tunnel-id\ntunnel_0123456789abcdef0123456789abcdef\n--mode\nsynthetic_pilot\n"},
 		{[]string{"setup", "--adopt-from", "/x/gateway.json"}, "setup\n--adopt-from\n/x/gateway.json\n"},
 		{[]string{"setup", "--allowed-recipients", "charlie,bravo"}, "setup\n--allowed-recipients\ncharlie,bravo\n"},
+		{[]string{"setup", "--adopt-release"}, "setup\n--adopt-release\n"},
 	}
 	for _, c := range cases {
 		if code := gatewayCommand(exe, c.args); code != 0 {
@@ -126,6 +179,7 @@ func TestGatewayContractSurface(t *testing.T) {
 }
 
 func TestGatewayPreservesSiblingExitCodeWithoutConfig(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	dir := t.TempDir()
 	exe := filepath.Join(dir, "mpm")
 	if err := os.WriteFile(exe, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {

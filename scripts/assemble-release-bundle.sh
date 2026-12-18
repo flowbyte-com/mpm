@@ -13,31 +13,56 @@
 #   - scripts/install_runtime_assets.py provisions the host assets.
 #
 # Usage:
-#   scripts/assemble-release-bundle.sh --tag <tag> --out <dir>
+#   scripts/assemble-release-bundle.sh --tag <tag> --out <dir> \
+#       [--gateway-tunnel-client <path>] [--gateway-tunnel-client-archive <path>]
+#
+# The official external OpenAI tunnel-client dependency is versioned and
+# digest-pinned. With neither an explicit verified executable path nor a local
+# copy of the exact official archive, staging deterministically fetches and
+# verifies the official v0.0.23 release. The same-release mpm-mcp backend is
+# the bin/mpm-mcp built from this checkout; the staging helper verifies it
+# against the gateway binary's compiled pin and refuses missing, substituted,
+# symlinked or malformed inputs.
 #
 # Output in <out>:
 #   mpm_<tag>_linux_amd64.tar.gz   the bundle (bin/, agent_installation/,
-#                                  RELEASE.json, schema/)
+#                                  config/, schema/, trusted/, RELEASE.json)
 #   SHA256SUMS                     checksums of the tarball
 #
 # The bundle directory inside the tarball is the bundle ROOT (no
 # top-level wrapper directory): the updater extracts it and validates
-# the result with the same five checks install.sh applies.
+# the result with the same checks install.sh applies.
 #
 # Exit codes: 0 success, 1 refusal (the reason is on stderr).
 set -u
 TAG=""
 OUT=""
+TUNNEL_CLIENT="${MPM_GATEWAY_TUNNEL_CLIENT:-}"
+TUNNEL_CLIENT_ARCHIVE="${MPM_GATEWAY_TUNNEL_CLIENT_ARCHIVE:-}"
+EXPLICIT_TUNNEL_CLIENT=0
+EXPLICIT_TUNNEL_ARCHIVE=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --tag) TAG="${2:-}"; shift 2 ;;
     --out) OUT="${2:-}"; shift 2 ;;
+    --gateway-tunnel-client) TUNNEL_CLIENT="${2:-}"; EXPLICIT_TUNNEL_CLIENT=1; shift 2 ;;
+    --gateway-tunnel-client-archive) TUNNEL_CLIENT_ARCHIVE="${2:-}"; EXPLICIT_TUNNEL_ARCHIVE=1; shift 2 ;;
     -h|--help) sed -n '1,30p' "$0"; exit 0 ;;
     *) echo "assemble-release-bundle: unknown argument: $1" >&2; exit 1 ;;
   esac
 done
+if [ "$EXPLICIT_TUNNEL_CLIENT" = "1" ] && [ "$EXPLICIT_TUNNEL_ARCHIVE" = "1" ]; then
+  echo "assemble-release-bundle: --gateway-tunnel-client and --gateway-tunnel-client-archive are mutually exclusive" >&2
+  exit 1
+fi
+if [ "$EXPLICIT_TUNNEL_CLIENT" = "1" ]; then TUNNEL_CLIENT_ARCHIVE=""; fi
+if [ "$EXPLICIT_TUNNEL_ARCHIVE" = "1" ]; then TUNNEL_CLIENT=""; fi
 [ -n "$TAG" ] || { echo "assemble-release-bundle: --tag is required (e.g. --tag v0.2.0)" >&2; exit 1; }
 [ -n "$OUT" ] || { echo "assemble-release-bundle: --out is required" >&2; exit 1; }
+if [ -n "$TUNNEL_CLIENT" ] && [ -n "$TUNNEL_CLIENT_ARCHIVE" ]; then
+  echo "assemble-release-bundle: MPM_GATEWAY_TUNNEL_CLIENT and MPM_GATEWAY_TUNNEL_CLIENT_ARCHIVE are mutually exclusive" >&2
+  exit 1
+fi
 
 PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUNDLE_LIB="$PROJECT_ROOT/scripts/lib/runtime_bundle.sh"
@@ -49,10 +74,15 @@ case "$TAG" in
   v*.*) ;;
   *) echo "assemble-release-bundle: tag must look like v0.2.0, got '$TAG'" >&2; exit 1 ;;
 esac
-case "$(uname -s)-$(uname -m)" in
-  Linux-x86_64) PLAT="linux_amd64" ;;
-  *) echo "assemble-release-bundle: supported platform is Linux x86_64; refusing to advertise an untested platform" >&2; exit 1 ;;
-esac
+# Single platform policy shared with the installer and official tunnel-client
+# acquisition/staging: supported platform is Linux x86_64.
+PLATFORM_HELPER="$PROJECT_ROOT/scripts/lib/gateway_platform.py"
+[ -f "$PLATFORM_HELPER" ] || { echo "assemble-release-bundle: missing $PLATFORM_HELPER; refusing to advertise an untested platform" >&2; exit 1; }
+if ! python3 "$PLATFORM_HELPER"; then
+  echo "assemble-release-bundle: unsupported platform; supported platform is Linux x86_64; refusing to advertise an untested platform" >&2
+  exit 1
+fi
+PLAT="linux_amd64"
 
 COMMIT="$(bash "$PROJECT_ROOT/scripts/build-provenance.sh" commit)" || exit 1
 TREE="$(git -C "$PROJECT_ROOT" rev-parse "HEAD^{tree}" 2>/dev/null || true)"
@@ -73,7 +103,7 @@ echo "assembling $TAG ($COMMIT) for $PLAT"
 #    (`npm ci && npm run build` in agent_installation/mpm-opencode):
 #    the bundle ships the COMPILED plugin, and staging a source tree
 #    without its build output would register an empty plugin.
-for b in mpm mpm-scheduler mpm-critic mpm-mcp mpm-telemetry mpm-update; do
+for b in mpm mpm-gateway mpm-scheduler mpm-critic mpm-mcp mpm-telemetry mpm-update; do
   src="$PROJECT_ROOT/.build/bin/$b"
   [ -x "$src" ] || { echo "assemble-release-bundle: missing $src — run 'make build' first" >&2; rm -rf "$WORK"; exit 1; }
   install -m 0755 "$src" "$CANDIDATE/bin/$b"
@@ -85,6 +115,15 @@ if ! python3 "$PROJECT_ROOT/scripts/install_runtime_assets.py" \
     --runtime-root "$CANDIDATE" \
     --groups host-assets; then
   echo "assemble-release-bundle: host assets failed" >&2; rm -rf "$WORK"; exit 1
+fi
+
+# 2b. The gateway trusted assets and launcher (fail-closed; the same-release
+#     bin/mpm-mcp backend is verified against the gateway's compiled pin and
+#     the official tunnel client against its compiled pin).
+export MPM_GATEWAY_TUNNEL_CLIENT="$TUNNEL_CLIENT"
+export MPM_GATEWAY_TUNNEL_CLIENT_ARCHIVE="$TUNNEL_CLIENT_ARCHIVE"
+if ! rb_stage_gateway_trusted_assets "$PROJECT_ROOT" "$CANDIDATE"; then
+  rm -rf "$WORK"; exit 1
 fi
 
 # 3. The host runtime payloads (fail-closed, same rule as install.sh).

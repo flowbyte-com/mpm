@@ -18,7 +18,18 @@ import (
 // validates mpm-update separately (see ValidateBundle) so a release
 // built before mpm-update existed still validates — while a release
 // that ships no updater is reported honestly rather than refused.
-var runtimeBinaries = []string{"mpm", "mpm-scheduler", "mpm-critic", "mpm-mcp", "mpm-telemetry"}
+var runtimeBinaries = []string{"mpm", "mpm-gateway", "mpm-scheduler", "mpm-critic", "mpm-mcp", "mpm-telemetry"}
+
+// gatewayTrustedFiles are the supporting assets the gateway executable pins and
+// the sandbox launcher require. A combined release carries them in trusted/.
+// The same-release backend is bin/mpm-mcp (checked as a runtime binary above).
+var gatewayTrustedFiles = []string{"launch-sandbox.py", "tunnel-client-official"}
+
+// gatewayReleaseManifestRelPath is the release-generated digest manifest for
+// the gateway binary, same-release backend, official tunnel client and
+// launcher. It is provenance checked by packaging validators; the gateway's
+// compiled pins and explicit operator adoption remain the runtime trust path.
+const gatewayReleaseManifestRelPath = "trusted/gateway-release.json"
 
 // UpdaterBinaryName is the standalone recovery binary.
 const UpdaterBinaryName = "mpm-update"
@@ -131,13 +142,20 @@ func validateBundle(bundleDir, expectedRev string, scope BundleScope) BundleRepo
 		return rep
 	}
 
-	// 1. The five binaries.
+	// 1. The runtime binaries. A legacy installed release may predate the
+	// consolidated gateway binary; it is reported honestly rather than
+	// refused so rollback targets remain usable, while a candidate bundle
+	// must include it.
 	for _, bin := range runtimeBinaries {
 		p := filepath.Join(bundleDir, "bin", bin)
-		fi, err := os.Stat(p)
+		fi, err := os.Lstat(p)
 		switch {
+		case err != nil && scope != ScopeCandidate && bin == "mpm-gateway":
+			check("bin/"+bin, "legacy installed release carries no bin/"+bin+" (reported, not refused)", true)
 		case err != nil:
 			check("bin/"+bin, "bundle is missing bin/"+bin, false)
+		case fi.Mode()&os.ModeSymlink != 0:
+			check("bin/"+bin, "bundle's bin/"+bin+" is a symlink", false)
 		case !fi.Mode().IsRegular():
 			check("bin/"+bin, "bundle's bin/"+bin+" is not a regular file", false)
 		case fi.Mode().Perm()&0111 == 0:
@@ -231,6 +249,39 @@ func validateBundle(bundleDir, expectedRev string, scope BundleScope) BundleRepo
 		}
 	} else {
 		check("host-assets", "the bundle declares and carries its host integration assets", true)
+	}
+
+	// 8b. Gateway trusted assets and sandbox launcher.
+	_, gatewayStatErr := os.Lstat(filepath.Join(bundleDir, "bin", "mpm-gateway"))
+	requireGatewayTrusted := scope == ScopeCandidate || gatewayStatErr == nil
+	if !requireGatewayTrusted {
+		check("gateway-trusted", "legacy installed release carries no gateway trusted assets (reported, not refused)", true)
+	} else {
+		for _, rel := range gatewayTrustedFiles {
+			p := filepath.Join(bundleDir, "trusted", rel)
+			fi, err := os.Lstat(p)
+			switch {
+			case err != nil:
+				check("trusted/"+rel, "bundle is missing trusted/"+rel, false)
+			case fi.Mode()&os.ModeSymlink != 0:
+				check("trusted/"+rel, "bundle's trusted/"+rel+" is a symlink", false)
+			case !fi.Mode().IsRegular():
+				check("trusted/"+rel, "bundle's trusted/"+rel+" is not a regular file", false)
+			case fi.Mode().Perm()&0111 == 0:
+				check("trusted/"+rel, "bundle's trusted/"+rel+" is not executable", false)
+			case fi.Size() == 0:
+				check("trusted/"+rel, "bundle's trusted/"+rel+" is empty", false)
+			default:
+				check("trusted/"+rel, "present, regular and executable", true)
+			}
+		}
+		if problems := gatewayReleaseManifestProblems(bundleDir, scope); len(problems) > 0 {
+			for _, p := range problems {
+				check("gateway-release-manifest", p, false)
+			}
+		} else {
+			check("gateway-release-manifest", "trusted/gateway-release.json matches the bundled gateway/backend/tunnel/launcher digests", true)
+		}
 	}
 
 	// 9. The schema preflight.

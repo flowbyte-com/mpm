@@ -88,6 +88,7 @@ REV = "v0.1.0"
 
 BUNDLE_BINARIES = (
     "mpm",
+    "mpm-gateway",
     "mpm-scheduler",
     "mpm-critic",
     "mpm-mcp",
@@ -262,6 +263,37 @@ def add_host_assets(bundle: Path) -> None:
         ");\n")
 
 
+    trusted = bundle / "trusted"
+    trusted.mkdir(parents=True, exist_ok=True)
+    for name in ("launch-sandbox.py", "tunnel-client-official"):
+        p = trusted / name
+        p.write_text("#!/bin/sh\nexit 0\n")
+        p.chmod(0o755)
+    gateway_manifest = {
+        "version": 1,
+        "gateway": {
+            "path": "bin/mpm-gateway",
+            "sha256": hashlib.sha256((bundle / "bin" / "mpm-gateway").read_bytes()).hexdigest(),
+            "version": "0.1.0-dev", "commit": FAKE_COMMIT,
+        },
+        "backend": {
+            "path": "bin/mpm-mcp",
+            "sha256": hashlib.sha256((bundle / "bin" / "mpm-mcp").read_bytes()).hexdigest(),
+            "version": "0.1.0-dev+fixture",
+        },
+        "tunnel_client": {
+            "path": "trusted/tunnel-client-official",
+            "sha256": hashlib.sha256((trusted / "tunnel-client-official").read_bytes()).hexdigest(),
+            "version": "0.0.23",
+        },
+        "launcher": {
+            "path": "trusted/launch-sandbox.py",
+            "sha256": hashlib.sha256((trusted / "launch-sandbox.py").read_bytes()).hexdigest(),
+        },
+    }
+    (trusted / "gateway-release.json").write_text(json.dumps(gateway_manifest, indent=2, sort_keys=True) + "\n")
+
+
 class ProbeFixture(unittest.TestCase):
     """A disposable installation, a fake build tree and the awk double."""
 
@@ -298,6 +330,8 @@ class ProbeFixture(unittest.TestCase):
         lib.mkdir(parents=True)
         shutil.copy(PROMOTION_LIB, lib / "binary_transaction.sh")
         shutil.copy(BUNDLE_LIB, lib / "runtime_bundle.sh")
+        shutil.copy(REPO_ROOT / "scripts" / "lib" / "gateway_platform.py",
+                    lib / "gateway_platform.py")
 
         stripped = []
         for line in INSTALL_SH.read_text().splitlines():

@@ -180,7 +180,7 @@ AUTOSTART_FILE="$AUTOSTART_DIR/mpm-post-decrypt.desktop"
 # MPM-owned bin names. The first two are the only ones exposed on the
 # user PATH (symlinks in ~/.local/bin). The rest are internal daemons.
 PATH_BINARIES=(mpm mpm-mcp)
-ALL_BINARIES=(mpm mpm-mcp mpm-scheduler mpm-critic mpm-telemetry)
+ALL_BINARIES=(mpm mpm-mcp mpm-scheduler mpm-critic mpm-telemetry mpm-gateway)
 
 # Legacy files from older installs that split mpm into wrapper + mpm.real.
 # These are NOT part of the current layout; uninstall removes them so
@@ -201,6 +201,10 @@ RUNTIME_PATHS=(
     "$PREFIX/active.json.lock"
     "$PREFIX/cascade.lock"
     "$PREFIX/logs"
+    # Generated default-layout gateway trusted assets (launcher, verified
+    # official tunnel client, release digest manifest). The source tree's
+    # gateway/ directory is not touched.
+    "$PREFIX/trusted"
 )
 
 # Persistent state (removed by --purge/--shred ONLY).

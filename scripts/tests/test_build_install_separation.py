@@ -51,6 +51,7 @@ ALL_BINARIES = (
     "mpm-scheduler",
     "mpm-critic",
     "mpm-telemetry",
+    "mpm-gateway",
 )
 
 # The standalone updater. `make build` produces it (it is part of the

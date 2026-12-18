@@ -39,6 +39,7 @@ LIB = REPO_ROOT / "scripts" / "lib" / "runtime_bundle.sh"
 
 BINARIES = (
     "mpm",
+    "mpm-gateway",
     "mpm-scheduler",
     "mpm-critic",
     "mpm-mcp",
@@ -119,6 +120,41 @@ class BundleFixture(unittest.TestCase):
             '}\n'
         )
         self._add_host_assets(bundle)
+        trusted = bundle / "trusted"
+        trusted.mkdir(parents=True, exist_ok=True)
+        for name in ("launch-sandbox.py", "tunnel-client-official"):
+            p = trusted / name
+            body = ("#!/usr/bin/env python3\nprint('launcher')\n"
+                    if name == "launch-sandbox.py"
+                    else "#!/bin/sh\nexit 0\n")
+            p.write_text(body)
+            p.chmod(0o755)
+        manifest = {
+            "version": 1,
+            "gateway": {
+                "path": "bin/mpm-gateway",
+                "sha256": hashlib.sha256((bundle / "bin" / "mpm-gateway").read_bytes()).hexdigest(),
+                "version": "0.1.0-dev",
+                "commit": commit,
+            },
+            "backend": {
+                "path": "bin/mpm-mcp",
+                "sha256": hashlib.sha256((bundle / "bin" / "mpm-mcp").read_bytes()).hexdigest(),
+                "version": "0.1.0-dev+g" + commit[:8],
+            },
+            "tunnel_client": {
+                "path": "trusted/tunnel-client-official",
+                "sha256": hashlib.sha256((trusted / "tunnel-client-official").read_bytes()).hexdigest(),
+                "version": "0.0.23",
+            },
+            "launcher": {
+                "path": "trusted/launch-sandbox.py",
+                "sha256": hashlib.sha256((trusted / "launch-sandbox.py").read_bytes()).hexdigest(),
+            },
+        }
+        (trusted / "gateway-release.json").write_text(
+            json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+        )
         return bundle
 
     def _add_host_assets(self, bundle: Path) -> None:
@@ -254,6 +290,46 @@ class TestBundleValidation(BundleFixture):
         r = self.drive(f'rb_validate_bundle "{bundle}"; echo "rc=$?"')
         self.assertIn("rc=1", r.stdout, r.stderr)
         self.assertIn("not a regular file", r.stderr)
+
+    def test_a_bundle_without_gateway_trusted_assets_is_refused(self):
+        bundle = self.make_bundle()
+        (bundle / "trusted" / "tunnel-client-official").unlink()
+        r = self.drive(f'rb_validate_bundle "{bundle}"; echo "rc=$?"')
+        self.assertIn("rc=1", r.stdout, r.stderr)
+        self.assertIn("trusted/tunnel-client-official", r.stderr)
+
+    def test_a_bundle_without_gateway_release_manifest_is_refused(self):
+        bundle = self.make_bundle()
+        (bundle / "trusted" / "gateway-release.json").unlink()
+        r = self.drive(f'rb_validate_bundle "{bundle}"; echo "rc=$?"')
+        self.assertIn("rc=1", r.stdout, r.stderr)
+        self.assertIn("gateway-release.json", r.stderr)
+
+    def test_a_bundle_whose_gateway_release_manifest_disagrees_is_refused(self):
+        bundle = self.make_bundle()
+        manifest = bundle / "trusted" / "gateway-release.json"
+        doc = json.loads(manifest.read_text())
+        doc["backend"]["sha256"] = "0" * 64
+        manifest.write_text(json.dumps(doc, indent=2) + "\n")
+        r = self.drive(f'rb_validate_bundle "{bundle}"; echo "rc=$?"')
+        self.assertIn("rc=1", r.stdout, r.stderr)
+        self.assertIn("gateway-release.json", r.stderr)
+
+    def test_a_bundle_with_a_symlinked_trusted_asset_is_refused(self):
+        bundle = self.make_bundle()
+        launcher = bundle / "trusted" / "launch-sandbox.py"
+        launcher.unlink()
+        launcher.symlink_to("/bin/sh")
+        r = self.drive(f'rb_validate_bundle "{bundle}"; echo "rc=$?"')
+        self.assertIn("rc=1", r.stdout, r.stderr)
+        self.assertIn("symlink", r.stderr)
+
+    def test_a_bundle_without_the_gateway_binary_is_refused(self):
+        bundle = self.make_bundle()
+        (bundle / "bin" / "mpm-gateway").unlink()
+        r = self.drive(f'rb_validate_bundle "{bundle}"; echo "rc=$?"')
+        self.assertIn("rc=1", r.stdout, r.stderr)
+        self.assertIn("mpm-gateway", r.stderr)
 
     def test_a_bundle_carrying_git_metadata_is_refused(self):
         bundle = self.make_bundle()

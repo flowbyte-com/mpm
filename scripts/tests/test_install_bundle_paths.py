@@ -78,7 +78,7 @@ class BundlePathFixture(unittest.TestCase):
         self.home.mkdir()
         self.project = self._tmp / "project"
         (self.project / "scripts" / "lib").mkdir(parents=True)
-        for name in ("runtime_bundle.sh", "binary_transaction.sh"):
+        for name in ("runtime_bundle.sh", "binary_transaction.sh", "gateway_platform.py"):
             shutil.copy(
                 REPO_ROOT / "scripts" / "lib" / name,
                 self.project / "scripts" / "lib" / name,

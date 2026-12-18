@@ -48,6 +48,7 @@ INSTALL_SH = REPO_ROOT / "install.sh"
 
 BINARIES = (
     "mpm",
+    "mpm-gateway",
     "mpm-scheduler",
     "mpm-critic",
     "mpm-mcp",
@@ -102,6 +103,56 @@ def build_sourced_lib(install_text: str) -> str:
     return "\n".join(out_lines) + "\n"
 
 
+def setup_gateway_test_assets(project: Path):
+    """Write fake gateway pin source, verified tunnel fixture and same-release
+    backend fixture, and make mpm-gateway report the compiled pin JSON."""
+    import hashlib
+    import json as _json
+    tunnel_path = project.parent / "gateway-tunnel-client-official"
+    tunnel_bytes = b"fixture verified official tunnel client bytes\n"
+    tunnel_path.write_bytes(tunnel_bytes)
+    tunnel_path.chmod(0o755)
+    tunnel_sha = hashlib.sha256(tunnel_bytes).hexdigest()
+    gateway = project / "gateway"
+    (gateway / "internal" / "version").mkdir(parents=True, exist_ok=True)
+    (gateway / "scripts").mkdir(parents=True, exist_ok=True)
+    (gateway / "internal" / "version" / "version.go").write_text(
+        "package version\n\n"
+        f'const TunnelClientPinnedSHA256 = "{tunnel_sha}"\n'
+        'const TunnelClientPinnedVersion = "0.0.23"\n'
+    )
+    (gateway / "scripts" / "launch-sandbox.py").write_text("#!/usr/bin/env python3\n")
+    (project / "scripts" / "lib").mkdir(parents=True, exist_ok=True)
+    shutil.copy(REPO_ROOT / "scripts" / "lib" / "gateway_platform.py",
+                project / "scripts" / "lib" / "gateway_platform.py")
+    shutil.copy(REPO_ROOT / "scripts" / "stage_gateway_trusted_assets.py",
+                project / "scripts" / "stage_gateway_trusted_assets.py")
+    shutil.copy(REPO_ROOT / "scripts" / "fetch_gateway_tunnel_client.py",
+                project / "scripts" / "fetch_gateway_tunnel_client.py")
+    backend_bytes = (project / ".build" / "bin" / "mpm-mcp").read_bytes()
+    backend_sha = hashlib.sha256(backend_bytes).hexdigest()
+    gw_doc = {
+        "version": "0.1.0-dev",
+        "commit": FAKE_COMMIT,
+        "built_at": "2026-12-17T00:00:00Z",
+        "build_class": "development",
+        "pinned_backend_version": "0.1.0-dev+fixture",
+        "pinned_backend_sha256": backend_sha,
+        "pinned_tunnel_client_version": "0.0.23",
+        "pinned_tunnel_client_sha256": tunnel_sha,
+    }
+    gw = project / ".build" / "bin" / "mpm-gateway"
+    gw.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        f"DOC = {_json.dumps(gw_doc)}\n"
+        "if sys.argv[1:] != ['version', '--json']:\n"
+        "    raise SystemExit(2)\n"
+        "print(json.dumps(DOC))\n"
+    )
+    gw.chmod(0o755)
+    return tunnel_path
+
 class GateFixture(unittest.TestCase):
     """A disposable MPM installation: a fake checkout plus a data root."""
 
@@ -122,6 +173,7 @@ class GateFixture(unittest.TestCase):
 
         self._make_fake_binaries()
         self._make_fake_checkout()
+        self.gateway_tunnel_client = setup_gateway_test_assets(self.project)
         self._make_checkout_style_layout()
 
     # ------------------------------------------------------------------
@@ -294,6 +346,8 @@ class GateFixture(unittest.TestCase):
         env["HOME"] = str(self.home)
         env.pop("MPM_WORKSPACE", None)
         env.pop("MPM_DB_PATH", None)
+        env["MPM_GATEWAY_TUNNEL_CLIENT"] = str(self.gateway_tunnel_client)
+        env.pop("MPM_GATEWAY_TUNNEL_CLIENT_ARCHIVE", None)
         if env_extra:
             env.update({k: str(v) for k, v in env_extra.items()})
 

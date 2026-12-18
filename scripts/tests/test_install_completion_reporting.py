@@ -111,7 +111,7 @@ STRIP_PATTERNS = (
     re.compile(r'^\s*main\s+"\$@"\s*$'),
 )
 
-BINARIES = ("mpm", "mpm-scheduler", "mpm-critic", "mpm-mcp", "mpm-telemetry")
+BINARIES = ("mpm", "mpm-scheduler", "mpm-critic", "mpm-mcp", "mpm-telemetry", "mpm-gateway")
 
 # A marker written to stderr AFTER the thing under test has run. If
 # the marker is absent from stderr, the process lost stderr and every
@@ -247,6 +247,28 @@ class InstallCompletionReporting(_StdErrSurvivalBase):
         # The REAL promotion library, so the test exercises the shipped
         # code rather than a copy of it.
         shutil.copy2(PROMOTION_LIB, self.project / "scripts" / "lib" / "binary_transaction.sh")
+        shutil.copy2(REPO_ROOT / "scripts" / "lib" / "gateway_platform.py",
+                     self.project / "scripts" / "lib" / "gateway_platform.py")
+        shutil.copy2(REPO_ROOT / "scripts" / "stage_gateway_trusted_assets.py",
+                     self.project / "scripts" / "stage_gateway_trusted_assets.py")
+        shutil.copy2(REPO_ROOT / "scripts" / "fetch_gateway_tunnel_client.py",
+                     self.project / "scripts" / "fetch_gateway_tunnel_client.py")
+        self.tunnel_bytes = b"fixture verified official tunnel client bytes\n"
+        self.tunnel = self._tmp / "gateway-tunnel-client-official"
+        self.tunnel.write_bytes(self.tunnel_bytes)
+        self.tunnel.chmod(0o755)
+        import hashlib
+        tunnel_sha = hashlib.sha256(self.tunnel_bytes).hexdigest()
+        (self.project / "gateway" / "internal" / "version").mkdir(parents=True)
+        (self.project / "gateway" / "scripts").mkdir(parents=True)
+        (self.project / "gateway" / "internal" / "version" / "version.go").write_text(
+            "package version\n\n"
+            f'const TunnelClientPinnedSHA256 = "{tunnel_sha}"\n'
+            'const TunnelClientPinnedVersion = "0.0.23"\n'
+        )
+        (self.project / "gateway" / "scripts" / "launch-sandbox.py").write_text(
+            "#!/usr/bin/env python3\n"
+        )
         # A stripped install.sh, so it can be sourced.
         (self.project / "install.sh.lib").write_text(
             strip_for_sourcing(INSTALL_SH.read_text(encoding="utf-8"))
@@ -286,6 +308,30 @@ class InstallCompletionReporting(_StdErrSurvivalBase):
                 f = build / name
                 f.write_text(f"#!/bin/sh\necho 'fake {name}'\n")
             f.chmod(0o755)
+        # The fixture gateway reports the same-release backend pin and the
+        # fixture tunnel-client pin, so default trusted staging can verify it.
+        import hashlib
+        import json
+        backend_sha = hashlib.sha256((build / "mpm-mcp").read_bytes()).hexdigest()
+        tunnel_sha = hashlib.sha256(self.tunnel_bytes).hexdigest()
+        gw_doc = {
+            "version": "0.1.0-dev", "commit": "a" * 40,
+            "built_at": "2026-12-17T00:00:00Z", "build_class": "development",
+            "pinned_backend_version": "0.1.0-dev+fixture",
+            "pinned_backend_sha256": backend_sha,
+            "pinned_tunnel_client_version": "0.0.23",
+            "pinned_tunnel_client_sha256": tunnel_sha,
+        }
+        gw = build / "mpm-gateway"
+        gw.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            f"DOC = {json.dumps(gw_doc)}\n"
+            "if sys.argv[1:] != ['version', '--json']:\n"
+            "    raise SystemExit(2)\n"
+            "print(json.dumps(DOC))\n"
+        )
+        gw.chmod(0o755)
 
     def _write_reconcile_stub(self, exit_code: int) -> None:
         verdict = "ok" if exit_code == 0 else f"FAIL (rc={exit_code})"
@@ -324,7 +370,10 @@ class InstallCompletionReporting(_StdErrSurvivalBase):
 
         env = self._child_env(
             self.home,
-            {"PATH": f"{self._tmp / 'stubbin'}:{os.environ['PATH']}"},
+            {
+                "PATH": f"{self._tmp / 'stubbin'}:{os.environ['PATH']}",
+                "MPM_GATEWAY_TUNNEL_CLIENT": str(self.tunnel),
+            },
         )
         if extra_env:
             env.update(extra_env)

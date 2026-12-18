@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -120,6 +121,17 @@ type GoBuilder struct {
 	// never in the operator's HOME. A caller that builds several
 	// candidates can point them at one cache.
 	CacheDir string
+	// GatewayTunnelClient names an explicitly supplied official tunnel-client
+	// executable (the verified external dependency pinned in the gateway
+	// release). Empty falls back to MPM_GATEWAY_TUNNEL_CLIENT, then to the
+	// deterministic official-release fetch performed by the staging helper.
+	// The helper verifies the exact compiled pin and fails closed.
+	GatewayTunnelClient string
+	// GatewayTunnelClientArchive names an explicitly supplied verified
+	// official tunnel-client release archive (v0.0.23 zip) for offline
+	// extraction. Empty falls back to MPM_GATEWAY_TUNNEL_CLIENT_ARCHIVE.
+	GatewayTunnelClientArchive string
+
 	// PayloadBuilder builds the checkout's runtime package payloads
 	// before they are staged.
 	//
@@ -179,15 +191,74 @@ func (b GoBuilder) BuildFromCheckout(srcDir, dstDir string) (string, error) {
 	if err := os.MkdirAll(goCache, 0755); err != nil {
 		return "", err
 	}
+	// Build the gateway last: its compiled backend pin is derived from the
+	// exact same-release mpm-mcp binary produced just before it.
+	buildGateway := false
+	ordered := make([]string, 0, len(b.binaries()))
 	for _, bin := range b.binaries() {
+		if bin == "mpm-gateway" {
+			buildGateway = true
+			continue
+		}
+		ordered = append(ordered, bin)
+	}
+	if buildGateway {
+		ordered = append(ordered, "mpm-gateway")
+	}
+	for _, bin := range ordered {
 		out := filepath.Join(binDir, bin)
-		cmd := exec.Command(goBin, "build", "-tags", tags, "-ldflags", ld, "-o", out, "./cmd/"+bin) //nolint:gosec
-		cmd.Dir = srcDir
+		var cmd *exec.Cmd
+		if bin == "mpm-gateway" {
+			backendPath := filepath.Join(binDir, "mpm-mcp")
+			backendSHA, backendVersion, err := gatewayBackendIdentity(backendPath, commit)
+			if err != nil {
+				return "", err
+			}
+			// The gateway is a nested Go module with its own module path and
+			// go directive. Stamp its version package with the same source
+			// provenance as the core binaries AND the compiled backend pin of
+			// the same-release mpm-mcp binary.
+			shortCommit := provenanceLdflag(ld, "ShortCommit")
+			if shortCommit == "" {
+				shortCommit = commit
+				if len(shortCommit) > 8 {
+					shortCommit = shortCommit[:8]
+				}
+			}
+			dirty := provenanceLdflag(ld, "Dirty")
+			if dirty == "" {
+				dirty = "unknown"
+			}
+			buildType := provenanceLdflag(ld, "BuildType")
+			if buildType == "" {
+				buildType = "development"
+			}
+			gwLd := fmt.Sprintf("-X github.com/flowbyte-com/mpm-gateway/internal/version.Version=%s -X github.com/flowbyte-com/mpm-gateway/internal/version.Commit=%s -X github.com/flowbyte-com/mpm-gateway/internal/version.ShortCommit=%s -X github.com/flowbyte-com/mpm-gateway/internal/version.Dirty=%s -X github.com/flowbyte-com/mpm-gateway/internal/version.BuildType=%s -X github.com/flowbyte-com/mpm-gateway/internal/version.BuiltAt=%s -X github.com/flowbyte-com/mpm-gateway/internal/version.BackendPinnedSHA256=%s -X github.com/flowbyte-com/mpm-gateway/internal/version.BackendPinnedVersion=%s",
+				version, commit, shortCommit, dirty, buildType, time.Unix(epochFromLdflags(ld), 0).UTC().Format(time.RFC3339), backendSHA, backendVersion)
+			if epochFromLdflags(ld) == 0 {
+				gwLd = fmt.Sprintf("-X github.com/flowbyte-com/mpm-gateway/internal/version.Version=%s -X github.com/flowbyte-com/mpm-gateway/internal/version.Commit=%s -X github.com/flowbyte-com/mpm-gateway/internal/version.ShortCommit=%s -X github.com/flowbyte-com/mpm-gateway/internal/version.Dirty=%s -X github.com/flowbyte-com/mpm-gateway/internal/version.BuildType=%s -X github.com/flowbyte-com/mpm-gateway/internal/version.BackendPinnedSHA256=%s -X github.com/flowbyte-com/mpm-gateway/internal/version.BackendPinnedVersion=%s",
+					version, commit, shortCommit, dirty, buildType, backendSHA, backendVersion)
+			}
+			cmd = exec.Command(goBin, "build", "-trimpath", "-ldflags", gwLd, "-o", out, "./cmd/mpm-gateway") //nolint:gosec
+			cmd.Dir = filepath.Join(srcDir, "gateway")
+		} else {
+			cmd = exec.Command(goBin, "build", "-tags", tags, "-ldflags", ld, "-o", out, "./cmd/"+bin) //nolint:gosec
+			cmd.Dir = srcDir
+		}
 		cmd.Env = append(os.Environ(),
-			"CGO_CFLAGS="+cflags, "CGO_LDFLAGS="+ldflags, "GOCACHE="+goCache)
+			"CGO_CFLAGS="+cflags, "CGO_LDFLAGS="+ldflags, "GOCACHE="+goCache,
+			"GOTOOLCHAIN=auto")
 		if raw, err := cmd.CombinedOutput(); err != nil {
 			return "", fmt.Errorf("building %s failed: %v\n%s", bin, err, raw)
 		}
+		if bin == "mpm-gateway" {
+			if err := verifyBuiltGatewayPin(filepath.Join(binDir, "mpm-gateway"), filepath.Join(binDir, "mpm-mcp")); err != nil {
+				return "", err
+			}
+		}
+	}
+	if err := b.stageGatewayTrustedAssets(srcDir, dstDir); err != nil {
+		return "", err
 	}
 	if err := WriteRelease(dstDir, commit, commit, tree, time.Now().Unix(), version); err != nil {
 		return "", err
@@ -236,6 +307,135 @@ func (b GoBuilder) buildPayloads(srcDir string, env payloadBuildEnv) (payloadSou
 		return b.PayloadBuilder(srcDir, env)
 	}
 	return buildRuntimePayloads(srcDir, env)
+}
+
+// provenanceLdflag extracts one string value stamped into internal/buildinfo
+// by the provenance ldflags payload.
+func provenanceLdflag(ld, field string) string {
+	needle := ".buildinfo." + field + "="
+	i := strings.Index(ld, needle)
+	if i < 0 {
+		return ""
+	}
+	rest := ld[i+len(needle):]
+	if j := strings.IndexAny(rest, " \t\"'"); j >= 0 {
+		rest = rest[:j]
+	}
+	return rest
+}
+
+// epochFromLdflags extracts the build epoch stamped into the mpm provenance
+// ldflags when present; zero means no epoch could be recovered.
+func epochFromLdflags(ld string) int64 {
+	const needle = ".BuildEpoch="
+	if i := strings.Index(ld, needle); i >= 0 {
+		rest := ld[i+len(needle):]
+		if j := strings.IndexAny(rest, " \t\"'"); j >= 0 {
+			rest = rest[:j]
+		}
+		if n, err := strconv.ParseInt(rest, 10, 64); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 0
+}
+
+// gatewayBackendIdentity reads the exact same-release mpm-mcp binary's digest
+// and self-reported version/commit identity. The expected commit must match
+// the checkout's revision so a mixed release cannot be pinned.
+func gatewayBackendIdentity(path, expectedCommit string) (string, string, error) {
+	st, err := os.Lstat(path)
+	if err != nil {
+		return "", "", fmt.Errorf("gateway build requires the same-release backend binary at %s: %w", path, err)
+	}
+	if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+		return "", "", fmt.Errorf("gateway build backend %s must be a regular non-symlink file", path)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", "", fmt.Errorf("read gateway build backend %s: %w", path, err)
+	}
+	sum := sha256.Sum256(raw)
+	digest := hex.EncodeToString(sum[:])
+	proc := exec.Command(path, "--version") //nolint:gosec
+	out, err := proc.Output()
+	if err != nil {
+		return "", "", fmt.Errorf("gateway build backend %s did not report its version: %w", path, err)
+	}
+	lines := strings.Split(string(out), "\n")
+	if len(lines) == 0 || !strings.HasPrefix(lines[0], "MPM ") {
+		return "", "", fmt.Errorf("gateway build backend %s did not report an MPM version line", path)
+	}
+	version := strings.TrimSpace(strings.TrimPrefix(lines[0], "MPM "))
+	reportedCommit := ""
+	for _, line := range lines[1:] {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "commit:") {
+			reportedCommit = strings.TrimSpace(strings.TrimPrefix(trimmed, "commit:"))
+			break
+		}
+	}
+	if version == "" || reportedCommit == "" {
+		return "", "", fmt.Errorf("gateway build backend %s did not report both version and commit identity", path)
+	}
+	if reportedCommit != expectedCommit {
+		return "", "", fmt.Errorf("gateway build backend reports commit %q but this build expects %q; refusing to pin a mixed release", reportedCommit, expectedCommit)
+	}
+	return digest, version, nil
+}
+
+// verifyBuiltGatewayPin is a write-path read-back assertion: the gateway
+// binary we just built must report the exact backend pin we stamped.
+func verifyBuiltGatewayPin(gatewayPath, backendPath string) error {
+	out, err := exec.Command(gatewayPath, "version", "--json").Output() //nolint:gosec
+	if err != nil {
+		return fmt.Errorf("built gateway did not report version JSON: %w", err)
+	}
+	var doc struct {
+		PinnedBackendSHA256  string `json:"pinned_backend_sha256"`
+		PinnedBackendVersion string `json:"pinned_backend_version"`
+	}
+	if err := json.Unmarshal(out, &doc); err != nil {
+		return fmt.Errorf("built gateway version JSON is invalid: %w", err)
+	}
+	raw, err := os.ReadFile(backendPath)
+	if err != nil {
+		return fmt.Errorf("read built backend for pin verification: %w", err)
+	}
+	sum := sha256.Sum256(raw)
+	if doc.PinnedBackendSHA256 != hex.EncodeToString(sum[:]) || doc.PinnedBackendVersion == "" {
+		return fmt.Errorf("built gateway does not carry the same-release backend pin")
+	}
+	return nil
+}
+
+// stageGatewayTrustedAssets stages the launcher and the verified official
+// tunnel-client bytes into the candidate bundle. The backend is the
+// same-release bin/mpm-mcp binary already built above; the staging helper
+// verifies it against the gateway's compiled pin and writes the release
+// manifest.
+func (b GoBuilder) stageGatewayTrustedAssets(srcDir, dstDir string) error {
+	helper := filepath.Join(srcDir, "scripts", "stage_gateway_trusted_assets.py")
+	if _, err := os.Stat(helper); err != nil {
+		return fmt.Errorf("the checkout has no gateway trusted-asset staging helper at %s: %w", helper, err)
+	}
+	python, err := pythonBinary()
+	if err != nil {
+		return err
+	}
+	args := []string{helper, "--source-root", srcDir, "--bundle", dstDir}
+	if b.GatewayTunnelClient != "" {
+		args = append(args, "--tunnel-client", b.GatewayTunnelClient)
+	}
+	if b.GatewayTunnelClientArchive != "" {
+		args = append(args, "--tunnel-client-archive", b.GatewayTunnelClientArchive)
+	}
+	cmd := exec.Command(python, args...) //nolint:gosec
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("the gateway trusted assets could not be staged: %v\n%s", err, out)
+	}
+	return nil
 }
 
 // BuildFlagsOrDefault applies the FTS5 discipline with buildinfo
