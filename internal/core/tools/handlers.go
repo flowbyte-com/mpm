@@ -4516,13 +4516,12 @@ func handleHandoffWrite(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, p m
 	//                           session_id column. Empty when absent.
 	// Both may be empty (Pi, Hermes without hooks) — that's normal.
 	//
-	// 2026-09-12 reconciliation note: mpm_session_id and
-	// framework_session_id are accepted on the payload for forward
-	// compatibility with wip/session-identity-rework, but the
-	// canonical CoreDB.EndSession surface (which writes those fields)
-	// lives on the WIP. The payload keys are silently accepted here
-	// so callers using the WIP can speak to this build without parse
-	// errors; they will be persisted once the WIP merges.
+	// Compatibility identity keys: mpm_session_id and
+	// framework_session_id are accepted (read, not rejected) but
+	// currently ignored — EndSession below persists session_id only and
+	// allocates the MPM session identity itself. The schema documents
+	// that contract truthfully rather than claiming additionalProperties
+	// rejection; unknown params are likewise ignored, not rejected.
 	_ = getString(p, "framework_session_id")
 	sessionID := getString(p, "session_id")
 	_ = getString(p, "mpm_session_id")
@@ -4677,7 +4676,9 @@ func ptrTime(t time.Time) *time.Time { return &t }
 //
 // Args:
 //
-//	--limit      (optional) max handoffs; default 10, max 500
+//	--limit      (optional) max handoffs; omitted defaults to 10; values
+//	             1-500 are honored; values <=0 or >500 fall back to 50
+//	             (the ListHandoffs fallback)
 //	--unread     (optional) "true" to filter to unread; default false
 func handleHandoffList(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, p map[string]interface{}) (interface{}, error) {
 	limit := 10

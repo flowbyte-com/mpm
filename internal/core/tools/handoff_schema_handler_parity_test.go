@@ -10,9 +10,14 @@
 // (schema.go) both lack any `note` column — so the schema
 // advertisement was a stale scaffold, not an unfinished feature.
 //
-// Option B (audit-recommended): remove `note` from the schema. Any
-// caller that still sends it will be told via `additionalProperties: false`
-// that the field is unknown, instead of receiving silent success.
+// Option B (audit-recommended): remove `note` from the schema. The
+// handler does not validate against the JSON schema (no runtime schema
+// validation exists — see internal/core/tools/help.go), so a caller that
+// still sends `note` succeeds and the key is ignored. Issue #310 F2 made
+// the schema truthful about that: write params are permissive
+// (additionalProperties:true), unknown keys are ignored, and the
+// compatibility identity keys framework_session_id/mpm_session_id are
+// declared as accepted-but-ignored.
 
 package tools
 

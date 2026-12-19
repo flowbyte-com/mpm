@@ -530,12 +530,13 @@ Optional commitments and open_questions are persisted and round-tripped: open_qu
 			"required": ["action"],
 			"oneOf": [
 				{
-					"description": "State-changing: create or update the session-end handoff. Required: params.summary. Optional: params.session_id (session association), params.state, params.commitments, params.open_questions. Use only at genuine session closure, not for mid-session acknowledgements.",
+					"description": "State-changing: create or update the session-end handoff. Required: params.summary. Optional: params.session_id (session association), params.state, params.commitments, params.open_questions. Compatibility identity keys params.framework_session_id and params.mpm_session_id are accepted and currently ignored (not persisted). Unknown params are ignored, not rejected — the schema documents the contract and is not enforced at runtime. Use only at genuine session closure, not for mid-session acknowledgements.",
 					"x-mpm-effect": "state-changing",
 					"properties": {
 						"action": {"const": "write"},
 						"params": {
 							"type": "object",
+							"description": "Unknown params are ignored (not rejected). Compatibility identity keys framework_session_id and mpm_session_id are accepted and currently ignored.",
 							"properties": {
 								"summary": {
 									"type": "string",
@@ -561,10 +562,18 @@ Optional commitments and open_questions are persisted and round-tripped: open_qu
 									"type": "array",
 									"items": {"type": "string"},
 									"description": "Optional array of strings. Unresolved questions or blockers. Persisted and surfaced in the next session's wake context."
+								},
+								"framework_session_id": {
+									"type": "string",
+									"description": "Accepted compatibility identity key (host-owned) for forward compatibility; currently read and ignored by the write path and not persisted on the handoff row. Use session_id for the persisted session association."
+								},
+								"mpm_session_id": {
+									"type": "string",
+									"description": "Accepted compatibility identity key (MPM-owned) for forward compatibility; currently read and ignored by the write path — the handoff always receives the workspace's MPM-allocated session identity."
 								}
 							},
 							"required": ["summary"],
-							"additionalProperties": false
+							"additionalProperties": true
 						}
 					},
 					"required": ["params"],
@@ -588,11 +597,11 @@ Optional commitments and open_questions are persisted and round-tripped: open_qu
 						}
 					},
 					"examples": [
-						{"action": "read", "params": {"handoff_id": "handoff-id", "mark_read": true}}
+						{"action": "read", "params": {"handoff_id": "handoff-id"}}
 					]
 				},
 				{
-					"description": "Read-only: list recent handoffs newest first. Optional params.limit (default 10, max 500) and params.unread (default false).",
+					"description": "Read-only: list recent handoffs newest first. Optional params.limit: omitted defaults to 10; values 1-500 are honored as given; values <=0 or >500 fall back to 50. Optional params.unread (default false).",
 					"x-mpm-effect": "read-only",
 					"properties": {
 						"action": {"const": "list"},
@@ -600,7 +609,7 @@ Optional commitments and open_questions are persisted and round-tripped: open_qu
 							"type": "object",
 							"properties": {
 								"unread":     {"type": "boolean", "description": "Only list unread handoffs. Default false."},
-								"limit":      {"type": "number", "default": 10, "description": "Maximum handoffs to return. Default 10, maximum 500."}
+								"limit":      {"type": "number", "default": 10, "description": "Maximum handoffs to return. Omitted defaults to 10; values 1-500 are honored; values <=0 or >500 fall back to 50 (the substrate fallback)."}
 							},
 							"additionalProperties": true
 						}

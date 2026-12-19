@@ -550,7 +550,8 @@ func (dm *DatabaseManager) MarkLatestHandoffRead(readBy string) (*Handoff, error
 }
 
 // ListHandoffs returns handoffs ordered newest first. If `unreadOnly` is
-// true, filters to those not yet read.
+// true, filters to those not yet read. A limit <=0 or >500 falls back to
+// 50; valid limits 1-500 are honored as given.
 func (dm *DatabaseManager) ListHandoffs(limit int, unreadOnly bool) ([]*Handoff, error) {
 	if dm == nil || dm.db == nil {
 		return nil, fmt.Errorf("ListHandoffs: db not initialized")

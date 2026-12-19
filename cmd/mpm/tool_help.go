@@ -66,7 +66,8 @@ type paramDoc struct {
 	Description string   // schema description
 	EnumValues  []string // populated when the property has an enum constraint
 	Examples    []interface{}
-	Nested      []paramDoc // populated when the property is an object
+	Nested      []paramDoc   // populated when the property is an object
+	OneOf       [][]paramDoc // populated when the property declares oneOf alternatives
 }
 
 // actionDoc describes one action branch of a tool's registered schema.
@@ -80,6 +81,7 @@ type actionDoc struct {
 	Description    string
 	ParamsRequired bool
 	Params         []paramDoc
+	RequiredNames  []string // branch-declared required params, in schema order
 	Examples       []interface{}
 }
 
@@ -95,6 +97,7 @@ type schemaProperty struct {
 	Items       *schemaProperty           `json:"items"`
 	Properties  map[string]schemaProperty `json:"properties"`
 	Required    []string                  `json:"required"`
+	OneOf       []schemaProperty          `json:"oneOf"`
 }
 
 // schemaActionBranch is one branch of a tool schema's oneOf list.
@@ -234,13 +237,15 @@ func writeActionDoc(b *strings.Builder, toolName string, a actionDoc) {
 			writeParamDoc(b, p, "      ")
 		}
 	}
-	required := make([]string, 0, len(a.Params))
-	for _, p := range a.Params {
-		if p.Required {
-			required = append(required, p.Name)
+	required := a.RequiredNames
+	if len(required) == 0 {
+		for _, p := range a.Params {
+			if p.Required {
+				required = append(required, p.Name)
+			}
 		}
 	}
-	if len(a.Params) > 0 {
+	if len(a.Params) > 0 || len(required) > 0 {
 		if len(required) > 0 {
 			fmt.Fprintf(b, "    Required in params: %s\n", strings.Join(required, ", "))
 		} else {
@@ -283,6 +288,29 @@ func writeParamDoc(b *strings.Builder, p paramDoc, indent string) {
 	for _, nested := range p.Nested {
 		writeParamDoc(b, nested, indent+"  ")
 	}
+	if len(p.OneOf) > 0 {
+		for i, alt := range p.OneOf {
+			fmt.Fprintf(b, "%s  oneOf[%d]:\n", indent, i+1)
+			if len(alt) == 0 {
+				fmt.Fprintf(b, "%s    (no fields declared)\n", indent)
+				continue
+			}
+			required := make([]string, 0, len(alt))
+			for _, field := range alt {
+				if field.Required {
+					required = append(required, field.Name)
+				}
+			}
+			if len(required) > 0 {
+				fmt.Fprintf(b, "%s    required: %s\n", indent, strings.Join(required, ", "))
+			} else {
+				fmt.Fprintf(b, "%s    required: none\n", indent)
+			}
+			for _, field := range alt {
+				writeParamDoc(b, field, indent+"    ")
+			}
+		}
+	}
 }
 
 // marshalExample renders a schema example as compact JSON. An example
@@ -306,11 +334,22 @@ func shellSingleQuote(s string) string {
 // for the generic renderer.
 func extractActionBranches(schema json.RawMessage) []actionDoc {
 	var doc struct {
-		OneOf []schemaActionBranch `json:"oneOf"`
+		OneOf      []schemaActionBranch `json:"oneOf"`
+		Properties struct {
+			Params struct {
+				Properties map[string]schemaProperty `json:"properties"`
+			} `json:"params"`
+		} `json:"properties"`
 	}
 	if err := json.Unmarshal(schema, &doc); err != nil {
 		return nil
 	}
+	// Some tools declare the shared params field definitions once at the
+	// top level and let each action branch restrict required names only
+	// (mpm_evidence add/list). Merge those base definitions into every
+	// branch that has no inline properties, with branch properties taking
+	// precedence when both exist.
+	baseParamsProps := doc.Properties.Params.Properties
 	out := make([]actionDoc, 0, len(doc.OneOf))
 	for _, br := range doc.OneOf {
 		name := actionNameFromBranch(br.Properties)
@@ -329,7 +368,15 @@ func extractActionBranches(schema json.RawMessage) []actionDoc {
 			}
 		}
 		if p, ok := br.Properties["params"]; ok {
-			ad.Params = extractPropertyDocs(p.Properties, p.Required)
+			merged := make(map[string]schemaProperty, len(baseParamsProps)+len(p.Properties))
+			for n, prop := range baseParamsProps {
+				merged[n] = prop
+			}
+			for n, prop := range p.Properties {
+				merged[n] = prop
+			}
+			ad.Params = extractPropertyDocs(merged, p.Required)
+			ad.RequiredNames = append(ad.RequiredNames, p.Required...)
 		}
 		out = append(out, ad)
 	}
@@ -356,7 +403,7 @@ func actionNameFromBranch(props map[string]schemaProperty) string {
 // extractPropertyDocs converts a schema property map plus its required
 // list into stable-order paramDoc entries.
 func extractPropertyDocs(props map[string]schemaProperty, required []string) []paramDoc {
-	if len(props) == 0 {
+	if len(props) == 0 && len(required) == 0 {
 		return nil
 	}
 	reqSet := make(map[string]bool, len(required))
@@ -368,9 +415,17 @@ func extractPropertyDocs(props map[string]schemaProperty, required []string) []p
 		names = append(names, n)
 	}
 	sort.Strings(names)
-	out := make([]paramDoc, 0, len(names))
+	out := make([]paramDoc, 0, len(names)+len(required))
 	for _, n := range names {
 		out = append(out, propertyToDoc(n, props[n], reqSet[n]))
+		delete(reqSet, n)
+	}
+	// A branch may declare required names without repeating their property
+	// definitions. Preserve those names rather than dropping them.
+	for _, r := range required {
+		if reqSet[r] {
+			out = append(out, paramDoc{Name: r, Type: "any", Required: true})
+		}
 	}
 	return out
 }
@@ -394,6 +449,11 @@ func propertyToDoc(name string, p schemaProperty, required bool) paramDoc {
 	}
 	if len(p.Properties) > 0 {
 		d.Nested = extractPropertyDocs(p.Properties, p.Required)
+	}
+	if len(p.OneOf) > 0 {
+		for _, alt := range p.OneOf {
+			d.OneOf = append(d.OneOf, extractPropertyDocs(alt.Properties, alt.Required))
+		}
 	}
 	return d
 }

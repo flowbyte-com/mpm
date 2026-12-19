@@ -272,3 +272,181 @@ func TestRenderToolHelp_MpmHandoffActionable(t *testing.T) {
 		}
 	}
 }
+
+// TestExtractActionBranches_MpmEvidenceCombinesBaseParams pins the issue
+// #310 F3 renderer fix: mpm_evidence actions declare only required names
+// on their params while the field definitions live in the shared
+// top-level params.properties. The branch must combine both instead of
+// printing "(no action-specific params declared)".
+func TestExtractActionBranches_MpmEvidenceCombinesBaseParams(t *testing.T) {
+	tool, ok := tools.ByName("mpm_evidence")
+	if !ok {
+		t.Fatal("mpm_evidence not in registry")
+	}
+	branches := extractActionBranches(tool.Schema)
+	if len(branches) != 3 {
+		t.Fatalf("extractActionBranches returned %d branches, want 3", len(branches))
+	}
+	byName := map[string]actionDoc{}
+	for _, b := range branches {
+		byName[b.Name] = b
+	}
+	add, ok := byName["add"]
+	if !ok {
+		t.Fatal("add branch missing")
+	}
+	if !equalStrings(add.RequiredNames, []string{"artifact_id", "type", "source_group", "created_by"}) {
+		t.Errorf("add RequiredNames = %v", add.RequiredNames)
+	}
+	addFields := map[string]paramDoc{}
+	for _, p := range add.Params {
+		addFields[p.Name] = p
+	}
+	for _, req := range []string{"artifact_id", "type", "source_group", "created_by"} {
+		p, ok := addFields[req]
+		if !ok {
+			t.Errorf("add missing required field %q", req)
+			continue
+		}
+		if !p.Required {
+			t.Errorf("add field %q should be required", req)
+		}
+	}
+	// Base params properties supply the field docs/types, including
+	// optional fields and enums.
+	if p := addFields["source_group"]; p.Type != "string" || len(p.EnumValues) == 0 || p.Description == "" {
+		t.Errorf("add source_group doc = %+v, want string enum with description from base params", p)
+	}
+	if p, ok := addFields["strength"]; !ok || p.Required {
+		t.Errorf("add optional base field strength = %+v (present=%v), want optional number", p, ok)
+	}
+
+	list, ok := byName["list"]
+	if !ok {
+		t.Fatal("list branch missing")
+	}
+	if !equalStrings(list.RequiredNames, []string{"artifact_id", "artifact_type"}) {
+		t.Errorf("list RequiredNames = %v", list.RequiredNames)
+	}
+	listFields := map[string]paramDoc{}
+	for _, p := range list.Params {
+		listFields[p.Name] = p
+	}
+	for _, req := range []string{"artifact_id", "artifact_type"} {
+		if p, ok := listFields[req]; !ok || !p.Required {
+			t.Errorf("list field %q missing or not required: %+v", req, p)
+		}
+	}
+
+	sg, ok := byName["source_groups"]
+	if !ok {
+		t.Fatal("source_groups branch missing")
+	}
+	if len(sg.RequiredNames) != 0 {
+		t.Errorf("source_groups RequiredNames = %v, want none", sg.RequiredNames)
+	}
+}
+
+// TestRenderToolHelp_MpmEvidenceActionable pins the human-readable page
+// for required-only branches.
+func TestRenderToolHelp_MpmEvidenceActionable(t *testing.T) {
+	tool, ok := tools.ByName("mpm_evidence")
+	if !ok {
+		t.Fatal("mpm_evidence not in registry")
+	}
+	out := renderToolHelp(tool)
+	for _, want := range []string{
+		"add",
+		"list",
+		"source_groups",
+		"artifact_id",
+		"artifact_type",
+		"source_group",
+		"created_by",
+		"strength",
+		"Required in params: artifact_id, type, source_group, created_by",
+		"Required in params: artifact_id, artifact_type",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("mpm_evidence help missing %q\n%s", want, out)
+		}
+	}
+	// The add/list sections must not claim no params are declared.
+	if strings.Count(out, "(no action-specific params declared)") > 0 {
+		t.Errorf("mpm_evidence help falsely claims a branch has no action-specific params\n%s", out)
+	}
+}
+
+// TestRenderToolHelp_MpmTheoriesNestedParamsOneOf pins the issue #310 F3
+// nested params.oneOf rendering (mpm_theories declares its per-shape
+// fields under params.oneOf rather than top-level action oneOf).
+func TestRenderToolHelp_MpmTheoriesNestedParamsOneOf(t *testing.T) {
+	tool, ok := tools.ByName("mpm_theories")
+	if !ok {
+		t.Fatal("mpm_theories not in registry")
+	}
+	out := renderToolHelp(tool)
+	for _, want := range []string{
+		"oneOf[1]:",
+		"required: hypothesis",
+		"hypothesis",
+		"validation_criteria",
+		"oneOf[2]:",
+		"required: conclusion",
+		"conclusion",
+		"winner_id",
+		"theoryId",
+		"source_type",
+		"At least one outcome is required",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("mpm_theories help missing %q\n%s", want, out)
+		}
+	}
+}
+
+// TestRenderToolHelp_SystemAndWorkBranchesPreserved guards the existing
+// top-level action branch rendering for representative aggregators
+// (F3: preserve system/work and handoff discovery).
+func TestRenderToolHelp_SystemAndWorkBranchesPreserved(t *testing.T) {
+	cases := []struct {
+		tool string
+		want []string
+	}{
+		{
+			tool: "mpm_system",
+			want: []string{
+				"Action-specific input:",
+				"gc_run",
+				"aggressive",
+				"default=true",
+				"max_age_hours",
+				"query_audit_log",
+			},
+		},
+		{
+			tool: "mpm_work",
+			want: []string{
+				"Action-specific input:",
+				"create",
+				"title",
+				"Required in params: title",
+				"work_id",
+				"enum=open|done|cancelled|all",
+				"resolve_contradiction",
+			},
+		},
+	}
+	for _, tc := range cases {
+		tool, ok := tools.ByName(tc.tool)
+		if !ok {
+			t.Fatalf("%s not in registry", tc.tool)
+		}
+		out := renderToolHelp(tool)
+		for _, want := range tc.want {
+			if !strings.Contains(out, want) {
+				t.Errorf("%s help missing %q\n%s", tc.tool, want, out)
+			}
+		}
+	}
+}

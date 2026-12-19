@@ -802,6 +802,11 @@ func (r *CommandRouter) handleHelp(args []string) int {
 		if handled := printToolHelp(helpCmd); handled {
 			return 0
 		}
+		// Call-routed capabilities (mpm_help) are not Registry entries but
+		// have the same `mpm help <tool>` shortcut as `mpm call <tool> --help`.
+		if printCallRoutedToolHelp(helpCmd) {
+			return 0
+		}
 		// 5. A KNOWN COMMAND with no dedicated page still has a page:
 		// the generic one that `mpm <cmd> --help` renders. Saying "no
 		// help available" for a command that DOES have a help page is

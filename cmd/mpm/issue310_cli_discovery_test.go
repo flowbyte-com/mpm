@@ -302,3 +302,102 @@ func TestIssue310_FreshSessionDiscoveryThenRealHandoffWriteAndInvalidInput(t *te
 		t.Errorf("post-invalid handoff count = %v, want 1", afterEnv["count"])
 	}
 }
+
+// TestIssue310_HelpMpmHelpMatchesCallHelp pins F9: `mpm help mpm_help`
+// is equivalent to `mpm call mpm_help --help` and remains inert.
+func TestIssue310_HelpMpmHelpMatchesCallHelp(t *testing.T) {
+	bin := mpmCmd(t)
+	cwd := t.TempDir()
+
+	help := issue310Run(t, bin, cwd, "help", "mpm_help")
+	if help.code != 0 {
+		t.Fatalf("mpm help mpm_help exited %d\nstdout=%s\nstderr=%s", help.code, help.stdout, help.stderr)
+	}
+	call := issue310Run(t, bin, cwd, "call", "mpm_help", "--help")
+	if call.code != 0 {
+		t.Fatalf("mpm call mpm_help --help exited %d\nstdout=%s\nstderr=%s", call.code, call.stdout, call.stderr)
+	}
+	if help.stdout != call.stdout || help.stderr != call.stderr {
+		t.Errorf("mpm help mpm_help output differs from mpm call mpm_help --help\nhelp stdout:\n%s\ncall stdout:\n%s\nhelp stderr:%s\ncall stderr:%s",
+			help.stdout, call.stdout, help.stderr, call.stderr)
+	}
+	for _, want := range []string{"mpm call mpm_help — capability discovery", `"action":"list"`, `"action":"show"`, "Discovery is read-only"} {
+		if !strings.Contains(help.stdout, want) {
+			t.Errorf("mpm help mpm_help missing %q\n%s", want, help.stdout)
+		}
+	}
+	if _, err := os.Stat(testenv.DBPath(t)); !os.IsNotExist(err) {
+		t.Fatalf("mpm help mpm_help created the database at %s (os.Stat err=%v)", testenv.DBPath(t), err)
+	}
+	if entries, err := os.ReadDir(testenv.Workspace(t)); err == nil && len(entries) != 0 {
+		t.Errorf("mpm help mpm_help created workspace entries: %v", entries)
+	}
+}
+
+// TestIssue310_EvidenceAndTheoriesDiscoveryActionableAndInert pins F3:
+// required-only branches (mpm_evidence) and nested params.oneOf
+// (mpm_theories) render actionable discovery output without opening a DB.
+func TestIssue310_EvidenceAndTheoriesDiscoveryActionableAndInert(t *testing.T) {
+	bin := mpmCmd(t)
+	cwd := t.TempDir()
+
+	cases := []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{
+			name: "evidence help",
+			args: []string{"help", "mpm_evidence"},
+			want: []string{
+				"Required in params: artifact_id, type, source_group, created_by",
+				"Required in params: artifact_id, artifact_type",
+				"source_group",
+				"enum=memory|theory|decision|lesson|work",
+				"reference_url",
+			},
+		},
+		{
+			name: "evidence call help",
+			args: []string{"call", "mpm_evidence", "--help"},
+			want: []string{
+				"Required in params: artifact_id, type, source_group, created_by",
+				"Required in params: artifact_id, artifact_type",
+			},
+		},
+		{
+			name: "theories help",
+			args: []string{"help", "mpm_theories"},
+			want: []string{
+				"oneOf[1]:",
+				"required: hypothesis",
+				"oneOf[2]:",
+				"required: conclusion",
+				"winner_id",
+				"At least one outcome is required",
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := issue310Run(t, bin, cwd, tc.args...)
+			if r.code != 0 {
+				t.Fatalf("discovery exited %d\nstdout=%s\nstderr=%s", r.code, r.stdout, r.stderr)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(r.stdout, want) {
+					t.Errorf("discovery output missing %q\n%s", want, r.stdout)
+				}
+			}
+			if strings.Contains(r.stdout, "(no action-specific params declared)") && tc.name == "evidence help" {
+				t.Errorf("mpm_evidence discovery falsely claims no action-specific params\n%s", r.stdout)
+			}
+		})
+	}
+	if _, err := os.Stat(testenv.DBPath(t)); !os.IsNotExist(err) {
+		t.Fatalf("discovery created the database at %s (os.Stat err=%v)", testenv.DBPath(t), err)
+	}
+	if entries, err := os.ReadDir(testenv.Workspace(t)); err == nil && len(entries) != 0 {
+		t.Errorf("discovery created workspace entries: %v", entries)
+	}
+}
