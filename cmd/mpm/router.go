@@ -98,7 +98,7 @@ func NewRouter() *CommandRouter {
 
 		// Pigeonholes 003 — persistent, framework-neutral agent orientation.
 		"orientation": {Name: "orientation", Description: "Persistent, framework-neutral agent orientation (configure|list|revoke|resolve)", MinArgs: 1, Help: printOrientationHelp},
-		"activation":  {Name: "activation", Description: "Local operator-only bounded activation pilot arming (arm|status|disarm)", MinArgs: 1, Help: printActivationHelp},
+		"activation":  {Name: "activation", Description: "Local operator-only bounded activation pilot arming and read-only session monitor (arm|status|disarm|monitor)", MinArgs: 1, Help: printActivationHelp},
 
 		// Ingest / cascade / migrate
 		"ingest":  {Name: "ingest", Description: "Import from external SQLite"},
@@ -997,7 +997,7 @@ var commandsWithSubcommandDispatch = map[string]bool{
 	"assignment":  true, // inbox|show|history|deliver|claim|delegate|handoff
 	"pigeonhole":  true, // send|check|read|ack|reply|address|sent|history|show|conversation|peek
 	"orientation": true, // configure|list|revoke|resolve
-	"activation":  true, // arm|status|disarm
+	"activation":  true, // arm|status|disarm|monitor
 	"engineering": true, // publish
 	"handoff":     true, // write|read|list|shred
 	"lesson":      true, // add|show|list|search|shred
@@ -1521,7 +1521,7 @@ var opsSubcommandDescs = []struct {
 	{"assignment", "Assignment operations — inbox, deliver, claim, delegate, review, operator gate"},
 	{"pigeonhole", "Durable project-scoped addressed correspondence — send, check, read, ack, reply, address, sent, history, show, conversation, peek"},
 	{"orientation", "Persistent, framework-neutral agent orientation — configure, list, revoke, resolve"},
-	{"activation", "Local operator-only bounded activation pilot arming — arm, status, disarm"},
+	{"activation", "Local operator-only bounded activation pilot arming — arm, status, disarm; read-only session monitor"},
 	{"memory", "Memory operations"},
 	{"reference", "Reference library"},
 	{"wake", "Show last session context"},

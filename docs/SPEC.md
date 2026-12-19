@@ -4138,6 +4138,116 @@ expose the two new schemas. Existing `setup --adopt-release` preserves
 production config, plugin/manifest or live activation is modified by source
 implementation or synthetic acceptance.
 
+### 6.23 Activation session monitor (issue #323)
+
+`mpm activation monitor` is a read-only CLI view over the existing activation
+ledger and correspondence tables. It adds no table, daemon, MCP tool, terminal
+multiplexer or activation authority, and it never claims/releases occupancy,
+mutates request/attempt state, or consumes correspondence (no `read_at` /
+`acknowledged_at` write).
+
+```sh
+mpm activation monitor [--once] [--json|-j]
+mpm activation monitor --notify [--json|-j]
+```
+
+- **Session view.** Active scheduler sessions are attempts in
+  `claimed`/`running`; recently completed sessions are terminal attempts
+  (`succeeded`/`failed`/`stale`) started within the recent window (24 hours,
+  at most 20). Each row displays logical agent/target, persisted model and
+  native variant (`effective` → `selected` → `requested` fallback), native
+  session ID, current state, elapsed time since launch, and terminal outcome.
+- **Completion boundary.** Every session row carries
+  `completion_scope: "native_session_outcome_only"` and
+  `commissioned_work_verified: false`. A successful native session outcome is
+  explicitly not proof that commissioned work completed or was verified;
+  durable agent report/review evidence remains the separate proof.
+- **Recent output.** When the existing read-only OpenCode API
+  (`opencode --standalone api session.message.list`) is available, the view
+  may fetch bounded assistant-only output for active sessions (and the latest
+  cached/recent output within a small session cap). User prompts, tool
+  inputs/outputs and diagnostics are never requested/displayed; assistant
+  text and tool-name markers are sanitized, UTF-8-safe and byte-bounded before
+  display. Output is never persisted. If the runtime is unavailable or the
+  read fails, the view reports an honest unavailable status without exposing
+  raw runtime output. At most a small bounded number of read-only runtime
+  queries run per refresh; idle monitor state performs no runtime queries.
+- **Sanitization boundary (shared across human output, JSON, report
+  metadata and desktop notifications).** The shared sanitizer removes complete
+  terminal escape sequences (CSI, OSC including OSC 52, DCS/SOS/PM/APC, C1
+  and C0 controls), suppresses a line containing unsafe Unicode format
+  controls (bidi overrides/isolates, zero-width/BOM and other `Cf` controls),
+  and redacts credential-bearing values: authorization/proxy-authorization
+  header values in full (`Basic`/`Digest`/`Bearer`); quoted JSON/shell values
+  including escaped quotes and whitespace-containing values; environment,
+  YAML and JSON assignments whose identifier tokens name credentials
+  (`password`/`passwd`/`passphrase`/`secret`/`token`/`key`/`credential`/
+  `auth`/`authorization`/`cookie`/`bearer`/`sig`/`signature`, including
+  `SIGNING_KEY`/`ENCRYPTION_KEY`/`KEY`/`SIG`/`SIGNATURE`, JSON
+  `signing_key`/`signature`, and unseparated forms such as `SIGNINGKEY`/
+  `APIKEY`/`ENCRYPTIONKEY`); URL query parameters named `key`/`sig`/
+  `signature`/`X-Amz-Signature`/`X-Amz-Credential`/`X-Goog-Signature` (and
+  token/secret/credential shapes); URL userinfo credentials
+  (`scheme://user:password@host`); credential-named CLI flags in
+  space-separated or `=`-joined form (`--api-key ...`); YAML block scalars
+  (`|`/`>`) under credential-like keys; private-key blocks; and common
+  bearer/API/Google (`AIza...`)/GitHub/AWS/chat/JWT token shapes. Unquoted
+  sensitive assignments suppress through end of line, malformed/unclosed
+  quoted values fail closed to the line end, URL query values stop at the
+  query delimiter, and URL userinfo values are suppressed; the conservative
+  policy may over-redact benign text that looks like a sensitive key/value.
+  **Residual limitation:** this is a bounded, heuristic sanitizer, not a full
+  DLP or content classifier and does not provide universal secret detection —
+  an unknown or obfuscated credential, an unkeyed free-form secret, or a
+  non-matching identifier format in arbitrary assistant prose may not be
+  recognised. The monitor therefore never reads user prompts/message bodies
+  or raw runtime diagnostics, bounds output tightly, and does not persist it.
+- **Incoming agent reports.** Recent correspondence metadata is read from
+  `pigeonhole_messages` for non-`omega`/non-`operator` senders in the recent
+  window (metadata only, body never selected). Subject/reference are sanitized
+  and bounded for human/JSON views; desktop notifications exclude free-form
+  subject/reference and carry only sanitized sender/recipient structured
+  metadata. The monitor never marks messages read or acknowledged.
+- **Notifications.** `--notify` resolves the host `notify-send` executable
+  (never via a shell) and emits bounded structured-metadata notifications for
+  new agent launches, `succeeded` completions, `failed`/`stale` failures, and
+  new incoming agent report metadata. Notification payloads are constructed
+  only from structured fields: launch/completion/failure title from the
+  sanitized agent and bounded agent/state/session metadata plus completion
+  boundary literals; report title/body from sanitized sender/recipient only.
+  Free-form subjects, references, arbitrary event title/body text, session
+  output, prompts and message bodies are excluded; unknown event kinds fail
+  closed to generic text. The same shared sanitizer/bounds apply. If
+  `notify-send` is unavailable, the command exits non-zero with a clear
+  diagnostic; a runtime send failure is reported on stderr and does not
+  terminate monitoring.
+- **Immediate detection and recovery.** On Linux, event detection uses inotify
+  on the SQLite database directory for `mpm.db`, `-wal`, `-shm` and `-journal`
+  changes. The monitor blocks in `poll(2)` while idle (no polling loop).
+  Startup takes an authoritative baseline snapshot without notifying
+  historical rows. Every filesystem event, `IN_Q_OVERFLOW`, watch
+  invalidation/re-arm and database re-open triggers a full authoritative
+  read-only reconcile. The monitor tracks the authoritative database file
+  identity; on atomic replacement it closes the stale handle (never silently
+  querying an unlinked inode), re-opens read-only through the existing
+  maintenance-lock constructor and reconciles the new state. If the watched
+  directory disappears, the stale handle is closed, no stale rows are shown,
+  and the watcher blocks on the nearest existing ancestor (no busy loop and no
+  directory/database creation) until the directory/database reappears; watches
+  are re-established and the re-opened database is reconciled. Duplicate
+  notifications are suppressed by stable per-attempt / per-message keys
+  (launch, terminal state, report id) retained across reconnects. `--once`
+  prints one snapshot and exits; `--json` emits a single JSON object
+  (`--once`) or one JSON object per update. `SIGINT`/`SIGTERM` cancels the
+  wait and exits cleanly, closing the inotify/eventfd descriptors.
+
+The monitor uses existing read-only database handles (`?mode=ro`) and does not
+create a missing database, lock file, workspace state or output file. A
+missing/unreopenable path is reported as a clear unavailable diagnostic and
+the live monitor waits for authoritative reappearance rather than reading a
+stale inode. It is local-operator-only CLI and is not registered as an MCP
+tool or remote gateway operation.
+
 ## 7. Core Stability
 
 
@@ -5099,12 +5209,12 @@ scheduler can keep invoking the binary directly.
 
 Top-level commands registered in `cmd/mpm/router.go`. Subcommand surfaces (e.g. `mpm kb memory list`, `mpm ops gc`) are dispatched via `handlers_*.go` and documented manually in the subsections above. Regenerate this block with `go run ./cmd/gen-cli`.
 
-- **`activation`** — Local operator-only bounded activation pilot arming (arm|status|disarm)
+- **`activation`** — Local operator-only bounded activation pilot arming and read-only session monitor (arm|status|disarm|monitor)
 - **`add`** — Persist knowledge (prefix content with '-- ' if it starts with '-')
 - **`assignment`** — Manage assignments (inbox|show|history|deliver|claim|delegate|record-review|handoff|create-project|create-root|record-approval)
 - **`backup`** — Export database to SQL dump (optional path arg)
 - **`blob`** — Blob storage management (gc)
-- **`call`** — Universal tool boundary (JSON): mpm call <tool> [--payload <json>] [--payload-file <path>] | (stdin)
+- **`call`** — Universal tool boundary (JSON): mpm call <tool> [--payload <json>] [--payload-file <path>] | (stdin); mpm call <tool> --help for tool discovery
 - **`capability`** — Manage capabilities (seed, lifecycle, governance)
 - **`cascade`** — Materialize cascade intents
 - **`challenge`** — Flag memory as obsolete; 'list' enumerates challenged rows, 'restore <id>' undoes one (issue #20)

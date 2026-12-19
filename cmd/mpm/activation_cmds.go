@@ -1,9 +1,11 @@
-// cmd/mpm/activation_cmds.go — issue #317 local operator arming surface.
+// cmd/mpm/activation_cmds.go — issue #317 local operator arming surface and
+// issue #323 read-only session monitor.
 //
 // `mpm activation arm|status|disarm` is the smallest supported operator-only
 // interface over the existing activation launch config, system_config limits,
 // sanitised approved policy snapshot and explicit bounded lifetime launch
-// budget. It is not exposed as an agent/MCP tool and never provides remote
+// budget. `mpm activation monitor` is a read-only CLI view; it is not an
+// agent/MCP tool and never provides activation authority or remote
 // enable/config/budget reset.
 package main
 
@@ -40,8 +42,10 @@ func handleActivation(args []string) int {
 		return handleActivationStatusCmd(args[1:])
 	case "disarm":
 		return handleActivationDisarm(args[1:])
+	case "monitor":
+		return handleActivationMonitor(args[1:])
 	default:
-		usererror.Error("mpm activation: unknown verb %q (available: arm, status, disarm)", args[0])
+		usererror.Error("mpm activation: unknown verb %q (available: arm, status, disarm, monitor)", args[0])
 		return 1
 	}
 }
@@ -357,6 +361,15 @@ there is no remote enable/disable/config/budget-reset operation.
   disarm     safe local kill switch: set activation.enabled=0 (no new claims;
              does not kill an already-running session, reset budgets, or
              mutate the activation ledger/occupancy); [--json]
+  monitor    read-only live view of active and recently completed scheduler
+             sessions plus recent agent-report metadata; uses Linux inotify
+             for event detection, never mutates ledger/correspondence state
+               [--notify]   desktop notifications via notify-send on launch,
+                            completion, failure and incoming agent reports
+               [--once]     print one snapshot and exit
+               [--json|-j]  emit structured JSON (one object per update)
+             A terminal native session outcome is explicitly distinguished
+             from verified commissioned-work completion (never asserted).
 
 The armed policy snapshot contains only target names and approved
 model/variant pairs/defaults in system_config; workspace paths, prompts and
