@@ -174,7 +174,7 @@ func NewRouter() *CommandRouter {
 		"challenge":       {Name: "challenge", Description: "Flag memory as obsolete; 'list' enumerates challenged rows, 'restore <id>' undoes one (issue #20)", MinArgs: 1},
 		"theories":        {Name: "theories", Description: "List theories [pending|resolved|all]", MinArgs: 0},
 		"decisions":       {Name: "decisions", Description: "List decisions", MinArgs: 0},
-		"call":            {Name: "call", Description: "Universal tool boundary (JSON): mpm call <tool> [--payload <json>] [--payload-file <path>] | (stdin)", MinArgs: 0},
+		"call":            {Name: "call", Description: "Universal tool boundary (JSON): mpm call <tool> [--payload <json>] [--payload-file <path>] | (stdin); mpm call <tool> --help for tool discovery", MinArgs: 0, Help: printCallHelp},
 		"evidence":        {Name: "evidence", Description: "Manage evidence (add|list) — confidence foundation", MinArgs: 0},
 
 		// Knowledge Base — entity-centric namespace (reads + writes)
@@ -324,6 +324,17 @@ func (r *CommandRouter) Execute(args []string) int {
 	// for commands without subcommand dispatch — `mpm rm <id> --help`
 	// still hits the interception path because "rm" is not in
 	// commandsWithSubcommandDispatch.
+	// `mpm call <tool> --help` (and `-h`, or a trailing literal "help")
+	// asks for the named tool's discovery page, not the generic `call`
+	// page. Handled before the command-level interception below and
+	// without opening a database: discovery is read-only and never
+	// executes a payload.
+	if cmdName == "call" && helpRequested {
+		if toolName := callToolHelpTarget(args); toolName != "" {
+			return handleCallToolHelp(toolName)
+		}
+	}
+
 	if cmdName != "help" && helpRequested {
 		if !isSubcommandHelp(args, cmdName) {
 			return r.handleCommandHelp(cmdName, cmd)

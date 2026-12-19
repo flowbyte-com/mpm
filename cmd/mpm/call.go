@@ -27,6 +27,58 @@ func openCallDM() (mpminternal.CoreDB, func(), error) {
 	return dm, func() { dm.Close() }, nil
 }
 
+// callUsageText is the shared contract text for bare `mpm call` (written
+// to stderr with an error envelope on stdout) and `mpm call --help`
+// (written to stdout). Keeping one string means the two surfaces cannot
+// advertise different payload, exit-code or discovery contracts.
+const callUsageText = `usage: mpm call <tool_name> [--payload <json> | --payload-file <path>] | (stdin)
+
+Payload sources (priority): --payload, --payload-file, stdin.
+
+Exit-code contract (callers read BOTH signals):
+  exit 0  request handled; inspect the JSON envelope on stdout.
+          A handler's own application-level outcome — including a
+          {"success":false} payload it returns without a Go error —
+          exits 0 here by design (the same handlers serve MCP, where
+          process exit codes do not exist). Shell scripts MUST still
+          check the "success" field.
+  exit 1  a Go-level error: unknown tool, malformed JSON payload,
+          unreadable payload file, DB open failure, an unknown action,
+          a missing required field, or any other handler error. The
+          stdout envelope still carries {"success":false,"error":...}
+          so stdout-only adapters keep working (F1).
+
+Capability discovery is reachable through this same path (read-only;
+opens no database and executes no action):
+  mpm call <tool> --help        per-tool actions, params, enums, examples
+  mpm help <tool>               same discovery page
+  mpm call mpm_help --payload '{"action":"list"}'
+  mpm call mpm_help --payload '{"action":"show","params":{"tool":"<name>"}}'
+The catalogue served here is the one the native MCP surface serves.
+action=show returns the tool's full description AND its registered JSON
+input schema under "input_schema" — the action vocabulary, the required
+fields and the nested params — as a JSON object, not as a string.
+
+That schema is the tool's REGISTERED schema: the CLI / substrate
+vocabulary this path enforces. The native compact MCP wrappers publish
+their own simplified input schemas, and a compact wrapper may accept
+transport-specific actions the registered schema does not list — the
+compact mpm_context wrapper, for one, accepts write_handoff and
+read_handoff, which the registered mpm_context action enum does not
+contain.
+
+Friendly CLI commands follow the Unix convention directly: validation
+failures print a human message on stderr and exit non-zero. Unknown
+commands are rejected the same way — they never fall through to a
+search and never execute a neighbouring command.
+`
+
+// printCallHelp serves `mpm call --help` and `mpm help call`.
+func printCallHelp() int {
+	fmt.Print(callUsageText)
+	return 0
+}
+
 // handleCall is the main entry point for `mpm call <tool>`.
 //
 // Payload is read from one of three sources (in priority order):
@@ -49,49 +101,11 @@ func handleCall(args []string) int {
 		})
 		// Rough-edge closure 2026-09-12 (item 2): the exit-code
 		// contract is pinned here and in TestRough_Item2_ExitContract.
-		// NOTE: `mpm call --help` is intercepted by the router's
-		// generic command help, so this bare-call usage is the
-		// discoverable contract surface for the machine boundary.
-		// It goes to stderr: stdout keeps carrying only the JSON
-		// envelope (F1 — stdout-only adapters).
-		fmt.Fprint(os.Stderr, `usage: mpm call <tool_name> [--payload <json> | --payload-file <path>] | (stdin)
-
-Payload sources (priority): --payload, --payload-file, stdin.
-
-Exit-code contract (callers read BOTH signals):
-  exit 0  request handled; inspect the JSON envelope on stdout.
-          A handler's own application-level outcome — including a
-          {"success":false} payload it returns without a Go error —
-          exits 0 here by design (the same handlers serve MCP, where
-          process exit codes do not exist). Shell scripts MUST still
-          check the "success" field.
-  exit 1  a Go-level error: unknown tool, malformed JSON payload,
-          unreadable payload file, DB open failure, an unknown action,
-          a missing required field, or any other handler error. The
-          stdout envelope still carries {"success":false,"error":...}
-          so stdout-only adapters keep working (F1).
-
-Capability discovery is reachable through this same path:
-  mpm call mpm_help --payload '{"action":"list"}'
-  mpm call mpm_help --payload '{"action":"show","params":{"tool":"<name>"}}'
-The catalogue served here is the one the native MCP surface serves.
-action=show returns the tool's full description AND its registered JSON
-input schema under "input_schema" — the action vocabulary, the required
-fields and the nested params — as a JSON object, not as a string.
-
-That schema is the tool's REGISTERED schema: the CLI / substrate
-vocabulary this path enforces. The native compact MCP wrappers publish
-their own simplified input schemas, and a compact wrapper may accept
-transport-specific actions the registered schema does not list — the
-compact mpm_context wrapper, for one, accepts write_handoff and
-read_handoff, which the registered mpm_context action enum does not
-contain.
-
-Friendly CLI commands follow the Unix convention directly: validation
-failures print a human message on stderr and exit non-zero. Unknown
-commands are rejected the same way — they never fall through to a
-search and never execute a neighbouring command.
-`)
+		// `mpm call --help` renders the same contract on stdout as a
+		// help page; bare `mpm call` keeps stdout as a pure JSON
+		// envelope (F1 — stdout-only adapters) and writes the
+		// contract text to stderr.
+		fmt.Fprint(os.Stderr, callUsageText)
 		return 1
 	}
 
@@ -187,9 +201,9 @@ search and never execute a neighbouring command.
 		invocationID = uuid.NewString()
 	}
 	ac := mpminternal.ActiveContext{
-		Mode:       activeMode,
-		Persona:    activePersona,
-		SessionID:  getOrMakeSessionID(),
+		Mode:      activeMode,
+		Persona:   activePersona,
+		SessionID: getOrMakeSessionID(),
 		// MPMSessionID is the MPM-owned session identity (active.json
 		// authoritative). Read-only here — wake/context/doctor paths
 		// never allocate. Empty string is the normal fresh-workspace
@@ -203,11 +217,11 @@ search and never execute a neighbouring command.
 		// native sessionKey, etc.). Empty when absent. Never
 		// synthesized from MPMSessionID.
 		FrameworkSessionID: os.Getenv("MPM_PROVENANCE_FRAMEWORK_SESSION_ID"),
-		Agent:      resolveAgentID(),
-		Hostname:   resolveHostname(),
-		Model:      os.Getenv("MPM_PROVENANCE_MODEL"),
-		FrameworkName: frameworkName,
-		InvocationID: invocationID,
+		Agent:              resolveAgentID(),
+		Hostname:           resolveHostname(),
+		Model:              os.Getenv("MPM_PROVENANCE_MODEL"),
+		FrameworkName:      frameworkName,
+		InvocationID:       invocationID,
 		ParentInvocationID: os.Getenv("MPM_PROVENANCE_PARENT_INVOCATION_ID"),
 	}
 
@@ -363,6 +377,59 @@ func handleCallHelp(payload map[string]interface{}) int {
 	}
 	writeEnvelope(os.Stdout, result)
 	return 0
+}
+
+// callToolHelpTarget extracts the tool name from a `mpm call <tool>`
+// help invocation. args is post-parseFlags (so -h/--help may already be
+// the literal token "help") and still begins with "call". A bare
+// `mpm call --help` or a flag-first invocation has no tool target and
+// returns "".
+func callToolHelpTarget(args []string) string {
+	if len(args) < 2 || args[0] != "call" {
+		return ""
+	}
+	toolName := args[1]
+	if toolName == "" || toolName == "help" || strings.HasPrefix(toolName, "-") {
+		return ""
+	}
+	return toolName
+}
+
+// handleCallToolHelp serves `mpm call <tool> --help` and `-h`. It reads
+// only the in-memory registry: no database is opened and no payload is
+// executed, so discovery cannot write a handoff or consume wake state.
+func handleCallToolHelp(toolName string) int {
+	if printToolHelp(toolName) {
+		return 0
+	}
+	if printCallRoutedToolHelp(toolName) {
+		return 0
+	}
+	fmt.Fprintf(os.Stderr, "[!] Error: unknown tool %q\n", toolName)
+	fmt.Fprintln(os.Stderr, `Run mpm call mpm_help --payload '{"action":"list"}' to list registered tools.`)
+	return 1
+}
+
+// printCallRoutedToolHelp renders a short help page for a call-routed
+// capability that is not a Registry entry. mpm_help is the only such
+// capability today.
+func printCallRoutedToolHelp(name string) bool {
+	if name != tools.CallRoutedHelp {
+		return false
+	}
+	fmt.Print(`mpm call mpm_help — capability discovery
+
+Usage:
+  mpm call mpm_help --payload '{"action":"list"}'
+  mpm call mpm_help --payload '{"action":"show","params":{"tool":"<name>"}}'
+
+Shortcuts:
+  mpm call <tool> --help
+  mpm help <tool>
+
+Discovery is read-only: it opens no database, executes no action, and consumes no wake or handoff state.
+`)
+	return true
 }
 
 // resolveLegacySessionAlias maps the retired `mpm_session` tool onto its

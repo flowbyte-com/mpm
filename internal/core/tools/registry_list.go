@@ -530,24 +530,51 @@ Optional commitments and open_questions are persisted and round-tripped: open_qu
 			"required": ["action"],
 			"oneOf": [
 				{
+					"description": "State-changing: create or update the session-end handoff. Required: params.summary. Optional: params.session_id (session association), params.state, params.commitments, params.open_questions. Use only at genuine session closure, not for mid-session acknowledgements.",
+					"x-mpm-effect": "state-changing",
 					"properties": {
 						"action": {"const": "write"},
 						"params": {
 							"type": "object",
 							"properties": {
-								"summary":       {"type": "string", "minLength": 1},
-								"session_id":    {"type": "string"},
-								"state":         {"type": "string", "enum": ["clean","crashed","interrupted","force_end"]},
-								"commitments":   {"type": "array", "items": {"type": "string"}},
-								"open_questions":{"type": "array", "items": {"type": "string"}}
+								"summary": {
+									"type": "string",
+									"minLength": 1,
+									"description": "Required, non-empty. What completed in this session and what the next session needs to know."
+								},
+								"session_id": {
+									"type": "string",
+									"description": "Optional session association. Omit for a new handoff with a fresh MPM-allocated session identity; reusing a non-empty session_id updates that session's handoff in place and preserves its id."
+								},
+								"state": {
+									"type": "string",
+									"enum": ["clean", "crashed", "interrupted", "force_end"],
+									"default": "clean",
+									"description": "Optional ended-state classification. Allowed values: clean, crashed, interrupted, force_end. Defaults to clean."
+								},
+								"commitments": {
+									"type": "array",
+									"items": {"type": "string"},
+									"description": "Optional array of strings. Concrete next actions or ongoing obligations for the next session. Persisted and round-tripped."
+								},
+								"open_questions": {
+									"type": "array",
+									"items": {"type": "string"},
+									"description": "Optional array of strings. Unresolved questions or blockers. Persisted and surfaced in the next session's wake context."
+								}
 							},
 							"required": ["summary"],
 							"additionalProperties": false
 						}
 					},
-					"required": ["params"]
+					"required": ["params"],
+					"examples": [
+						{"action": "write", "params": {"summary": "Completed parser fix; tests pass; PR ready for review.", "session_id": "sess-alpha-001", "state": "clean", "commitments": ["Address review comments"], "open_questions": ["Should the parser cache errors?"]}}
+					]
 				},
 				{
+					"description": "Read-only by default: return one handoff by params.handoff_id, or the latest handoff, or the latest unread handoff when params.unread=true. Set params.mark_read=true to mark the returned handoff read (state-changing). Does not consume wake state by default.",
+					"x-mpm-effect": "read-only by default; state-changing with mark_read=true",
 					"properties": {
 						"action": {"const": "read"},
 						"params": {
@@ -559,35 +586,48 @@ Optional commitments and open_questions are persisted and round-tripped: open_qu
 							},
 							"additionalProperties": true
 						}
-					}
+					},
+					"examples": [
+						{"action": "read", "params": {"handoff_id": "handoff-id", "mark_read": true}}
+					]
 				},
 				{
+					"description": "Read-only: list recent handoffs newest first. Optional params.limit (default 10, max 500) and params.unread (default false).",
+					"x-mpm-effect": "read-only",
 					"properties": {
 						"action": {"const": "list"},
 						"params": {
 							"type": "object",
 							"properties": {
-								"unread":     {"type": "boolean"},
-								"limit":      {"type": "number"}
+								"unread":     {"type": "boolean", "description": "Only list unread handoffs. Default false."},
+								"limit":      {"type": "number", "default": 10, "description": "Maximum handoffs to return. Default 10, maximum 500."}
 							},
 							"additionalProperties": true
 						}
-					}
+					},
+					"examples": [
+						{"action": "list", "params": {"limit": 10, "unread": false}}
+					]
 				},
 				{
+					"description": "State-changing: permanently delete one handoff by params.handoff_id. Idempotent on an unknown id; cannot be undone.",
+					"x-mpm-effect": "state-changing",
 					"properties": {
 						"action": {"const": "shred"},
 						"params": {
 							"type": "object",
 							"properties": {
-								"handoff_id": {"type": "string"},
+								"handoff_id": {"type": "string", "description": "Required. The id of the handoff to delete permanently."},
 								"confirm":    {"type": "boolean"}
 							},
 							"required": ["handoff_id"],
 							"additionalProperties": true
 						}
 					},
-					"required": ["params"]
+					"required": ["params"],
+					"examples": [
+						{"action": "shred", "params": {"handoff_id": "handoff-id"}}
+					]
 				}
 			]
 		}`),

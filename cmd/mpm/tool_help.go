@@ -1,46 +1,50 @@
-// cmd/mpm/tool_help.go — `mpm help <tool-name>` introspection.
+// cmd/mpm/tool_help.go — `mpm help <tool-name>` and `mpm call <tool> --help`.
 //
 // W-007 + W-009: the audit found that an agent had to invoke
 // `mpm call mpm_foo` with a bogus payload just to learn the valid
-// actions and required parameters. This file implements
-// `mpm help <tool-name>` so both surfaces are discoverable from one
-// command.
+// actions and required parameters. This file renders the registered
+// tool contract for both surfaces:
 //
-// The schema for the tool is the same hand-written JSON Schema that the
-// dispatcher uses for runtime validation. We never hand-write a second
-// registry or a second param list — the only way to drift is to remove
-// the entry from tools.Registry, which would also break dispatch.
+//	mpm help <tool-name>
+//	mpm call <tool-name> --help
 //
-// Output for `mpm help mpm_memory`:
+// The schema for the tool is the same JSON Schema the registry
+// publishes and `mpm_help show` returns. We never hand-write a second
+// registry or a second param list — action branches, required fields,
+// enums, defaults and examples are all read from the registered schema.
 //
-//   mpm help mpm_memory — Persistent memory for facts, ...
+// Output for `mpm help mpm_handoff`:
 //
-//   Usage:
-//     mpm call mpm_memory --payload '<json>'
-//     mpm-mcp (stdio) → tool name "mpm_memory"
+//	mpm help mpm_handoff — Inter-session communication: ...
 //
-//   Valid actions: ...
+//	Usage:
+//	  mpm call mpm_handoff --payload '<json>'
+//	  mpm call mpm_handoff --help
+//	  mpm help mpm_handoff
+//	  mpm-mcp (stdio) → tool name "mpm_handoff"
 //
-//   Parameters per action:
+//	Valid actions:
+//	  - write [state-changing]
+//	  ...
 //
-//     save
-//       fact            string   required
-//       collection      string   default "general"
-//       weight          number   default 5.0
-//       tags            array    default []
-//       ...
+//	Action-specific input:
 //
-//     query
-//       query           string   required
-//       limit           integer  default 10
-//       ...
+//	  write — state-changing
+//	    State-changing: create or update ...
+//	    params: required
+//	    params fields:
+//	      summary         string         required ...
+//	      ...
+//	    Required in params: summary
+//	    Example:
+//	      mpm call mpm_handoff --payload '{...}'
 //
-//   Full JSON schema (machine-readable):
-//   { ... }
+//	Full JSON schema (machine-readable):
+//	{ ... }
 //
 // The format is designed to be greppable by an agent — `mpm help
-// mpm_memory | grep required` surfaces every required field in one
-// pass, no trial-and-error needed.
+// mpm_handoff | grep required` surfaces every required field in one
+// pass, without searching implementation files or tests.
 package main
 
 import (
@@ -56,11 +60,50 @@ import (
 // for human reading.
 type paramDoc struct {
 	Name        string
-	Type        string   // "string" | "integer" | "number" | "boolean" | "array" | "object"
+	Type        string // "string" | "integer" | "number" | "boolean" | "array<string>" | "object"
 	Required    bool
 	Default     string   // string form, "" if absent
-	Description string   // first sentence of the schema description
+	Description string   // schema description
 	EnumValues  []string // populated when the property has an enum constraint
+	Examples    []interface{}
+	Nested      []paramDoc // populated when the property is an object
+}
+
+// actionDoc describes one action branch of a tool's registered schema.
+// Aggregator tools (the {action, params} shape) declare per-action
+// branches under oneOf; rendering them separately is what makes the
+// discovery page actionable instead of merely printing a generic JSON
+// params object.
+type actionDoc struct {
+	Name           string
+	Effect         string // optional x-mpm-effect annotation
+	Description    string
+	ParamsRequired bool
+	Params         []paramDoc
+	Examples       []interface{}
+}
+
+// schemaProperty mirrors the JSON-Schema property fields this renderer
+// reads. Unknown fields are ignored.
+type schemaProperty struct {
+	Type        interface{}               `json:"type"`
+	Const       interface{}               `json:"const"`
+	Description string                    `json:"description"`
+	Default     interface{}               `json:"default"`
+	Enum        []string                  `json:"enum"`
+	Examples    []interface{}             `json:"examples"`
+	Items       *schemaProperty           `json:"items"`
+	Properties  map[string]schemaProperty `json:"properties"`
+	Required    []string                  `json:"required"`
+}
+
+// schemaActionBranch is one branch of a tool schema's oneOf list.
+type schemaActionBranch struct {
+	Description string                    `json:"description"`
+	Effect      string                    `json:"x-mpm-effect"`
+	Examples    []interface{}             `json:"examples"`
+	Properties  map[string]schemaProperty `json:"properties"`
+	Required    []string                  `json:"required"`
 }
 
 // printToolHelp handles `mpm help <tool-name>` where <tool-name> matches
@@ -75,72 +118,284 @@ func printToolHelp(toolName string) bool {
 	if !ok {
 		return false
 	}
+	fmt.Print(renderToolHelp(tool))
+	return true
+}
+
+// renderToolHelp renders one registered tool's discovery page. It is a
+// pure rendering of the tool metadata and its registered schema; it
+// never opens a database or executes an action.
+func renderToolHelp(tool tools.Tool) string {
+	var b strings.Builder
+
+	fmt.Fprintf(&b, "mpm help %s — %s\n\n", tool.Name, oneLine(tool.Description, 120))
+
+	fmt.Fprintln(&b, "Usage:")
+	fmt.Fprintf(&b, "  mpm call %s --payload '<json>'\n", tool.Name)
+	fmt.Fprintf(&b, "  mpm call %s --help\n", tool.Name)
+	fmt.Fprintf(&b, "  mpm help %s\n", tool.Name)
+	fmt.Fprintf(&b, "  mpm-mcp (stdio) → tool name %q\n\n", tool.Name)
 
 	actions := extractActionEnum(tool.Schema)
-	required := extractRequired(tool.Schema)
-	props := extractProperties(tool.Schema)
+	branches := extractActionBranches(tool.Schema)
+	effectByAction := make(map[string]string, len(branches))
+	for _, br := range branches {
+		effectByAction[br.Name] = br.Effect
+	}
 
-	fmt.Printf("mpm help %s — %s\n\n", tool.Name, oneLine(tool.Description, 120))
-
-	fmt.Println("Usage:")
-	fmt.Printf("  mpm call %s --payload '<json>'\n", tool.Name)
-	fmt.Printf("  mpm-mcp (stdio) → tool name %q\n\n", tool.Name)
-
-	fmt.Println("Valid actions:")
+	fmt.Fprintln(&b, "Valid actions:")
 	if len(actions) == 0 {
-		fmt.Println("  (no actions enum declared; check the schema)")
+		fmt.Fprintln(&b, "  (no actions enum declared; check the schema)")
 	} else {
 		for _, a := range actions {
-			fmt.Printf("  - %s\n", a)
+			if effect := effectByAction[a]; effect != "" {
+				fmt.Fprintf(&b, "  - %s [%s]\n", a, effect)
+			} else {
+				fmt.Fprintf(&b, "  - %s\n", a)
+			}
 		}
 	}
+	if len(branches) == 0 && len(effectByAction) == 0 {
+		fmt.Fprintln(&b, "  (action-specific requirements are not declared as oneOf branches; see top-level schema below)")
+	}
 
-	fmt.Println()
-	fmt.Println("Top-level parameters:")
-	if len(props) == 0 {
-		fmt.Println("  (no top-level properties)")
+	if len(branches) > 0 {
+		fmt.Fprintln(&b)
+		fmt.Fprintln(&b, "Action-specific input:")
+		for _, br := range branches {
+			writeActionDoc(&b, tool.Name, br)
+		}
+		fmt.Fprintln(&b)
+		fmt.Fprintln(&b, "Common envelope:")
+		fmt.Fprintln(&b, `  {"action":"<action>","params":{...}}`)
+		fmt.Fprintln(&b, "  Top-level required: action. params is an object whose per-action shape is listed above.")
 	} else {
-		// Stable order so agent output is deterministic.
-		names := make([]string, 0, len(props))
-		for n := range props {
-			names = append(names, n)
-		}
-		sort.Strings(names)
-		for _, n := range names {
-			p := props[n]
-			marker := "optional"
-			if p.Required {
-				marker = "required"
-			}
-			enumSuffix := ""
-			if len(p.EnumValues) > 0 {
-				enumSuffix = " enum=" + strings.Join(p.EnumValues, "|")
-			}
-			defaultSuffix := ""
-			if p.Default != "" {
-				defaultSuffix = " default=" + p.Default
-			}
-			fmt.Printf("  %-15s %-8s %s%s%s\n", p.Name, p.Type, marker, defaultSuffix, enumSuffix)
-			if p.Description != "" {
-				fmt.Printf("    %s\n", oneLine(p.Description, 100))
-			}
-		}
-		// Surface required list explicitly — this is the bit an agent
-		// most often needs. Keeping it visible at the bottom so a
-		// quick scan still surfaces it.
-		if len(required) > 0 {
-			fmt.Println()
-			fmt.Printf("Required: %s\n", strings.Join(required, ", "))
-		}
+		renderTopLevelProperties(&b, tool.Schema)
 	}
 
-	fmt.Println()
-	fmt.Println("Full JSON schema (machine-readable):")
-	fmt.Println(string(prettyJSON(tool.Schema)))
+	fmt.Fprintln(&b)
+	fmt.Fprintln(&b, "Full JSON schema (machine-readable):")
+	fmt.Fprintln(&b, prettyJSON(tool.Schema))
 
-	fmt.Println()
-	fmt.Println("For human-readable examples, see: mpm help --all")
-	return true
+	fmt.Fprintln(&b)
+	fmt.Fprintln(&b, "Discovery and failure behavior:")
+	fmt.Fprintln(&b, "  Discovery is read-only: no action is executed, no database is opened, and no handoff or wake state is consumed.")
+	fmt.Fprintln(&b, "  This page documents the registered payload contract and grants no authority; handler validation and refusal rules apply at call time.")
+	fmt.Fprintf(&b, "  Machine-readable schema: mpm call mpm_help --payload '{\"action\":\"show\",\"params\":{\"tool\":\"%s\"}}'\n", tool.Name)
+
+	return b.String()
+}
+
+// renderTopLevelProperties renders the generic top-level parameter block
+// for tools that do not declare action-specific oneOf branches.
+func renderTopLevelProperties(b *strings.Builder, schema json.RawMessage) {
+	props := extractProperties(schema)
+	required := extractRequired(schema)
+	fmt.Fprintln(b)
+	fmt.Fprintln(b, "Top-level parameters:")
+	if len(props) == 0 {
+		fmt.Fprintln(b, "  (no top-level properties)")
+		return
+	}
+	names := make([]string, 0, len(props))
+	for n := range props {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		writeParamDoc(b, props[n], "  ")
+	}
+	if len(required) > 0 {
+		fmt.Fprintln(b)
+		fmt.Fprintf(b, "Required: %s\n", strings.Join(required, ", "))
+	}
+}
+
+// writeActionDoc renders one action branch.
+func writeActionDoc(b *strings.Builder, toolName string, a actionDoc) {
+	fmt.Fprintf(b, "\n  %s", a.Name)
+	if a.Effect != "" {
+		fmt.Fprintf(b, " — %s", a.Effect)
+	}
+	fmt.Fprintln(b)
+	if a.Description != "" {
+		fmt.Fprintf(b, "    %s\n", oneLine(a.Description, 400))
+	}
+	if a.ParamsRequired {
+		fmt.Fprintln(b, "    params: required")
+	} else {
+		fmt.Fprintln(b, "    params: optional")
+	}
+	if len(a.Params) == 0 {
+		fmt.Fprintln(b, "    (no action-specific params declared)")
+	} else {
+		fmt.Fprintln(b, "    params fields:")
+		for _, p := range a.Params {
+			writeParamDoc(b, p, "      ")
+		}
+	}
+	required := make([]string, 0, len(a.Params))
+	for _, p := range a.Params {
+		if p.Required {
+			required = append(required, p.Name)
+		}
+	}
+	if len(a.Params) > 0 {
+		if len(required) > 0 {
+			fmt.Fprintf(b, "    Required in params: %s\n", strings.Join(required, ", "))
+		} else {
+			fmt.Fprintln(b, "    Required in params: none")
+		}
+	}
+	for _, ex := range a.Examples {
+		payload, ok := marshalExample(ex)
+		if !ok {
+			continue
+		}
+		fmt.Fprintln(b, "    Example:")
+		fmt.Fprintf(b, "      mpm call %s --payload %s\n", toolName, shellSingleQuote(payload))
+	}
+}
+
+// writeParamDoc renders one parameter line and its description/nested
+// fields. indent is the line prefix (e.g. "  " or "      ").
+func writeParamDoc(b *strings.Builder, p paramDoc, indent string) {
+	marker := "optional"
+	if p.Required {
+		marker = "required"
+	}
+	extras := ""
+	if p.Default != "" {
+		extras += " default=" + p.Default
+	}
+	if len(p.EnumValues) > 0 {
+		extras += " enum=" + strings.Join(p.EnumValues, "|")
+	}
+	fmt.Fprintf(b, "%s%-20s %-15s %s%s\n", indent, p.Name, p.Type, marker, extras)
+	if p.Description != "" {
+		fmt.Fprintf(b, "%s  %s\n", indent, oneLine(p.Description, 240))
+	}
+	for _, ex := range p.Examples {
+		if s, ok := marshalExample(ex); ok {
+			fmt.Fprintf(b, "%s  example: %s\n", indent, s)
+		}
+	}
+	for _, nested := range p.Nested {
+		writeParamDoc(b, nested, indent+"  ")
+	}
+}
+
+// marshalExample renders a schema example as compact JSON. An example
+// that cannot be marshalled is skipped rather than making help fail.
+func marshalExample(v interface{}) (string, bool) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return "", false
+	}
+	return string(data), true
+}
+
+// shellSingleQuote wraps s in a shell single-quoted literal, escaping
+// embedded single quotes so the printed invocation can be copied as-is.
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// extractActionBranches returns the action-specific branches declared in
+// a schema's oneOf list. Branches without an action const/enum are left
+// for the generic renderer.
+func extractActionBranches(schema json.RawMessage) []actionDoc {
+	var doc struct {
+		OneOf []schemaActionBranch `json:"oneOf"`
+	}
+	if err := json.Unmarshal(schema, &doc); err != nil {
+		return nil
+	}
+	out := make([]actionDoc, 0, len(doc.OneOf))
+	for _, br := range doc.OneOf {
+		name := actionNameFromBranch(br.Properties)
+		if name == "" {
+			continue
+		}
+		ad := actionDoc{
+			Name:        name,
+			Effect:      br.Effect,
+			Description: br.Description,
+			Examples:    br.Examples,
+		}
+		for _, r := range br.Required {
+			if r == "params" {
+				ad.ParamsRequired = true
+			}
+		}
+		if p, ok := br.Properties["params"]; ok {
+			ad.Params = extractPropertyDocs(p.Properties, p.Required)
+		}
+		out = append(out, ad)
+	}
+	return out
+}
+
+// actionNameFromBranch extracts the action value a branch binds. A
+// branch normally uses {"properties":{"action":{"const":"write"}}};
+// enum-of-one is accepted as the equivalent form.
+func actionNameFromBranch(props map[string]schemaProperty) string {
+	action, ok := props["action"]
+	if !ok {
+		return ""
+	}
+	if s, ok := action.Const.(string); ok && s != "" {
+		return s
+	}
+	if len(action.Enum) == 1 {
+		return action.Enum[0]
+	}
+	return ""
+}
+
+// extractPropertyDocs converts a schema property map plus its required
+// list into stable-order paramDoc entries.
+func extractPropertyDocs(props map[string]schemaProperty, required []string) []paramDoc {
+	if len(props) == 0 {
+		return nil
+	}
+	reqSet := make(map[string]bool, len(required))
+	for _, r := range required {
+		reqSet[r] = true
+	}
+	names := make([]string, 0, len(props))
+	for n := range props {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	out := make([]paramDoc, 0, len(names))
+	for _, n := range names {
+		out = append(out, propertyToDoc(n, props[n], reqSet[n]))
+	}
+	return out
+}
+
+// propertyToDoc builds a paramDoc from one schema property.
+func propertyToDoc(name string, p schemaProperty, required bool) paramDoc {
+	typ := schemaType(p.Type)
+	if typ == "array" && p.Items != nil {
+		if itemType := schemaType(p.Items.Type); itemType != "any" {
+			typ = "array<" + itemType + ">"
+		}
+	}
+	d := paramDoc{
+		Name:        name,
+		Type:        typ,
+		Required:    required,
+		Default:     formatDefault(p.Default),
+		Description: p.Description,
+		EnumValues:  p.Enum,
+		Examples:    p.Examples,
+	}
+	if len(p.Properties) > 0 {
+		d.Nested = extractPropertyDocs(p.Properties, p.Required)
+	}
+	return d
 }
 
 // extractActionEnum returns the `enum` array from the top-level
@@ -177,36 +432,19 @@ func extractRequired(schema json.RawMessage) []string {
 // emit in printToolHelp.
 func extractProperties(schema json.RawMessage) map[string]paramDoc {
 	var doc struct {
-		Properties map[string]struct {
-			Type        interface{} `json:"type"`
-			Description string      `json:"description"`
-			Default     interface{} `json:"default"`
-			Enum        []string    `json:"enum"`
-		} `json:"properties"`
-		Required []string `json:"required"`
+		Properties map[string]schemaProperty `json:"properties"`
+		Required   []string                  `json:"required"`
 	}
 	if err := json.Unmarshal(schema, &doc); err != nil {
 		return nil
 	}
-	if doc.Properties == nil {
+	if len(doc.Properties) == 0 {
 		return nil
 	}
-
-	required := make(map[string]bool, len(doc.Required))
-	for _, r := range doc.Required {
-		required[r] = true
-	}
-
-	out := make(map[string]paramDoc, len(doc.Properties))
-	for name, p := range doc.Properties {
-		out[name] = paramDoc{
-			Name:        name,
-			Type:        schemaType(p.Type),
-			Required:    required[name],
-			Default:     formatDefault(p.Default),
-			Description: p.Description,
-			EnumValues:  p.Enum,
-		}
+	docs := extractPropertyDocs(doc.Properties, doc.Required)
+	out := make(map[string]paramDoc, len(docs))
+	for _, d := range docs {
+		out[d.Name] = d
 	}
 	return out
 }
