@@ -4138,6 +4138,69 @@ expose the two new schemas. Existing `setup --adopt-release` preserves
 production config, plugin/manifest or live activation is modified by source
 implementation or synthetic acceptance.
 
+### 6.23 Activation session monitor (issue #323)
+
+`mpm activation monitor` is a read-only CLI view over the existing activation
+ledger and correspondence tables. It adds no table, daemon, MCP tool, terminal
+multiplexer or activation authority, and it never claims/releases occupancy,
+mutates request/attempt state, or consumes correspondence (no `read_at` /
+`acknowledged_at` write).
+
+```sh
+mpm activation monitor [--once] [--json|-j]
+mpm activation monitor --notify [--json|-j]
+```
+
+- **Session view.** Active scheduler sessions are attempts in
+  `claimed`/`running`; recently completed sessions are terminal attempts
+  (`succeeded`/`failed`/`stale`) started within the recent window (24 hours,
+  at most 20). Each row displays logical agent/target, persisted model and
+  native variant (`effective` → `selected` → `requested` fallback), native
+  session ID, current state, elapsed time since launch, and terminal outcome.
+- **Completion boundary.** Every session row carries
+  `completion_scope: "native_session_outcome_only"` and
+  `commissioned_work_verified: false`. A successful native session outcome is
+  explicitly not proof that commissioned work completed or was verified;
+  durable agent report/review evidence remains the separate proof.
+- **Recent output.** When the existing read-only OpenCode API
+  (`opencode --standalone api session.message.list`) is available, the view
+  may fetch bounded assistant-only output for active sessions (and the latest
+  cached/recent output within a small session cap). User prompts, tool
+  inputs/outputs and diagnostics are never requested/displayed; assistant
+  text and tool-name markers are credential-redacted, control-stripped,
+  UTF-8-safe and byte-bounded before display. Output is never persisted. If
+  the runtime is unavailable or the read fails, the view reports an honest
+  unavailable status without exposing raw runtime output. At most a small
+  bounded number of read-only runtime queries run per refresh; idle monitor
+  state performs no runtime queries.
+- **Incoming agent reports.** Recent correspondence metadata is read from
+  `pigeonhole_messages` for non-`omega`/non-`operator` senders in the recent
+  window (metadata only, body never selected). Subject/reference are redacted
+  and bounded. The monitor never marks messages read or acknowledged.
+- **Notifications.** `--notify` resolves the host `notify-send` executable
+  (never via a shell) and emits bounded notifications for new agent launches,
+  `succeeded` completions, `failed`/`stale` failures, and new incoming agent
+  report metadata. Notification text contains no session output or message
+  body and uses the same redaction/bounds. If `notify-send` is unavailable,
+  the command exits non-zero with a clear diagnostic; a runtime send failure
+  is reported on stderr and does not terminate monitoring.
+- **Immediate detection and reconciliation.** On Linux, event detection uses
+  inotify on the SQLite database directory for `mpm.db`, `-wal`, `-shm` and
+  `-journal` changes. The monitor blocks in `poll(2)` while idle (no polling
+  loop). Startup takes an authoritative baseline snapshot without notifying
+  historical rows. Every filesystem event, `IN_Q_OVERFLOW`, watch
+  invalidation/re-arm and re-open triggers a full authoritative read-only
+  reconcile. Duplicate notifications are suppressed by stable per-attempt /
+  per-message keys (launch, terminal state, report id). `--once` prints one
+  snapshot and exits; `--json` emits a single JSON object (`--once`) or one
+  JSON object per update. `SIGINT`/`SIGTERM` cancels the wait and exits
+  cleanly, closing the inotify/eventfd descriptors.
+
+The monitor uses an existing read-only database handle (`?mode=ro`) and does
+not create a missing database, lock file, workspace state or output file. It
+is local-operator-only CLI and is not registered as an MCP tool or remote
+gateway operation.
+
 ## 7. Core Stability
 
 
@@ -5099,12 +5162,12 @@ scheduler can keep invoking the binary directly.
 
 Top-level commands registered in `cmd/mpm/router.go`. Subcommand surfaces (e.g. `mpm kb memory list`, `mpm ops gc`) are dispatched via `handlers_*.go` and documented manually in the subsections above. Regenerate this block with `go run ./cmd/gen-cli`.
 
-- **`activation`** — Local operator-only bounded activation pilot arming (arm|status|disarm)
+- **`activation`** — Local operator-only bounded activation pilot arming and read-only session monitor (arm|status|disarm|monitor)
 - **`add`** — Persist knowledge (prefix content with '-- ' if it starts with '-')
 - **`assignment`** — Manage assignments (inbox|show|history|deliver|claim|delegate|record-review|handoff|create-project|create-root|record-approval)
 - **`backup`** — Export database to SQL dump (optional path arg)
 - **`blob`** — Blob storage management (gc)
-- **`call`** — Universal tool boundary (JSON): mpm call <tool> [--payload <json>] [--payload-file <path>] | (stdin)
+- **`call`** — Universal tool boundary (JSON): mpm call <tool> [--payload <json>] [--payload-file <path>] | (stdin); mpm call <tool> --help for tool discovery
 - **`capability`** — Manage capabilities (seed, lifecycle, governance)
 - **`cascade`** — Materialize cascade intents
 - **`challenge`** — Flag memory as obsolete; 'list' enumerates challenged rows, 'restore <id>' undoes one (issue #20)

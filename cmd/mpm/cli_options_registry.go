@@ -172,7 +172,7 @@ func init() {
 		"orientation": {"json", "j", "agent", "project", "address", "session-id",
 			"current", "limit", "project-dir"},
 		// Issue #317 local operator activation arming/status/disarm.
-		"activation": {"config", "max-launches", "max-inflight", "min-interval-seconds", "max-queue", "json", "j"},
+		"activation": {"config", "max-launches", "max-inflight", "min-interval-seconds", "max-queue", "json", "j", "notify", "once"},
 		// Continuity 001 PR 2. The vocabulary is the flag registrations
 		// in cmd/mpm/assignment_cmds.go; the drift test derives it
 		// from that source, so the two cannot disagree.
