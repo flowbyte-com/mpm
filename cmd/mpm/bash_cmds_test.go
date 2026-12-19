@@ -252,20 +252,23 @@ func TestBashCLIConcurrentRunsKeepBoundedHistory(t *testing.T) {
 	if out, errOut, code := orientRun(t, ws, nil, "bash", "on", "--json"); code != 0 {
 		t.Fatalf("on rc=%d out=%s err=%s", code, out, errOut)
 	}
-	env := testenv.WithExtra(t, "MPM_WORKSPACE="+ws, "MPM_SCHEDULER_DISABLED=1")
 	const n = 12
+	cmds := make([]*exec.Cmd, n)
+	for i := 0; i < n; i++ {
+		cmd := exec.Command(mpmBin, "bash", "run", "--json", "--", "true")
+		cmd.Env = testenv.WithExtra(t, "MPM_WORKSPACE="+ws, "MPM_SCHEDULER_DISABLED=1")
+		cmds[i] = cmd
+	}
 	var wg sync.WaitGroup
 	errs := make(chan error, n)
-	for i := 0; i < n; i++ {
+	for i := range cmds {
 		wg.Add(1)
-		go func() {
+		go func(cmd *exec.Cmd) {
 			defer wg.Done()
-			cmd := exec.Command(mpmBin, "bash", "run", "--json", "--", "true")
-			cmd.Env = append([]string(nil), env...)
 			if out, err := cmd.CombinedOutput(); err != nil {
 				errs <- fmt.Errorf("%v: %s", err, out)
 			}
-		}()
+		}(cmds[i])
 	}
 	wg.Wait()
 	close(errs)
