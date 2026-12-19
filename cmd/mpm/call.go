@@ -12,6 +12,7 @@ import (
 
 	mpminternal "github.com/flowbyte-com/mpm-core"
 	"github.com/flowbyte-com/mpm-core/tools"
+	"github.com/flowbyte-com/mpm-core/usererror"
 )
 
 // openCallDM returns a freshly-opened workspace DatabaseManager and a
@@ -405,9 +406,7 @@ func handleCallToolHelp(toolName string) int {
 	if printCallRoutedToolHelp(toolName) {
 		return 0
 	}
-	fmt.Fprintf(os.Stderr, "[!] Error: unknown tool %q\n", toolName)
-	fmt.Fprintln(os.Stderr, `Run mpm call mpm_help --payload '{"action":"list"}' to list registered tools.`)
-	return 1
+	return usererror.Error("unknown tool %q — run mpm call mpm_help --payload '{\"action\":\"list\"}' to list registered tools", toolName)
 }
 
 // printCallRoutedToolHelp renders a short help page for a call-routed
