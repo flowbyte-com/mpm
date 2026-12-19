@@ -4040,7 +4040,12 @@ baseline and bound to
 durable in `activation_requests`/`activation_attempts`); admission refuses
 `budget_exhausted` and `queue_full` atomically inside the request transaction
 without writing an epoch/request row, and the claim transaction independently
-refuses a launch past the budget. There is no automatic retry, release or
+refuses a launch past the budget. Dispatch status mirrors that claim fence:
+admission saturation at exactly `requests_admitted == max_total_launches`
+prevents new admission but does not mark the already-admitted last permitted
+launch dispatch-blocked, while queued `budget_exhausted` is reported once
+`launches_performed >= max_total_launches` or `requests_admitted >
+max_total_launches`. There is no automatic retry, release or
 reconcile path beyond the existing fenced scheduler semantics.
 
 #### Per-request model + native-variant selection and migration
@@ -4102,7 +4107,11 @@ The gateway adds only two reviewed operations to its exact allowlist:
   `max_queue`. `admission_barriers`/`admission_barrier` separately report
   what would refuse a NEW request for that target now, including
   `queue_limit` when queued count is at `>= max_queue`, plus policy/target and
-  lifetime budget admission saturation. A queued row whose persisted
+  lifetime budget admission saturation (`requests_admitted >= max_total_launches`).
+  Dispatch `budget_exhausted` uses the claim-fence predicate
+  (`launches_performed >= max_total_launches` or `requests_admitted >
+  max_total_launches`), so budget admission saturation alone is not a false
+  dispatch barrier for the last admitted launch. A queued row whose persisted
   selection is empty (legacy pre-selection row) resolves the current target's
   approved default exactly as the scheduler does; `selection_unavailable` is
   reported only when no valid current target default/pair exists. A backend
