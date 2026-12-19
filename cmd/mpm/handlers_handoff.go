@@ -288,7 +288,11 @@ Examples:
 Notes:
   - Handoffs are write-once. There is no update or restore path.
   - Retention sweep via "mpm gc" handles terminal cleanup.
-  - The mpm call / mpm_handoff MCP path remains available for agents.`)
+  - The mpm call / mpm_handoff MCP path remains available for agents.
+  - For the full mpm_handoff write contract (summary, session_id, state,
+    commitments, open_questions) and valid examples, run:
+      mpm call mpm_handoff --help
+      mpm help mpm_handoff`)
 }
 
 // toolsCall invokes a registered tool handler by name. Thin wrapper
