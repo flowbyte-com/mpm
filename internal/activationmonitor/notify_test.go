@@ -32,8 +32,10 @@ func TestNotifySendSanitizesAndBounds(t *testing.T) {
 	path := writeNotifyScript(t, `printf '%s\n' "$@" > "$MPM_NOTIFY_LOG"`+"\n")
 	n := &NotifySend{Path: path, Timeout: 2 * time.Second}
 	ev := Event{
-		Title: "Agent report from charlie",
-		Body:  `from charlie to omega: sk-1234567890abcdef · Bearer abcdefghijklmnop · {"password":"notifyjsonsecret","token":"notifytoksecret"} · password = "notify spaced secret"`,
+		Kind:      "launch",
+		Agent:     `charlie sk-1234567890abcdef Bearer abcdefghijklmnop`,
+		State:     `running password = "notify spaced secret"`,
+		SessionID: `ses_notify {"password":"notifyjsonsecret","token":"notifytoksecret"}`,
 	}
 	if err := n.Notify(context.Background(), ev); err != nil {
 		t.Fatalf("Notify: %v", err)
@@ -43,11 +45,11 @@ func TestNotifySendSanitizesAndBounds(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := string(raw)
-	if !strings.Contains(got, "MPM Activation Monitor") || !strings.Contains(got, "Agent report from charlie") {
+	if !strings.Contains(got, "MPM Activation Monitor") || !strings.Contains(got, "MPM agent launched: charlie") {
 		t.Fatalf("notify args missing app/title:\n%s", got)
 	}
 	for _, secret := range []string{
-		"sk-1234567890abcdef", "Bearer abcdefghijklmnop",
+		"sk-1234567890abcdef", "abcdefghijklmnop",
 		"notifyjsonsecret", "notifytoksecret", "notify spaced secret",
 	} {
 		if strings.Contains(got, secret) {
@@ -56,6 +58,63 @@ func TestNotifySendSanitizesAndBounds(t *testing.T) {
 	}
 	if !strings.Contains(got, "[REDACTED]") {
 		t.Fatalf("notify body has no redaction marker:\n%s", got)
+	}
+}
+
+func TestNotifySendStructuredMetadataOnly(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "notify.log")
+	t.Setenv("MPM_NOTIFY_LOG", logPath)
+	path := writeNotifyScript(t, `printf '%s\n' "$@" > "$MPM_NOTIFY_LOG"`+"\n")
+	n := &NotifySend{Path: path, Timeout: 2 * time.Second}
+	ev := Event{
+		Kind:      "report",
+		Title:     "FREE_FORM_TITLE_SHOULD_NOT_SEND",
+		Body:      "FREE_FORM_BODY_SHOULD_NOT_SEND subject=subjectsecret reference=https://e.test/x?signature=refsecret",
+		Sender:    "charlie",
+		Recipient: "omega",
+		ReportID:  "msg-report-id-only",
+	}
+	if err := n.Notify(context.Background(), ev); err != nil {
+		t.Fatalf("Notify: %v", err)
+	}
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(raw)
+	if !strings.Contains(got, "Agent report from charlie") ||
+		!strings.Contains(got, "from charlie to omega") {
+		t.Fatalf("structured report metadata missing:\n%s", got)
+	}
+	for _, excluded := range []string{
+		"FREE_FORM_TITLE_SHOULD_NOT_SEND", "FREE_FORM_BODY_SHOULD_NOT_SEND",
+		"subjectsecret", "refsecret", "msg-report-id-only",
+	} {
+		if strings.Contains(got, excluded) {
+			t.Fatalf("notify leaked excluded/free-form data %q:\n%s", excluded, got)
+		}
+	}
+
+	// Unknown/free-form events fail closed to generic structured text.
+	logPath2 := filepath.Join(t.TempDir(), "notify2.log")
+	t.Setenv("MPM_NOTIFY_LOG", logPath2)
+	if err := n.Notify(context.Background(), Event{
+		Kind:  "custom",
+		Title: "UNKNOWN_TITLE secret=titleleak",
+		Body:  "UNKNOWN_BODY subject=bodyleak",
+	}); err != nil {
+		t.Fatalf("Notify unknown: %v", err)
+	}
+	raw2, err := os.ReadFile(logPath2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got2 := string(raw2)
+	if strings.Contains(got2, "UNKNOWN_") || strings.Contains(got2, "titleleak") || strings.Contains(got2, "bodyleak") {
+		t.Fatalf("unknown free-form event leaked:\n%s", got2)
+	}
+	if !strings.Contains(got2, "MPM activation monitor") || !strings.Contains(got2, "activation update") {
+		t.Fatalf("unknown event missing generic fallback:\n%s", got2)
 	}
 }
 

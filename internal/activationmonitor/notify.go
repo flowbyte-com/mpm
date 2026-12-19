@@ -32,8 +32,62 @@ func NewNotifySend() (*NotifySend, error) {
 	return &NotifySend{Path: path, Timeout: 3 * time.Second}, nil
 }
 
-// Notify sends one event. Title/body are sanitized and byte-bounded before
-// the child is started; notify-send output is discarded.
+// notificationPayload builds the desktop notification strictly from
+// structured, safe event metadata. Free-form subject, reference, title/body
+// fields and session output are intentionally excluded.
+func notificationPayload(ev Event) (title, body string) {
+	switch ev.Kind {
+	case "launch", "completion", "failure":
+		verb := "launched"
+		switch ev.Kind {
+		case "completion":
+			verb = "completed"
+		case "failure":
+			verb = "failed"
+		}
+		agent := safeLabel(ev.Agent, 64)
+		title = "MPM agent " + verb + ": " + agent
+		parts := make([]string, 0, 5)
+		if strings.TrimSpace(ev.Agent) != "" {
+			parts = append(parts, "agent="+safeLabel(ev.Agent, 64))
+		}
+		if strings.TrimSpace(ev.State) != "" {
+			parts = append(parts, "state="+safeLabel(ev.State, 32))
+		}
+		if strings.TrimSpace(ev.SessionID) != "" {
+			parts = append(parts, "session="+safeLabel(ev.SessionID, 128))
+		}
+		if ev.Kind == "completion" || ev.Kind == "failure" {
+			parts = append(parts, "completion_scope="+CompletionScopeNativeOnly, "commissioned_work_verified=false")
+		}
+		if len(parts) == 0 {
+			parts = append(parts, "activation state changed")
+		}
+		body = strings.Join(parts, " · ")
+	case "report":
+		sender := safeLabel(ev.Sender, 64)
+		recipient := safeLabel(ev.Recipient, 64)
+		title = "Agent report from " + sender
+		body = "from " + sender + " to " + recipient
+	default:
+		// Unknown/free-form event kinds fail closed to generic structured text.
+		title = "MPM activation monitor"
+		body = "activation update"
+	}
+	sanitizedTitle, _, _ := sanitizeLine(title, 160)
+	sanitizedBody, _, _ := sanitizeText(body, 512, false)
+	if sanitizedTitle == "" {
+		sanitizedTitle = "MPM activation monitor"
+	}
+	if sanitizedBody == "" {
+		sanitizedBody = "activation update"
+	}
+	return sanitizedTitle, sanitizedBody
+}
+
+// Notify sends one structured-metadata event. Free-form Event.Title/Body are
+// ignored; the metadata is sanitized and byte-bounded before the child is
+// started, and notify-send output is discarded.
 func (n *NotifySend) Notify(ctx context.Context, ev Event) error {
 	if n == nil || strings.TrimSpace(n.Path) == "" {
 		return errors.New("desktop notifications unavailable: notify-send is not configured")
@@ -47,11 +101,7 @@ func (n *NotifySend) Notify(ctx context.Context, ev Event) error {
 	}
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	title, _, _ := sanitizeLine(ev.Title, 160)
-	body, _, _ := sanitizeText(ev.Body, 512, true)
-	if title == "" {
-		title = "MPM activation monitor"
-	}
+	title, body := notificationPayload(ev)
 	args := []string{
 		"-a", "MPM Activation Monitor",
 		"-u", "normal",

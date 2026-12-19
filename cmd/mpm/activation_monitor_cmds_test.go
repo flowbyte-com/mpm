@@ -384,8 +384,9 @@ func TestActivationMonitorLiveNotificationsDedupeAndCleanShutdown(t *testing.T) 
 	if strings.Count(log, "Agent report from charlie") != 1 {
 		t.Fatalf("report notification duplicated:\n%s", log)
 	}
-	if strings.Contains(log, "secret report body sentinel") || strings.Contains(log, reportID) {
-		t.Fatalf("report notification leaked body or id-only metadata unexpectedly:\n%s", log)
+	if strings.Contains(log, "secret report body sentinel") || strings.Contains(log, reportID) ||
+		strings.Contains(log, "completion report") {
+		t.Fatalf("report notification leaked free-form body/subject or id-only metadata unexpectedly:\n%s", log)
 	}
 	if strings.Contains(log, "MPM agent launched: alpha") || strings.Contains(log, "ses_cli_baseline") {
 		t.Fatalf("baseline session was notified:\n%s", log)
@@ -395,10 +396,11 @@ func TestActivationMonitorLiveNotificationsDedupeAndCleanShutdown(t *testing.T) 
 	monitorSeedReport(t, db, monitorTestProject, "omega", "alpha", "omega task sentinel", "task body", time.Now().Unix())
 	monitorSeedReport(t, db, monitorTestProject, "charlie", "omega", "second report", "body 2", time.Now().Unix())
 	monitorWaitFor(t, "second report notification", 4*time.Second, func() bool {
-		return strings.Contains(monitorReadFile(notifyLog), "second report")
+		return strings.Count(monitorReadFile(notifyLog), "Agent report from charlie") >= 2
 	})
-	if strings.Contains(monitorReadFile(notifyLog), "omega task sentinel") {
-		t.Fatalf("omega-authored message notified as agent report:\n%s", monitorReadFile(notifyLog))
+	log = monitorReadFile(notifyLog)
+	if strings.Contains(log, "omega task sentinel") || strings.Contains(log, "second report") {
+		t.Fatalf("omega-authored or free-form subject reached notifications:\n%s", log)
 	}
 
 	// Clean shutdown on SIGINT: exit 0 promptly, close stdout.

@@ -360,8 +360,8 @@ func TestActivationMonitorRedactionMatrixCLI(t *testing.T) {
 	// The payload contains literal control escapes only via JSON decoding in
 	// the fake runtime; construct the JSON with actual escape sequences.
 	opencode := monitorWriteFakeOpencode(t, payload)
-	env := monitorOrientEnv(t, ws, "/usr/bin:/bin:/usr/local/go/bin")
-	env = append(env, "MPM_OPENCODE_BIN="+opencode)
+	env := append(testenv.WithExtra(t, "MPM_WORKSPACE="+ws, "MPM_SCHEDULER_DISABLED=1", "MPM_LOG=error"),
+		monitorEnvExtras("/usr/bin:/bin:/usr/local/go/bin", "MPM_OPENCODE_BIN="+opencode)...)
 	secrets := []string{
 		"dXNlcjpwYXNzd29yZA==", "deadbeefsecret", "hunter2secret", "keysecret123",
 		"toksecret456", "my spaced passphrase", "topsecretvalue",
@@ -414,25 +414,117 @@ func TestActivationMonitorNotificationRedactionMatrix(t *testing.T) {
 	})
 
 	db := monitorOpenDB(t, ws)
-	reportID := monitorSeedReport(t, db, monitorTestProject, "charlie", "omega",
-		`{"password":"subjsecret","token":"subjtoken"}`, "body sentinel notify", time.Now().Unix())
+	// Free-form subject/reference contain both review-round credential shapes.
+	reportID := monitorSeedReport(t, db, monitorTestProject,
+		"charlie sk-notifysender123456", "omega token=notifrecipientsecret",
+		`FREE_FORM_SUBJECT_MARKER {"password":"subjsecret","signing_key":"subjsigningsecret"} ?key=subjkeysecret`,
+		"BODY_SENTINEL", time.Now().Unix())
 	if _, err := db.Exec(`UPDATE pigeonhole_messages SET reference=? WHERE id=?`,
-		`{"api_key":"refsecret","token":"reftoken"}`, reportID); err != nil {
+		`FREE_FORM_REF_MARKER https://e.test/x?signature=refsigsecret&X-Amz-Signature=refamzsecret&token=reftokensecret`, reportID); err != nil {
 		t.Fatal(err)
 	}
 	monitorWaitFor(t, "redacted report notification", 4*time.Second, func() bool {
 		return strings.Contains(monitorReadFile(notifyLog), "Agent report from charlie")
 	})
 	log := monitorReadFile(notifyLog)
-	for _, secret := range []string{"subjsecret", "subjtoken", "refsecret", "reftoken", "body sentinel notify"} {
+	for _, secret := range []string{
+		"sk-notifysender123456", "notifrecipientsecret", "subjsecret", "subjsigningsecret",
+		"subjkeysecret", "refsigsecret", "refamzsecret", "reftokensecret",
+		"FREE_FORM_SUBJECT_MARKER", "FREE_FORM_REF_MARKER", "BODY_SENTINEL",
+	} {
 		if strings.Contains(log, secret) {
 			t.Errorf("notification leaked %q:\n%s", secret, log)
 		}
 	}
 	if !strings.Contains(log, "[REDACTED]") {
-		t.Errorf("notification metadata was not redacted:\n%s", log)
+		t.Errorf("structured notification metadata was not sanitized:\n%s", log)
 	}
+
+	// Negative control: ordinary readable structured metadata appears in the
+	// JSON view, while free-form subject/reference stay out of notifications.
+	ordinarySubject := "ordinary status subject"
+	ordinaryRef := "https://example.test/x?page=2"
+	ordinaryID := monitorSeedReport(t, db, monitorTestProject, "bravo", "omega",
+		ordinarySubject, "ordinary body", time.Now().Unix())
+	if _, err := db.Exec(`UPDATE pigeonhole_messages SET reference=? WHERE id=?`,
+		ordinaryRef, ordinaryID); err != nil {
+		t.Fatal(err)
+	}
+	monitorWaitFor(t, "ordinary report notification", 4*time.Second, func() bool {
+		return strings.Contains(monitorReadFile(notifyLog), "Agent report from bravo")
+	})
+	log = monitorReadFile(notifyLog)
+	if !strings.Contains(log, "from bravo to omega") {
+		t.Errorf("ordinary structured notification metadata missing:\n%s", log)
+	}
+	if strings.Contains(log, ordinarySubject) || strings.Contains(log, ordinaryRef) ||
+		strings.Contains(log, "ordinary body") {
+		t.Errorf("free-form report fields reached notification:\n%s", log)
+	}
+	monitorWaitFor(t, "ordinary metadata visible in JSON view", 4*time.Second, func() bool {
+		view := p.lines.text()
+		return strings.Contains(view, ordinarySubject) && strings.Contains(view, ordinaryRef)
+	})
 	if err := p.stop(t, syscall.SIGTERM); err != nil {
 		t.Fatalf("clean SIGTERM: %v\nstderr=%s", err, p.stderr.String())
+	}
+}
+
+func TestActivationMonitorSecondRoundRedactionMatrixCLI(t *testing.T) {
+	if mpmBin == "" {
+		t.Skip("mpm binary not built (see TestMain)")
+	}
+	ws := orientWorkspace(t, monitorTestProject)
+	db := monitorOpenDB(t, ws)
+	now := time.Now().Unix()
+	monitorSeedAttempt(t, db, monitorTestProject, "alpha", "running", "running",
+		"ses_second_round", "provider/redact", "default", now-10)
+	reportID := monitorSeedReport(t, db, monitorTestProject, "charlie", "omega",
+		`ordinary subject {"signing_key":"subjsigningsecret"} ?key=subjquerykeysecret&ok=1`,
+		"body sentinel", now-5)
+	if _, err := db.Exec(`UPDATE pigeonhole_messages SET reference=? WHERE id=?`,
+		`ordinary-ref https://e.test/x?signature=refsigsecret&X-Amz-Signature=refamzsecret&page=2`, reportID); err != nil {
+		t.Fatal(err)
+	}
+	payload := `{"data":[{"type":"user","text":"USER_PROMPT_SENTINEL password=userpromptsecret"},{"type":"assistant","content":[{"type":"text","text":"PLAIN_TEXT_OK\nURLKEY https://e.test/x?key=querykeysecret&ok=1\nURLSIG https://e.test/x?sig=sigsecret123456&ok=1\nURLSIGNATURE https://e.test/x?signature=signaturesecret123456&ok=1\nURLAMZ https://s3.example/x?X-Amz-Signature=amzsigsecret123456&X-Amz-Credential=amzcredsecret\nSIGNING_KEY=signingkeysecret\nENCRYPTION_KEY=encryptionkeysecret\nKEY=plainkeysecret SIG=sigvarbsecret SIGNATURE=signaturevarsecret\nJSON {\"signing_key\":\"jsonsigningkeysecret\",\"signature\":\"jsonsignaturesecret\"}\nFLAG --api-key cliflagsecret --format json\nUSERINFO https://user:userinfopass@example.test/path\nGOOGLE AIzaSyA1234567890abcdefghijklmnopqrstuv\nYAML password: |\n  blockyamlsecret\nORDINARY {\"status\":\"ok\",\"model\":\"provider/model\"} https://example.test/search?q=hello&page=2 --verbose monkey=banana"}]}]}`
+	opencode := monitorWriteFakeOpencode(t, payload)
+	env := append(testenv.WithExtra(t, "MPM_WORKSPACE="+ws, "MPM_SCHEDULER_DISABLED=1", "MPM_LOG=error"),
+		monitorEnvExtras("/usr/bin:/bin:/usr/local/go/bin", "MPM_OPENCODE_BIN="+opencode)...)
+	secrets := []string{
+		"querykeysecret", "sigsecret123456", "signaturesecret123456",
+		"amzsigsecret123456", "amzcredsecret", "signingkeysecret",
+		"encryptionkeysecret", "plainkeysecret", "sigvarbsecret",
+		"signaturevarsecret", "jsonsigningkeysecret", "jsonsignaturesecret",
+		"cliflagsecret", "userinfopass", "AIzaSyA1234567890abcdefghijklmnopqrstuv",
+		"blockyamlsecret", "subjsigningsecret", "subjquerykeysecret",
+		"refsigsecret", "refamzsecret", "userpromptsecret", "USER_PROMPT_SENTINEL",
+	}
+	for _, mode := range []struct {
+		name string
+		args []string
+	}{
+		{"json", []string{"activation", "monitor", "--once", "--json"}},
+		{"human", []string{"activation", "monitor", "--once"}},
+	} {
+		out, errOut, code := orientRun(t, ws, env, mode.args...)
+		if code != 0 {
+			t.Fatalf("monitor %s rc=%d err=%s", mode.name, code, errOut)
+		}
+		if !strings.Contains(out, "[REDACTED]") {
+			t.Errorf("%s output has no redaction marker:\n%s", mode.name, out)
+		}
+		for _, secret := range secrets {
+			if strings.Contains(out, secret) {
+				t.Errorf("%s output leaked %q", mode.name, secret)
+			}
+		}
+		for _, keep := range []string{
+			"PLAIN_TEXT_OK", "provider/model", "https://example.test/search?q=hello",
+			"--format json", "monkey=banana", "ordinary subject", "ordinary-ref", "page=2",
+		} {
+			if !strings.Contains(out, keep) {
+				t.Errorf("%s output lost ordinary readable text %q:\n%s", mode.name, keep, out)
+			}
+		}
 	}
 }

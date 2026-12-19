@@ -443,15 +443,12 @@ func (m *Monitor) collectEvents(snap Snapshot) []Event {
 		if _, seen := m.seen[key]; seen {
 			continue
 		}
-		subject := safeLabel(r.Subject, 160)
-		body := fmt.Sprintf("from %s to %s: %s", safeLabel(r.Sender, 64), safeLabel(r.Recipient, 64), subject)
-		if r.Reference != "" {
-			body += " · ref " + safeLabel(r.Reference, 200)
-		}
+		// Report notifications carry structured sender/recipient metadata only:
+		// free-form subject/reference and message bodies never enter events.
 		push(Event{
 			Key: key, Kind: "report",
 			Title:    "Agent report from " + safeLabel(r.Sender, 64),
-			Body:     body,
+			Body:     "from " + safeLabel(r.Sender, 64) + " to " + safeLabel(r.Recipient, 64),
 			ReportID: r.ID, Sender: r.Sender, Recipient: r.Recipient,
 		})
 	}

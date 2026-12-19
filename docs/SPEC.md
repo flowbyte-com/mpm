@@ -4172,35 +4172,52 @@ mpm activation monitor --notify [--json|-j]
   read fails, the view reports an honest unavailable status without exposing
   raw runtime output. At most a small bounded number of read-only runtime
   queries run per refresh; idle monitor state performs no runtime queries.
-- **Sanitization boundary (consistent across human output, JSON, report
+- **Sanitization boundary (shared across human output, JSON, report
   metadata and desktop notifications).** The shared sanitizer removes complete
   terminal escape sequences (CSI, OSC including OSC 52, DCS/SOS/PM/APC, C1
   and C0 controls), suppresses a line containing unsafe Unicode format
   controls (bidi overrides/isolates, zero-width/BOM and other `Cf` controls),
   and redacts credential-bearing values: authorization/proxy-authorization
-  header values in full (`Basic`/`Digest`/`Bearer`), quoted JSON/quoted shell
-  values (including whitespace-containing values), environment and YAML
-  key/value assignments with sensitive keyword names (`SECRET_VALUE`,
-  `AWS_SECRET_ACCESS_KEY`, `api_key`, `password`, `token`, etc.), URL token
-  query values, private-key blocks, and common bearer/API/GitHub/cloud/chat
-  token shapes. Unquoted sensitive values are suppressed through end of line
-  and malformed/unclosed quoted values fail closed to the line end; the
-  conservative policy may over-redact benign text that looks like a sensitive
-  key/value. **Residual limitation:** this is a bounded, heuristic
-  sanitizer, not a full DLP or content classifier — an unknown or obfuscated
-  credential format in arbitrary free-form assistant prose may not be
+  header values in full (`Basic`/`Digest`/`Bearer`); quoted JSON/shell values
+  including escaped quotes and whitespace-containing values; environment,
+  YAML and JSON assignments whose identifier tokens name credentials
+  (`password`/`passwd`/`passphrase`/`secret`/`token`/`key`/`credential`/
+  `auth`/`authorization`/`cookie`/`bearer`/`sig`/`signature`, including
+  `SIGNING_KEY`/`ENCRYPTION_KEY`/`KEY`/`SIG`/`SIGNATURE`, JSON
+  `signing_key`/`signature`, and unseparated forms such as `SIGNINGKEY`/
+  `APIKEY`/`ENCRYPTIONKEY`); URL query parameters named `key`/`sig`/
+  `signature`/`X-Amz-Signature`/`X-Amz-Credential`/`X-Goog-Signature` (and
+  token/secret/credential shapes); URL userinfo credentials
+  (`scheme://user:password@host`); credential-named CLI flags in
+  space-separated or `=`-joined form (`--api-key ...`); YAML block scalars
+  (`|`/`>`) under credential-like keys; private-key blocks; and common
+  bearer/API/Google (`AIza...`)/GitHub/AWS/chat/JWT token shapes. Unquoted
+  sensitive assignments suppress through end of line, malformed/unclosed
+  quoted values fail closed to the line end, URL query values stop at the
+  query delimiter, and URL userinfo values are suppressed; the conservative
+  policy may over-redact benign text that looks like a sensitive key/value.
+  **Residual limitation:** this is a bounded, heuristic sanitizer, not a full
+  DLP or content classifier and does not provide universal secret detection —
+  an unknown or obfuscated credential, an unkeyed free-form secret, or a
+  non-matching identifier format in arbitrary assistant prose may not be
   recognised. The monitor therefore never reads user prompts/message bodies
-  or raw runtime diagnostics, bounds output tightly, does not persist it, and
-  desktop notifications contain metadata only (no session output or body).
+  or raw runtime diagnostics, bounds output tightly, and does not persist it.
 - **Incoming agent reports.** Recent correspondence metadata is read from
   `pigeonhole_messages` for non-`omega`/non-`operator` senders in the recent
   window (metadata only, body never selected). Subject/reference are sanitized
-  and bounded. The monitor never marks messages read or acknowledged.
+  and bounded for human/JSON views; desktop notifications exclude free-form
+  subject/reference and carry only sanitized sender/recipient structured
+  metadata. The monitor never marks messages read or acknowledged.
 - **Notifications.** `--notify` resolves the host `notify-send` executable
-  (never via a shell) and emits bounded metadata-only notifications for new
-  agent launches, `succeeded` completions, `failed`/`stale` failures, and new
-  incoming agent report metadata. Notification text contains no session
-  output or message body and uses the same sanitization/bounds. If
+  (never via a shell) and emits bounded structured-metadata notifications for
+  new agent launches, `succeeded` completions, `failed`/`stale` failures, and
+  new incoming agent report metadata. Notification payloads are constructed
+  only from structured fields: launch/completion/failure title from the
+  sanitized agent and bounded agent/state/session metadata plus completion
+  boundary literals; report title/body from sanitized sender/recipient only.
+  Free-form subjects, references, arbitrary event title/body text, session
+  output, prompts and message bodies are excluded; unknown event kinds fail
+  closed to generic text. The same shared sanitizer/bounds apply. If
   `notify-send` is unavailable, the command exits non-zero with a clear
   diagnostic; a runtime send failure is reported on stderr and does not
   terminate monitoring.
