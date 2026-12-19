@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	core "github.com/flowbyte-com/mpm-core"
 	"github.com/flowbyte-com/mpm-core/config"
 	oc "github.com/flowbyte-com/mpm-core/opencode"
 	"github.com/flowbyte-com/mpm-core/usererror"
@@ -54,17 +55,17 @@ func handleActivationMonitor(args []string) int {
 		usererror.Error("mpm activation monitor: database unavailable (read-only; database must already exist): %v", err)
 		return 1
 	}
-	defer ro.Close()
 	opts := activationmonitor.Options{
 		Now:          time.Now,
 		OutputReader: newActivationMonitorOutputReader(),
 	}
-	mon, err := activationmonitor.New(ro, opts)
-	if err != nil {
-		usererror.Error("mpm activation monitor: %v", err)
-		return 1
-	}
 	if f.once {
+		defer ro.Close()
+		mon, err := activationmonitor.New(ro, opts)
+		if err != nil {
+			usererror.Error("mpm activation monitor: %v", err)
+			return 1
+		}
 		update, err := mon.Refresh(context.Background())
 		if err != nil {
 			usererror.Error("mpm activation monitor: %v", err)
@@ -81,6 +82,20 @@ func handleActivationMonitor(args []string) int {
 		}
 		return 0
 	}
+	opts.ReopenDB = func() (core.CoreDB, error) {
+		dm, reopenErr := getDBReadOnly()
+		if reopenErr != nil {
+			return nil, reopenErr
+		}
+		return dm, nil
+	}
+	mon, err := activationmonitor.New(ro, opts)
+	if err != nil {
+		ro.Close()
+		usererror.Error("mpm activation monitor: %v", err)
+		return 1
+	}
+	defer mon.Close()
 	var notifier activationmonitor.Notifier
 	if f.notify {
 		n, err := activationmonitor.NewNotifySend()

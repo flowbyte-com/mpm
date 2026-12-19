@@ -7,9 +7,11 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -18,68 +20,158 @@ const inotifyWatchMask = unix.IN_CREATE | unix.IN_MODIFY | unix.IN_CLOSE_WRITE |
 	unix.IN_MOVED_TO | unix.IN_MOVED_FROM | unix.IN_DELETE |
 	unix.IN_DELETE_SELF | unix.IN_MOVE_SELF | unix.IN_ATTRIB
 
-// InotifyWatcher watches the SQLite database directory (DB, WAL, SHM and
-// journal siblings) for database changes. It blocks in poll(2) while idle,
-// consuming no polling CPU, and uses an eventfd solely to wake a cancelled
-// Wait promptly for clean shutdown.
-type InotifyWatcher struct {
-	fd     int
-	wakeFD int
-	dir    string
-	dbBase string
-	mu     sync.Mutex
-	closed bool
+type watchSpec struct {
+	path  string
+	kind  string // "target" (watched database dir) or "ancestor"
+	child string // next path component from ancestor toward the target dir
 }
 
-// NewInotifyWatcher creates a Linux inotify watch for the directory holding
-// dbPath. The database file itself need not be touched; its directory must
-// exist.
+// InotifyWatcher watches the SQLite database directory (DB, WAL, SHM and
+// journal siblings) for database changes. It also maintains a watch on the
+// nearest existing ancestor when the database directory is temporarily
+// absent, so renamed/replaced directories can be re-armed without polling.
+// It blocks in poll(2) while idle, consuming no polling CPU, and uses an
+// eventfd solely to wake a cancelled Wait promptly for clean shutdown.
+type InotifyWatcher struct {
+	fd      int
+	wakeFD  int
+	dir     string
+	dbBase  string
+	mu      sync.Mutex
+	closed  bool
+	watches map[int]watchSpec
+}
+
+// NewInotifyWatcher creates a Linux inotify watch rooted at the directory
+// holding dbPath. Missing directory components are handled by watching the
+// nearest existing ancestor until re-appearance.
 func NewInotifyWatcher(dbPath string) (*InotifyWatcher, error) {
 	if strings.TrimSpace(dbPath) == "" {
 		return nil, errors.New("inotify watcher: database path is empty")
 	}
-	dir := filepath.Dir(dbPath)
-	fd, err := unix.InotifyInit1(unix.IN_CLOEXEC | unix.IN_NONBLOCK)
-	if err != nil {
-		return nil, fmt.Errorf("inotify watcher: initialize: %w", err)
+	dir := filepath.Clean(filepath.Dir(dbPath))
+	if _, err := os.Stat(filepath.Dir(dir)); err != nil && !os.IsNotExist(err) && !errors.Is(err, syscall.ENOTDIR) {
+		return nil, fmt.Errorf("inotify watcher: stat database parent: %w", err)
 	}
 	wakeFD, err := unix.Eventfd(0, unix.EFD_CLOEXEC|unix.EFD_NONBLOCK)
 	if err != nil {
-		_ = unix.Close(fd)
 		return nil, fmt.Errorf("inotify watcher: eventfd: %w", err)
 	}
 	w := &InotifyWatcher{
-		fd: fd, wakeFD: wakeFD, dir: dir, dbBase: filepath.Base(dbPath),
+		fd: -1, wakeFD: wakeFD, dir: dir, dbBase: filepath.Base(dbPath),
+		watches: map[int]watchSpec{},
 	}
-	if err := w.addWatch(); err != nil {
-		_ = w.Close()
+	if err := w.rearm(); err != nil {
+		_ = unix.Close(wakeFD)
 		return nil, err
 	}
 	return w, nil
 }
 
-func (w *InotifyWatcher) addWatch() error {
-	_, err := unix.InotifyAddWatch(w.fd, w.dir, inotifyWatchMask)
-	if err != nil {
-		return fmt.Errorf("inotify watcher: watch %s: %w", w.dir, err)
+func nearestExistingAncestor(target string) (string, string, error) {
+	target = filepath.Clean(target)
+	path := target
+	for {
+		info, err := os.Stat(path)
+		if err == nil && info.IsDir() {
+			rel, rerr := filepath.Rel(path, target)
+			if rerr != nil {
+				return "", "", rerr
+			}
+			if rel == "." || rel == "" {
+				return path, "", nil
+			}
+			parts := strings.Split(rel, string(filepath.Separator))
+			return path, parts[0], nil
+		}
+		if err != nil && !os.IsNotExist(err) && !errors.Is(err, syscall.ENOTDIR) {
+			return "", "", err
+		}
+		parent := filepath.Dir(path)
+		if parent == path {
+			return "", "", fmt.Errorf("no existing directory ancestor for %s", target)
+		}
+		path = parent
 	}
-	return nil
+}
+
+// rearm rebuilds the inotify watch set on a fresh descriptor. It watches the
+// database directory and its parent when present; otherwise it watches the
+// nearest existing ancestor for the next path component needed.
+func (w *InotifyWatcher) rearm() error {
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		newFD, err := unix.InotifyInit1(unix.IN_CLOEXEC | unix.IN_NONBLOCK)
+		if err != nil {
+			return fmt.Errorf("inotify watcher: initialize: %w", err)
+		}
+		watches := map[int]watchSpec{}
+		add := func(path, kind, child string) error {
+			wd, werr := unix.InotifyAddWatch(newFD, path, inotifyWatchMask)
+			if werr != nil {
+				return fmt.Errorf("inotify watcher: watch %s: %w", path, werr)
+			}
+			watches[wd] = watchSpec{path: path, kind: kind, child: child}
+			return nil
+		}
+		if info, statErr := os.Stat(w.dir); statErr == nil && info.IsDir() {
+			err = add(w.dir, "target", "")
+			if err == nil {
+				parent := filepath.Dir(w.dir)
+				if pinfo, perr := os.Stat(parent); perr == nil && pinfo.IsDir() {
+					err = add(parent, "ancestor", filepath.Base(w.dir))
+				}
+			}
+		} else {
+			ancestor, child, aerr := nearestExistingAncestor(w.dir)
+			if aerr != nil {
+				err = fmt.Errorf("inotify watcher: locate ancestor: %w", aerr)
+			} else {
+				err = add(ancestor, "ancestor", child)
+			}
+		}
+		if err != nil {
+			_ = unix.Close(newFD)
+			lastErr = err
+			if attempt < 2 {
+				continue // a concurrent rename may have raced the stat/add
+			}
+			return fmt.Errorf("inotify watcher: arm: %w", lastErr)
+		}
+		w.mu.Lock()
+		old := w.fd
+		w.fd = newFD
+		w.watches = watches
+		closed := w.closed
+		w.mu.Unlock()
+		if closed {
+			_ = unix.Close(newFD)
+			return errors.New("inotify watcher: closed")
+		}
+		if old >= 0 {
+			_ = unix.Close(old)
+		}
+		return nil
+	}
+	return fmt.Errorf("inotify watcher: arm: %w", lastErr)
 }
 
 func (w *InotifyWatcher) relevantName(name string) bool {
 	if name == "" {
-		return true
+		return false
 	}
 	name = strings.TrimRight(name, "\x00")
-	if name == w.dbBase || name == w.dbBase+"-wal" ||
-		name == w.dbBase+"-shm" || name == w.dbBase+"-journal" {
+	switch name {
+	case w.dbBase, w.dbBase + "-wal", w.dbBase + "-shm", w.dbBase + "-journal",
+		w.dbBase + ".lock", w.dbBase + ".schema-init.lock":
 		return true
 	}
 	return false
 }
 
 // Wait blocks in poll(2) until a relevant database-directory event, a
-// cancellation, or an inotify overflow/watch invalidation occurs.
+// cancellation, an inotify overflow, or a watched path/directory change
+// requires re-arming.
 func (w *InotifyWatcher) Wait(ctx context.Context) (Change, error) {
 	if w == nil {
 		return Change{}, errors.New("inotify watcher: nil watcher")
@@ -97,8 +189,15 @@ func (w *InotifyWatcher) Wait(ctx context.Context) (Change, error) {
 		if err := ctx.Err(); err != nil {
 			return Change{}, err
 		}
+		w.mu.Lock()
+		fd := w.fd
+		closed := w.closed
+		w.mu.Unlock()
+		if closed || fd < 0 {
+			return Change{}, errors.New("inotify watcher: closed")
+		}
 		fds := []unix.PollFd{
-			{Fd: int32(w.fd), Events: unix.POLLIN},
+			{Fd: int32(fd), Events: unix.POLLIN},
 			{Fd: int32(w.wakeFD), Events: unix.POLLIN},
 		}
 		n, err := unix.Poll(fds, -1)
@@ -126,7 +225,7 @@ func (w *InotifyWatcher) Wait(ctx context.Context) (Change, error) {
 		if fds[0].Revents&unix.POLLIN == 0 && fds[0].Revents&(unix.POLLERR|unix.POLLHUP) != 0 {
 			return Change{}, errors.New("inotify watcher: descriptor reported an error")
 		}
-		change, ok, err := w.readEvents(buf)
+		change, ok, err := w.readEvents(fd, buf)
 		if err != nil {
 			return Change{}, err
 		}
@@ -136,15 +235,15 @@ func (w *InotifyWatcher) Wait(ctx context.Context) (Change, error) {
 	}
 }
 
-func (w *InotifyWatcher) readEvents(buf []byte) (Change, bool, error) {
+func (w *InotifyWatcher) readEvents(fd int, buf []byte) (Change, bool, error) {
 	var (
-		relevant bool
-		missed   bool
-		reason   string
-		rearm    bool
+		overflow        bool
+		targetInvalid   bool
+		ancestorChanged bool
+		dbChanged       bool
 	)
 	for {
-		n, err := unix.Read(w.fd, buf)
+		n, err := unix.Read(fd, buf)
 		if err != nil {
 			if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
 				break
@@ -159,46 +258,64 @@ func (w *InotifyWatcher) readEvents(buf []byte) (Change, bool, error) {
 		}
 		offset := 0
 		for offset+16 <= n {
+			wd := int(int32(binary.LittleEndian.Uint32(buf[offset : offset+4])))
 			mask := binary.LittleEndian.Uint32(buf[offset+4 : offset+8])
 			nameLen := int(binary.LittleEndian.Uint32(buf[offset+12 : offset+16]))
 			if 16+nameLen > n-offset || nameLen < 0 {
 				return Change{}, false, errors.New("inotify watcher: malformed event")
 			}
-			name := string(buf[offset+16 : offset+16+nameLen])
+			name := strings.TrimRight(string(buf[offset+16:offset+16+nameLen]), "\x00")
 			offset += 16 + nameLen
 
 			if mask&unix.IN_Q_OVERFLOW != 0 {
-				missed = true
-				reason = "inotify_queue_overflow"
+				overflow = true
 				continue
 			}
-			if mask&unix.IN_IGNORED != 0 {
-				missed = true
-				reason = "inotify_watch_invalidated"
-				rearm = true
+			spec, ok := w.watches[wd]
+			if !ok {
+				// A stale descriptor from an old watch set: re-arm to avoid
+				// silently relying on an obsolete watch.
+				targetInvalid = true
 				continue
 			}
-			if mask&(unix.IN_DELETE_SELF|unix.IN_MOVE_SELF) != 0 {
-				missed = true
-				reason = "inotify_watch_self_changed"
-				rearm = true
-				continue
-			}
-			if w.relevantName(name) &&
-				mask&(inotifyWatchMask|unix.IN_Q_OVERFLOW) != 0 {
-				relevant = true
+			switch spec.kind {
+			case "target":
+				if mask&(unix.IN_IGNORED|unix.IN_DELETE_SELF|unix.IN_MOVE_SELF) != 0 {
+					targetInvalid = true
+					continue
+				}
+				if w.relevantName(name) && mask&inotifyWatchMask != 0 {
+					dbChanged = true
+				}
+			case "ancestor":
+				if mask&(unix.IN_IGNORED|unix.IN_DELETE_SELF|unix.IN_MOVE_SELF) != 0 {
+					ancestorChanged = true
+					continue
+				}
+				if spec.child != "" && name == spec.child &&
+					mask&(unix.IN_CREATE|unix.IN_DELETE|unix.IN_MOVED_TO|unix.IN_MOVED_FROM|unix.IN_ATTRIB|unix.IN_CLOSE_WRITE|unix.IN_MODIFY) != 0 {
+					ancestorChanged = true
+				}
 			}
 		}
 	}
-	if rearm {
-		if err := w.addWatch(); err != nil {
+	if overflow {
+		if err := w.rearm(); err != nil {
 			return Change{}, false, err
 		}
+		return Change{Missed: true, Reason: "inotify_queue_overflow"}, true, nil
 	}
-	if missed {
+	if targetInvalid || ancestorChanged {
+		reason := "inotify_watch_invalidated"
+		if ancestorChanged && !targetInvalid {
+			reason = "inotify_target_path_changed"
+		}
+		if err := w.rearm(); err != nil {
+			return Change{}, false, err
+		}
 		return Change{Missed: true, Reason: reason}, true, nil
 	}
-	if relevant {
+	if dbChanged {
 		return Change{Reason: "database_changed"}, true, nil
 	}
 	return Change{}, false, nil

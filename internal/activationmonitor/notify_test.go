@@ -33,7 +33,7 @@ func TestNotifySendSanitizesAndBounds(t *testing.T) {
 	n := &NotifySend{Path: path, Timeout: 2 * time.Second}
 	ev := Event{
 		Title: "Agent report from charlie",
-		Body:  "from charlie to omega: sk-1234567890abcdef · Bearer abcdefghijklmnop",
+		Body:  `from charlie to omega: sk-1234567890abcdef · Bearer abcdefghijklmnop · {"password":"notifyjsonsecret","token":"notifytoksecret"} · password = "notify spaced secret"`,
 	}
 	if err := n.Notify(context.Background(), ev); err != nil {
 		t.Fatalf("Notify: %v", err)
@@ -46,9 +46,16 @@ func TestNotifySendSanitizesAndBounds(t *testing.T) {
 	if !strings.Contains(got, "MPM Activation Monitor") || !strings.Contains(got, "Agent report from charlie") {
 		t.Fatalf("notify args missing app/title:\n%s", got)
 	}
-	if strings.Contains(got, "sk-1234567890abcdef") || strings.Contains(got, "Bearer abcdefghijklmnop") ||
-		!strings.Contains(got, "[REDACTED]") {
-		t.Fatalf("notify body not redacted:\n%s", got)
+	for _, secret := range []string{
+		"sk-1234567890abcdef", "Bearer abcdefghijklmnop",
+		"notifyjsonsecret", "notifytoksecret", "notify spaced secret",
+	} {
+		if strings.Contains(got, secret) {
+			t.Fatalf("notify body leaked %q:\n%s", secret, got)
+		}
+	}
+	if !strings.Contains(got, "[REDACTED]") {
+		t.Fatalf("notify body has no redaction marker:\n%s", got)
 	}
 }
 

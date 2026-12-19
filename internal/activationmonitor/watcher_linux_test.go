@@ -85,8 +85,19 @@ func TestInotifyWatcherCancelAndClose(t *testing.T) {
 	if _, err := NewInotifyWatcher(""); err == nil {
 		t.Fatal("empty database path accepted")
 	}
-	if _, err := NewInotifyWatcher(filepath.Join(t.TempDir(), "missing", "mpm.db")); err == nil {
-		t.Fatal("missing watch directory accepted")
+	// A missing database directory is watched through its nearest existing
+	// ancestor so it can be recovered when recreated. Closing it must not
+	// create any missing directory/files.
+	missingDir := filepath.Join(t.TempDir(), "missing", "src", "db")
+	wm, err := NewInotifyWatcher(filepath.Join(missingDir, "mpm.db"))
+	if err != nil {
+		t.Fatalf("missing watch directory should watch nearest ancestor: %v", err)
+	}
+	if err := wm.Close(); err != nil {
+		t.Fatalf("close missing-dir watcher: %v", err)
+	}
+	if _, err := os.Stat(missingDir); !os.IsNotExist(err) {
+		t.Fatalf("watcher created missing directory: %v", err)
 	}
 }
 
@@ -106,7 +117,7 @@ func TestInotifyWatcherOverflowIsMissedEvent(t *testing.T) {
 	}
 	_ = wf.Close()
 	w := &InotifyWatcher{fd: int(rf.Fd()), wakeFD: -1}
-	ch, ok, err := w.readEvents(make([]byte, 4096))
+	ch, ok, err := w.readEvents(int(rf.Fd()), make([]byte, 4096))
 	if err != nil || !ok {
 		t.Fatalf("readEvents overflow ok=%v err=%v", ok, err)
 	}

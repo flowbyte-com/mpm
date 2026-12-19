@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -40,6 +41,13 @@ const (
 	OutputSourceLabel         = "opencode session.message.list (assistant-only, redacted, bounded)"
 )
 
+// ErrDatabaseUnavailable reports that the authoritative database path is
+// temporarily absent (for example during watched-directory replacement) or
+// could not be re-opened read-only. Live callers may keep their event watch
+// active and retry on the next filesystem event rather than reporting stale
+// rows from an unlinked handle.
+var ErrDatabaseUnavailable = errors.New("activation monitor: authoritative database unavailable")
+
 // OutputReader is the existing read-only OpenCode message-stream mechanism.
 // *opencode.Inspector satisfies it. Implementations must not launch a
 // session or mutate the host store.
@@ -59,6 +67,10 @@ type Options struct {
 	OutputMaxBytes        int
 	OutputReader          OutputReader
 	Now                   func() time.Time
+	// ReopenDB re-opens the authoritative database read-only after the file
+	// identity is replaced or its path disappears and reappears. Nil keeps
+	// the supplied handle fixed (unit fixtures / --once).
+	ReopenDB func() (core.CoreDB, error)
 }
 
 func (o Options) normalized() Options {
@@ -182,6 +194,8 @@ type outputCacheEntry struct {
 // Monitor reconciles the read-only view and deduplicates event notifications.
 type Monitor struct {
 	db          core.CoreDB
+	dbPath      string
+	dbInfo      os.FileInfo
 	opts        Options
 	seen        map[string]struct{}
 	outputCache map[string]outputCacheEntry
@@ -196,21 +210,116 @@ func New(db core.CoreDB, opts Options) (*Monitor, error) {
 	if db == nil || db.SQLDB() == nil {
 		return nil, errors.New("activation monitor: database is required")
 	}
-	return &Monitor{
+	m := &Monitor{
 		db:          db,
+		dbPath:      db.DBPath(),
 		opts:        opts.normalized(),
 		seen:        map[string]struct{}{},
 		outputCache: map[string]outputCacheEntry{},
-	}, nil
+	}
+	if m.opts.ReopenDB != nil && m.dbPath != "" {
+		if info, err := os.Stat(m.dbPath); err == nil {
+			m.dbInfo = info
+		}
+	}
+	return m, nil
+}
+
+// Close releases the currently held read-only database handle. It is safe to
+// call multiple times and does not touch any files.
+func (m *Monitor) Close() error {
+	if m == nil || m.db == nil {
+		return nil
+	}
+	err := m.db.Close()
+	m.db = nil
+	m.dbInfo = nil
+	return err
+}
+
+func (m *Monitor) dropDatabase() {
+	if m.db != nil {
+		_ = m.db.Close()
+		m.db = nil
+	}
+	m.dbInfo = nil
+	m.outputCache = map[string]outputCacheEntry{}
+}
+
+// ensureDatabase verifies the authoritative path still refers to the same
+// regular file as the held read-only handle. On atomic replacement or
+// disappearance it closes the stale handle (never silently reads the old
+// unlinked inode) and re-opens read-only when ReopenDB is configured.
+func (m *Monitor) ensureDatabase() error {
+	if m.opts.ReopenDB == nil {
+		if m.db == nil || m.db.SQLDB() == nil {
+			return fmt.Errorf("%w: database handle is unavailable", ErrDatabaseUnavailable)
+		}
+		return nil
+	}
+	if m.dbPath == "" {
+		return fmt.Errorf("%w: database path is unknown", ErrDatabaseUnavailable)
+	}
+	info, err := os.Stat(m.dbPath)
+	if err != nil {
+		m.dropDatabase()
+		return fmt.Errorf("%w: %s: %v", ErrDatabaseUnavailable, m.dbPath, err)
+	}
+	if !info.Mode().IsRegular() {
+		m.dropDatabase()
+		return fmt.Errorf("%w: %s is not a regular database file", ErrDatabaseUnavailable, m.dbPath)
+	}
+	if m.db != nil && m.dbInfo != nil && os.SameFile(m.dbInfo, info) && m.db.SQLDB() != nil {
+		return nil
+	}
+	m.dropDatabase()
+	newDB, err := m.opts.ReopenDB()
+	if err != nil {
+		return fmt.Errorf("%w: re-open read-only database: %v", ErrDatabaseUnavailable, err)
+	}
+	if newDB == nil || newDB.SQLDB() == nil {
+		if newDB != nil {
+			_ = newDB.Close()
+		}
+		return fmt.Errorf("%w: re-open returned no database handle", ErrDatabaseUnavailable)
+	}
+	openedInfo, statErr := os.Stat(m.dbPath)
+	if statErr != nil || !os.SameFile(info, openedInfo) {
+		// The path changed again while we were opening it. Fail closed for
+		// this event; the watch will report the next change and retry.
+		_ = newDB.Close()
+		return fmt.Errorf("%w: database path changed during re-open", ErrDatabaseUnavailable)
+	}
+	m.db = newDB
+	m.dbPath = newDB.DBPath()
+	m.dbInfo = openedInfo
+	return nil
 }
 
 // Snapshot builds the current read-only view without modifying dedupe state.
 func (m *Monitor) Snapshot(ctx context.Context) (Snapshot, error) {
-	if m == nil || m.db == nil {
+	if m == nil {
 		return Snapshot{}, errors.New("activation monitor: monitor is not configured")
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	snap, err := m.snapshotOnce(ctx)
+	if err == nil || m.opts.ReopenDB == nil || errors.Is(err, ErrDatabaseUnavailable) || ctx.Err() != nil {
+		return snap, err
+	}
+	// A query failed on the current handle. If the path was replaced or the
+	// handle became stale, force one read-only re-open and retry once.
+	m.dropDatabase()
+	if reopenErr := m.ensureDatabase(); reopenErr != nil {
+		return Snapshot{}, reopenErr
+	}
+	return m.snapshotOnce(ctx)
+}
+
+func (m *Monitor) snapshotOnce(ctx context.Context) (Snapshot, error) {
+	if err := m.ensureDatabase(); err != nil {
+		return Snapshot{}, err
 	}
 	now := m.opts.Now().UTC()
 	active, recent, err := m.querySessions(ctx, now)
@@ -451,10 +560,18 @@ func (m *Monitor) querySessions(ctx context.Context, now time.Time) ([]SessionVi
 			&reqModel, &reqVariant, &reqSelModel, &reqSelVariant, &reqEffModel, &reqEffVariant); err != nil {
 			return nil, nil, fmt.Errorf("activation monitor: scan session: %w", err)
 		}
-		v.MessageID = messageID
-		v.Model = firstNonEmpty(attEffModel, reqEffModel, attModel, reqSelModel, reqModel)
-		v.ModelVariant = firstNonEmpty(attEffVariant, reqEffVariant, attVariant, reqSelVariant, reqVariant)
-		v.Active = v.State == "claimed" || v.State == "running"
+		rawState, rawRequestState := v.State, v.RequestState
+		v.MessageID = sanitizeMetadata(messageID, 64)
+		v.AttemptID = sanitizeMetadata(v.AttemptID, 64)
+		v.RequestID = sanitizeMetadata(v.RequestID, 64)
+		v.ProjectID = sanitizeMetadata(v.ProjectID, 64)
+		v.Agent = sanitizeMetadata(v.Agent, 64)
+		v.Model = sanitizeMetadata(firstNonEmpty(attEffModel, reqEffModel, attModel, reqSelModel, reqModel), 256)
+		v.ModelVariant = sanitizeMetadata(firstNonEmpty(attEffVariant, reqEffVariant, attVariant, reqSelVariant, reqVariant), 64)
+		v.NativeSessionID = sanitizeMetadata(v.NativeSessionID, 128)
+		v.State = sanitizeMetadata(rawState, 32)
+		v.RequestState = sanitizeMetadata(rawRequestState, 32)
+		v.Active = rawState == "claimed" || rawState == "running"
 		v.Terminal = !v.Active
 		v.NativeSessionTerminal = v.Terminal
 		v.CompletionScope = CompletionScopeNativeOnly
@@ -512,13 +629,18 @@ func (m *Monitor) queryReports(ctx context.Context, now time.Time) ([]AgentRepor
 			&r.Subject, &r.Reference, &r.ReplyTo, &r.CreatedAt); err != nil {
 			return nil, fmt.Errorf("activation monitor: scan report: %w", err)
 		}
-		// Only metadata is retained. Subjects/references are redacted and
-		// bounded before display; message bodies are never selected.
-		subject, _, _ := sanitizeLine(r.Subject, 160)
-		r.Subject = subject
+		// Only metadata is retained. Every displayed string is sanitized and
+		// bounded; message bodies are never selected.
+		r.ID = sanitizeMetadata(r.ID, 64)
+		r.ProjectID = sanitizeMetadata(r.ProjectID, 64)
+		r.Sender = sanitizeMetadata(r.Sender, 64)
+		r.Recipient = sanitizeMetadata(r.Recipient, 64)
+		r.Subject = sanitizeMetadata(r.Subject, 160)
 		if r.Reference != "" {
-			ref, _, _ := sanitizeLine(r.Reference, 256)
-			r.Reference = ref
+			r.Reference = sanitizeMetadata(r.Reference, 256)
+		}
+		if r.ReplyTo != "" {
+			r.ReplyTo = sanitizeMetadata(r.ReplyTo, 64)
 		}
 		r.ElapsedSeconds = elapsedSeconds(now, r.CreatedAt)
 		r.Elapsed = formatElapsed(r.ElapsedSeconds)

@@ -48,6 +48,7 @@ func (m *Monitor) Run(ctx context.Context, source EventSource, opts RunOptions) 
 	if err := writeUpdate(opts.Out, update, opts.JSON); err != nil {
 		return fmt.Errorf("activation monitor: render: %w", err)
 	}
+	unavailableWarned := false
 	for {
 		change, waitErr := source.Wait(ctx)
 		if ctx.Err() != nil {
@@ -65,8 +66,16 @@ func (m *Monitor) Run(ctx context.Context, source EventSource, opts RunOptions) 
 			if ctx.Err() != nil {
 				return nil
 			}
+			if errors.Is(err, ErrDatabaseUnavailable) {
+				if !unavailableWarned {
+					fmt.Fprintf(opts.ErrOut, "activation monitor: %v; waiting for the authoritative database to reappear\n", err)
+					unavailableWarned = true
+				}
+				continue
+			}
 			return fmt.Errorf("activation monitor: reconcile: %w", err)
 		}
+		unavailableWarned = false
 		if opts.Notify && opts.Notifier != nil {
 			for _, ev := range update.Events {
 				if err := opts.Notifier.Notify(ctx, ev); err != nil {

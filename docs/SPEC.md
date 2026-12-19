@@ -4167,39 +4167,69 @@ mpm activation monitor --notify [--json|-j]
   may fetch bounded assistant-only output for active sessions (and the latest
   cached/recent output within a small session cap). User prompts, tool
   inputs/outputs and diagnostics are never requested/displayed; assistant
-  text and tool-name markers are credential-redacted, control-stripped,
-  UTF-8-safe and byte-bounded before display. Output is never persisted. If
-  the runtime is unavailable or the read fails, the view reports an honest
-  unavailable status without exposing raw runtime output. At most a small
-  bounded number of read-only runtime queries run per refresh; idle monitor
-  state performs no runtime queries.
+  text and tool-name markers are sanitized, UTF-8-safe and byte-bounded before
+  display. Output is never persisted. If the runtime is unavailable or the
+  read fails, the view reports an honest unavailable status without exposing
+  raw runtime output. At most a small bounded number of read-only runtime
+  queries run per refresh; idle monitor state performs no runtime queries.
+- **Sanitization boundary (consistent across human output, JSON, report
+  metadata and desktop notifications).** The shared sanitizer removes complete
+  terminal escape sequences (CSI, OSC including OSC 52, DCS/SOS/PM/APC, C1
+  and C0 controls), suppresses a line containing unsafe Unicode format
+  controls (bidi overrides/isolates, zero-width/BOM and other `Cf` controls),
+  and redacts credential-bearing values: authorization/proxy-authorization
+  header values in full (`Basic`/`Digest`/`Bearer`), quoted JSON/quoted shell
+  values (including whitespace-containing values), environment and YAML
+  key/value assignments with sensitive keyword names (`SECRET_VALUE`,
+  `AWS_SECRET_ACCESS_KEY`, `api_key`, `password`, `token`, etc.), URL token
+  query values, private-key blocks, and common bearer/API/GitHub/cloud/chat
+  token shapes. Unquoted sensitive values are suppressed through end of line
+  and malformed/unclosed quoted values fail closed to the line end; the
+  conservative policy may over-redact benign text that looks like a sensitive
+  key/value. **Residual limitation:** this is a bounded, heuristic
+  sanitizer, not a full DLP or content classifier — an unknown or obfuscated
+  credential format in arbitrary free-form assistant prose may not be
+  recognised. The monitor therefore never reads user prompts/message bodies
+  or raw runtime diagnostics, bounds output tightly, does not persist it, and
+  desktop notifications contain metadata only (no session output or body).
 - **Incoming agent reports.** Recent correspondence metadata is read from
   `pigeonhole_messages` for non-`omega`/non-`operator` senders in the recent
-  window (metadata only, body never selected). Subject/reference are redacted
+  window (metadata only, body never selected). Subject/reference are sanitized
   and bounded. The monitor never marks messages read or acknowledged.
 - **Notifications.** `--notify` resolves the host `notify-send` executable
-  (never via a shell) and emits bounded notifications for new agent launches,
-  `succeeded` completions, `failed`/`stale` failures, and new incoming agent
-  report metadata. Notification text contains no session output or message
-  body and uses the same redaction/bounds. If `notify-send` is unavailable,
-  the command exits non-zero with a clear diagnostic; a runtime send failure
-  is reported on stderr and does not terminate monitoring.
-- **Immediate detection and reconciliation.** On Linux, event detection uses
-  inotify on the SQLite database directory for `mpm.db`, `-wal`, `-shm` and
-  `-journal` changes. The monitor blocks in `poll(2)` while idle (no polling
-  loop). Startup takes an authoritative baseline snapshot without notifying
+  (never via a shell) and emits bounded metadata-only notifications for new
+  agent launches, `succeeded` completions, `failed`/`stale` failures, and new
+  incoming agent report metadata. Notification text contains no session
+  output or message body and uses the same sanitization/bounds. If
+  `notify-send` is unavailable, the command exits non-zero with a clear
+  diagnostic; a runtime send failure is reported on stderr and does not
+  terminate monitoring.
+- **Immediate detection and recovery.** On Linux, event detection uses inotify
+  on the SQLite database directory for `mpm.db`, `-wal`, `-shm` and `-journal`
+  changes. The monitor blocks in `poll(2)` while idle (no polling loop).
+  Startup takes an authoritative baseline snapshot without notifying
   historical rows. Every filesystem event, `IN_Q_OVERFLOW`, watch
-  invalidation/re-arm and re-open triggers a full authoritative read-only
-  reconcile. Duplicate notifications are suppressed by stable per-attempt /
-  per-message keys (launch, terminal state, report id). `--once` prints one
-  snapshot and exits; `--json` emits a single JSON object (`--once`) or one
-  JSON object per update. `SIGINT`/`SIGTERM` cancels the wait and exits
-  cleanly, closing the inotify/eventfd descriptors.
+  invalidation/re-arm and database re-open triggers a full authoritative
+  read-only reconcile. The monitor tracks the authoritative database file
+  identity; on atomic replacement it closes the stale handle (never silently
+  querying an unlinked inode), re-opens read-only through the existing
+  maintenance-lock constructor and reconciles the new state. If the watched
+  directory disappears, the stale handle is closed, no stale rows are shown,
+  and the watcher blocks on the nearest existing ancestor (no busy loop and no
+  directory/database creation) until the directory/database reappears; watches
+  are re-established and the re-opened database is reconciled. Duplicate
+  notifications are suppressed by stable per-attempt / per-message keys
+  (launch, terminal state, report id) retained across reconnects. `--once`
+  prints one snapshot and exits; `--json` emits a single JSON object
+  (`--once`) or one JSON object per update. `SIGINT`/`SIGTERM` cancels the
+  wait and exits cleanly, closing the inotify/eventfd descriptors.
 
-The monitor uses an existing read-only database handle (`?mode=ro`) and does
-not create a missing database, lock file, workspace state or output file. It
-is local-operator-only CLI and is not registered as an MCP tool or remote
-gateway operation.
+The monitor uses existing read-only database handles (`?mode=ro`) and does not
+create a missing database, lock file, workspace state or output file. A
+missing/unreopenable path is reported as a clear unavailable diagnostic and
+the live monitor waits for authoritative reappearance rather than reading a
+stale inode. It is local-operator-only CLI and is not registered as an MCP
+tool or remote gateway operation.
 
 ## 7. Core Stability
 
