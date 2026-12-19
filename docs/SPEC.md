@@ -77,6 +77,7 @@ Every section is self-contained enough to read in isolation. This document is th
    - 6.20 [Workspace-derived project addressing](#620-workspace-derived-project-addressing)
    - 6.21 [Gateway consolidation (issue #315)](#621-gateway-consolidation-issue-315)
    - 6.22 [Bounded Omega remote activation (issue #317)](#622-bounded-omega-remote-activation-issue-317)
+   - 6.24 [Local-only mpm bash runner and bounded history (issue #325)](#624-local-only-mpm-bash-runner-and-bounded-history-issue-325)
 7. [Core Stability](#7-core-stability)
 8. [CLI Reference](#8-cli-reference)
 9. [Runtime Services](#9-runtime-services)
@@ -4248,6 +4249,84 @@ the live monitor waits for authoritative reappearance rather than reading a
 stale inode. It is local-operator-only CLI and is not registered as an MCP
 tool or remote gateway operation.
 
+### 6.24 Local-only mpm bash runner and bounded history (issue #325)
+
+`mpm bash` is a local operator-only CLI family, disabled by default and not
+registered in the tool registry, MCP server, gateway or any remote execution
+surface. It runs commands with the invoking local user's authority and never
+elevates privileges (it refuses when real/effective uid or gid differ and
+refuses setuid/setgid shell executables; there is no sudo/su path). It is not
+a security sandbox and does not claim filesystem, network or process
+isolation beyond process-group cleanup.
+
+```sh
+mpm bash run [--timeout <duration>] [--max-output <bytes>] [--cwd <path>] \
+             [--json|-j] [--] <bash command> [args...]
+mpm bash history [--limit N] [--json|-j]
+mpm bash status [--json|-j]
+mpm bash on [--json|-j]
+mpm bash off [--json|-j]
+```
+
+- **Local controls and default off.** Missing state means disabled. `on`
+  and `off` atomically update the workspace-private state file; corrupt or
+  insecure state fails closed (disabled for execution, error on status).
+  State lives under the workspace's private `bash` directory (0700), file
+  mode 0600. There is no remote, MCP or gateway control.
+- **Execution bounds.** `run` passes the joined remaining command text to
+  `bash -c` in a new process group. Timeout defaults to 30 seconds and is
+  bounded to 1 hour (1ms..1h); combined stdout+stderr display is bounded
+  (default 65536 bytes, hard cap 1048576 bytes) and excess output is
+  discarded with an explicit truncation notice. Child stdout/stderr are
+  streamed only in human mode; `--json` returns structured metadata and does
+  not forward raw output. A timeout or cancellation (SIGINT/SIGTERM) sends
+  SIGTERM to the process group, then bounds pipe draining with a short
+  WaitDelay and force-terminates remaining group members; leftover group
+  members are also killed after command exit so descendants do not outlive
+  the attempt. `run` exits `0` on success, the child exit status on failure,
+  `124` on timeout, `130` on cancellation, `127` when the shell cannot start,
+  and `1` for refusals or audit failures.
+- **Bounded private history.** The newest 1000 attempts are retained
+  (older records are trimmed on write) in a private workspace JSON file
+  (directory 0700, file 0600). Entries cover refusals, failures, timeouts,
+  cancellations and successes with UTC timestamps (`started_at` /
+  `started_at_rfc3339`, `completed_at` / `completed_at_rfc3339`),
+  `duration_ms`, `outcome`, optional child `exit_code` and reason, and the
+  sanitized/redacted command string bounded to 2048 bytes. A running
+  placeholder is persisted before execution and updated on completion; a
+  crash may leave an honest `running` record. Child stdout/stderr,
+  environment and working-directory paths are never retained in history.
+- **Sanitize before persistence.** Command text is sanitized through the
+  shared conservative credential/terminal-control sanitizer before any
+  history write: terminal escape/control sequences are stripped, known
+  credential shapes (environment/JSON/YAML/URL/header/CLI-option/private-key
+  forms) are redacted, malformed or unterminated sensitive values are
+  suppressed through the line end, and the result is UTF-8-safely bounded.
+  **Residual limitation:** this is a heuristic sanitizer, not a full DLP
+  classifier; unknown or obfuscated secrets or non-matching free-form text
+  may not be recognized and the conservative rules may over-redact benign
+  text. History also re-sanitizes on read/display. No raw output is stored,
+  so accidental output secrets cannot enter history. The sanitizer governs
+  persisted history only; the raw command is still passed to bash for local
+  execution and may be visible to local OS process inspection as with any
+  local shell command.
+- **Permission, concurrency and audit failure.** History and state files are
+  verified as regular non-symlink files owned by the current user with no
+  group/other permissions; wider modes, ownership mismatches, symlinks or
+  corrupt JSON fail closed. Writers hold an exclusive kernel `flock` on a
+  0600 lock file plus an in-process mutex and replace files atomically via
+  temp-file + fsync + rename, so concurrent `mpm bash run` processes cannot
+  corrupt JSON or lose updates. Before a command is started, a running
+  attempt record must be written successfully; if the private directory,
+  state or history cannot be verified or written, the command is refused
+  and not executed (fail closed on audit failure). A post-execution audit
+  write failure is reported distinctly and exits non-zero.
+- **Inspection.** `history` is newest-first, defaults to 50 rows and accepts
+  `--limit` 1..1000; JSON reports `count` (page rows), `limit`, `total`
+  (stored rows) and `entries`. `status` is read-only and creates no files;
+  it reports enabled state, history count/limit, bounds, and the
+  local-only/no-privilege-elevation policy.
+
 ## 7. Core Stability
 
 
@@ -5213,6 +5292,7 @@ Top-level commands registered in `cmd/mpm/router.go`. Subcommand surfaces (e.g. 
 - **`add`** — Persist knowledge (prefix content with '-- ' if it starts with '-')
 - **`assignment`** — Manage assignments (inbox|show|history|deliver|claim|delegate|record-review|handoff|create-project|create-root|record-approval)
 - **`backup`** — Export database to SQL dump (optional path arg)
+- **`bash`** — Local operator-only bash runner with bounded private attempt history (run|history|status|on|off)
 - **`blob`** — Blob storage management (gc)
 - **`call`** — Universal tool boundary (JSON): mpm call <tool> [--payload <json>] [--payload-file <path>] | (stdin); mpm call <tool> --help for tool discovery
 - **`capability`** — Manage capabilities (seed, lifecycle, governance)

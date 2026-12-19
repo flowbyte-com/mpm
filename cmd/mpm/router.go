@@ -99,6 +99,7 @@ func NewRouter() *CommandRouter {
 		// Pigeonholes 003 — persistent, framework-neutral agent orientation.
 		"orientation": {Name: "orientation", Description: "Persistent, framework-neutral agent orientation (configure|list|revoke|resolve)", MinArgs: 1, Help: printOrientationHelp},
 		"activation":  {Name: "activation", Description: "Local operator-only bounded activation pilot arming and read-only session monitor (arm|status|disarm|monitor)", MinArgs: 1, Help: printActivationHelp},
+		"bash":        {Name: "bash", Description: "Local operator-only bash runner with bounded private attempt history (run|history|status|on|off)", MinArgs: 0, Help: printBashHelp},
 
 		// Ingest / cascade / migrate
 		"ingest":  {Name: "ingest", Description: "Import from external SQLite"},
@@ -502,6 +503,8 @@ func (r *CommandRouter) Execute(args []string) int {
 		return handleOrientation(args[1:])
 	case "activation":
 		return handleActivation(args[1:])
+	case "bash":
+		return handleBash(args[1:])
 	case "lesson":
 		return handleLesson(args[1:])
 	case "hint":
@@ -998,6 +1001,7 @@ var commandsWithSubcommandDispatch = map[string]bool{
 	"pigeonhole":  true, // send|check|read|ack|reply|address|sent|history|show|conversation|peek
 	"orientation": true, // configure|list|revoke|resolve
 	"activation":  true, // arm|status|disarm|monitor
+	"bash":        true, // run|history|status|on|off
 	"engineering": true, // publish
 	"handoff":     true, // write|read|list|shred
 	"lesson":      true, // add|show|list|search|shred
@@ -1107,6 +1111,9 @@ var subcommandHelpOwners = map[string]bool{
 	"orientation configure": true, "orientation list": true,
 	"orientation revoke": true, "orientation resolve": true,
 	"activation arm": true, "activation status": true, "activation disarm": true,
+	// Local bash runner leaves print their own help page safely.
+	"bash run": true, "bash history": true, "bash status": true,
+	"bash on": true, "bash off": true,
 
 	// config — profile/component/capability print their own sub-pages;
 	// detect-embedding is the RETIRED probe, which must keep exiting
@@ -1522,6 +1529,7 @@ var opsSubcommandDescs = []struct {
 	{"pigeonhole", "Durable project-scoped addressed correspondence — send, check, read, ack, reply, address, sent, history, show, conversation, peek"},
 	{"orientation", "Persistent, framework-neutral agent orientation — configure, list, revoke, resolve"},
 	{"activation", "Local operator-only bounded activation pilot arming — arm, status, disarm; read-only session monitor"},
+	{"bash", "Local operator-only bash runner with bounded private attempt history — run, history, status, on, off"},
 	{"memory", "Memory operations"},
 	{"reference", "Reference library"},
 	{"wake", "Show last session context"},
