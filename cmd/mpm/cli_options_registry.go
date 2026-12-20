@@ -173,6 +173,8 @@ func init() {
 			"current", "limit", "project-dir"},
 		// Issue #317 local operator activation arming/status/disarm.
 		"activation": {"config", "max-launches", "max-inflight", "min-interval-seconds", "max-queue", "json", "j", "notify", "once"},
+		// Issue #325 local operator-only bash runner and bounded history.
+		"bash": {"timeout", "max-output", "cwd", "json", "j", "limit", "l"},
 		// Continuity 001 PR 2. The vocabulary is the flag registrations
 		// in cmd/mpm/assignment_cmds.go; the drift test derives it
 		// from that source, so the two cannot disagree.
@@ -437,6 +439,7 @@ var cliOptionSubcommandFamilies = map[string]bool{
 	"pigeonhole":  true,
 	"orientation": true,
 	"activation":  true,
+	"bash":        true,
 	"skill":       true, "ops": true, "call": true, "kb": true, "topic": true,
 	"reference": true, "memory": true, "mode": true, "persona": true,
 	"integration": true, "self-heal": true, "why": true, "config": true,
@@ -470,6 +473,10 @@ var cliOptionFreeTextPositional = map[string]bool{
 	"add":      true,
 	"remember": true,
 	"hint":     true,
+	// bash run's remaining tokens are the shell command (which may carry
+	// child options after its first positional); its own leaves reject
+	// unknown options precisely.
+	"bash": true,
 }
 
 // rejectUnknownCommandOption rejects an option-looking token the
