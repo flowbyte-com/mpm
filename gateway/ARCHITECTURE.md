@@ -33,9 +33,10 @@ pilot-workspace/src/db/mpm.db (WAL) — synthetic fixtures only.
   BackendCall`. Both transports and both list/call paths enforce it.
   `omega_bash_run` is executed by the gateway-local restricted runner through
   the privileged host-identity helper (dedicated host uid/gid + nested
-  bubblewrap, issue #327; helper-enforced root-owned operator state and
-  mandatory redacted history with trusted-path validation, issue #330) rather
-  than the backend child.
+  bubblewrap, issue #327; helper-enforced volatile root-owned operator state
+  with honest disabled probe validation and mandatory durable redacted history
+  in a separate root-owned `history_dir` with trusted-path validation, issue
+  #330) rather than the backend child.
 - **Request validation**: byte cap on raw args, object shape, exact keys,
   query length, id charset, integer limits — before translation.
 - **Backend adapter** (`internal/backend`): owns the child lifecycle,

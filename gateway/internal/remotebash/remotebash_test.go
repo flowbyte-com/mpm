@@ -419,7 +419,7 @@ func TestHistoryRetainsLatestThousand(t *testing.T) {
 			Outcome: OutcomeRefused, Reason: ReasonDisabled, Command: "true",
 		})
 	}
-	if err := m.withLock(func() error { return m.writeHistoryLocked(entries) }); err != nil {
+	if err := m.withHistoryLock(func() error { return m.writeHistoryLocked(entries) }); err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 2; i++ {
@@ -564,7 +564,7 @@ func TestHostIdentityHelperRejectsMismatchedHostEvidence(t *testing.T) {
 					return
 				}
 				_ = json.NewEncoder(c).Encode(helperResponse{
-					Version: helperProtocolVersion, OK: true, Kind: "probe", Enabled: true,
+					Version: helperProtocolVersion, OK: true, Kind: "probe", Enabled: true, ProbeVerified: true,
 					HostUID: 4242, HostGID: 4242, FileUID: 1000, FileGID: 4242,
 				})
 			}(c)

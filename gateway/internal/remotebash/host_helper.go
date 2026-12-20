@@ -39,6 +39,7 @@ type helperResponse struct {
 	OK                  bool   `json:"ok"`
 	Kind                string `json:"kind,omitempty"`
 	Enabled             bool   `json:"enabled,omitempty"`
+	ProbeVerified       bool   `json:"probe_verified,omitempty"`
 	Outcome             string `json:"outcome,omitempty"`
 	Reason              string `json:"reason,omitempty"`
 	AttemptID           string `json:"attempt_id,omitempty"`
@@ -126,8 +127,8 @@ func (helperRunner) Probe(ctx context.Context, m *Manager, id config.RemoteBashI
 	if resp.Kind != "probe" && resp.Kind != "validate" {
 		return fmt.Errorf("%w: helper returned unexpected probe kind %q", ErrHostIdentityUnavailable, resp.Kind)
 	}
-	if !resp.Enabled {
-		return nil
+	if !resp.ProbeVerified {
+		return fmt.Errorf("%w: helper reported disabled/unverified without running the isolation probe", ErrHostIdentityUnavailable)
 	}
 	if resp.HostUID != id.UID || resp.HostGID != id.GID || resp.FileUID != id.UID || resp.FileGID != id.GID {
 		return fmt.Errorf("%w: helper observed host uid/gid %d:%d and file owner %d:%d, want %d:%d",

@@ -31,6 +31,10 @@ func TestRemoteBashValidConfig(t *testing.T) {
 	if err := c.Validate(); err != nil {
 		t.Fatalf("valid remote_bash config refused: %v", err)
 	}
+	c.RemoteBash.HistoryDir = "/var/lib/mpm-remote-bash-helper"
+	if err := c.Validate(); err != nil {
+		t.Fatalf("valid separate history_dir refused: %v", err)
+	}
 	// Empty/unconfigured block is valid but fails closed at execution time.
 	c.RemoteBash = &RemoteBash{}
 	if err := c.Validate(); err != nil {
@@ -58,6 +62,21 @@ func TestRemoteBashRefusals(t *testing.T) {
 		{"relative worker helper", func(c *Config) { c.RemoteBash.WorkerHelper = "run/helper" }},
 		{"unclean worker helper", func(c *Config) { c.RemoteBash.WorkerHelper = "/run/helper/.." }},
 		{"nul worker helper", func(c *Config) { c.RemoteBash.WorkerHelper = "/run/helper\x00" }},
+		{"relative history dir", func(c *Config) { c.RemoteBash.HistoryDir = "var/lib/history" }},
+		{"unclean history dir", func(c *Config) { c.RemoteBash.HistoryDir = "/var/lib/../history" }},
+		{"nul history dir", func(c *Config) { c.RemoteBash.HistoryDir = "/var/lib/history\x00" }},
+		{"history dir without helper", func(c *Config) {
+			c.RemoteBash.WorkerHelper = ""
+			c.RemoteBash.HistoryDir = "/var/lib/history"
+		}},
+		{"history dir equals helper", func(c *Config) { c.RemoteBash.HistoryDir = c.RemoteBash.WorkerHelper }},
+		{"history dir inside helper", func(c *Config) {
+			c.RemoteBash.HistoryDir = filepath.Join(c.RemoteBash.WorkerHelper, "history")
+		}},
+		{"helper inside history dir", func(c *Config) {
+			c.RemoteBash.WorkerHelper = "/var/lib/mpm-remote-bash-helper/run"
+			c.RemoteBash.HistoryDir = "/var/lib/mpm-remote-bash-helper"
+		}},
 		{"missing workspace", func(c *Config) { c.RemoteBash.ApprovedWorkspaces[0].Path = filepath.Join(ws, "missing") }},
 		{"relative workspace", func(c *Config) { c.RemoteBash.ApprovedWorkspaces[0].Path = "relative/path" }},
 		{"symlink workspace", func(c *Config) { c.RemoteBash.ApprovedWorkspaces[0].Path = link }},

@@ -156,6 +156,14 @@ def main():
         if os.path.lexists(helper_dir):
             validate_trusted_helper_dir(helper_dir)
             helper_bind = helper_dir
+        history_dir = rb.get("history_dir")
+        if history_dir is not None:
+            if (not isinstance(history_dir, str) or not os.path.isabs(history_dir)
+                    or os.path.normpath(history_dir) != history_dir):
+                raise SystemExit("remote_bash history_dir must be an absolute clean directory path")
+            shared = os.path.commonpath([helper_dir, history_dir])
+            if shared in (helper_dir, history_dir):
+                raise SystemExit("remote_bash history_dir must be separate from volatile worker_helper")
     seen_ws_names, seen_ws_paths = set(), set()
     label_re = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
     for entry in rb.get("approved_workspaces") or []:
@@ -175,9 +183,11 @@ def main():
         seen_ws_names.add(name)
         seen_ws_paths.add(path)
         workspace_binds.append((name, path))
-    # Helper-managed remote Bash keeps operator state/history under the
-    # root-owned worker_helper directory (helper_dir/state). The legacy
-    # workspace remote-bash directory is used only when no helper is
+    # Helper-managed remote Bash keeps volatile authorization state under the
+    # root-owned worker_helper directory (helper_dir/state) and separate
+    # durable redacted history under history_dir (for example /var/lib/...).
+    # Only worker_helper is bound; history is not exposed to the gateway worker.
+    # The legacy workspace remote-bash directory is used only when no helper is
     # configured; it is not bound in helper-managed live mode.
     legacy_state = rb_configured and not rb.get("worker_helper")
     state_dir = os.path.join(root, "remote-bash")

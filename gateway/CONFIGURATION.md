@@ -207,6 +207,7 @@ Remote Bash is disabled by default and requires an optional operator-owned
 "remote_bash": {
   "identity": {"name": "mpm-remote-bash", "uid": 64100, "gid": 64100},
   "worker_helper": "/run/mpm-remote-bash-helper",
+  "history_dir": "/var/lib/mpm-remote-bash-helper",
   "approved_workspaces": [{"name": "mpm", "path": "/home/v/projects/mpm"}],
   "limits": {
     "default_timeout_seconds": 30,
@@ -239,43 +240,59 @@ and also validates `bwrap`, `bash`, `id`, `/etc/passwd` and its own executable:
 sudo install -o root -g root -m 0755 <release>/bin/mpm-gateway /usr/local/libexec/mpm-gateway-helper
 sudo install -o root -g root -m 0644 <root-policy-copy.json> /etc/mpm-gateway/remote-bash-helper.json
 sudo install -d -o root -g root -m 0755 /run/mpm-remote-bash-helper
+sudo install -d -o root -g root -m 0700 /var/lib/mpm-remote-bash-helper
 sudo /usr/local/libexec/mpm-gateway-helper _remote-bash-helper \
   --config /etc/mpm-gateway/remote-bash-helper.json \
   --allowed-uid <gateway-service-uid> --allowed-gid <gateway-service-gid>
 ```
 
-`worker_helper` names the helper's dedicated root-owned directory containing
-`helper.sock` (root helper; socket owned by the gateway service identity with
-mode `0600`; `SO_PEERCRED` authenticates transport only) and root-owned
-`state/` (`0700`; `state.json`, `history.json`, `.lock` `0600`). The launcher
-also validates that directory's root ownership/safe mode/parent chain, binds
-it at `/run/mpm-remote-bash-helper`, binds approved workspaces at
-`/workspaces/<label>`, and rewrites the worker policy paths. The helper
-independently enforces operator enablement and mandatory redacted history for
-every request (including direct same-UID socket peers): default off; missing or
-invalid authorization denied; refusals/failures/timeouts recorded; protected
-pre-execution audit; single in-place history record per attempt (latest 1000);
-state/trusted paths rechecked before execution; active work and descendants
-cancelled on disable. It starts the sandbox under the real host-kernel
-dedicated UID/GID, verifies `/proc/<pid>/status` real/effective UID/GID plus
-host-observed probe-file ownership, and refuses root/nobody, login-shell or
-gateway-service identities. Missing or unverifiable identity, helper socket,
-trusted path/mode/owner, isolation or workspace fails closed in run, status and
-doctor with no fallback to the host/gateway user. See MPM SPEC §6.25.
+`worker_helper` names the helper's dedicated root-owned volatile directory
+containing `helper.sock` (root helper; socket owned by the gateway service
+identity with mode `0600`; `SO_PEERCRED` authenticates transport only) and
+root-owned `state/` (`0700`; `state.json`, `.lock` `0600`). Because the
+documented `worker_helper` is under `/run` (tmpfs), authorization state and
+the helper socket are process/reboot-volatile: state survives gateway/helper
+process restarts while `/run` remains, but is lost on host reboot and missing
+state defaults off. `history_dir` names the separate durable root-owned `0700`
+directory (default `/var/lib/mpm-remote-bash-helper`, provisioned above)
+containing `history.json` and `.lock` (`0600`); it must not overlap
+`worker_helper`. Redacted history retains the newest 1000 attempts across
+gateway/helper restarts and host reboots, oldest trimmed first; only root (the
+privileged helper and `sudo mpm gateway remote-bash history`) can read it, and
+the gateway service identity, same-UID socket peers, the restricted dedicated
+identity and the outer sandbox cannot access it. The launcher also validates
+the `worker_helper` directory's root ownership/safe mode/parent chain, binds
+only it at `/run/mpm-remote-bash-helper` (never `history_dir`), binds approved
+workspaces at `/workspaces/<label>`, and rewrites the worker policy paths. The
+helper independently enforces operator enablement and mandatory redacted
+history for every request (including direct same-UID socket peers): default
+off; missing or invalid authorization denied; refusals/failures/timeouts
+recorded; protected pre-execution audit; single in-place history record per
+attempt (latest 1000); state/trusted paths rechecked before execution; active
+work and descendants cancelled on disable. `status` and `doctor` always run
+the read-only runtime identity/isolation/ownership probe, even while disabled,
+and never claim verified readiness or isolation if it was skipped or failed.
+It starts the sandbox under the real host-kernel dedicated UID/GID, verifies
+`/proc/<pid>/status` real/effective UID/GID plus host-observed probe-file
+ownership, and refuses root/nobody, login-shell or gateway-service identities.
+Missing or unverifiable identity, helper socket, trusted path/mode/owner,
+isolation or workspace fails closed in run, status and doctor with no fallback
+to the host/gateway user. See MPM SPEC §6.25.
 
 Local operator-only control is separate from `mpm bash on|off` and requires
-root/sudo in helper-managed mode because state/history are root-owned and a
-same-UID gateway peer must not control enablement:
+root/sudo in helper-managed mode because state and durable history are
+root-owned and a same-UID gateway peer must not control enablement:
 
 ```sh
 sudo mpm gateway remote-bash on|off|status|history [--config PATH] [--json] [--limit N]
 ```
 
 `on`/`off` update `<worker_helper>/state/state.json` (root-owned 0700 dir,
-0600 file); missing/corrupt/insecure state fails closed as disabled. `off`
-also terminates active remote commands and descendants (the helper polls the
-state). Remote callers and socket peers cannot enable/disable or change
-policy, permissions, limits or identity. Existing explicit
+0600 file); `history` reads the root-owned durable `<history_dir>/history.json`
+(0600); missing/corrupt/insecure state fails closed as disabled. `off` also
+terminates active remote commands and descendants (the helper polls the
+state). Remote callers and socket peers cannot enable/disable, read history or
+change policy, permissions, limits or identity. Existing explicit
 `permitted_operations` lists do not gain `omega_bash_run` automatically; the
 operator adds it after an approved installation, configures the block, runs
 `mpm gateway doctor` and restarts. The gateway's operator-editable config may

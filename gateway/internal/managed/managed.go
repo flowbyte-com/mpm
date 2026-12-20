@@ -174,6 +174,7 @@ func remoteBashView(rb *config.RemoteBash) map[string]interface{} {
 		"configured":          true,
 		"identity":            map[string]interface{}{"name": rb.Identity.Name, "uid": rb.Identity.UID, "gid": rb.Identity.GID},
 		"worker_helper":       rb.WorkerHelper,
+		"history_dir":         rb.HistoryDir,
 		"approved_workspaces": workspaces,
 		"limits":              rb.Limits,
 	}
@@ -290,11 +291,13 @@ func Doctor(cfg *config.Config) []Check {
 	}
 	if cfg.RemoteBash != nil {
 		m := remotebash.New(cfg.Backend.Workspace, cfg.RemoteBash)
-		blockers := m.PrerequisiteBlockers()
-		if len(blockers) > 0 {
-			add("remote_bash.prerequisites", "FAIL", strings.Join(blockers, "; "))
+		report := m.PrerequisiteReport()
+		if len(report.Blockers) > 0 {
+			add("remote_bash.prerequisites", "FAIL", strings.Join(report.Blockers, "; "))
+		} else if !report.ProbeVerified {
+			add("remote_bash.prerequisites", "FAIL", "runtime host-identity/isolation/ownership probe was not verified")
 		} else {
-			add("remote_bash.prerequisites", "PASS", "privileged host-identity helper, root-owned trusted paths/state/history, dedicated host uid/gid ownership, approved workspaces and isolation probe verified")
+			add("remote_bash.prerequisites", "PASS", "privileged host-identity helper, root-owned trusted paths/state/durable history, dedicated host uid/gid ownership, approved workspaces and isolation probe verified (enablement is operator-controlled separately)")
 		}
 	}
 	return out

@@ -19,6 +19,7 @@ package release_acceptance_test
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -242,6 +243,32 @@ func startRemoteBashHelper(t *testing.T, gatewayBin, configPath, helperDir strin
 	}
 }
 
+func stopRemoteBashHelper(t *testing.T, h *remoteBashHelper) {
+	t.Helper()
+	if h == nil || h.cmd == nil || h.cmd.Process == nil {
+		return
+	}
+	select {
+	case err := <-h.done:
+		h.done <- err
+		return
+	default:
+	}
+	_ = syscall.Kill(-h.cmd.Process.Pid, syscall.SIGTERM)
+	select {
+	case err := <-h.done:
+		h.done <- err
+		return
+	case <-time.After(3 * time.Second):
+	}
+	_ = syscall.Kill(-h.cmd.Process.Pid, syscall.SIGKILL)
+	select {
+	case err := <-h.done:
+		h.done <- err
+	case <-time.After(2 * time.Second):
+	}
+}
+
 func gatewayRemoteBashCLI(t *testing.T, workspace, gatewayBin, configPath string, args ...string) string {
 	t.Helper()
 	out, err := gatewayRemoteBashCLIAllowErr(t, workspace, gatewayBin, configPath, args...)
@@ -348,6 +375,7 @@ type remoteBashFixture struct {
 	dbPath           string
 	helperRoot       string
 	helperDir        string
+	historyDir       string
 	helperBin        string
 	configPath       string
 	missingHelperDir string
@@ -385,10 +413,12 @@ func setupRemoteBashFixture(t *testing.T) *remoteBashFixture {
 	f.releaseDir = filepath.Join(root, "disposable release")
 	f.helperRoot = rootOwnedTempDir(t, "mpm-remote-bash-fixture")
 	f.helperDir = filepath.Join(f.helperRoot, "helper")
+	f.historyDir = filepath.Join(f.helperRoot, "history")
 	f.helperBin = filepath.Join(f.helperRoot, "bin", "mpm-gateway")
 	f.missingHelperDir = filepath.Join(f.helperRoot, "missing-helper")
 	rootMkdir(t, filepath.Join(f.helperRoot, "bin"), "0755")
 	rootMkdir(t, f.helperDir, "0755")
+	rootMkdir(t, f.historyDir, "0700")
 	rootMkdir(t, f.missingHelperDir, "0755")
 	installRootExecutable(t, gatewayBin, f.helperBin)
 
@@ -449,6 +479,7 @@ func setupRemoteBashFixture(t *testing.T) *remoteBashFixture {
 		"remote_bash": map[string]interface{}{
 			"identity":            map[string]interface{}{"name": "daemon", "uid": 1, "gid": 1},
 			"worker_helper":       f.helperDir,
+			"history_dir":         f.historyDir,
 			"approved_workspaces": []interface{}{map[string]interface{}{"name": "proj", "path": f.approved}},
 			"limits": map[string]interface{}{
 				"default_timeout_seconds": 10, "max_timeout_seconds": 20,
@@ -485,6 +516,165 @@ func setupRemoteBashFixture(t *testing.T) *remoteBashFixture {
 
 	f.helper = startRemoteBashHelper(t, f.helperBin, f.configPath, f.helperDir, os.Getuid(), os.Getgid())
 	return f
+}
+
+func TestGatewayRemoteBashDurableHistoryLifecycle(t *testing.T) {
+	f := setupRemoteBashFixture(t)
+	historyPath := filepath.Join(f.historyDir, "history.json")
+	stateDir := filepath.Join(f.helperDir, "state")
+	statePath := filepath.Join(stateDir, "state.json")
+
+	// Disabled readiness must be truthful: status/doctor only report verified
+	// prerequisites after the real host-identity/isolation/ownership probe.
+	disabledStatus := gatewayRemoteBashCLI(t, f.workspace, f.helperBin, f.configPath, "status", "--json")
+	var disabledDoc map[string]interface{}
+	if err := json.Unmarshal([]byte(disabledStatus), &disabledDoc); err != nil {
+		t.Fatalf("decode disabled status: %v\n%s", err, disabledStatus)
+	}
+	if disabledDoc["enabled"] != false || disabledDoc["prerequisites_valid"] != true ||
+		disabledDoc["isolation_probe_verified"] != true || disabledDoc["history_dir"] != f.historyDir {
+		t.Fatalf("disabled status did not report verified safe readiness: %s", disabledStatus)
+	}
+	if rootPathExists(t, statePath) || rootPathExists(t, historyPath) {
+		t.Fatalf("read-only disabled status created state or history files")
+	}
+	doctorCmd := exec.Command(findReleaseBinary(t, "mpm-gateway"), "doctor", "--config", f.configPath)
+	doctorCmd.Env = append(isolatedChildEnv(f.workspace), "MPM_WORKSPACE="+f.workspace, "HOME="+f.workspace)
+	doctorRaw, _ := doctorCmd.CombinedOutput()
+	if !strings.Contains(string(doctorRaw), "CHECK remote_bash.prerequisites") ||
+		!strings.Contains(string(doctorRaw), "isolation probe verified") ||
+		strings.Contains(string(doctorRaw), "CHECK remote_bash.prerequisites FAIL") {
+		t.Fatalf("disabled doctor did not truthfully report verified prerequisites: %s", doctorRaw)
+	}
+	if got := rootStatLine(t, f.historyDir); got != "0 0 700" {
+		t.Fatalf("durable history dir owner/mode = %q, want root-owned 0700", got)
+	}
+
+	// Enable and create one durable history attempt, then verify permissions.
+	if out := gatewayRemoteBashCLI(t, f.workspace, f.helperBin, f.configPath, "on", "--json"); !strings.Contains(out, `"enabled": true`) {
+		t.Fatalf("enable failed: %s", out)
+	}
+	resp := callRemoteBashHelperSocket(t, filepath.Join(f.helperDir, "helper.sock"), remoteBashHelperRequest{
+		Version: 1, Operation: "run", Workspace: "proj", Command: "echo before-state-loss",
+	})
+	if !resp.OK || resp.Outcome != "success" {
+		t.Fatalf("pre-loss run failed: %+v", resp)
+	}
+	if got := rootStatLine(t, historyPath); got != "0 0 600" {
+		t.Fatalf("durable history file owner/mode = %q, want root-owned 0600", got)
+	}
+	if got := rootStatLine(t, stateDir); got != "0 0 700" {
+		t.Fatalf("volatile state dir owner/mode = %q, want root-owned 0700", got)
+	}
+	if got := rootStatLine(t, statePath); got != "0 0 600" {
+		t.Fatalf("volatile state file owner/mode = %q, want root-owned 0600", got)
+	}
+	// Gateway service uid and the restricted identity are both non-root and
+	// must not be able to read the root-only history path.
+	if os.Geteuid() != 0 {
+		if raw, err := os.ReadFile(historyPath); err == nil {
+			t.Fatalf("gateway uid could read root-only history: %s", raw)
+		}
+	} else {
+		probe := exec.Command("test", "!", "-r", historyPath)
+		probe.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 1, Gid: 1}}
+		if err := probe.Run(); err != nil {
+			t.Fatal("restricted non-root uid could read root-only history")
+		}
+	}
+
+	seedLossEntries := remoteBashHistoryEntries(t, historyPath)
+	if len(seedLossEntries) != 1 {
+		t.Fatalf("pre-loss history entries = %d, want 1", len(seedLossEntries))
+	}
+	firstID, _ := seedLossEntries[0]["id"].(string)
+	if firstID == "" {
+		t.Fatalf("pre-loss history missing id: %+v", seedLossEntries[0])
+	}
+
+	// Simulate loss of volatile runtime authorization state (reboot clearing
+	// /run) with helper restart; durable history must remain and authorization
+	// must default off.
+	stopRemoteBashHelper(t, f.helper)
+	_ = mustRoot(t, "rm", "-rf", stateDir)
+	if rootPathExists(t, statePath) {
+		t.Fatal("volatile state dir removal did not remove state")
+	}
+	f.helper = startRemoteBashHelper(t, f.helperBin, f.configPath, f.helperDir, os.Getuid(), os.Getgid())
+	retained := remoteBashHistoryEntries(t, historyPath)
+	if len(retained) != 1 || retained[0]["id"] != firstID {
+		t.Fatalf("durable history lost across volatile state loss: %+v", retained)
+	}
+	resp = callRemoteBashHelperSocket(t, filepath.Join(f.helperDir, "helper.sock"), remoteBashHelperRequest{
+		Version: 1, Operation: "run", Workspace: "proj", Command: "touch /workspace/must-stay-off",
+	})
+	if resp.OK || resp.Reason != "disabled" {
+		t.Fatalf("lost volatile state did not default off: %+v", resp)
+	}
+	if _, err := os.Stat(filepath.Join(f.approved, "must-stay-off")); !os.IsNotExist(err) {
+		t.Fatalf("lost volatile state executed command: %v", err)
+	}
+	if entries := remoteBashHistoryEntries(t, historyPath); len(entries) != 2 || entries[0]["id"] != firstID {
+		t.Fatalf("history not retained/recorded after state loss: %+v", entries)
+	}
+	if rootPathExists(t, stateDir) {
+		t.Fatal("disabled refusal recreated volatile state dir")
+	}
+	disabledStatus = gatewayRemoteBashCLI(t, f.workspace, f.helperBin, f.configPath, "status", "--json")
+	if err := json.Unmarshal([]byte(disabledStatus), &disabledDoc); err != nil {
+		t.Fatalf("decode post-loss disabled status: %v\n%s", err, disabledStatus)
+	}
+	if disabledDoc["enabled"] != false || disabledDoc["prerequisites_valid"] != true ||
+		disabledDoc["isolation_probe_verified"] != true || disabledDoc["history_count"] != float64(2) {
+		t.Fatalf("post-state-loss disabled status untruthful: %s", disabledStatus)
+	}
+
+	// Re-enable; history continues accumulating in the durable directory.
+	if out := gatewayRemoteBashCLI(t, f.workspace, f.helperBin, f.configPath, "on", "--json"); !strings.Contains(out, `"enabled": true`) {
+		t.Fatalf("re-enable after state loss failed: %s", out)
+	}
+	resp = callRemoteBashHelperSocket(t, filepath.Join(f.helperDir, "helper.sock"), remoteBashHelperRequest{
+		Version: 1, Operation: "run", Workspace: "proj", Command: "echo after-state-loss",
+	})
+	if !resp.OK || resp.Outcome != "success" {
+		t.Fatalf("post-state-loss run failed: %+v", resp)
+	}
+	entries := remoteBashHistoryEntries(t, historyPath)
+	if len(entries) != 3 || entries[0]["id"] != firstID {
+		t.Fatalf("durable history did not accumulate across state loss: %+v", entries)
+	}
+
+	// Rotation: seed exactly the 1000-entry cap, then two more helper attempts
+	// must keep the newest 1000 and drop only the oldest entries.
+	rotated := make([]map[string]interface{}, 0, 1000)
+	for i := 0; i < 1000; i++ {
+		rotated = append(rotated, map[string]interface{}{
+			"id": fmt.Sprintf("seed-%04d", i), "started_at": 1700000000 + i,
+			"started_at_rfc3339": "2023-11-14T22:13:20Z", "duration_ms": 0,
+			"outcome": "refused", "reason": "disabled", "workspace": "proj",
+			"command": "true", "command_redacted": false, "command_truncated": false,
+		})
+	}
+	installRootJSON(t, historyPath, rotated)
+	rootChmod(t, historyPath, "0600")
+	for i := 1; i <= 2; i++ {
+		resp = callRemoteBashHelperSocket(t, filepath.Join(f.helperDir, "helper.sock"), remoteBashHelperRequest{
+			Version: 1, Operation: "run", Workspace: "proj", Command: fmt.Sprintf("echo rotate-%d", i),
+		})
+		if !resp.OK || resp.Outcome != "success" {
+			t.Fatalf("rotation run %d failed: %+v", i, resp)
+		}
+	}
+	entries = remoteBashHistoryEntries(t, historyPath)
+	if len(entries) != 1000 {
+		t.Fatalf("rotated history length = %d, want 1000", len(entries))
+	}
+	if entries[0]["id"] != "seed-0002" {
+		t.Fatalf("rotation did not drop exactly the two oldest entries: first=%v", entries[0]["id"])
+	}
+	if got := rootStatLine(t, historyPath); got != "0 0 600" {
+		t.Fatalf("rotated history owner/mode = %q, want root-owned 0600", got)
+	}
 }
 
 func TestGatewayRemoteBashCandidateOnOffRestartContainmentHistoryAndRedaction(t *testing.T) {
@@ -588,7 +778,7 @@ func TestGatewayRemoteBashCandidateOnOffRestartContainmentHistoryAndRedaction(t 
 	if !ok || int(touchedStat.Uid) != 1 || int(touchedStat.Gid) != 1 {
 		t.Fatalf("host-observed workspace file ownership = %+v, want dedicated uid/gid 1:1", touchedStat)
 	}
-	historyPath := filepath.Join(f.helperDir, "state", "history.json")
+	historyPath := filepath.Join(f.historyDir, "history.json")
 	historyRaw := rootReadFile(t, historyPath)
 	if strings.Contains(string(historyRaw), "ok-hidden") {
 		t.Fatalf("output persisted in private history: %s", historyRaw)
@@ -710,7 +900,7 @@ func TestGatewayRemoteBashCandidateOnOffRestartContainmentHistoryAndRedaction(t 
 func TestGatewayRemoteBashHelperHardeningAcceptance(t *testing.T) {
 	f := setupRemoteBashFixture(t)
 	sock := filepath.Join(f.helperDir, "helper.sock")
-	historyPath := filepath.Join(f.helperDir, "state", "history.json")
+	historyPath := filepath.Join(f.historyDir, "history.json")
 	statePath := filepath.Join(f.helperDir, "state", "state.json")
 
 	// Default off: same-UID peer direct helper call is denied, cannot control

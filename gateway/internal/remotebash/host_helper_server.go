@@ -66,14 +66,25 @@ func helperPrereqKind(err error) string {
 }
 
 type helperContext struct {
-	opts     HostHelperOptions
-	uid      int
-	cfg      *config.Config
-	rb       *config.RemoteBash
-	dir      string
-	stateDir string
-	store    *Manager
-	lim      config.RemoteBashLimits
+	opts       HostHelperOptions
+	uid        int
+	cfg        *config.Config
+	rb         *config.RemoteBash
+	dir        string
+	stateDir   string
+	historyDir string
+	store      *Manager
+	lim        config.RemoteBashLimits
+	// probeFn is a package-test seam for deterministic unit fixtures. The
+	// production helper always runs the real host-identity/isolation probe.
+	probeFn func(context.Context, *config.RemoteBash, string, config.RemoteBashLimits) helperResponse
+}
+
+func (h *helperContext) runProbe(ctx context.Context, rb *config.RemoteBash, workspacePath string, lim config.RemoteBashLimits) helperResponse {
+	if h != nil && h.probeFn != nil {
+		return h.probeFn(ctx, rb, workspacePath, lim)
+	}
+	return runHelperProbe(ctx, rb, workspacePath, lim)
 }
 
 func loadHelperContext(opts HostHelperOptions) (*helperContext, error) {
@@ -96,15 +107,20 @@ func loadHelperContext(opts HostHelperOptions) (*helperContext, error) {
 		return nil, helperPrereq("identity", "remote-bash helper identity: %v", err)
 	}
 	stateDir := filepath.Join(rb.WorkerHelper, "state")
-	if err := validateStoreTrust(stateDir, uid); err != nil {
+	if err := validateStateStoreTrust(stateDir, uid); err != nil {
 		return nil, helperPrereq("trust", "remote-bash helper state trust: %v", err)
+	}
+	historyDir := configuredHistoryDir(rb)
+	if err := validateHistoryStoreTrust(historyDir, uid); err != nil {
+		return nil, helperPrereq("trust", "remote-bash helper history trust: %v", err)
 	}
 	store := New("", rb)
 	store.stateDir = stateDir
+	store.historyDir = historyDir
 	store.Config = rb
 	return &helperContext{
 		opts: opts, uid: uid, cfg: cfg, rb: rb, dir: rb.WorkerHelper,
-		stateDir: stateDir, store: store, lim: effectiveLimits(rb.Limits),
+		stateDir: stateDir, historyDir: historyDir, store: store, lim: effectiveLimits(rb.Limits),
 	}, nil
 }
 
@@ -292,17 +308,17 @@ func boundedWorkspaceLabel(ws string) string {
 	return SanitizeMetadata(ws, 64)
 }
 
-func resolveHelperWorkspace(hctx *helperContext, label string) (string, string, string, string) {
-	wsLabel := label
+func resolveHelperWorkspace(hctx *helperContext, label string) (wsLabel, wsPath, reason, kind, msg string) {
+	wsLabel = label
 	if wsLabel == "" {
 		if len(hctx.rb.ApprovedWorkspaces) > 0 {
 			wsLabel = hctx.rb.ApprovedWorkspaces[0].Name
 		}
 	}
 	if !remoteBashLabel(wsLabel) {
-		return "", ReasonInvalidWorkspace, "workspace", "workspace must be an operator-approved workspace label"
+		return "", "", ReasonInvalidWorkspace, "workspace", "workspace must be an operator-approved workspace label"
 	}
-	wsPath := ""
+	wsPath = ""
 	for _, ws := range hctx.rb.ApprovedWorkspaces {
 		if ws.Name == wsLabel {
 			wsPath = ws.Path
@@ -310,12 +326,12 @@ func resolveHelperWorkspace(hctx *helperContext, label string) (string, string, 
 		}
 	}
 	if wsPath == "" {
-		return "", ReasonWorkspace, "workspace", "workspace is not operator-approved"
+		return wsLabel, "", ReasonWorkspace, "workspace", "workspace is not operator-approved"
 	}
 	if err := verifyWorkspacePath(wsPath); err != nil {
-		return "", ReasonWorkspace, "workspace", err.Error()
+		return wsLabel, "", ReasonWorkspace, "workspace", err.Error()
 	}
-	return wsPath, "", "", ""
+	return wsLabel, wsPath, "", "", ""
 }
 
 func helperResponseForRefusal(req helperRequest, resp helperResponse, reason, kind, msg string) helperResponse {
@@ -351,13 +367,12 @@ func helperAuditError(req helperRequest, err error) helperResponse {
 
 func helperValidate(ctx context.Context, hctx *helperContext, req helperRequest) helperResponse {
 	base := helperResponse{Version: helperProtocolVersion, Kind: "probe"}
-	wsPath, reason, kind, msg := resolveHelperWorkspace(hctx, req.Workspace)
+	_, wsPath, reason, kind, msg := resolveHelperWorkspace(hctx, req.Workspace)
 	if reason != "" {
 		base.OK = false
 		base.Reason, base.ErrorKind, base.Error = reason, kind, msg
 		return base
 	}
-	_ = wsPath
 	st, err := hctx.store.State()
 	if err != nil {
 		base.OK = false
@@ -369,18 +384,21 @@ func helperValidate(ctx context.Context, hctx *helperContext, req helperRequest)
 		base.Reason, base.ErrorKind, base.Error = ReasonAuditAvailable, "audit", boundedHelperError(err)
 		return base
 	}
-	base.OK = true
-	base.Enabled = st.Enabled
-	if !st.Enabled {
-		return base
-	}
+	// Always verify the host identity, sandbox and ownership probe, including
+	// while disabled: status/doctor must never claim verified isolation or
+	// readiness from a skipped probe. This validates safely without enabling
+	// or accepting any caller command.
 	probeCtx, cancel := context.WithTimeout(ctx, DefaultProbeTimeout)
 	defer cancel()
-	probe := runHelperProbe(probeCtx, hctx.rb, wsPath, hctx.lim)
+	probe := hctx.runProbe(probeCtx, hctx.rb, wsPath, hctx.lim)
 	if !probe.OK {
+		probe.Version = helperProtocolVersion
 		probe.Kind = "probe"
 		return probe
 	}
+	base.OK = true
+	base.Enabled = st.Enabled
+	base.ProbeVerified = probe.ProbeVerified
 	base.HostUID, base.HostGID = probe.HostUID, probe.HostGID
 	base.FileUID, base.FileGID = probe.FileUID, probe.FileGID
 	return base
@@ -388,7 +406,7 @@ func helperValidate(ctx context.Context, hctx *helperContext, req helperRequest)
 
 func helperProbe(ctx context.Context, hctx *helperContext, req helperRequest) helperResponse {
 	base := helperResponse{Version: helperProtocolVersion, Kind: "probe"}
-	wsPath, reason, kind, msg := resolveHelperWorkspace(hctx, req.Workspace)
+	_, _, reason, kind, msg := resolveHelperWorkspace(hctx, req.Workspace)
 	if reason != "" {
 		base.OK = false
 		base.Reason, base.ErrorKind, base.Error = reason, kind, msg
@@ -422,16 +440,24 @@ func helperProbe(ctx context.Context, hctx *helperContext, req helperRequest) he
 		base.Reason, base.ErrorKind, base.Error = ReasonDisabled, "disabled", "remote bash is disabled by operator state"
 		return base
 	}
+	_, freshPath, freshReason, freshKind, freshMsg := resolveHelperWorkspace(recheck, req.Workspace)
+	if freshReason != "" {
+		base.OK = false
+		base.Reason, base.ErrorKind, base.Error = freshReason, freshKind, freshMsg
+		return base
+	}
 	probeCtx, cancel := context.WithTimeout(ctx, DefaultProbeTimeout)
 	defer cancel()
-	probe := runHelperProbe(probeCtx, recheck.rb, wsPath, recheck.lim)
+	probe := hctx.runProbe(probeCtx, recheck.rb, freshPath, recheck.lim)
 	if !probe.OK {
+		probe.Version = helperProtocolVersion
 		probe.Kind = "probe"
 		return probe
 	}
 	probe.Version = helperProtocolVersion
 	probe.Kind = "probe"
 	probe.Enabled = true
+	probe.ProbeVerified = true
 	return probe
 }
 
@@ -447,7 +473,7 @@ func helperRun(ctx context.Context, hctx *helperContext, req helperRequest) help
 	if !st.Enabled {
 		return helperRefuse(hctx, req, sanitized, redacted, cmdTruncated, ReasonDisabled, "disabled", "remote bash is disabled by operator state")
 	}
-	wsPath, reason, kind, msg := resolveHelperWorkspace(hctx, req.Workspace)
+	wsLabel, _, reason, kind, msg := resolveHelperWorkspace(hctx, req.Workspace)
 	if reason != "" {
 		return helperRefuse(hctx, req, sanitized, redacted, cmdTruncated, reason, kind, msg)
 	}
@@ -466,7 +492,7 @@ func helperRun(ctx context.Context, hctx *helperContext, req helperRequest) help
 	}
 
 	started := hctx.store.now()
-	entry, err := hctx.store.beginAttempt(boundedWorkspaceLabel(req.Workspace), sanitized, redacted, cmdTruncated, started)
+	entry, err := hctx.store.beginAttempt(wsLabel, sanitized, redacted, cmdTruncated, started)
 	if err != nil {
 		return helperResponseForRefusal(req, helperResponse{Version: helperProtocolVersion, Kind: "run"}, ReasonAuditAvailable, "audit",
 			"protected audit preflight failed; command was not executed: "+err.Error())
@@ -563,10 +589,19 @@ func helperRun(ctx context.Context, hctx *helperContext, req helperRequest) help
 	if err != nil || !st2.Enabled {
 		return finishAndRespondRefused(OutcomeCancelled, ReasonDisabledRun, "disabled", "remote bash disabled before execution", nil, false, true, 0, "", false)
 	}
+	_, freshPath, freshReason, freshKind, freshMsg := resolveHelperWorkspace(recheck, req.Workspace)
+	if freshReason != "" {
+		return finishAndRespondRefused(OutcomeRefused, freshReason, freshKind, freshMsg, nil, false, true, 0, "", false)
+	}
+	freshLim := recheck.lim
+	if len(req.Command) > freshLim.MaxCommandBytes {
+		return finishAndRespondRefused(OutcomeRefused, ReasonCommandTooLong, "command",
+			fmt.Sprintf("remote bash command exceeds %d bytes", freshLim.MaxCommandBytes), nil, false, true, 0, "", false)
+	}
 
 	// Runtime host-identity/ownership probe now runs under the same audited
 	// attempt context and is cancelled by disable.
-	probe := runHelperProbe(runCtx, recheck.rb, wsPath, lim)
+	probe := hctx.runProbe(runCtx, recheck.rb, freshPath, freshLim)
 	if !probe.OK {
 		cause := context.Cause(runCtx)
 		outcome := OutcomeRefused
@@ -605,12 +640,21 @@ func helperRun(ctx context.Context, hctx *helperContext, req helperRequest) help
 	if err != nil || !st4.Enabled {
 		return finishAndRespondRefused(OutcomeCancelled, ReasonDisabledRun, "disabled", "remote bash disabled before execution", nil, false, true, 0, "", false)
 	}
+	_, finalPath, finalReason, finalKind, finalMsg := resolveHelperWorkspace(finalCtx, req.Workspace)
+	if finalReason != "" {
+		return finishAndRespondRefused(OutcomeRefused, finalReason, finalKind, finalMsg, nil, false, true, 0, "", false)
+	}
+	finalLim := finalCtx.lim
+	if len(req.Command) > finalLim.MaxCommandBytes {
+		return finishAndRespondRefused(OutcomeRefused, ReasonCommandTooLong, "command",
+			fmt.Sprintf("remote bash command exceeds %d bytes", finalLim.MaxCommandBytes), nil, false, true, 0, "", false)
+	}
 
-	argv, err := buildBwrapArgv(defaultBwrapPath, defaultBashPath, finalCtx.rb.Identity, wsPath, lim, commandArgv(defaultBashPath, lim, req.Command))
+	argv, err := buildBwrapArgv(defaultBwrapPath, defaultBashPath, finalCtx.rb.Identity, finalPath, finalLim, commandArgv(defaultBashPath, finalLim, req.Command))
 	if err != nil {
 		return finishAndRespondRefused(OutcomeRefused, ReasonIsolation, "isolation", err.Error(), nil, false, true, 0, "", false)
 	}
-	res, execErr := executeSandboxed(runCtx, finalCtx.rb.Identity, argv, lim)
+	res, execErr := executeSandboxed(runCtx, finalCtx.rb.Identity, argv, finalLim)
 	cause := context.Cause(runCtx)
 	timeoutHit := errors.Is(baseCtx.Err(), context.DeadlineExceeded) || res.timedOut
 	stopWatcher()
@@ -730,6 +774,7 @@ func runHelperProbe(ctx context.Context, rb *config.RemoteBash, workspacePath st
 	}
 	base.OK = true
 	base.Enabled = true
+	base.ProbeVerified = true
 	base.HostUID = res.hostUID
 	base.HostGID = res.hostGID
 	base.FileUID = fileUID

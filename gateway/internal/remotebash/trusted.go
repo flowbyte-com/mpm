@@ -249,35 +249,52 @@ func validateHelperExecutableTrust(trustedUID int) (string, error) {
 	return exe, nil
 }
 
-// validateStoreTrust validates the optional operator state/history files and
-// their private state directory under the trusted socket/helper directory.
-func validateStoreTrust(stateDir string, trustedUID int) error {
-	if st, err := os.Lstat(stateDir); err == nil {
-		if err := validateTrustedDir(stateDir, trustedUID, false, true); err != nil {
-			return err
-		}
-		_ = st
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("stat trusted state directory %s: %w", stateDir, err)
+// validatePrivateStoreDir validates a trusted private store directory and
+// parent chain. A missing directory is allowed only when its parent chain is
+// already trusted; the helper creates it with 0700 on first write.
+func validatePrivateStoreDir(dir string, trustedUID int) error {
+	if err := validateTrustedParentChain(dir, trustedUID); err != nil {
+		return err
 	}
-	for _, entry := range []struct {
-		name string
-		opts trustedFileOptions
-	}{
-		{"state.json", trustedFileOptions{private: true, noExec: true}},
-		{"history.json", trustedFileOptions{private: true, noExec: true}},
-		{".lock", trustedFileOptions{private: true, noExec: true}},
-	} {
-		path := filepath.Join(stateDir, entry.name)
+	if _, err := os.Lstat(dir); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("stat trusted directory %s: %w", dir, err)
+	}
+	return validateTrustedDir(dir, trustedUID, false, true)
+}
+
+func validateStoreEntries(dir string, trustedUID int, names ...string) error {
+	for _, name := range names {
+		path := filepath.Join(dir, name)
 		if _, err := os.Lstat(path); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
-			return fmt.Errorf("stat trusted state entry %s: %w", path, err)
+			return fmt.Errorf("stat trusted store entry %s: %w", path, err)
 		}
-		if err := validateTrustedRegularFile(path, trustedUID, entry.opts); err != nil {
+		if err := validateTrustedRegularFile(path, trustedUID, trustedFileOptions{private: true, noExec: true}); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// validateStateStoreTrust validates the volatile root-owned authorization
+// state directory (state.json and its lock).
+func validateStateStoreTrust(stateDir string, trustedUID int) error {
+	if err := validatePrivateStoreDir(stateDir, trustedUID); err != nil {
+		return err
+	}
+	return validateStoreEntries(stateDir, trustedUID, "state.json", ".lock")
+}
+
+// validateHistoryStoreTrust validates the separate durable root-owned
+// redacted history directory (history.json and its lock).
+func validateHistoryStoreTrust(historyDir string, trustedUID int) error {
+	if err := validatePrivateStoreDir(historyDir, trustedUID); err != nil {
+		return err
+	}
+	return validateStoreEntries(historyDir, trustedUID, "history.json", ".lock")
 }

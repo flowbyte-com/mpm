@@ -62,22 +62,30 @@ of any model, prompt, or tool description. Retrieved memory content is
   policy, permissions, limits or identity control.
 - The local operator switch (`sudo mpm gateway remote-bash on|off`) is separate
   from local `mpm bash on|off`; operator-only means root/sudo in helper-managed
-  mode. State is root-owned under `worker_helper/state` (0700/0600); missing,
-  corrupt or insecure state is disabled/fail-closed, default off including
-  after restart.
+  mode. Volatile authorization state is root-owned under
+  `worker_helper/state` (0700/0600); missing, corrupt or insecure state is
+  disabled/fail-closed, default off including after restart and after host
+  reboot or loss of the `/run` runtime directory. Durable redacted history is
+  separate under root-owned `history_dir` (default
+  `/var/lib/mpm-remote-bash-helper`, 0700/0600) and survives gateway/helper
+  restarts and host reboots; only root (helper and root/sudo operator CLI) can
+  read it, and `history_dir` must not overlap `worker_helper`.
 - Execution requires an operator-provisioned privileged host-identity helper
   (`mpm-gateway _remote-bash-helper`) serving `remote_bash.worker_helper/helper.sock`.
   `SO_PEERCRED` authenticates only the gateway-service transport; the helper
   itself independently enforces root-owned operator enablement and mandatory
   private redacted history even for a same-UID peer outside normal gateway
   flow. It validates root ownership and safe modes/parents of its config,
-  executable, socket/helper directory, executable dependencies and
-  state/history on startup and every request; unsafe prerequisites fail closed
-  in execution, status and doctor. It rechecks authorization/trust before
-  spawning and polls state during active work, terminating the process group and
-  descendants on disable. Protected pre-execution audit is mandatory; one
-  bounded (1000) redacted history record per attempt includes refusals,
-  failures and timeouts, with no raw output/secrets or duplicates.
+  executable, socket/helper directory, executable dependencies, volatile
+  state and durable history on startup and every request; unsafe prerequisites
+  fail closed in execution, status and doctor. It rechecks authorization/trust
+  before spawning and polls state during active work, terminating the process
+  group and descendants on disable. Protected pre-execution audit is mandatory;
+  one bounded (1000) redacted history record per attempt includes refusals,
+  failures and timeouts, with no raw output/secrets or duplicates, retained
+  across restarts/reboots in the durable history directory. Status/doctor
+  always run the read-only identity/isolation/ownership probe even while
+  disabled and never claim verified readiness if it was skipped or failed.
 - The helper starts a post-setuid worker under the real host-kernel dedicated
   UID/GID, verifies `/proc/<pid>/status` real/effective/saved/fs UID/GID and no
   supplementary groups, releases it to exec the nested bubblewrap
@@ -91,9 +99,12 @@ of any model, prompt, or tool description. Retrieved memory content is
   exposes no network, credentials, control plane, gateway database, audit log
   or other workspaces.
 - Output and resource bounds are fixed by operator config; output is returned
-  but never persisted. History is root-owned private (0700/0600), redacted,
-  bounded to 1000 attempts and never stores stdout/stderr; gateway audit
-  remains metadata-only.
+  but never persisted. History is root-owned private (0700/0600) in the
+  separate durable `history_dir`, redacted, bounded to 1000 attempts (oldest
+  trimmed first) and never stores stdout/stderr; gateway audit remains
+  metadata-only. Neither the gateway service uid, same-UID socket peers nor
+  the restricted identity can read or modify it; the launcher does not bind
+  `history_dir` into the outer sandbox.
 
 ## Residual risks (accepted for the pilot phase)
 

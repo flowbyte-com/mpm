@@ -115,12 +115,21 @@ func restrictedLoginShell(shell string) bool {
 	}
 }
 
-// PrerequisiteBlockers reports every operator prerequisite that currently
-// prevents remote Bash execution. It never returns nil.
-func (m *Manager) PrerequisiteBlockers() []string {
+// PrerequisiteReport is the truthful prerequisite projection used by status
+// and doctor.
+type PrerequisiteReport struct {
+	Blockers      []string
+	ProbeVerified bool
+}
+
+// PrerequisiteReport reports every operator prerequisite that currently
+// prevents remote Bash execution and whether the runtime identity/isolation/
+// ownership probe actually ran and verified. A skipped probe is never
+// reported as verified.
+func (m *Manager) PrerequisiteReport() PrerequisiteReport {
 	blockers := []string{}
 	if m == nil || m.Config == nil {
-		return append(blockers, "remote bash policy is not configured")
+		return PrerequisiteReport{Blockers: append(blockers, "remote bash policy is not configured")}
 	}
 	selfUID, selfGID := m.selfIDs()
 	if err := verifyDedicatedIdentity(m.Config.Identity, selfUID, selfGID, m.PasswdPath); err != nil {
@@ -144,23 +153,36 @@ func (m *Manager) PrerequisiteBlockers() []string {
 			firstWorkspace = ws.Path
 		}
 	}
-	if len(blockers) == 0 && firstWorkspace != "" && m.runner != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), DefaultProbeTimeout)
-		defer cancel()
-		firstName := ""
-		for _, ws := range m.Config.ApprovedWorkspaces {
-			if ws.Path == firstWorkspace {
-				firstName = ws.Name
-				break
+	probeVerified := false
+	if len(blockers) == 0 && firstWorkspace != "" {
+		if m.runner == nil {
+			blockers = append(blockers, "isolation: sandbox probe runner is unavailable")
+		} else {
+			ctx, cancel := context.WithTimeout(context.Background(), DefaultProbeTimeout)
+			defer cancel()
+			firstName := ""
+			for _, ws := range m.Config.ApprovedWorkspaces {
+				if ws.Path == firstWorkspace {
+					firstName = ws.Name
+					break
+				}
 			}
-		}
-		if err := m.runner.Probe(ctx, m, m.Config.Identity, firstName, firstWorkspace, effectiveLimits(m.Config.Limits)); err != nil {
-			if errors.Is(err, ErrHostIdentityUnavailable) {
-				blockers = append(blockers, "identity: "+err.Error())
+			if err := m.runner.Probe(ctx, m, m.Config.Identity, firstName, firstWorkspace, effectiveLimits(m.Config.Limits)); err != nil {
+				if errors.Is(err, ErrHostIdentityUnavailable) {
+					blockers = append(blockers, "identity: "+err.Error())
+				} else {
+					blockers = append(blockers, "isolation: "+err.Error())
+				}
 			} else {
-				blockers = append(blockers, "isolation: "+err.Error())
+				probeVerified = true
 			}
 		}
 	}
-	return blockers
+	return PrerequisiteReport{Blockers: blockers, ProbeVerified: probeVerified}
+}
+
+// PrerequisiteBlockers reports every operator prerequisite that currently
+// prevents remote Bash execution. It never returns nil.
+func (m *Manager) PrerequisiteBlockers() []string {
+	return m.PrerequisiteReport().Blockers
 }

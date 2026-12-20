@@ -4339,13 +4339,21 @@ Bash enablement never enables remote Bash. Issue #330 hardens the privileged
 helper so operator enablement and mandatory history are enforced **inside the
 root helper**, even for a same-UID gateway peer calling `helper.sock` outside
 the normal gateway flow: peer UID/GID authenticates only the gateway-service
-transport and never confers operator authority. State and history live in the
-root-owned helper directory `<worker_helper>/state` (`0700` directory,
-`state.json`/`history.json`/`.lock` `0600`, owner/mode/symlink/parent checks).
-Missing state is default-off; corrupt/insecure state or history fails closed.
-Only the root local operator CLI can toggle enablement; no remote operation or
-socket peer can enable/disable or change policy, permissions, limits or
-identity.
+transport and never confers operator authority. Volatile authorization state
+lives in the root-owned helper directory `<worker_helper>/state`, while the
+single authoritative redacted history lives in the separate durable
+root-protected `remote_bash.history_dir` (default
+`/var/lib/mpm-remote-bash-helper`): both are `0700` root-owned directories
+with `0600` root-owned files (`state.json`/`.lock` and `history.json`/`.lock`)
+under owner/mode/symlink/parent checks, and `history_dir` must not overlap
+`worker_helper`. Missing state is default-off; corrupt/insecure state or
+history fails closed. Only the root local operator CLI can toggle enablement;
+no remote operation or socket peer can enable/disable or change policy,
+permissions, limits or identity. Because authorization is volatile under the
+operator's `worker_helper` path (conventionally `/run`) while history is
+separate under `/var/lib`, authorization defaults off after reboot or loss of
+runtime state while redacted history survives gateway/helper restarts and
+host reboots.
 
 ```sh
 sudo mpm gateway remote-bash on|off|status|history [--config PATH] [--json] [--limit N]
@@ -4360,6 +4368,7 @@ doctor` reports prerequisite blockers when the block is configured. Example:
 "remote_bash": {
   "identity": {"name": "mpm-remote-bash", "uid": 64100, "gid": 64100},
   "worker_helper": "/run/mpm-remote-bash-helper",
+  "history_dir": "/var/lib/mpm-remote-bash-helper",
   "approved_workspaces": [{"name": "mpm", "path": "/home/v/projects/mpm"}],
   "limits": {
     "default_timeout_seconds": 30,
@@ -4397,18 +4406,24 @@ mpm-gateway _remote-bash-helper --config <root-owned-host-gateway.json> \
   --allowed-uid <gateway-service-uid> --allowed-gid <gateway-service-gid>
 ```
 
-`remote_bash.worker_helper` names the helper's dedicated directory (for
-example `/run/mpm-remote-bash-helper`): it must be a real non-symlink
+`remote_bash.worker_helper` names the helper's dedicated volatile directory
+(for example `/run/mpm-remote-bash-helper`): it must be a real non-symlink
 root-owned directory in a root-owned non-writable parent chain (no group/other
 write; world-execute/traverse for the gateway peer, e.g. `0755`/`0711`). It
 contains `helper.sock` (root helper; socket owned by the gateway service
 identity, mode `0600`, peer `SO_PEERCRED` checked only as transport
-authentication) and `state/` (`0700` root-owned; `state.json`, `history.json`,
-`.lock` `0600` root-owned). The helper validates ownership, modes, symlink
-status and parent paths of its config, own executable, bubblewrap/bash/id
-executable dependencies, passwd database, socket directory and state/history
-files on startup and every request; unsafe prerequisites are refused
-consistently by run, status and doctor. The helper never trusts caller-supplied
+authentication) and `state/` (`0700` root-owned; `state.json` and `.lock`
+`0600` root-owned). `remote_bash.history_dir` names the separate durable
+root-owned `0700` history directory (default
+`/var/lib/mpm-remote-bash-helper`; provision it with the operator step
+`sudo install -d -o root -g root -m 0700 /var/lib/mpm-remote-bash-helper` and
+never inside `worker_helper`); it contains `history.json` and `.lock`
+(`0600` root-owned) and is not bound into the gateway sandbox. The helper
+validates ownership, modes, symlink status and parent paths of its config, own
+executable, bubblewrap/bash/id executable dependencies, passwd database,
+socket/helper directory, volatile state and durable history on startup and
+every request; unsafe prerequisites are refused consistently by run, status
+and doctor. The helper never trusts caller-supplied
 identity, workspace paths, enablement or limits: it re-reads the root-owned
 config per request and refuses root/nobody, login-shell, gateway-uid/gid or
 mismatched identities. The trusted launcher also validates the helper
@@ -4442,10 +4457,13 @@ mismatch fails closed in run, status and doctor with `identity_unavailable` /
 never falls back to executing as the host or gateway user.
 
 **Helper protocol and independent enablement.** The helper serves only
-`validate` (static trust/state/history check plus runtime identity/isolation
-probe when enabled, without writing history or requiring enablement to report
-default-off cleanly), `probe` (runtime identity/isolation probe requiring
-enabled state) and `run`. For every `run` the helper independently checks the
+`validate` (static trust/state/history check plus the real runtime
+identity/isolation/ownership probe, which always runs even while disabled and
+is read-only: it writes no history/state, never enables anything and accepts
+no caller command; status and doctor therefore never claim verified
+readiness from a skipped probe), `probe` (runtime identity/isolation probe
+requiring enabled state) and `run`. For every `run` the helper independently
+checks the
 root-owned state file, rejects missing/disabled/invalid authorization, records
 refusals/failures/timeouts, writes the protected running attempt record before
 any child execution (fail closed if that audit write fails), revalidates
@@ -4485,25 +4503,31 @@ connection and the helper kills the sandbox process group;
 `--die-with-parent`/nested PID namespace teardown removes descendants.
 
 **Private redacted history and metadata-only audit.** The helper-owned
-`<worker_helper>/state/history.json` (root-owned 0700 `state` dir, 0600 file,
-owner/symlink/mode/parent checks, flock + mutex + atomic temp+fsync+rename) is
-the single authoritative history for normal gateway and direct-helper
-requests. It retains the newest 1000 attempts including successes, failures,
-refusals, timeouts and disable cancellations, with UTC timestamps, outcome,
-optional exit code/reason, workspace label, bounded redacted command text and
-output byte count/truncation metadata. Stdout/stderr, environment, output
-paths and raw output are never stored. Commands are sanitized before
-persistence through the conservative credential/terminal-control sanitizer
-(heuristic; may miss unknown/obfuscated secrets and may over-redact benign
-text). Gateway audit adds only the allowlisted metadata outcome
-`remote_bash_run`; no command, output, workspace path, environment or raw
-error text is logged. Existing gateway security boundaries (sealed launcher,
-outer bubblewrap, fixed identity, metadata-only audit, pinned backend) are
-preserved; approved workspace binds are explicit operator configuration and
-the remote command cannot see the gateway state, database, audit log or other
-workspaces. A same-UID gateway peer can read only redacted bounded history and
-cannot modify or substitute it because it is root-owned inside the trusted
-helper directory.
+durable `<history_dir>/history.json` (for example
+`/var/lib/mpm-remote-bash-helper/history.json`; separate root-owned 0700
+directory with 0600 file, owner/symlink/mode/parent checks, flock + mutex +
+atomic temp+fsync+rename) is the single authoritative history for normal
+gateway and direct-helper requests. It retains the newest 1000 attempts across
+gateway/helper restarts and host reboots, oldest entries trimmed first on
+write, including successes, failures, refusals, timeouts and disable
+cancellations, with UTC timestamps, outcome, optional exit code/reason,
+workspace label, bounded redacted command text and output
+byte count/truncation metadata. Only root (the privileged helper and the
+root/sudo local operator CLI) can read it; the gateway service identity, a
+same-UID socket peer and the restricted dedicated identity cannot traverse or
+read the root-only directory, and the outer sandbox does not bind it. Stdout/
+stderr, environment, output paths and raw output are never stored. Commands
+are sanitized before persistence through the conservative
+credential/terminal-control sanitizer (heuristic; may miss unknown/obfuscated
+secrets and may over-redact benign text). Gateway audit adds only the
+allowlisted metadata outcome `remote_bash_run`; no command, output, workspace
+path, environment or raw error text is logged. Existing gateway security
+boundaries (sealed launcher, outer bubblewrap, fixed identity, metadata-only
+audit, pinned backend) are preserved; approved workspace binds are explicit
+operator configuration and the remote command cannot see the gateway state,
+database, audit log or other workspaces. A same-UID gateway peer has no
+history read path and cannot read or modify the root-owned history directory
+or files.
 
 **Exposure gate.** Existing gateway configs with explicit
 `permitted_operations` lists do not gain `omega_bash_run` automatically;
