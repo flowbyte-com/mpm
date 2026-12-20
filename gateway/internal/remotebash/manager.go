@@ -111,6 +111,7 @@ type Status struct {
 	IdentityName             string   `json:"identity_name,omitempty"`
 	IdentityUID              int      `json:"identity_uid,omitempty"`
 	IdentityGID              int      `json:"identity_gid,omitempty"`
+	WorkerHelper             string   `json:"worker_helper,omitempty"`
 	PrerequisitesValid       bool     `json:"prerequisites_valid"`
 	PrerequisiteBlockers     []string `json:"prerequisite_blockers"`
 	HistoryCount             int      `json:"history_count"`
@@ -150,9 +151,10 @@ type Manager struct {
 	selfUID int
 	selfGID int
 
-	// runner is the sandbox command builder/probe. Production always uses
-	// bwrapRunner; tests in this package may substitute a deterministic
-	// supervision fixture without touching any production configuration path.
+	// runner is the sandbox execution boundary. Production always uses
+	// helperRunner, which requires the operator-provisioned privileged
+	// host-identity helper; tests in this package may substitute a
+	// deterministic supervision fixture without touching any production path.
 	runner sandboxRunner
 
 	activeMu sync.Mutex
@@ -172,7 +174,7 @@ func New(workspace string, rb *config.RemoteBash) *Manager {
 		PasswdPath:          "/etc/passwd",
 		selfUID:             os.Getuid(),
 		selfGID:             os.Getgid(),
-		runner:              bwrapRunner{},
+		runner:              helperRunner{},
 		active:              map[string]bool{},
 	}
 }
@@ -308,13 +310,14 @@ func (m *Manager) Status() (Status, error) {
 		MaxOutputBytesLimit:      MaxMaxOutput,
 		MaxCommandBytes:          DefaultMaxCommand,
 		HistoryProtection:        "0600 file in 0700 directory; atomic replacement under flock",
-		IsolationPolicy:          "nested bubblewrap, dedicated non-host identity, no network, minimal binds",
+		IsolationPolicy:          "privileged host-identity helper, dedicated host uid/gid, nested bubblewrap, no network, minimal binds",
 	}
 	if m.Config != nil {
 		status.Configured = true
 		status.IdentityName = m.Config.Identity.Name
 		status.IdentityUID = m.Config.Identity.UID
 		status.IdentityGID = m.Config.Identity.GID
+		status.WorkerHelper = m.Config.WorkerHelper
 		for _, ws := range m.Config.ApprovedWorkspaces {
 			status.ApprovedWorkspaces = append(status.ApprovedWorkspaces, ws.Name)
 		}

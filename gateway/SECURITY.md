@@ -62,20 +62,25 @@ of any model, prompt, or tool description. Retrieved memory content is
   policy, permissions, limits or identity control.
 - The local operator switch (`mpm gateway remote-bash on|off`) is separate
   from local `mpm bash on|off`; missing/corrupt/insecure state is disabled.
-- Execution requires a verified dedicated non-host non-login OS identity and a
-  nested bubblewrap `--unshare-all --clearenv` probe proving that identity;
-  failures fail closed with no fallback to the host user. The launcher binds
-  only operator-approved workspaces; the nested sandbox binds only the one
-  selected workspace and exposes no network, credentials, control plane,
-  gateway database, audit log or other workspaces.
+- Execution requires an operator-provisioned privileged host-identity helper
+  (`mpm-gateway _remote-bash-helper`) serving `remote_bash.worker_helper/helper.sock`
+  to the gateway service identity (`SO_PEERCRED` checked). The helper starts a
+  post-setuid worker under the real host-kernel dedicated UID/GID, verifies
+  `/proc/<pid>/status` real/effective/saved/fs UID/GID and no supplementary
+  groups, releases it to exec the nested bubblewrap `--unshare-all --clearenv`
+  sandbox as that same host identity, and verifies host-observed probe-file
+  ownership equals the dedicated identity. Namespace-only UID mapping is not
+  accepted; missing/unverifiable separation fails closed in run, status and
+  doctor with no fallback to the host/gateway user. The launcher binds only
+  the helper directory (at `/run/mpm-remote-bash-helper`) and
+  operator-approved workspaces; the nested sandbox binds only the one selected
+  workspace and exposes no network, credentials, control plane, gateway
+  database, audit log or other workspaces.
 - Output and resource bounds are fixed by operator config; output is returned
-  but never persisted. Disable terminates active process groups/descendants.
-  History is private (0700/0600), redacted, bounded to 1000 attempts and never
-  stores stdout/stderr; gateway audit remains metadata-only.
-- **Limitation:** the unprivileged user-namespace mapping gives the sandboxed
-  process the dedicated in-namespace uid/gid while the host kernel still
-  accounts it to the gateway service user; host-kernel uid separation requires
-  a separately provisioned privileged helper and is reported as a blocker.
+  but never persisted. Disable closes the helper request so the root helper
+  terminates active process groups/descendants. History is private
+  (0700/0600), redacted, bounded to 1000 attempts and never stores
+  stdout/stderr; gateway audit remains metadata-only.
 
 ## Residual risks (accepted for the pilot phase)
 

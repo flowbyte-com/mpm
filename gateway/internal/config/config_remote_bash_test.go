@@ -20,6 +20,7 @@ func remoteBashConfig(t *testing.T) (Config, string) {
 	c.Audit.Path = filepath.Join(root, "audit", "gateway.log")
 	c.RemoteBash = &RemoteBash{
 		Identity:           RemoteBashIdentity{Name: "mpm-remote-bash", UID: 4242, GID: 4242},
+		WorkerHelper:       "/run/mpm-remote-bash-helper",
 		ApprovedWorkspaces: []RemoteBashWorkspace{{Name: "mpm", Path: ws}},
 	}
 	return c, ws
@@ -54,6 +55,9 @@ func TestRemoteBashRefusals(t *testing.T) {
 		{"partial identity", func(c *Config) { c.RemoteBash.Identity.GID = 0 }},
 		{"zero uid", func(c *Config) { c.RemoteBash.Identity.UID = 0 }},
 		{"invalid name", func(c *Config) { c.RemoteBash.Identity.Name = "Bad Name" }},
+		{"relative worker helper", func(c *Config) { c.RemoteBash.WorkerHelper = "run/helper" }},
+		{"unclean worker helper", func(c *Config) { c.RemoteBash.WorkerHelper = "/run/helper/.." }},
+		{"nul worker helper", func(c *Config) { c.RemoteBash.WorkerHelper = "/run/helper\x00" }},
 		{"missing workspace", func(c *Config) { c.RemoteBash.ApprovedWorkspaces[0].Path = filepath.Join(ws, "missing") }},
 		{"relative workspace", func(c *Config) { c.RemoteBash.ApprovedWorkspaces[0].Path = "relative/path" }},
 		{"symlink workspace", func(c *Config) { c.RemoteBash.ApprovedWorkspaces[0].Path = link }},

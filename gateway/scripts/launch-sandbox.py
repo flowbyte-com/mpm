@@ -119,6 +119,18 @@ def main():
     rb = cfg.get("remote_bash") or {}
     rb_configured = "remote_bash" in cfg and cfg["remote_bash"] is not None
     workspace_binds = []
+    helper_bind = None
+    if rb_configured and rb.get("worker_helper"):
+        helper_dir = rb.get("worker_helper")
+        if (not isinstance(helper_dir, str) or not os.path.isabs(helper_dir)
+                or os.path.normpath(helper_dir) != helper_dir):
+            raise SystemExit("remote_bash worker_helper must be an absolute clean directory path")
+        if os.path.lexists(helper_dir):
+            if os.path.islink(helper_dir) or not os.path.isdir(helper_dir):
+                raise SystemExit("remote_bash worker_helper must be a real non-symlink directory")
+            if os.path.realpath(helper_dir) != helper_dir:
+                raise SystemExit("remote_bash worker_helper must not traverse symlinks")
+            helper_bind = helper_dir
     seen_ws_names, seen_ws_paths = set(), set()
     label_re = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
     for entry in rb.get("approved_workspaces") or []:
@@ -155,6 +167,8 @@ def main():
     if "remote_bash" in sandbox_cfg and sandbox_cfg["remote_bash"] is not None:
         for ws in sandbox_cfg["remote_bash"].get("approved_workspaces") or []:
             ws["path"] = "/workspaces/" + ws["name"]
+        if sandbox_cfg["remote_bash"].get("worker_helper"):
+            sandbox_cfg["remote_bash"]["worker_helper"] = "/run/mpm-remote-bash-helper"
     # Confined workers never see tunnel credentials or service metadata.
     sandbox_cfg["tunnel"] = {}
     sandbox_cfg.pop("managed", None)
@@ -193,6 +207,8 @@ def main():
         argv += ["--dir", "/workspaces"]
         for name, host in workspace_binds:
             argv += ["--bind", host, "/workspaces/" + name]
+    if helper_bind is not None:
+        argv += ["--dir", "/run", "--bind", helper_bind, "/run/mpm-remote-bash-helper"]
     if mode == "synthetic_pilot":
         argv += ["--bind", root, "/pilot"]
     else:

@@ -3,6 +3,7 @@ package remotebash
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -146,8 +147,19 @@ func (m *Manager) PrerequisiteBlockers() []string {
 	if len(blockers) == 0 && firstWorkspace != "" && m.runner != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), DefaultProbeTimeout)
 		defer cancel()
-		if err := m.runner.Probe(ctx, m, m.Config.Identity, firstWorkspace, effectiveLimits(m.Config.Limits)); err != nil {
-			blockers = append(blockers, "isolation: "+err.Error())
+		firstName := ""
+		for _, ws := range m.Config.ApprovedWorkspaces {
+			if ws.Path == firstWorkspace {
+				firstName = ws.Name
+				break
+			}
+		}
+		if err := m.runner.Probe(ctx, m, m.Config.Identity, firstName, firstWorkspace, effectiveLimits(m.Config.Limits)); err != nil {
+			if errors.Is(err, ErrHostIdentityUnavailable) {
+				blockers = append(blockers, "identity: "+err.Error())
+			} else {
+				blockers = append(blockers, "isolation: "+err.Error())
+			}
 		}
 	}
 	return blockers

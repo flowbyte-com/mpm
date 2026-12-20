@@ -81,6 +81,20 @@ func (w *outputCapture) snapshot() (string, int64, bool) {
 	return w.buf.String(), w.seen, w.truncated
 }
 
+func (w *outputCapture) noteSeen(total int64, truncated bool) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if total > w.seen {
+		w.seen = total
+	}
+	if truncated {
+		w.truncated = true
+	}
+}
+
 var errRemoteBashDisabled = errors.New("remote bash disabled")
 
 func (m *Manager) refuse(workspace, sanitized string, redacted, truncated bool, reason string, cause error) (RunResult, error) {
@@ -174,10 +188,14 @@ func (m *Manager) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 		return res, rerr
 	}
 	probeCtx, probeCancel := context.WithTimeout(ctx, DefaultProbeTimeout)
-	probeErr := m.runner.Probe(probeCtx, m, cfg.Identity, workspacePath, lim)
+	probeErr := m.runner.Probe(probeCtx, m, cfg.Identity, workspaceLabel, workspacePath, lim)
 	probeCancel()
 	if probeErr != nil {
-		res, rerr := m.refuse(workspaceLabel, sanitized, redacted, cmdTruncated, ReasonIsolation, probeErr)
+		reason := ReasonIsolation
+		if errors.Is(probeErr, ErrHostIdentityUnavailable) {
+			reason = ReasonIdentity
+		}
+		res, rerr := m.refuse(workspaceLabel, sanitized, redacted, cmdTruncated, reason, probeErr)
 		return res, rerr
 	}
 
@@ -191,28 +209,6 @@ func (m *Manager) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 		}, fmt.Errorf("remote bash audit preflight failed; command was not executed: %w", err)
 	}
 
-	argv, env, err := m.runner.Argv(m, cfg.Identity, workspacePath, req.Command, lim)
-	if err != nil {
-		completed := m.now()
-		duration := completed.Sub(started)
-		if duration < 0 {
-			duration = 0
-		}
-		_ = m.finishAttempt(entry.ID, OutcomeFailed, nil, ReasonIsolation, completed, duration, false, 0, false)
-		return RunResult{
-			Outcome: OutcomeFailed, Reason: ReasonIsolation, Workspace: workspaceLabel,
-			StartedAt: started.Unix(), StartedAtRFC3339: started.UTC().Format(time.RFC3339),
-			CompletedAt: completed.Unix(), CompletedAtRFC3339: completed.UTC().Format(time.RFC3339),
-			DurationMs: duration.Milliseconds(), CommandRedacted: redacted, CommandTruncated: cmdTruncated,
-		}, err
-	}
-	if len(argv) == 0 {
-		completed := m.now()
-		duration := completed.Sub(started)
-		_ = m.finishAttempt(entry.ID, OutcomeFailed, nil, ReasonStartFailed, completed, duration, false, 0, false)
-		return RunResult{Outcome: OutcomeFailed, Reason: ReasonStartFailed, Workspace: workspaceLabel}, fmt.Errorf("remote bash sandbox argv is empty")
-	}
-
 	timeout := time.Duration(lim.DefaultTimeoutSeconds) * time.Second
 	baseCtx, baseCancel := context.WithTimeout(ctx, timeout)
 	defer baseCancel()
@@ -220,50 +216,8 @@ func (m *Manager) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 	defer cancelCause(nil)
 
 	out := &outputCapture{limit: int64(lim.MaxOutputBytes)}
-	cmd := exec.Command(argv[0], argv[1:]...)
-	cmd.Env = env
-	cmd.Stdin = nil
-	cmd.Stdout = out
-	cmd.Stderr = out
-	setProcessGroup(cmd)
-	waitDelay := m.WaitDelay
-	if waitDelay <= 0 {
-		waitDelay = DefaultCommandWait
-	}
-	cmd.WaitDelay = waitDelay
-
-	if err := cmd.Start(); err != nil {
-		completed := m.now()
-		duration := completed.Sub(started)
-		if duration < 0 {
-			duration = 0
-		}
-		_ = m.finishAttempt(entry.ID, OutcomeFailed, nil, ReasonStartFailed, completed, duration, false, 0, false)
-		return RunResult{
-			Outcome: OutcomeFailed, Reason: ReasonStartFailed, Workspace: workspaceLabel,
-			StartedAt: started.Unix(), StartedAtRFC3339: started.UTC().Format(time.RFC3339),
-			CompletedAt: completed.Unix(), CompletedAtRFC3339: completed.UTC().Format(time.RFC3339),
-			DurationMs: duration.Milliseconds(), CommandRedacted: redacted, CommandTruncated: cmdTruncated,
-		}, fmt.Errorf("start remote bash sandbox: %w", err)
-	}
 	m.trackActive(entry.ID, true)
 	defer m.trackActive(entry.ID, false)
-
-	procDone := make(chan struct{})
-	var killWG sync.WaitGroup
-	killWG.Add(1)
-	go func() {
-		defer killWG.Done()
-		<-runCtx.Done()
-		_ = signalProcessGroup(cmd, syscall.SIGTERM)
-		grace := DefaultKillGrace
-		select {
-		case <-procDone:
-			return
-		case <-time.After(grace):
-			_ = signalProcessGroup(cmd, syscall.SIGKILL)
-		}
-	}()
 
 	var disabledFlag atomic.Bool
 	watcherDone := make(chan struct{})
@@ -294,44 +248,26 @@ func (m *Manager) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 		}
 	}()
 
-	waitErr := cmd.Wait()
-	close(procDone)
+	execRes, execErr := m.runner.Execute(runCtx, m, cfg.Identity, workspaceLabel, workspacePath, req.Command, lim, out)
 	close(watcherDone)
-	timeoutHit := errors.Is(baseCtx.Err(), context.DeadlineExceeded)
+	timeoutHit := errors.Is(baseCtx.Err(), context.DeadlineExceeded) || execRes.TimedOut
 	baseCancel()
 	cancelCause(nil)
 	watchWG.Wait()
-	killWG.Wait()
-	groupClean := cleanupProcessGroup(cmd)
 
-	cancelled := ctx.Err() != nil && errors.Is(ctx.Err(), context.Canceled)
-	deadlineHit := timeoutHit
+	disabled := disabledFlag.Load()
+	cancelled := execRes.Cancelled && !disabled && !timeoutHit
 	if ctx.Err() != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			deadlineHit = true
-		} else if !cancelled {
+			timeoutHit = true
+			cancelled = false
+		} else {
 			cancelled = true
 		}
 	}
-	disabled := disabledFlag.Load()
-
-	exitCode := 0
-	exited := false
-	if ps := cmd.ProcessState; ps != nil {
-		if ws, ok := ps.Sys().(syscall.WaitStatus); ok {
-			if ws.Exited() {
-				exitCode = ws.ExitStatus()
-				exited = true
-			} else if ws.Signaled() {
-				exitCode = 128 + int(ws.Signal())
-				exited = true
-			}
-		} else if code := ps.ExitCode(); code >= 0 {
-			exitCode = code
-			exited = true
-		}
-	}
-	waitDelayOnly := errors.Is(waitErr, exec.ErrWaitDelay)
+	exitCode := execRes.ExitCode
+	exited := execRes.Exited
+	groupClean := execRes.ProcessGroupCleaned
 
 	outcome := OutcomeSuccess
 	reason := ""
@@ -343,20 +279,19 @@ func (m *Manager) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 	case cancelled:
 		outcome = OutcomeCancelled
 		reason = ReasonCancelRequested
-	case deadlineHit:
+	case timeoutHit:
 		outcome = OutcomeTimeout
 		reason = ReasonTimeoutExpired
-	case waitErr == nil && exited && exitCode == 0:
-		outcome = OutcomeSuccess
-		recordedExit = intPtr(exitCode)
-	case waitDelayOnly && exited && exitCode == 0:
+	case execErr == nil && exited && exitCode == 0:
 		outcome = OutcomeSuccess
 		recordedExit = intPtr(exitCode)
 	default:
 		outcome = OutcomeFailed
 		if exited {
 			recordedExit = intPtr(exitCode)
-		} else if waitErr != nil {
+		} else if execErr != nil {
+			reason = ReasonStartFailed
+		} else {
 			reason = "wait_error"
 		}
 	}
@@ -378,6 +313,9 @@ func (m *Manager) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 	}
 	if err := m.finishAttempt(entry.ID, outcome, recordedExit, reason, completed, duration, groupClean, seen, truncated); err != nil {
 		return res, fmt.Errorf("remote bash audit write failed after execution: %w", err)
+	}
+	if execErr != nil && outcome == OutcomeFailed {
+		return res, execErr
 	}
 	return res, nil
 }

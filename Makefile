@@ -267,7 +267,7 @@ AGENT_ADAPTER_TEST_MIN_JS_TESTS :=
 # AGENT_ADAPTERS — the TS gate runs ONLY the TypeScript suite.
 AGENT_ADAPTERS_TS := mpm-opencode
 
-.PHONY: all assert-build-dir-safe print-build-dir print-build-provenance build install install-hooks service-scheduler service-telemetry service uninstall-service gen-cli test test-bench test-release test-race release-gate test-core-precommit test-tools test-tools-race test-tools-precommit test-testenv test-testenv-race test-testenv-precommit test-scripts test-agent-installation test-agent-adapters lint help clean refresh-installed check-installed-drift check-installed docs-check test-docs-check
+.PHONY: all assert-build-dir-safe print-build-dir print-build-provenance build install install-hooks service-scheduler service-telemetry service uninstall-service gen-cli test test-bench test-release test-release-remote-bash test-race release-gate test-core-precommit test-tools test-tools-race test-tools-precommit test-testenv test-testenv-race test-testenv-precommit test-scripts test-agent-installation test-agent-adapters lint help clean refresh-installed check-installed-drift check-installed docs-check test-docs-check
 
 all: build
 
@@ -1410,7 +1410,17 @@ test-release: build
 	    exit 1; \
 	  fi; \
 	  echo "[test-release] collected $$n tests (floor $(RELEASE_TEST_MIN_TESTS))"; \
-	  cd $$mod && CGO_CFLAGS=$(CGO_CFLAGS) CGO_LDFLAGS=$(CGO_LDFLAGS) $(GO) test -count=1 -tags fts5 $(RELEASE_RUN) ./...
+	  cd $$mod && CGO_CFLAGS=$(CGO_CFLAGS) CGO_LDFLAGS=$(CGO_LDFLAGS) $(GO) test -count=1 -v -tags fts5 $(RELEASE_RUN) ./...
+
+# Non-short host-identity acceptance gate for restricted remote Bash. This
+# runs the real privileged helper service (via root or passwordless sudo),
+# real nested bubblewrap and the real host-kernel dedicated identity, proving
+# identity, host-observed file ownership, refusal, active disable with
+# descendant termination, and private history/redaction. Missing
+# prerequisites FAIL rather than skip so a CI job cannot pass on skips.
+test-release-remote-bash: build
+	@echo "[test-release-remote-bash] non-short host-identity acceptance"
+	cd release_acceptance && MPM_RELEASE_ACCEPTANCE_REQUIRE_HOST_HELPER=1 CGO_CFLAGS=$(CGO_CFLAGS) CGO_LDFLAGS=$(CGO_LDFLAGS) $(GO) test -count=1 -v -short=false -tags fts5 -run '^TestGatewayRemoteBash' ./...
 
 # Aggregate release gate. Composes the broad race-detector suite with
 # the cross-agent continuity / public-CLI subprocess suite. Both leaves
@@ -1436,7 +1446,7 @@ test-release: build
 # accidental duplication, so the right correction is to keep the
 # reach the test demands and accept the extra `test-scripts`
 # invocation per CI run as the cost of the explicit design.
-release-gate: test-race test-release
+release-gate: test-race test-release test-release-remote-bash
 
 # Run tests with the race detector enabled.
 # Mirrors `make test` but adds `-race`. Depends on `build` for the same

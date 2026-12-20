@@ -31,8 +31,9 @@ pilot-workspace/src/db/mpm.db (WAL) — synthetic fixtures only.
 - **Capability policy** (`internal/policy`): the only place that knows the
   exact allowlisted operations. Pure function `ValidateAndTranslate(op, args, cfg) →
   BackendCall`. Both transports and both list/call paths enforce it.
-  `omega_bash_run` is executed by the gateway-local restricted runner (nested
-  bubblewrap + dedicated identity, issue #327) rather than the backend child.
+  `omega_bash_run` is executed by the gateway-local restricted runner through
+  the privileged host-identity helper (dedicated host uid/gid + nested
+  bubblewrap, issue #327) rather than the backend child.
 - **Request validation**: byte cap on raw args, object shape, exact keys,
   query length, id charset, integer limits — before translation.
 - **Backend adapter** (`internal/backend`): owns the child lifecycle,

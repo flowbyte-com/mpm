@@ -134,7 +134,13 @@ type Isolation struct {
 // operator owns identity, approved workspaces and limits; no remote caller can
 // change them.
 type RemoteBash struct {
-	Identity           RemoteBashIdentity    `json:"identity"`
+	Identity RemoteBashIdentity `json:"identity"`
+	// WorkerHelper is the operator-provisioned directory containing the
+	// privileged host-identity helper's helper.sock Unix socket. The gateway
+	// worker cannot switch host-kernel UID/GID itself; every probe and command
+	// must go through this helper, which starts the sandbox under the dedicated
+	// identity and verifies the host real/effective UID/GID and file ownership.
+	WorkerHelper       string                `json:"worker_helper,omitempty"`
 	ApprovedWorkspaces []RemoteBashWorkspace `json:"approved_workspaces,omitempty"`
 	Limits             RemoteBashLimits      `json:"limits"`
 }
@@ -468,6 +474,14 @@ func (c *Config) Validate() error {
 func validateRemoteBash(rb *RemoteBash, maxResponseBytes int) error {
 	if rb == nil {
 		return nil
+	}
+	if rb.WorkerHelper != "" {
+		if !filepath.IsAbs(rb.WorkerHelper) || filepath.Clean(rb.WorkerHelper) != rb.WorkerHelper {
+			return fmt.Errorf("config: remote_bash.worker_helper must be an absolute clean directory path")
+		}
+		if strings.ContainsRune(rb.WorkerHelper, '\x00') {
+			return fmt.Errorf("config: remote_bash.worker_helper must not contain NUL")
+		}
 	}
 	id := rb.Identity
 	if id.Name != "" || id.UID != 0 || id.GID != 0 {

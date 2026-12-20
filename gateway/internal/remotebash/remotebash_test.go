@@ -1,10 +1,14 @@
 package remotebash
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
+	"errors"
+	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -38,23 +42,70 @@ func itoa(n int) string {
 }
 
 type fakeRunner struct {
-	probeErr error
-	argvErr  error
-	calls    int
+	probeErr   error
+	executeErr error
+	calls      int
 }
 
-func (f *fakeRunner) Probe(ctx context.Context, m *Manager, id config.RemoteBashIdentity, workspace string, lim config.RemoteBashLimits) error {
+func (f *fakeRunner) Probe(ctx context.Context, m *Manager, id config.RemoteBashIdentity, workspaceLabel, workspacePath string, lim config.RemoteBashLimits) error {
 	f.calls++
 	return f.probeErr
 }
 
-func (f *fakeRunner) Argv(m *Manager, id config.RemoteBashIdentity, workspace, command string, lim config.RemoteBashLimits) (argv, env []string, err error) {
-	if f.argvErr != nil {
-		return nil, nil, f.argvErr
+func (f *fakeRunner) Execute(ctx context.Context, m *Manager, id config.RemoteBashIdentity, workspaceLabel, workspacePath, command string, lim config.RemoteBashLimits, out *outputCapture) (sandboxExecResult, error) {
+	if f.executeErr != nil {
+		return sandboxExecResult{}, f.executeErr
 	}
-	return []string{"/usr/bin/bash", "-c", command}, []string{
-		"PATH=" + os.Getenv("PATH"), "HOME=" + workspace, "TMPDIR=/tmp",
-	}, nil
+	cmd := exec.Command("/usr/bin/bash", "-c", command)
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"), "HOME=" + workspacePath, "TMPDIR=/tmp",
+	}
+	cmd.Stdin = nil
+	cmd.Stdout = out
+	cmd.Stderr = out
+	setProcessGroup(cmd)
+	cmd.WaitDelay = 50 * time.Millisecond
+	if err := cmd.Start(); err != nil {
+		return sandboxExecResult{}, err
+	}
+	waitCh := make(chan error, 1)
+	go func() { waitCh <- cmd.Wait() }()
+	var waitErr error
+	cancelled := false
+	select {
+	case waitErr = <-waitCh:
+	case <-ctx.Done():
+		cancelled = true
+		_ = signalProcessGroup(cmd, syscall.SIGTERM)
+		select {
+		case waitErr = <-waitCh:
+		case <-time.After(DefaultKillGrace):
+			_ = signalProcessGroup(cmd, syscall.SIGKILL)
+			waitErr = <-waitCh
+		}
+	}
+	clean := cleanupProcessGroup(cmd)
+	res := sandboxExecResult{
+		Cancelled:           cancelled && !errors.Is(ctx.Err(), context.DeadlineExceeded),
+		TimedOut:            cancelled && errors.Is(ctx.Err(), context.DeadlineExceeded),
+		ProcessGroupCleaned: clean,
+	}
+	if ps := cmd.ProcessState; ps != nil {
+		if ws, ok := ps.Sys().(syscall.WaitStatus); ok {
+			if ws.Exited() {
+				res.ExitCode = ws.ExitStatus()
+				res.Exited = true
+			} else if ws.Signaled() {
+				res.ExitCode = 128 + int(ws.Signal())
+				res.Exited = true
+			}
+		} else if code := ps.ExitCode(); code >= 0 {
+			res.ExitCode = code
+			res.Exited = true
+		}
+	}
+	_ = waitErr
+	return res, nil
 }
 
 func newTestManager(t *testing.T) (*Manager, string) {
@@ -427,9 +478,8 @@ func TestInsecureStateAndHistoryFailClosed(t *testing.T) {
 
 func TestSandboxArgvContainsIsolationControls(t *testing.T) {
 	m, workspace := newTestManager(t)
-	m.BwrapPath = "/usr/bin/bwrap"
 	lim := effectiveLimits(m.Config.Limits)
-	argv, _, err := (bwrapRunner{}).Argv(m, m.Config.Identity, workspace, "echo hi", lim)
+	argv, err := buildBwrapArgv("/usr/bin/bwrap", "/usr/bin/bash", m.Config.Identity, workspace, lim, []string{"/usr/bin/bash", "-c", "echo hi"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -454,99 +504,84 @@ func TestSandboxArgvContainsIsolationControls(t *testing.T) {
 	}
 }
 
-// TestRealBwrapContainmentWhenAvailable exercises the real nested sandbox
-// when the host permits unprivileged user namespaces. It skips explicitly on
-// hosts where bubblewrap cannot create namespaces (as canonical release
-// acceptance does); it never falls back to running the command as the host
-// user. The fixture uses a disposable passwd entry naming the dedicated
-// identity and the restricted nobody uid/gid inside the sandbox.
-func TestRealBwrapContainmentWhenAvailable(t *testing.T) {
-	if testing.Short() {
-		t.Skip("short mode: real bubblewrap containment is covered by release acceptance")
-	}
-	if _, err := os.Stat("/usr/bin/bwrap"); err != nil {
-		t.Skip("bubblewrap unavailable")
-	}
-	root := t.TempDir()
-	ws := filepath.Join(root, "workspace")
-	if err := os.MkdirAll(ws, 0700); err != nil {
+// TestHostIdentityHelperRequiredFailClosed verifies that missing or
+// unverifiable privileged host-identity separation refuses status/doctor
+// prerequisites and Run, rather than falling back to namespace-only checks.
+func TestHostIdentityHelperRequiredFailClosed(t *testing.T) {
+	m, workspace := newTestManager(t)
+	m.runner = helperRunner{}
+	helperDir := filepath.Join(t.TempDir(), "helper")
+	if err := os.Mkdir(helperDir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	rb := &config.RemoteBash{
-		Identity:           config.RemoteBashIdentity{Name: "mpm-remote-bash", UID: 65534, GID: 65534},
-		ApprovedWorkspaces: []config.RemoteBashWorkspace{{Name: "proj", Path: ws}},
-		Limits: config.RemoteBashLimits{
-			DefaultTimeoutSeconds: 5, MaxTimeoutSeconds: 10,
-			MaxOutputBytes: 1024, MaxCommandBytes: 1024,
-			MaxMemoryBytes: 256 << 20, MaxFileBytes: 16 << 20, MaxOpenFiles: 128,
-		},
-	}
-	m := New(root, rb)
-	m.PasswdPath = testPasswd(t, "mpm-remote-bash", 65534, 65534, "/usr/sbin/nologin")
-	m.selfUID = os.Getuid()
-	m.selfGID = os.Getgid()
-	if m.selfUID == 65534 || m.selfGID == 65534 {
-		t.Skip("host user is the fixture identity")
-	}
-	m.DisablePollInterval = 20 * time.Millisecond
-	lim := effectiveLimits(rb.Limits)
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	if err := (bwrapRunner{}).Probe(ctx, m, rb.Identity, ws, lim); err != nil {
-		t.Skipf("nested bubblewrap/user namespace unavailable: %v", err)
-	}
+	m.Config.WorkerHelper = helperDir
 	if _, err := m.SetEnabled(true); err != nil {
 		t.Fatal(err)
 	}
-	res, err := m.Run(context.Background(), RunRequest{
-		Workspace: "proj",
-		Command:   "id -u; test ! -e /home/v/.mpm && echo no-prod-home; test ! -e /pilot && echo no-pilot; touch /workspace/writable && echo ok",
-	})
+	status, err := m.Status()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Outcome != OutcomeSuccess {
-		t.Fatalf("containment probe outcome = %+v", res)
+	if status.PrerequisitesValid {
+		t.Fatalf("status reported valid prerequisites without helper socket: %+v", status)
 	}
-	for _, want := range []string{"65534", "no-prod-home", "no-pilot", "ok"} {
-		if !strings.Contains(res.Output, want) {
-			t.Fatalf("containment output missing %q: %q", want, res.Output)
+	found := false
+	for _, b := range status.PrerequisiteBlockers {
+		if strings.Contains(b, "identity:") && strings.Contains(b, "worker helper socket") {
+			found = true
 		}
 	}
-	if strings.Contains(res.Output, strconv.Itoa(m.selfUID)+"\n") {
-		t.Fatalf("sandbox appears to run as host user: %q", res.Output)
+	if !found {
+		t.Fatalf("status blockers missing host identity helper failure: %v", status.PrerequisiteBlockers)
 	}
+	marker := filepath.Join(workspace, "must-not-exist")
+	res, err := m.Run(context.Background(), RunRequest{Workspace: "proj", Command: "touch " + marker})
+	if err == nil || res.Outcome != OutcomeRefused || res.Reason != ReasonIdentity {
+		t.Fatalf("run without host identity helper = %+v %v", res, err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("run executed despite missing host identity helper")
+	}
+}
 
-	// Disable must terminate active commands and descendants in the real
-	// nested PID namespace.
-	marker := filepath.Join(ws, "survived")
-	done := make(chan struct{})
-	var dres RunResult
-	var derr error
-	go func() {
-		dres, derr = m.Run(context.Background(), RunRequest{
-			Workspace: "proj",
-			Command:   "(sleep 1; echo survived > /workspace/survived) & sleep 30",
-		})
-		close(done)
-	}()
-	time.Sleep(250 * time.Millisecond)
-	if _, err := m.SetEnabled(false); err != nil {
+// TestHostIdentityHelperRejectsMismatchedHostEvidence verifies the helper
+// client refuses a response whose host-observed UID/GID or file ownership
+// does not match the configured dedicated identity.
+func TestHostIdentityHelperRejectsMismatchedHostEvidence(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "helper")
+	if err := os.Mkdir(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("real sandbox disable did not terminate command")
+	ln, err := net.Listen("unix", filepath.Join(dir, helperSocketName))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if derr != nil {
-		t.Fatal(derr)
-	}
-	if dres.Outcome != OutcomeCancelled || dres.Reason != ReasonDisabledRun {
-		t.Fatalf("real sandbox disable outcome = %+v", dres)
-	}
-	time.Sleep(1200 * time.Millisecond)
-	if _, err := os.Stat(marker); !os.IsNotExist(err) {
-		t.Fatal("descendant survived real sandbox disable")
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				br := bufio.NewReader(c)
+				if _, err := br.ReadBytes('\n'); err != nil {
+					return
+				}
+				_ = json.NewEncoder(c).Encode(helperResponse{
+					Version: helperProtocolVersion, OK: true, Kind: "probe",
+					HostUID: 4242, HostGID: 4242, FileUID: 1000, FileGID: 4242,
+				})
+			}(c)
+		}
+	}()
+	m, _ := newTestManager(t)
+	m.runner = helperRunner{}
+	m.Config.WorkerHelper = dir
+	lim := effectiveLimits(m.Config.Limits)
+	err = m.runner.Probe(context.Background(), m, m.Config.Identity, "proj", "/workspace", lim)
+	if !errors.Is(err, ErrHostIdentityUnavailable) {
+		t.Fatalf("mismatched helper ownership not refused: %v", err)
 	}
 }

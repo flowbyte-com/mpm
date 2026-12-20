@@ -401,17 +401,19 @@ live activation.
 One additional reviewed operation, `omega_bash_run`, runs a bounded command in
 an operator-approved workspace label under the fixed Omega/project identity.
 It is disabled by default (separate from local `mpm bash on|off`), cannot be
-enabled or reconfigured remotely, and fails closed unless a dedicated
-restricted OS identity, nested bubblewrap isolation probe and approved
-workspace are all verified. The nested sandbox unshares all namespaces, clears
-the environment, binds only the selected workspace at `/workspace`, and runs
-as the configured non-host identity. Output is bounded and never persisted;
-private redacted history retains the latest 1000 attempts including
+enabled or reconfigured remotely, and fails closed unless the privileged
+host-identity helper service, dedicated restricted host-kernel OS identity
+(real/effective `/proc` UID/GID plus host-observed file ownership), nested
+bubblewrap isolation probe and approved workspace are all verified. The
+nested sandbox unshares all namespaces, clears the environment, binds only the
+selected workspace at `/workspace`, and runs under the dedicated host identity;
+namespace-only UID mapping is not accepted. Output is bounded and never
+persisted; private redacted history retains the latest 1000 attempts including
 refusals/failures/timeouts; gateway audit is metadata-only
-(`remote_bash_run`). `mpm gateway remote-bash off` blocks new runs and
-terminates active commands and descendants. See MPM SPEC §6.25 and
-`CONFIGURATION.md` for operator prerequisites, configuration and the explicit
-namespace-mapped host-uid limitation.
+(`remote_bash_run`). `mpm gateway remote-bash off` blocks new runs and cancels
+active commands so the helper terminates their process group/descendants. See
+MPM SPEC §6.25 and `CONFIGURATION.md` for operator prerequisites, helper
+service invocation and configuration.
 
 Local operator-only control is separate from the local Bash switch:
 

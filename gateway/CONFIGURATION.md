@@ -206,6 +206,7 @@ Remote Bash is disabled by default and requires an optional operator-owned
 ```json
 "remote_bash": {
   "identity": {"name": "mpm-remote-bash", "uid": 64100, "gid": 64100},
+  "worker_helper": "/run/mpm-remote-bash-helper",
   "approved_workspaces": [{"name": "mpm", "path": "/home/v/projects/mpm"}],
   "limits": {
     "default_timeout_seconds": 30,
@@ -221,13 +222,27 @@ Remote Bash is disabled by default and requires an optional operator-owned
 
 Prerequisites: a dedicated restricted non-root/non-login OS account distinct
 from the invoking host user (e.g. a system account with shell
-`/usr/sbin/nologin`), bubblewrap with user namespaces enabled, and real
-non-symlink operator-approved workspace directories. The launcher binds only
-those workspaces at `/workspaces/<label>` in the outer boundary; the gateway's
-nested sandbox binds only the selected workspace at `/workspace`. Missing or
-invalid identity/isolation/workspace fails closed and never falls back to the
-host user. See MPM SPEC §6.25 for the explicit namespace-mapped host-uid
-limitation.
+`/usr/sbin/nologin`), bubblewrap with user namespaces enabled, real
+non-symlink operator-approved workspace directories writable by that account,
+and an operator-provisioned privileged host-identity helper service run as
+root:
+
+```sh
+mpm-gateway _remote-bash-helper --config <host-gateway.json> \
+  --allowed-uid <gateway-service-uid> --allowed-gid <gateway-service-gid>
+```
+
+`worker_helper` names the helper's dedicated directory containing
+`helper.sock` (root-owned helper, socket chowned to the gateway service
+identity with mode 0600 and peer-checked via `SO_PEERCRED`). The launcher binds
+that directory at `/run/mpm-remote-bash-helper`, binds approved workspaces at
+`/workspaces/<label>`, and rewrites the worker policy paths. The helper
+re-reads the host config per request, starts the sandbox under the real
+host-kernel dedicated UID/GID, verifies `/proc/<pid>/status` real/effective
+UID/GID plus host-observed probe-file ownership, and refuses root/nobody,
+login-shell or gateway-service identities. Missing or unverifiable identity,
+helper socket, isolation or workspace fails closed in run, status and doctor
+and never falls back to the host/gateway user. See MPM SPEC §6.25.
 
 Local operator-only control is separate from `mpm bash on|off`:
 

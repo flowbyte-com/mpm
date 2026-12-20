@@ -122,6 +122,35 @@ func TestDoctorChecksInvariants(t *testing.T) {
 	}
 }
 
+func TestDoctorRemoteBashRequiresHostIdentityHelper(t *testing.T) {
+	o := setupOptions(t)
+	if err := os.WriteFile(strings.TrimPrefix(o.CredentialRef, "file:"), []byte("key"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Setup(o); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(o.ConfigPath)
+	var cfg config.Config
+	_ = json.Unmarshal(raw, &cfg)
+	cfg.RemoteBash = &config.RemoteBash{
+		Identity:           config.RemoteBashIdentity{Name: "daemon", UID: 1, GID: 1},
+		ApprovedWorkspaces: []config.RemoteBashWorkspace{{Name: "pilot", Path: cfg.Backend.Workspace}},
+	}
+	found := false
+	for _, c := range Doctor(&cfg) {
+		if c.Name == "remote_bash.prerequisites" {
+			found = true
+			if c.Status != "FAIL" || !strings.Contains(c.Detail, "worker_helper is not configured") {
+				t.Fatalf("doctor must fail closed without host identity helper: %+v", c)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("doctor omitted remote_bash.prerequisites check")
+	}
+}
+
 func TestProfileUsesReferenceNotLiteral(t *testing.T) {
 	o := setupOptions(t)
 	if err := Setup(o); err != nil {

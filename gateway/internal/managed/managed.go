@@ -173,6 +173,7 @@ func remoteBashView(rb *config.RemoteBash) map[string]interface{} {
 	return map[string]interface{}{
 		"configured":          true,
 		"identity":            map[string]interface{}{"name": rb.Identity.Name, "uid": rb.Identity.UID, "gid": rb.Identity.GID},
+		"worker_helper":       rb.WorkerHelper,
 		"approved_workspaces": workspaces,
 		"limits":              rb.Limits,
 	}
@@ -293,7 +294,7 @@ func Doctor(cfg *config.Config) []Check {
 		if len(blockers) > 0 {
 			add("remote_bash.prerequisites", "FAIL", strings.Join(blockers, "; "))
 		} else {
-			add("remote_bash.prerequisites", "PASS", "dedicated identity, approved workspaces and isolation probe verified")
+			add("remote_bash.prerequisites", "PASS", "privileged host-identity helper, dedicated host uid/gid ownership, approved workspaces and isolation probe verified")
 		}
 	}
 	return out

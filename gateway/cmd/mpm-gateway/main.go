@@ -72,6 +72,10 @@ func main() {
 		cmdLogs(flagSet("logs"))
 	case "remote-bash":
 		os.Exit(cmdRemoteBash(os.Args[2:]))
+	case "_remote-bash-helper":
+		os.Exit(cmdRemoteBashHelper(os.Args[2:]))
+	case "_remote-bash-worker":
+		os.Exit(remotebash.RunHostWorker(os.Args[2:]))
 	case "_frameguard":
 		cmdFrameGuard(os.Args[2:])
 	case "_tunnel-run":
@@ -682,6 +686,80 @@ func lookupInt(fs *flag.FlagSet, name string) int {
 // remote Bash. It is deliberately separate from the local `mpm bash on|off`
 // switch: enabling local bash never enables remote bash. Remote callers have
 // no enable/disable, policy, limit or identity operation.
+// cmdRemoteBashHelper is the operator-provisioned privileged helper service.
+// It is intentionally hidden from the public command list and must run as
+// root from the same installed binary with the host gateway config.
+func cmdRemoteBashHelper(args []string) int {
+	cfgPath := ""
+	allowedUID, allowedGID := -1, -1
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		name, inline, hasInline := strings.Cut(a, "=")
+		take := func() (string, bool) {
+			if hasInline {
+				return inline, true
+			}
+			if i+1 >= len(args) {
+				return "", false
+			}
+			i++
+			return args[i], true
+		}
+		switch name {
+		case "--config":
+			v, ok := take()
+			if !ok {
+				fmt.Fprintln(os.Stderr, "remote-bash-helper: --config requires a value")
+				return 2
+			}
+			cfgPath = v
+		case "--allowed-uid":
+			v, ok := take()
+			if !ok {
+				fmt.Fprintln(os.Stderr, "remote-bash-helper: --allowed-uid requires a value")
+				return 2
+			}
+			n, err := strconv.Atoi(v)
+			if err != nil || n <= 0 {
+				fmt.Fprintln(os.Stderr, "remote-bash-helper: --allowed-uid must be a positive uid")
+				return 2
+			}
+			allowedUID = n
+		case "--allowed-gid":
+			v, ok := take()
+			if !ok {
+				fmt.Fprintln(os.Stderr, "remote-bash-helper: --allowed-gid requires a value")
+				return 2
+			}
+			n, err := strconv.Atoi(v)
+			if err != nil || n <= 0 {
+				fmt.Fprintln(os.Stderr, "remote-bash-helper: --allowed-gid must be a positive gid")
+				return 2
+			}
+			allowedGID = n
+		case "-h", "--help", "help":
+			fmt.Fprintln(os.Stderr, "usage: mpm-gateway _remote-bash-helper --config PATH --allowed-uid UID --allowed-gid GID")
+			return 0
+		default:
+			fmt.Fprintf(os.Stderr, "remote-bash-helper: unknown argument %q\n", a)
+			return 2
+		}
+	}
+	if cfgPath == "" || allowedUID <= 0 || allowedGID <= 0 {
+		fmt.Fprintln(os.Stderr, "usage: mpm-gateway _remote-bash-helper --config PATH --allowed-uid UID --allowed-gid GID")
+		return 2
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	if err := remotebash.RunHostHelper(ctx, remotebash.HostHelperOptions{
+		ConfigPath: cfgPath, AllowedUID: allowedUID, AllowedGID: allowedGID,
+	}); err != nil {
+		fmt.Fprintf(os.Stderr, "remote-bash-helper: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
 func cmdRemoteBash(args []string) int {
 	cfgPath := defaultConfig
 	jsonOut := false
@@ -818,6 +896,7 @@ enablement state and reads the private redacted history.`
 				"configured": st.Configured, "approved_workspaces": st.ApprovedWorkspaces,
 				"identity_name": st.IdentityName, "identity_uid": st.IdentityUID,
 				"identity_gid":          st.IdentityGID,
+				"worker_helper":         st.WorkerHelper,
 				"prerequisites_valid":   st.PrerequisitesValid,
 				"prerequisite_blockers": st.PrerequisiteBlockers,
 				"history_count":         st.HistoryCount, "history_limit": st.HistoryLimit,
@@ -844,8 +923,8 @@ enablement state and reads the private redacted history.`
 		}
 		fmt.Println("MPM · Remote Bash")
 		fmt.Printf("  state        %s\n", stateLine)
-		fmt.Printf("  policy       configured=%v workspaces=%v identity=%s(%d:%d)\n",
-			st.Configured, st.ApprovedWorkspaces, st.IdentityName, st.IdentityUID, st.IdentityGID)
+		fmt.Printf("  policy       configured=%v workspaces=%v identity=%s(%d:%d) helper=%s\n",
+			st.Configured, st.ApprovedWorkspaces, st.IdentityName, st.IdentityUID, st.IdentityGID, st.WorkerHelper)
 		fmt.Printf("  prerequisites valid=%v\n", st.PrerequisitesValid)
 		for _, b := range st.PrerequisiteBlockers {
 			fmt.Printf("    blocker: %s\n", b)

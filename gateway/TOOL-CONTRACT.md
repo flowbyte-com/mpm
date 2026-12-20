@@ -123,14 +123,14 @@ the operations above):
 
 | Operation | Backend facility | Constraint |
 |---|---|---|
-| `omega_bash_run` | gateway-local restricted runner (no backend mpm-mcp call) | Fixed Omega/project identity from trusted config. Accepts only an operator-approved workspace **label** and a bounded command string. No remote enable/disable/status/history/policy/permissions/limits/timeout/identity/path override or unknown field is accepted. Execution requires local operator enablement (separate from local `mpm bash on|off`; default off, including after restart), a verified dedicated non-host non-login OS identity, and a successful nested bubblewrap isolation probe; otherwise it fails closed with a bounded refusal. |
+| `omega_bash_run` | gateway-local restricted runner (no backend mpm-mcp call) | Fixed Omega/project identity from trusted config. Accepts only an operator-approved workspace **label** and a bounded command string. No remote enable/disable/status/history/policy/permissions/limits/timeout/identity/path override or unknown field is accepted. Execution requires local operator enablement (separate from local `mpm bash on|off`; default off, including after restart), a verified privileged host-identity helper service enforcing the dedicated host-kernel non-login OS identity and host-observed ownership, and a successful nested bubblewrap isolation probe; otherwise it fails closed with a bounded refusal. |
 
-The nested sandbox binds only the selected operator-approved workspace at
+The helper (`mpm-gateway _remote-bash-helper --config <host-config> --allowed-uid <gateway-uid> --allowed-gid <gateway-gid>`) serves `remote_bash.worker_helper/helper.sock` with peer authentication, starts the sandbox under the real host-kernel dedicated uid/gid, verifies `/proc/<pid>/status` and host-observed probe-file ownership, and fails closed for missing/unverifiable separation, gateway-service UID/GID or namespace-only mapping. The nested sandbox binds only the selected operator-approved workspace at
 `/workspace`, unshares all namespaces (no network), clears the environment,
-and runs under the configured dedicated in-namespace uid/gid. Output is
+and runs under the configured dedicated host uid/gid. Output is
 bounded and returned but never persisted; private redacted history (latest
 1000 attempts including refusals/failures/timeouts) lives under the workspace
-`remote-bash` directory. Disabling terminates active commands and descendants.
+`remote-bash` directory. Disabling cancels active helper requests so the helper terminates commands and descendants.
 Gateway audit records only the allowlisted metadata outcome `remote_bash_run`
 and never command/output/workspace-path content. Local operator control is
 separate CLI-only: `mpm gateway remote-bash on|off|status|history` (see MPM
