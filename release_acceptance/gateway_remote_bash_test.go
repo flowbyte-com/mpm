@@ -165,6 +165,11 @@ func rootStatLine(t *testing.T, path string) string {
 	return mustRoot(t, "stat", "-c", "%u %g %a", path)
 }
 
+func rootPathExists(t *testing.T, path string) bool {
+	t.Helper()
+	return rootCommand("test", "-e", path).Run() == nil
+}
+
 func rootMkdir(t *testing.T, path string, mode string) {
 	t.Helper()
 	_ = mustRoot(t, "mkdir", "-m", mode, path)
@@ -730,8 +735,8 @@ func TestGatewayRemoteBashHelperHardeningAcceptance(t *testing.T) {
 	if ctrl.OK || ctrl.ErrorKind != "protocol" {
 		t.Fatalf("same-UID peer could issue operator control operation: %+v", ctrl)
 	}
-	if _, err := os.Stat(statePath); !os.IsNotExist(err) {
-		t.Fatalf("peer control operation created operator state: %v", err)
+	if rootPathExists(t, statePath) {
+		t.Fatal("peer control operation created operator state")
 	}
 	val := callRemoteBashHelperSocket(t, sock, remoteBashHelperRequest{Version: 1, Operation: "validate", Workspace: "proj"})
 	if !val.OK || val.Enabled {
