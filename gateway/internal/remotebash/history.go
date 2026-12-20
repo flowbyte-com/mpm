@@ -71,7 +71,7 @@ func (m *Manager) writeHistoryLocked(entries []Attempt) error {
 }
 
 func (m *Manager) recordAttempt(a Attempt) error {
-	return m.withLock(func() error {
+	return m.withHistoryLock(func() error {
 		entries, err := m.readHistory()
 		if err != nil {
 			return err
@@ -96,7 +96,7 @@ func (m *Manager) beginAttempt(workspace, command string, redacted, truncated bo
 		CommandRedacted:  redacted,
 		CommandTruncated: truncated,
 	}
-	err := m.withLock(func() error {
+	err := m.withHistoryLock(func() error {
 		entries, err := m.readHistory()
 		if err != nil {
 			return err
@@ -110,7 +110,7 @@ func (m *Manager) beginAttempt(workspace, command string, redacted, truncated bo
 // finishAttempt updates the running record in place. A missing record is an
 // audit failure (never silently dropped).
 func (m *Manager) finishAttempt(id, outcome string, exitCode *int, reason string, completed time.Time, duration time.Duration, cleaned bool, outputBytes int64, outputTruncated bool) error {
-	return m.withLock(func() error {
+	return m.withHistoryLock(func() error {
 		entries, err := m.readHistory()
 		if err != nil {
 			return err
@@ -160,6 +160,9 @@ func (m *Manager) recordRefusal(workspace, sanitized string, redacted, truncated
 // zero uses DefaultHistoryLimit. The total is the stored history size before
 // the page limit is applied.
 func (m *Manager) History(limit int) (entries []Attempt, total int, err error) {
+	if err := m.requireHelperHistoryOperator(); err != nil {
+		return nil, 0, err
+	}
 	if limit == 0 {
 		limit = DefaultHistoryLimit
 	}

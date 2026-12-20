@@ -40,6 +40,10 @@ const (
 	RemoteBashHardMaxFileBytes      = int64(4 << 30)
 	RemoteBashDefaultMaxOpenFiles   = 256
 	RemoteBashHardMaxOpenFiles      = 4096
+	// RemoteBashDefaultHistoryDir is the durable root-owned private directory
+	// for bounded redacted helper history, separate from the volatile
+	// authorization state under worker_helper/state (for example under /run).
+	RemoteBashDefaultHistoryDir = "/var/lib/mpm-remote-bash-helper"
 )
 
 // Backend selects the pinned MPM backend.
@@ -140,7 +144,13 @@ type RemoteBash struct {
 	// worker cannot switch host-kernel UID/GID itself; every probe and command
 	// must go through this helper, which starts the sandbox under the dedicated
 	// identity and verifies the host real/effective UID/GID and file ownership.
-	WorkerHelper       string                `json:"worker_helper,omitempty"`
+	WorkerHelper string `json:"worker_helper,omitempty"`
+	// HistoryDir is the separate durable root-protected directory containing
+	// the authoritative bounded redacted history (history.json/.lock). It must
+	// be distinct from the volatile helper/state directory so runtime
+	// authorization loss on reboot does not discard history. Empty in
+	// helper-managed mode selects RemoteBashDefaultHistoryDir.
+	HistoryDir         string                `json:"history_dir,omitempty"`
 	ApprovedWorkspaces []RemoteBashWorkspace `json:"approved_workspaces,omitempty"`
 	Limits             RemoteBashLimits      `json:"limits"`
 }
@@ -196,13 +206,35 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read config %s: %w", path, err)
 	}
+	c, err := decodeConfig(raw)
+	if err != nil {
+		return nil, fmt.Errorf("parse config %s: %w", path, err)
+	}
+	if err := c.Validate(); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// Parse decodes and validates a strict JSON gateway configuration from bytes.
+// It is used by privileged trust-boundary callers that open and validate the
+// source path themselves rather than trusting os.ReadFile's path follow.
+func Parse(raw []byte) (*Config, error) {
+	c, err := decodeConfig(raw)
+	if err != nil {
+		return nil, fmt.Errorf("parse config: %w", err)
+	}
+	if err := c.Validate(); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func decodeConfig(raw []byte) (*Config, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	var c Config
 	if err := dec.Decode(&c); err != nil {
-		return nil, fmt.Errorf("parse config %s: %w", path, err)
-	}
-	if err := c.Validate(); err != nil {
 		return nil, err
 	}
 	return &c, nil
@@ -468,6 +500,27 @@ func (c *Config) Validate() error {
 	return nil
 }
 
+func pathOverlaps(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	rel, err := filepath.Rel(a, b)
+	if err != nil {
+		return true
+	}
+	if rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return true
+	}
+	rel, err = filepath.Rel(b, a)
+	if err != nil {
+		return true
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
 // validateRemoteBash fails closed on malformed operator remote-bash policy.
 // An absent or empty policy is valid but leaves every remote Bash call refused
 // until an operator provisions identity, workspaces and limits.
@@ -481,6 +534,26 @@ func validateRemoteBash(rb *RemoteBash, maxResponseBytes int) error {
 		}
 		if strings.ContainsRune(rb.WorkerHelper, '\x00') {
 			return fmt.Errorf("config: remote_bash.worker_helper must not contain NUL")
+		}
+	}
+	if rb.HistoryDir != "" {
+		if rb.WorkerHelper == "" {
+			return fmt.Errorf("config: remote_bash.history_dir requires remote_bash.worker_helper")
+		}
+		if !filepath.IsAbs(rb.HistoryDir) || filepath.Clean(rb.HistoryDir) != rb.HistoryDir {
+			return fmt.Errorf("config: remote_bash.history_dir must be an absolute clean directory path")
+		}
+		if strings.ContainsRune(rb.HistoryDir, '\x00') {
+			return fmt.Errorf("config: remote_bash.history_dir must not contain NUL")
+		}
+	}
+	if rb.WorkerHelper != "" {
+		historyDir := rb.HistoryDir
+		if historyDir == "" {
+			historyDir = RemoteBashDefaultHistoryDir
+		}
+		if pathOverlaps(historyDir, rb.WorkerHelper) {
+			return fmt.Errorf("config: remote_bash.history_dir must be separate from volatile remote_bash.worker_helper")
 		}
 	}
 	id := rb.Identity

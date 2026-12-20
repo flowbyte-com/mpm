@@ -23,8 +23,8 @@ const (
 	helperCallTimeout      = 5 * time.Second
 )
 
-// ErrHostIdentityUnavailable marks a failure to verify the dedicated
-// host-kernel identity separation. Callers map it to identity_unavailable.
+// ErrHostIdentityUnavailable marks a failure to verify or invoke the
+// privileged host-identity boundary. Callers map it to identity_unavailable.
 var ErrHostIdentityUnavailable = errors.New("dedicated host identity unverified")
 
 type helperRequest struct {
@@ -38,17 +38,30 @@ type helperResponse struct {
 	Version             int    `json:"version"`
 	OK                  bool   `json:"ok"`
 	Kind                string `json:"kind,omitempty"`
+	Enabled             bool   `json:"enabled,omitempty"`
+	ProbeVerified       bool   `json:"probe_verified,omitempty"`
+	Outcome             string `json:"outcome,omitempty"`
+	Reason              string `json:"reason,omitempty"`
+	AttemptID           string `json:"attempt_id,omitempty"`
+	Workspace           string `json:"workspace,omitempty"`
 	ErrorKind           string `json:"error_kind,omitempty"`
 	Error               string `json:"error,omitempty"`
 	HostUID             int    `json:"host_uid,omitempty"`
 	HostGID             int    `json:"host_gid,omitempty"`
 	FileUID             int    `json:"file_uid,omitempty"`
 	FileGID             int    `json:"file_gid,omitempty"`
+	StartedAt           int64  `json:"started_at,omitempty"`
+	StartedAtRFC3339    string `json:"started_at_rfc3339,omitempty"`
+	CompletedAt         int64  `json:"completed_at,omitempty"`
+	CompletedAtRFC3339  string `json:"completed_at_rfc3339,omitempty"`
+	DurationMs          int64  `json:"duration_ms,omitempty"`
 	Exited              bool   `json:"exited,omitempty"`
 	ExitCode            int    `json:"exit_code,omitempty"`
 	Output              string `json:"output,omitempty"`
 	OutputBytes         int64  `json:"output_bytes,omitempty"`
 	OutputTruncated     bool   `json:"output_truncated,omitempty"`
+	CommandRedacted     bool   `json:"command_redacted,omitempty"`
+	CommandTruncated    bool   `json:"command_truncated,omitempty"`
 	Cancelled           bool   `json:"cancelled,omitempty"`
 	TimedOut            bool   `json:"timed_out,omitempty"`
 	ProcessGroupCleaned bool   `json:"process_group_cleaned,omitempty"`
@@ -99,14 +112,23 @@ func (helperRunner) Probe(ctx context.Context, m *Manager, id config.RemoteBashI
 	if m == nil || m.Config == nil {
 		return fmt.Errorf("%w: remote bash policy unavailable", ErrHostIdentityUnavailable)
 	}
-	resp, err := callHelper(ctx, m, helperRequest{
-		Version: helperProtocolVersion, Operation: "probe", Workspace: workspaceLabel,
+	resp, err := callHelperRaw(ctx, m, helperRequest{
+		Version: helperProtocolVersion, Operation: "validate", Workspace: workspaceLabel,
 	}, true)
 	if err != nil {
 		return err
 	}
-	if !resp.OK || resp.Kind != "probe" {
-		return fmt.Errorf("%w: helper probe failed: %s", ErrHostIdentityUnavailable, helperErrText(resp))
+	if !resp.OK {
+		if resp.ErrorKind == "identity" || resp.ErrorKind == "trust" || resp.ErrorKind == "config" || resp.ErrorKind == "state" || resp.ErrorKind == "audit" || resp.ErrorKind == "history" {
+			return fmt.Errorf("%w: helper probe failed: %s", ErrHostIdentityUnavailable, helperErrText(resp))
+		}
+		return fmt.Errorf("helper probe failed (%s): %s", resp.ErrorKind, helperErrText(resp))
+	}
+	if resp.Kind != "probe" && resp.Kind != "validate" {
+		return fmt.Errorf("%w: helper returned unexpected probe kind %q", ErrHostIdentityUnavailable, resp.Kind)
+	}
+	if !resp.ProbeVerified {
+		return fmt.Errorf("%w: helper reported disabled/unverified without running the isolation probe", ErrHostIdentityUnavailable)
 	}
 	if resp.HostUID != id.UID || resp.HostGID != id.GID || resp.FileUID != id.UID || resp.FileGID != id.GID {
 		return fmt.Errorf("%w: helper observed host uid/gid %d:%d and file owner %d:%d, want %d:%d",
@@ -122,15 +144,18 @@ func (helperRunner) Probe(ctx context.Context, m *Manager, id config.RemoteBashI
 func (helperRunner) Execute(ctx context.Context, m *Manager, id config.RemoteBashIdentity, workspaceLabel, workspacePath, command string, lim config.RemoteBashLimits, out *outputCapture) (sandboxExecResult, error) {
 	_ = workspacePath
 	_ = lim
-	resp, err := callHelper(ctx, m, helperRequest{
+	resp, err := callHelperRaw(ctx, m, helperRequest{
 		Version: helperProtocolVersion, Operation: "run",
 		Workspace: workspaceLabel, Command: command,
 	}, false)
 	if err != nil {
 		return sandboxExecResult{}, err
 	}
-	if !resp.OK || resp.Kind != "run" {
-		return sandboxExecResult{}, fmt.Errorf("worker helper run failed: %s", helperErrText(resp))
+	if !resp.OK {
+		return sandboxExecResult{}, helperResponseError("run", resp)
+	}
+	if resp.Kind != "run" {
+		return sandboxExecResult{}, fmt.Errorf("%w: helper returned unexpected run kind %q", ErrHostIdentityUnavailable, resp.Kind)
 	}
 	if resp.HostUID != id.UID || resp.HostGID != id.GID {
 		return sandboxExecResult{}, fmt.Errorf("%w: helper run host uid/gid %d:%d, want %d:%d",
@@ -151,14 +176,112 @@ func (helperRunner) Execute(ctx context.Context, m *Manager, id config.RemoteBas
 	}, nil
 }
 
+// RunAttempt delegates one complete remote-Bash attempt to the privileged
+// helper. The helper independently validates trusted prerequisites, operator
+// enablement, protected pre-execution audit, host-identity/isolation probe,
+// execution and in-place completion audit; the gateway manager does not write
+// a duplicate local history record.
+func (helperRunner) RunAttempt(ctx context.Context, m *Manager, req RunRequest) (RunResult, error) {
+	resp, err := callHelperRaw(ctx, m, helperRequest{
+		Version: helperProtocolVersion, Operation: "run",
+		Workspace: req.Workspace, Command: req.Command,
+	}, false)
+	if err != nil {
+		return RunResult{Outcome: OutcomeRefused, Reason: ReasonIdentity, Workspace: req.Workspace}, err
+	}
+	res := RunResult{
+		Outcome:             resp.Outcome,
+		Reason:              resp.Reason,
+		Workspace:           resp.Workspace,
+		StartedAt:           resp.StartedAt,
+		StartedAtRFC3339:    resp.StartedAtRFC3339,
+		CompletedAt:         resp.CompletedAt,
+		CompletedAtRFC3339:  resp.CompletedAtRFC3339,
+		DurationMs:          resp.DurationMs,
+		Output:              strings.ToValidUTF8(resp.Output, "\uFFFD"),
+		OutputBytes:         resp.OutputBytes,
+		OutputTruncated:     resp.OutputTruncated,
+		CommandRedacted:     resp.CommandRedacted,
+		CommandTruncated:    resp.CommandTruncated,
+		ProcessGroupCleaned: resp.ProcessGroupCleaned,
+	}
+	if res.Workspace == "" {
+		res.Workspace = req.Workspace
+	}
+	if resp.Exited || resp.ExitCode != 0 {
+		code := resp.ExitCode
+		res.ExitCode = &code
+	}
+	if resp.OK {
+		if res.Outcome == "" {
+			res.Outcome = OutcomeSuccess
+		}
+		if res.Reason == ReasonStartFailed && !resp.Exited {
+			return res, fmt.Errorf("worker helper run failed: %s", helperErrText(resp))
+		}
+		return res, nil
+	}
+	if res.Outcome == "" {
+		res.Outcome = OutcomeRefused
+	}
+	if res.Reason == "" {
+		res.Reason = helperReasonForErrorKind(resp.ErrorKind)
+	}
+	if res.Reason == ReasonDisabled {
+		return res, nil
+	}
+	return res, fmt.Errorf("worker helper run failed: %s", helperErrText(resp))
+}
+
+func helperReasonForErrorKind(kind string) string {
+	switch kind {
+	case "disabled":
+		return ReasonDisabled
+	case "state":
+		return ReasonStateInvalid
+	case "config", "trust":
+		return ReasonConfigInvalid
+	case "audit", "history":
+		return ReasonAuditWrite
+	case "workspace":
+		return ReasonWorkspace
+	case "command":
+		return ReasonCommandTooLong
+	case "isolation":
+		return ReasonIsolation
+	case "identity":
+		return ReasonIdentity
+	default:
+		return ReasonConfigInvalid
+	}
+}
+
+func helperResponseError(op string, resp helperResponse) error {
+	if resp.OK {
+		return nil
+	}
+	text := helperErrText(resp)
+	if resp.ErrorKind == "identity" || resp.ErrorKind == "trust" || resp.ErrorKind == "config" || resp.ErrorKind == "state" || resp.ErrorKind == "audit" || resp.ErrorKind == "history" {
+		return fmt.Errorf("%w: worker helper %s failed: %s", ErrHostIdentityUnavailable, op, text)
+	}
+	return fmt.Errorf("worker helper %s failed: %s", op, text)
+}
+
 func helperErrText(resp helperResponse) string {
 	if strings.TrimSpace(resp.Error) != "" {
 		return resp.Error
 	}
+	if strings.TrimSpace(resp.Reason) != "" {
+		return resp.Reason
+	}
 	return "helper returned no error detail"
 }
 
-func callHelper(ctx context.Context, m *Manager, req helperRequest, probe bool) (helperResponse, error) {
+// callHelperRaw performs one helper protocol exchange and returns the decoded
+// response even when the helper refused the request (OK=false). Transport,
+// framing, version and decode errors are returned as errors wrapping
+// ErrHostIdentityUnavailable for fail-closed mapping.
+func callHelperRaw(ctx context.Context, m *Manager, req helperRequest, probe bool) (helperResponse, error) {
 	if m == nil || m.Config == nil {
 		return helperResponse{}, fmt.Errorf("%w: remote bash policy unavailable", ErrHostIdentityUnavailable)
 	}
@@ -229,12 +352,6 @@ func callHelper(ctx context.Context, m *Manager, req helperRequest, probe bool) 
 	}
 	if resp.Version != helperProtocolVersion {
 		return helperResponse{}, fmt.Errorf("%w: unsupported worker helper protocol version %d", ErrHostIdentityUnavailable, resp.Version)
-	}
-	if !resp.OK {
-		if resp.ErrorKind == "identity" {
-			return resp, fmt.Errorf("%w: %s", ErrHostIdentityUnavailable, helperErrText(resp))
-		}
-		return resp, fmt.Errorf("worker helper %s failed: %s", req.Operation, helperErrText(resp))
 	}
 	return resp, nil
 }

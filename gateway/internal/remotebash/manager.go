@@ -112,8 +112,10 @@ type Status struct {
 	IdentityUID              int      `json:"identity_uid,omitempty"`
 	IdentityGID              int      `json:"identity_gid,omitempty"`
 	WorkerHelper             string   `json:"worker_helper,omitempty"`
+	HistoryDir               string   `json:"history_dir,omitempty"`
 	PrerequisitesValid       bool     `json:"prerequisites_valid"`
 	PrerequisiteBlockers     []string `json:"prerequisite_blockers"`
+	IsolationProbeVerified   bool     `json:"isolation_probe_verified"`
 	HistoryCount             int      `json:"history_count"`
 	HistoryLimit             int      `json:"history_limit"`
 	HistoryRedactedCount     int      `json:"history_redacted_count"`
@@ -157,6 +159,15 @@ type Manager struct {
 	// deterministic supervision fixture without touching any production path.
 	runner sandboxRunner
 
+	// stateDir overrides the private volatile authorization state directory.
+	// The privileged helper sets it to <worker_helper>/state; normal managers
+	// derive it from the workspace or helper directory.
+	stateDir string
+	// historyDir overrides the separate durable history directory. The
+	// privileged helper sets it from remote_bash.history_dir (or the default
+	// under /var/lib); normal managers derive it similarly.
+	historyDir string
+
 	activeMu sync.Mutex
 	active   map[string]bool
 }
@@ -193,13 +204,80 @@ func (m *Manager) root() string {
 	return ""
 }
 
-func (m *Manager) dir() string {
+func (m *Manager) stateDirPath() string {
+	if m != nil && m.stateDir != "" {
+		return m.stateDir
+	}
+	if m != nil && m.Config != nil && strings.TrimSpace(m.Config.WorkerHelper) != "" {
+		return filepath.Join(m.Config.WorkerHelper, "state")
+	}
 	return filepath.Join(m.root(), "remote-bash")
 }
 
-func (m *Manager) statePath() string   { return filepath.Join(m.dir(), "state.json") }
-func (m *Manager) historyPath() string { return filepath.Join(m.dir(), "history.json") }
-func (m *Manager) lockPath() string    { return filepath.Join(m.dir(), ".lock") }
+func configuredHistoryDir(rb *config.RemoteBash) string {
+	if rb != nil && strings.TrimSpace(rb.HistoryDir) != "" {
+		return rb.HistoryDir
+	}
+	return config.RemoteBashDefaultHistoryDir
+}
+
+func (m *Manager) historyDirPath() string {
+	if m != nil && m.historyDir != "" {
+		return m.historyDir
+	}
+	if m != nil && m.helperManaged() {
+		return configuredHistoryDir(m.Config)
+	}
+	return filepath.Join(m.root(), "remote-bash")
+}
+
+// helperManaged reports whether the operator configured the privileged
+// host-identity helper. In that mode volatile state lives in the root-owned
+// helper state directory and durable history lives in the separate root-owned
+// history directory; the helper independently enforces enablement, audit and
+// trusted prerequisites.
+func (m *Manager) helperManaged() bool {
+	return m != nil && m.Config != nil && strings.TrimSpace(m.Config.WorkerHelper) != ""
+}
+
+// requireHelperOperator refuses privileged helper state reads/writes unless
+// the caller is the root operator and the helper/socket directory is trusted.
+// A same-UID gateway peer cannot use the local operator control surface.
+func (m *Manager) requireHelperOperator() error {
+	if !m.helperManaged() || m.stateDir != "" {
+		return nil
+	}
+	if os.Geteuid() != 0 {
+		return fmt.Errorf("remote bash operator control for the privileged helper requires root (run with sudo)")
+	}
+	if err := validateTrustedDir(m.Config.WorkerHelper, trustedOperatorUID, true, false); err != nil {
+		return fmt.Errorf("remote bash helper directory trust: %w", err)
+	}
+	if err := validateStateStoreTrust(m.stateDirPath(), trustedOperatorUID); err != nil {
+		return fmt.Errorf("remote bash helper state trust: %w", err)
+	}
+	return nil
+}
+
+// requireHelperHistoryOperator additionally validates the separate durable
+// history directory for host-side status/history reads.
+func (m *Manager) requireHelperHistoryOperator() error {
+	if err := m.requireHelperOperator(); err != nil {
+		return err
+	}
+	if !m.helperManaged() || m.stateDir != "" {
+		return nil
+	}
+	if err := validateHistoryStoreTrust(m.historyDirPath(), trustedOperatorUID); err != nil {
+		return fmt.Errorf("remote bash helper history trust: %w", err)
+	}
+	return nil
+}
+
+func (m *Manager) statePath() string       { return filepath.Join(m.stateDirPath(), "state.json") }
+func (m *Manager) stateLockPath() string   { return filepath.Join(m.stateDirPath(), ".lock") }
+func (m *Manager) historyPath() string     { return filepath.Join(m.historyDirPath(), "history.json") }
+func (m *Manager) historyLockPath() string { return filepath.Join(m.historyDirPath(), ".lock") }
 
 func (m *Manager) selfIDs() (int, int) {
 	if m != nil && (m.selfUID != 0 || m.selfGID != 0) {
@@ -236,6 +314,9 @@ func checkLocalAuthorityIDs(uid, euid, gid, egid int) error {
 // directories. A missing file means default-off; malformed or insecure state
 // fails closed with an error.
 func (m *Manager) State() (State, error) {
+	if err := m.requireHelperOperator(); err != nil {
+		return State{}, err
+	}
 	if err := verifyPrivatePath(m.statePath()); err != nil {
 		return State{}, err
 	}
@@ -266,7 +347,10 @@ func (m *Manager) SetEnabled(enabled bool) (State, error) {
 	if err := CheckLocalAuthority(); err != nil {
 		return State{}, err
 	}
-	if strings.TrimSpace(m.root()) == "" {
+	if err := m.requireHelperOperator(); err != nil {
+		return State{}, err
+	}
+	if strings.TrimSpace(m.root()) == "" && !m.helperManaged() {
 		return State{}, fmt.Errorf("remote bash workspace root is unavailable")
 	}
 	now := m.now()
@@ -276,7 +360,7 @@ func (m *Manager) SetEnabled(enabled bool) (State, error) {
 		UpdatedAt:        now.Unix(),
 		UpdatedAtRFC3339: now.UTC().Format(time.RFC3339),
 	}
-	err := m.withLock(func() error {
+	err := m.withStateLock(func() error {
 		if err := verifyPrivatePath(m.statePath()); err != nil {
 			return err
 		}
@@ -296,6 +380,9 @@ func (m *Manager) SetEnabled(enabled bool) (State, error) {
 // Status returns the read-only remote-bash status projection. It creates no
 // files or directories.
 func (m *Manager) Status() (Status, error) {
+	if err := m.requireHelperHistoryOperator(); err != nil {
+		return Status{StateValid: false}, err
+	}
 	st, stateErr := m.State()
 	status := Status{
 		Enabled:                  st.Enabled && stateErr == nil,
@@ -309,7 +396,7 @@ func (m *Manager) Status() (Status, error) {
 		DefaultMaxOutputBytes:    DefaultMaxOutput,
 		MaxOutputBytesLimit:      MaxMaxOutput,
 		MaxCommandBytes:          DefaultMaxCommand,
-		HistoryProtection:        "0600 file in 0700 directory; atomic replacement under flock",
+		HistoryProtection:        "0600 file in 0700 root-owned directory; separate durable history directory; atomic replacement under flock",
 		IsolationPolicy:          "privileged host-identity helper, dedicated host uid/gid, nested bubblewrap, no network, minimal binds",
 	}
 	if m.Config != nil {
@@ -318,6 +405,9 @@ func (m *Manager) Status() (Status, error) {
 		status.IdentityUID = m.Config.Identity.UID
 		status.IdentityGID = m.Config.Identity.GID
 		status.WorkerHelper = m.Config.WorkerHelper
+		if m.helperManaged() {
+			status.HistoryDir = m.historyDirPath()
+		}
 		for _, ws := range m.Config.ApprovedWorkspaces {
 			status.ApprovedWorkspaces = append(status.ApprovedWorkspaces, ws.Name)
 		}
@@ -331,9 +421,10 @@ func (m *Manager) Status() (Status, error) {
 	if status.ApprovedWorkspaces == nil {
 		status.ApprovedWorkspaces = []string{}
 	}
-	blockers := m.PrerequisiteBlockers()
-	status.PrerequisiteBlockers = blockers
-	status.PrerequisitesValid = len(blockers) == 0
+	report := m.PrerequisiteReport()
+	status.PrerequisiteBlockers = report.Blockers
+	status.PrerequisitesValid = len(report.Blockers) == 0
+	status.IsolationProbeVerified = report.ProbeVerified
 	entries, herr := m.readHistory()
 	if herr != nil {
 		return status, herr
@@ -379,22 +470,33 @@ func effectiveLimits(in config.RemoteBashLimits) config.RemoteBashLimits {
 
 var processLockMu sync.Mutex
 
-// withLock creates/verifies the private remote-bash directory and performs fn
+// withStateLock creates/verifies the private state directory and performs fn
 // while holding both the in-process mutex and an exclusive kernel flock on the
-// workspace lock file.
-func (m *Manager) withLock(fn func() error) error {
-	if err := ensurePrivateDir(m.dir()); err != nil {
+// state lock file.
+func (m *Manager) withStateLock(fn func() error) error {
+	return m.withDirLock(m.stateDirPath(), m.stateLockPath(), fn)
+}
+
+// withHistoryLock creates/verifies the private history directory and performs
+// fn while holding both the in-process mutex and an exclusive kernel flock on
+// the history lock file.
+func (m *Manager) withHistoryLock(fn func() error) error {
+	return m.withDirLock(m.historyDirPath(), m.historyLockPath(), fn)
+}
+
+func (m *Manager) withDirLock(dir, lockPath string, fn func() error) error {
+	if err := ensurePrivateDir(dir); err != nil {
 		return err
 	}
 	processLockMu.Lock()
 	defer processLockMu.Unlock()
 
-	f, err := os.OpenFile(m.lockPath(), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return fmt.Errorf("open remote bash lock: %w", err)
 	}
 	defer f.Close()
-	if err := verifyPrivateFileInfo(m.lockPath(), f); err != nil {
+	if err := verifyPrivateFileInfo(lockPath, f); err != nil {
 		return err
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {

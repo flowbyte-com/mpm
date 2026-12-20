@@ -408,18 +408,32 @@ bubblewrap isolation probe and approved workspace are all verified. The
 nested sandbox unshares all namespaces, clears the environment, binds only the
 selected workspace at `/workspace`, and runs under the dedicated host identity;
 namespace-only UID mapping is not accepted. Output is bounded and never
-persisted; private redacted history retains the latest 1000 attempts including
-refusals/failures/timeouts; gateway audit is metadata-only
-(`remote_bash_run`). `mpm gateway remote-bash off` blocks new runs and cancels
-active commands so the helper terminates their process group/descendants. See
-MPM SPEC §6.25 and `CONFIGURATION.md` for operator prerequisites, helper
-service invocation and configuration.
+persisted; private redacted history in the separate durable root-owned
+`history_dir` (default `/var/lib/mpm-remote-bash-helper`) retains the latest
+1000 attempts across gateway/helper restarts and host reboots, including
+refusals/failures/timeouts; volatile authorization state under
+`worker_helper/state` defaults off after reboot or missing/invalid state.
+Gateway audit is metadata-only (`remote_bash_run`). `mpm gateway remote-bash
+off` blocks new runs and cancels active commands so the helper terminates
+their process group/descendants. See MPM SPEC §6.25 and `CONFIGURATION.md`
+for operator prerequisites, helper service invocation and configuration.
 
 Local operator-only control is separate from the local Bash switch:
 
 ```sh
-mpm gateway remote-bash on|off|status|history [--config PATH] [--json] [--limit N]
+sudo mpm gateway remote-bash on|off|status|history [--config PATH] [--json] [--limit N]
 ```
+
+In helper-managed mode volatile operator state is root-owned under
+`<worker_helper>/state` and durable redacted history is root-owned under the
+separate `<history_dir>` (default `/var/lib/mpm-remote-bash-helper`, 0700/0600,
+latest 1000 across restarts and reboots; only root can read it). The
+privileged helper independently enforces enablement and mandatory redacted
+history (including direct same-UID socket peers), validates trusted
+root-owned config/binary/socket-directory/executable-dependency/state/durable-
+history paths before execution, status and doctor, and status/doctor always
+run the read-only isolation probe even while disabled so verified readiness is
+never claimed from skipped checks.
 
 **Operator exposure step:** existing `permitted_operations` allowlists do not
 gain `omega_bash_run` automatically; after an approved installation the

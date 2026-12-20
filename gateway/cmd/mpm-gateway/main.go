@@ -107,8 +107,11 @@ Commands (all use the per-user default config unless --config PATH is given):
   status                    sanitised service/health view [--json]
   logs                      bounded, redacted journal tail [--limit N]
   remote-bash on|off|status|history
-                            local operator-only control for restricted remote
-                            Bash (separate from local mpm bash); default off
+                            local root-operator-only control for restricted
+                            remote Bash (separate from local mpm bash);
+                            default off; volatile state under
+                            worker_helper/state and durable redacted history
+                            under history_dir (default /var/lib/mpm-remote-bash-helper)
   version                   build + backend identity
   serve --config PATH       sealed-token stdio worker (explicit config only)
 
@@ -765,13 +768,20 @@ func cmdRemoteBash(args []string) int {
 	jsonOut := false
 	limit := remotebash.DefaultHistoryLimit
 	verb := ""
-	usage := `Usage: mpm-gateway remote-bash [--config PATH] <on|off|status|history> [--json|-j] [--limit N]
+	usage := `Usage: sudo mpm-gateway remote-bash [--config PATH] <on|off|status|history> [--json|-j] [--limit N]
 
-Local operator-only control for restricted remote Bash. Default is off.
-Remote callers cannot enable/disable, change policy, permissions, limits or
-identity. The policy (dedicated identity, approved workspaces and limits) is
-operator-owned gateway configuration; this command only controls the local
-enablement state and reads the private redacted history.`
+Local root-operator-only control for restricted remote Bash. Default is off.
+In helper-managed mode volatile authorization state lives root-owned under
+<worker_helper>/state (0700/0600, e.g. under /run, default off after reboot
+or missing/invalid state) and durable redacted history lives root-owned under
+history_dir (0700/0600, default /var/lib/mpm-remote-bash-helper, newest 1000
+attempts across restarts and reboots). The privileged helper independently
+enforces enablement, protected pre-execution audit and trusted paths for every
+request. Remote callers and socket peers cannot enable/disable, change policy,
+permissions, limits or identity, and only root can read the history. The
+policy (dedicated identity, approved workspaces and limits) is operator-owned
+gateway configuration; this command only controls the local enablement state
+and reads the private redacted history.`
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		name, inline, hasInline := strings.Cut(a, "=")
@@ -848,9 +858,10 @@ enablement state and reads the private redacted history.`
 				"success": true, "command": verb, "enabled": st.Enabled,
 				"default_enabled": false, "local_operator_control_only": true,
 				"remote_surface": true, "updated_at": st.UpdatedAt,
-				"updated_at_rfc3339":    st.UpdatedAtRFC3339,
-				"prerequisites_valid":   status.PrerequisitesValid,
-				"prerequisite_blockers": status.PrerequisiteBlockers,
+				"updated_at_rfc3339":       st.UpdatedAtRFC3339,
+				"prerequisites_valid":      status.PrerequisitesValid,
+				"prerequisite_blockers":    status.PrerequisiteBlockers,
+				"isolation_probe_verified": status.IsolationProbeVerified,
 			}
 			enc := json.NewEncoder(os.Stdout)
 			enc.SetIndent("", "  ")
@@ -895,11 +906,13 @@ enablement state and reads the private redacted history.`
 				"remote_surface":              st.RemoteSurface, "state_valid": st.StateValid,
 				"configured": st.Configured, "approved_workspaces": st.ApprovedWorkspaces,
 				"identity_name": st.IdentityName, "identity_uid": st.IdentityUID,
-				"identity_gid":          st.IdentityGID,
-				"worker_helper":         st.WorkerHelper,
-				"prerequisites_valid":   st.PrerequisitesValid,
-				"prerequisite_blockers": st.PrerequisiteBlockers,
-				"history_count":         st.HistoryCount, "history_limit": st.HistoryLimit,
+				"identity_gid":             st.IdentityGID,
+				"worker_helper":            st.WorkerHelper,
+				"history_dir":              st.HistoryDir,
+				"prerequisites_valid":      st.PrerequisitesValid,
+				"prerequisite_blockers":    st.PrerequisiteBlockers,
+				"isolation_probe_verified": st.IsolationProbeVerified,
+				"history_count":            st.HistoryCount, "history_limit": st.HistoryLimit,
 				"history_redacted_count":   st.HistoryRedactedCount,
 				"default_timeout_seconds":  st.DefaultTimeoutSeconds,
 				"max_timeout_seconds":      st.MaxTimeoutSeconds,
@@ -923,9 +936,9 @@ enablement state and reads the private redacted history.`
 		}
 		fmt.Println("MPM · Remote Bash")
 		fmt.Printf("  state        %s\n", stateLine)
-		fmt.Printf("  policy       configured=%v workspaces=%v identity=%s(%d:%d) helper=%s\n",
-			st.Configured, st.ApprovedWorkspaces, st.IdentityName, st.IdentityUID, st.IdentityGID, st.WorkerHelper)
-		fmt.Printf("  prerequisites valid=%v\n", st.PrerequisitesValid)
+		fmt.Printf("  policy       configured=%v workspaces=%v identity=%s(%d:%d) helper=%s history_dir=%s\n",
+			st.Configured, st.ApprovedWorkspaces, st.IdentityName, st.IdentityUID, st.IdentityGID, st.WorkerHelper, st.HistoryDir)
+		fmt.Printf("  prerequisites valid=%v isolation_probe_verified=%v\n", st.PrerequisitesValid, st.IsolationProbeVerified)
 		for _, b := range st.PrerequisiteBlockers {
 			fmt.Printf("    blocker: %s\n", b)
 		}

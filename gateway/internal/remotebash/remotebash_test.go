@@ -419,7 +419,7 @@ func TestHistoryRetainsLatestThousand(t *testing.T) {
 			Outcome: OutcomeRefused, Reason: ReasonDisabled, Command: "true",
 		})
 	}
-	if err := m.withLock(func() error { return m.writeHistoryLocked(entries) }); err != nil {
+	if err := m.withHistoryLock(func() error { return m.writeHistoryLocked(entries) }); err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 2; i++ {
@@ -515,24 +515,18 @@ func TestHostIdentityHelperRequiredFailClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.Config.WorkerHelper = helperDir
-	if _, err := m.SetEnabled(true); err != nil {
-		t.Fatal(err)
-	}
-	status, err := m.Status()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if status.PrerequisitesValid {
-		t.Fatalf("status reported valid prerequisites without helper socket: %+v", status)
+	blockers := m.PrerequisiteBlockers()
+	if len(blockers) == 0 {
+		t.Fatalf("status reported valid prerequisites without helper socket: %+v", blockers)
 	}
 	found := false
-	for _, b := range status.PrerequisiteBlockers {
+	for _, b := range blockers {
 		if strings.Contains(b, "identity:") && strings.Contains(b, "worker helper socket") {
 			found = true
 		}
 	}
 	if !found {
-		t.Fatalf("status blockers missing host identity helper failure: %v", status.PrerequisiteBlockers)
+		t.Fatalf("status blockers missing host identity helper failure: %v", blockers)
 	}
 	marker := filepath.Join(workspace, "must-not-exist")
 	res, err := m.Run(context.Background(), RunRequest{Workspace: "proj", Command: "touch " + marker})
@@ -570,7 +564,7 @@ func TestHostIdentityHelperRejectsMismatchedHostEvidence(t *testing.T) {
 					return
 				}
 				_ = json.NewEncoder(c).Encode(helperResponse{
-					Version: helperProtocolVersion, OK: true, Kind: "probe",
+					Version: helperProtocolVersion, OK: true, Kind: "probe", Enabled: true, ProbeVerified: true,
 					HostUID: 4242, HostGID: 4242, FileUID: 1000, FileGID: 4242,
 				})
 			}(c)

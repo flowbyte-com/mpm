@@ -1,23 +1,27 @@
 package release_acceptance_test
 
 // gateway_remote_bash_test.go — real disposable candidate proof for issue
-// #327 (restricted remote Bash through the gateway).
+// #327 and the issue #330 privileged-helper hardening.
 //
-// Everything lives in a disposable temp release/workspace/config/audit tree;
-// no live installation, database, service, credential or gateway config is
-// read or modified. The test drives the built mpm-gateway CLI, the real sealed
+// Everything lives in a disposable temp release/workspace/config/audit tree
+// and a root-owned disposable /tmp fixture created/removed with sudo; no live
+// installation, database, service, credential or gateway config is read or
+// modified. The test drives the built mpm-gateway CLI, the real sealed
 // launcher/outer boundary, and the privileged host-identity helper service
-// (started from the same built binary via sudo when the test runner is not
-// root) with a disposable approved workspace and the restricted daemon
-// (uid/gid 1, nologin) fixture identity. The helper starts the nested sandbox
-// under the real host-kernel daemon uid/gid and verifies host /proc identity
-// and host-observed probe-file ownership. Under
+// (started from a root-owned copy of the built binary via sudo when the test
+// runner is not root) with a disposable approved workspace and the restricted
+// daemon (uid/gid 1, nologin) fixture identity. The helper starts the nested
+// sandbox under the real host-kernel daemon uid/gid and verifies host /proc
+// identity and host-observed probe-file ownership. Under
 // MPM_RELEASE_ACCEPTANCE_REQUIRE_HOST_HELPER=1 missing prerequisites FAIL
 // rather than skip; the dedicated CI acceptance target sets that variable.
 
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -73,6 +77,108 @@ func sudoAvailable() bool {
 	}
 	cmd := exec.Command("sudo", "-n", "true")
 	return cmd.Run() == nil
+}
+
+func rootCommand(args ...string) *exec.Cmd {
+	if os.Geteuid() == 0 {
+		return exec.Command(args[0], args[1:]...)
+	}
+	return exec.Command("sudo", append([]string{"-n"}, args...)...)
+}
+
+func mustRoot(t *testing.T, args ...string) string {
+	t.Helper()
+	cmd := rootCommand(args...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("root command %v failed: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func rootOwnedTempDir(t *testing.T, prefix string) string {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		dir, err := os.MkdirTemp("/tmp", prefix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		return dir
+	}
+	dir := mustRoot(t, "mktemp", "-d", "/tmp/"+prefix+"-XXXXXX")
+	_ = mustRoot(t, "chmod", "0755", dir)
+	t.Cleanup(func() { _ = rootCommand("rm", "-rf", dir).Run() })
+	return dir
+}
+
+func installRootBytes(t *testing.T, path string, data []byte, mode string) {
+	t.Helper()
+	tmp, err := os.CreateTemp("", "mpm-root-install-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		t.Fatal(err)
+	}
+	if err := tmp.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_ = mustRoot(t, "install", "-o", "root", "-g", "root", "-m", mode, tmpName, path)
+}
+
+func installRootExecutable(t *testing.T, src, dst string) {
+	t.Helper()
+	raw, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatalf("read %s: %v", src, err)
+	}
+	installRootBytes(t, dst, raw, "0755")
+}
+
+func installRootJSON(t *testing.T, path string, value interface{}) {
+	t.Helper()
+	raw, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	installRootBytes(t, path, append(raw, '\n'), "0644")
+}
+
+func rootReadFile(t *testing.T, path string) []byte {
+	t.Helper()
+	cmd := rootCommand("cat", path)
+	raw, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("root read %s failed: %v", path, err)
+	}
+	return raw
+}
+
+func rootStatLine(t *testing.T, path string) string {
+	t.Helper()
+	return mustRoot(t, "stat", "-c", "%u %g %a", path)
+}
+
+func rootPathExists(t *testing.T, path string) bool {
+	t.Helper()
+	return rootCommand("test", "-e", path).Run() == nil
+}
+
+func rootMkdir(t *testing.T, path string, mode string) {
+	t.Helper()
+	_ = mustRoot(t, "mkdir", "-m", mode, path)
+}
+
+func rootChmod(t *testing.T, path, mode string) {
+	t.Helper()
+	_ = mustRoot(t, "chmod", mode, path)
 }
 
 func helperCommand(gatewayBin, configPath string, allowedUID, allowedGID int) *exec.Cmd {
@@ -137,18 +243,150 @@ func startRemoteBashHelper(t *testing.T, gatewayBin, configPath, helperDir strin
 	}
 }
 
-func gatewayRemoteBashCLI(t *testing.T, workspace, gatewayBin, configPath string, args ...string) string {
+func stopRemoteBashHelper(t *testing.T, h *remoteBashHelper) {
 	t.Helper()
-	cmd := exec.Command(gatewayBin, append([]string{"remote-bash", "--config", configPath}, args...)...)
-	cmd.Env = append(isolatedChildEnv(workspace), "MPM_WORKSPACE="+workspace, "HOME="+workspace)
-	raw, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("gateway remote-bash %v failed: %v\n%s", args, err, raw)
+	if h == nil || h.cmd == nil || h.cmd.Process == nil {
+		return
 	}
-	return string(raw)
+	select {
+	case err := <-h.done:
+		h.done <- err
+		return
+	default:
+	}
+	_ = syscall.Kill(-h.cmd.Process.Pid, syscall.SIGTERM)
+	select {
+	case err := <-h.done:
+		h.done <- err
+		return
+	case <-time.After(3 * time.Second):
+	}
+	_ = syscall.Kill(-h.cmd.Process.Pid, syscall.SIGKILL)
+	select {
+	case err := <-h.done:
+		h.done <- err
+	case <-time.After(2 * time.Second):
+	}
 }
 
-func TestGatewayRemoteBashCandidateOnOffRestartContainmentHistoryAndRedaction(t *testing.T) {
+func gatewayRemoteBashCLI(t *testing.T, workspace, gatewayBin, configPath string, args ...string) string {
+	t.Helper()
+	out, err := gatewayRemoteBashCLIAllowErr(t, workspace, gatewayBin, configPath, args...)
+	if err != nil {
+		t.Fatalf("gateway remote-bash %v failed: %v\n%s", args, err, out)
+	}
+	return out
+}
+
+func gatewayRemoteBashCLIAllowErr(t *testing.T, workspace, gatewayBin, configPath string, args ...string) (string, error) {
+	t.Helper()
+	var cmd *exec.Cmd
+	if os.Geteuid() == 0 {
+		cmd = exec.Command(gatewayBin, append([]string{"remote-bash", "--config", configPath}, args...)...)
+		cmd.Env = append(isolatedChildEnv(workspace), "MPM_WORKSPACE="+workspace, "HOME="+workspace)
+	} else {
+		sudoArgs := []string{"-n", "env", "MPM_WORKSPACE=" + workspace, "HOME=" + workspace, gatewayBin, "remote-bash", "--config", configPath}
+		sudoArgs = append(sudoArgs, args...)
+		cmd = exec.Command("sudo", sudoArgs...)
+	}
+	raw, err := cmd.CombinedOutput()
+	return string(raw), err
+}
+
+type remoteBashHelperRequest struct {
+	Version   int    `json:"version"`
+	Operation string `json:"operation"`
+	Workspace string `json:"workspace"`
+	Command   string `json:"command,omitempty"`
+}
+
+type remoteBashHelperResponse struct {
+	Version             int    `json:"version"`
+	OK                  bool   `json:"ok"`
+	Kind                string `json:"kind"`
+	Enabled             bool   `json:"enabled"`
+	Outcome             string `json:"outcome"`
+	Reason              string `json:"reason"`
+	AttemptID           string `json:"attempt_id"`
+	Workspace           string `json:"workspace"`
+	ErrorKind           string `json:"error_kind"`
+	Error               string `json:"error"`
+	StartedAtRFC3339    string `json:"started_at_rfc3339"`
+	CompletedAtRFC3339  string `json:"completed_at_rfc3339"`
+	DurationMs          int64  `json:"duration_ms"`
+	Exited              bool   `json:"exited"`
+	ExitCode            int    `json:"exit_code"`
+	Output              string `json:"output"`
+	OutputBytes         int64  `json:"output_bytes"`
+	OutputTruncated     bool   `json:"output_truncated"`
+	CommandRedacted     bool   `json:"command_redacted"`
+	CommandTruncated    bool   `json:"command_truncated"`
+	Cancelled           bool   `json:"cancelled"`
+	TimedOut            bool   `json:"timed_out"`
+	ProcessGroupCleaned bool   `json:"process_group_cleaned"`
+}
+
+func callRemoteBashHelperSocket(t *testing.T, sock string, req remoteBashHelperRequest) remoteBashHelperResponse {
+	t.Helper()
+	conn, err := net.DialTimeout("unix", sock, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial helper socket %s: %v", sock, err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+	raw, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write(append(raw, '\n')); err != nil {
+		t.Fatalf("write helper request: %v", err)
+	}
+	respRaw, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("read helper response: %v", err)
+	}
+	var resp remoteBashHelperResponse
+	if err := json.Unmarshal(respRaw, &resp); err != nil {
+		t.Fatalf("decode helper response %q: %v", respRaw, err)
+	}
+	return resp
+}
+
+func remoteBashHistoryEntries(t *testing.T, historyPath string) []map[string]interface{} {
+	t.Helper()
+	raw := rootReadFile(t, historyPath)
+	var entries []map[string]interface{}
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		t.Fatalf("decode helper history %q: %v", raw, err)
+	}
+	return entries
+}
+
+type remoteBashFixture struct {
+	root             string
+	workspace        string
+	approved         string
+	releaseDir       string
+	releaseBin       string
+	releaseTrusted   string
+	launcherDst      string
+	manifestPath     string
+	auditPath        string
+	dbPath           string
+	helperRoot       string
+	helperDir        string
+	historyDir       string
+	helperBin        string
+	configPath       string
+	missingHelperDir string
+	missingConfig    string
+	badConfig        string
+	cfgDoc           map[string]interface{}
+	helper           *remoteBashHelper
+}
+
+func setupRemoteBashFixture(t *testing.T) *remoteBashFixture {
+	t.Helper()
 	_, lookErr := exec.LookPath("bwrap")
 	remoteBashRequirement(t, lookErr == nil, "bubblewrap unavailable; canonical CI installs it before this suite")
 	_, lookErr = exec.LookPath("python3")
@@ -159,69 +397,79 @@ func TestGatewayRemoteBashCandidateOnOffRestartContainmentHistoryAndRedaction(t 
 	gatewayBin := findReleaseBinary(t, "mpm-gateway")
 	backendBin := findReleaseBinary(t, "mpm-mcp")
 
+	f := &remoteBashFixture{}
 	root := t.TempDir()
 	if resolved, err := filepath.EvalSymlinks(root); err == nil {
 		root = resolved
 	}
-	// Go temp directories are 0700; the dedicated fixture identity must be
-	// able to traverse the disposable root to reach the approved workspace.
+	f.root = root
 	for p := root; p != "/" && p != "/tmp" && p != "."; p = filepath.Dir(p) {
 		if err := os.Chmod(p, 0755); err != nil {
 			t.Fatalf("chmod traversable fixture path %s: %v", p, err)
 		}
 	}
-	workspace := filepath.Join(root, "gateway workspace")
-	approved := filepath.Join(root, "approved workspace")
-	releaseDir := filepath.Join(root, "disposable release")
-	helperDir := filepath.Join(root, "helper")
-	releaseBin := filepath.Join(releaseDir, "bin")
-	releaseTrusted := filepath.Join(releaseDir, "trusted")
+	f.workspace = filepath.Join(root, "gateway workspace")
+	f.approved = filepath.Join(root, "approved workspace")
+	f.releaseDir = filepath.Join(root, "disposable release")
+	f.helperRoot = rootOwnedTempDir(t, "mpm-remote-bash-fixture")
+	f.helperDir = filepath.Join(f.helperRoot, "helper")
+	f.historyDir = filepath.Join(f.helperRoot, "history")
+	f.helperBin = filepath.Join(f.helperRoot, "bin", "mpm-gateway")
+	f.missingHelperDir = filepath.Join(f.helperRoot, "missing-helper")
+	rootMkdir(t, filepath.Join(f.helperRoot, "bin"), "0755")
+	rootMkdir(t, f.helperDir, "0755")
+	rootMkdir(t, f.historyDir, "0700")
+	rootMkdir(t, f.missingHelperDir, "0755")
+	installRootExecutable(t, gatewayBin, f.helperBin)
+
+	f.releaseBin = filepath.Join(f.releaseDir, "bin")
+	f.releaseTrusted = filepath.Join(f.releaseDir, "trusted")
 	for _, d := range []string{
-		filepath.Join(workspace, "src", "db"), filepath.Join(workspace, "audit"),
-		approved, releaseBin, releaseTrusted, helperDir,
+		filepath.Join(f.workspace, "src", "db"), filepath.Join(f.workspace, "audit"),
+		f.approved, f.releaseBin, f.releaseTrusted,
 	} {
 		if err := os.MkdirAll(d, 0700); err != nil {
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
 	}
-	if resolved, err := filepath.EvalSymlinks(workspace); err == nil {
-		workspace = resolved
+	if resolved, err := filepath.EvalSymlinks(f.workspace); err == nil {
+		f.workspace = resolved
 	}
-	if resolved, err := filepath.EvalSymlinks(approved); err == nil {
-		approved = resolved
+	if resolved, err := filepath.EvalSymlinks(f.approved); err == nil {
+		f.approved = resolved
 	}
-	// The disposable approved workspace must be writable by the dedicated
-	// fixture identity (daemon uid/gid 1) so host-observed ownership is real.
-	if err := os.Chmod(approved, 0777); err != nil {
+	if err := os.Chmod(f.approved, 0777); err != nil {
 		t.Fatal(err)
 	}
-	dbPath := filepath.Join(workspace, "src", "db", "mpm.db")
-	releaseGateway := filepath.Join(releaseBin, "mpm-gateway")
-	releaseBackend := filepath.Join(releaseBin, "mpm-mcp")
+	f.dbPath = filepath.Join(f.workspace, "src", "db", "mpm.db")
+	releaseGateway := filepath.Join(f.releaseBin, "mpm-gateway")
+	releaseBackend := filepath.Join(f.releaseBin, "mpm-mcp")
 	releaseGatewaySHA := copyActivationExecutable(t, gatewayBin, releaseGateway)
 	releaseBackendSHA := copyActivationExecutable(t, backendBin, releaseBackend)
-	launcherDst := filepath.Join(releaseTrusted, "launch-sandbox.py")
+	f.launcherDst = filepath.Join(f.releaseTrusted, "launch-sandbox.py")
 	launcherRaw, err := os.ReadFile(filepath.Join("..", "gateway", "scripts", "launch-sandbox.py"))
 	if err != nil {
 		t.Fatalf("read trusted launcher: %v", err)
 	}
-	if err := os.WriteFile(launcherDst, launcherRaw, 0700); err != nil {
+	if err := os.WriteFile(f.launcherDst, launcherRaw, 0700); err != nil {
 		t.Fatal(err)
 	}
-	manifestPath := filepath.Join(releaseDir, "launch-manifest.json")
-	configPath := filepath.Join(releaseDir, "gateway.json")
-	auditPath := filepath.Join(workspace, "audit", "gateway.log")
-	writeActivationJSON(t, manifestPath, map[string]interface{}{
-		"pilot_root":     workspace,
+	if err := os.Chmod(f.launcherDst, 0700); err != nil {
+		t.Fatal(err)
+	}
+	f.manifestPath = filepath.Join(f.releaseDir, "launch-manifest.json")
+	writeActivationJSON(t, f.manifestPath, map[string]interface{}{
+		"pilot_root":     f.workspace,
 		"gateway_binary": releaseGateway, "gateway_sha256": releaseGatewaySHA,
 		"backend_binary": releaseBackend, "backend_sha256": releaseBackendSHA,
 	})
-	cfgDoc := map[string]interface{}{
+	f.auditPath = filepath.Join(f.workspace, "audit", "gateway.log")
+	f.cfgDoc = map[string]interface{}{
 		"mode": "synthetic_pilot",
 		"backend": map[string]interface{}{
 			"binary": releaseBackend, "sha256": releaseBackendSHA,
-			"workspace": workspace, "db_path": dbPath,
-			"pilot_root": workspace, "session_id": "gw-remote-bash-release",
+			"workspace": f.workspace, "db_path": f.dbPath,
+			"pilot_root": f.workspace, "session_id": "gw-remote-bash-release",
 			"expose_all_tools": true,
 		},
 		"identity": map[string]interface{}{
@@ -230,8 +478,9 @@ func TestGatewayRemoteBashCandidateOnOffRestartContainmentHistoryAndRedaction(t 
 		"permitted_operations": []string{"omega_bash_run"},
 		"remote_bash": map[string]interface{}{
 			"identity":            map[string]interface{}{"name": "daemon", "uid": 1, "gid": 1},
-			"worker_helper":       helperDir,
-			"approved_workspaces": []interface{}{map[string]interface{}{"name": "proj", "path": approved}},
+			"worker_helper":       f.helperDir,
+			"history_dir":         f.historyDir,
+			"approved_workspaces": []interface{}{map[string]interface{}{"name": "proj", "path": f.approved}},
 			"limits": map[string]interface{}{
 				"default_timeout_seconds": 10, "max_timeout_seconds": 20,
 				"max_output_bytes": 1024, "max_command_bytes": 1024,
@@ -247,26 +496,196 @@ func TestGatewayRemoteBashCandidateOnOffRestartContainmentHistoryAndRedaction(t 
 			"max_request_bytes": 8192, "max_response_bytes": 65536,
 			"backend_timeout_ms": 30000, "max_concurrency": 8,
 		},
-		"audit":     map[string]interface{}{"path": auditPath},
+		"audit":     map[string]interface{}{"path": f.auditPath},
 		"isolation": map[string]interface{}{"backend": "bubblewrap"},
 	}
-	writeActivationJSON(t, configPath, cfgDoc)
+	f.configPath = filepath.Join(f.helperRoot, "gateway.json")
+	installRootJSON(t, f.configPath, f.cfgDoc)
 
-	// The privileged helper service runs as root (via sudo in CI) against the
-	// disposable host config and enforces the dedicated host-kernel identity.
-	startRemoteBashHelper(t, gatewayBin, configPath, helperDir, os.Getuid(), os.Getgid())
+	missingCfg := cloneMap(f.cfgDoc)
+	missingCfg["remote_bash"].(map[string]interface{})["worker_helper"] = f.missingHelperDir
+	f.missingConfig = filepath.Join(f.helperRoot, "gateway-missing-helper.json")
+	installRootJSON(t, f.missingConfig, missingCfg)
+
+	badCfg := cloneMap(f.cfgDoc)
+	badCfg["remote_bash"].(map[string]interface{})["identity"] = map[string]interface{}{
+		"name": "mpm-remote-bash", "uid": os.Getuid(), "gid": os.Getgid(),
+	}
+	f.badConfig = filepath.Join(f.helperRoot, "gateway-host-uid-identity.json")
+	installRootJSON(t, f.badConfig, badCfg)
+
+	f.helper = startRemoteBashHelper(t, f.helperBin, f.configPath, f.helperDir, os.Getuid(), os.Getgid())
+	return f
+}
+
+func TestGatewayRemoteBashDurableHistoryLifecycle(t *testing.T) {
+	f := setupRemoteBashFixture(t)
+	historyPath := filepath.Join(f.historyDir, "history.json")
+	stateDir := filepath.Join(f.helperDir, "state")
+	statePath := filepath.Join(stateDir, "state.json")
+
+	// Disabled readiness must be truthful: status/doctor only report verified
+	// prerequisites after the real host-identity/isolation/ownership probe.
+	disabledStatus := gatewayRemoteBashCLI(t, f.workspace, f.helperBin, f.configPath, "status", "--json")
+	var disabledDoc map[string]interface{}
+	if err := json.Unmarshal([]byte(disabledStatus), &disabledDoc); err != nil {
+		t.Fatalf("decode disabled status: %v\n%s", err, disabledStatus)
+	}
+	if disabledDoc["enabled"] != false || disabledDoc["prerequisites_valid"] != true ||
+		disabledDoc["isolation_probe_verified"] != true || disabledDoc["history_dir"] != f.historyDir {
+		t.Fatalf("disabled status did not report verified safe readiness: %s", disabledStatus)
+	}
+	if rootPathExists(t, statePath) || rootPathExists(t, historyPath) {
+		t.Fatalf("read-only disabled status created state or history files")
+	}
+	doctorCmd := exec.Command(findReleaseBinary(t, "mpm-gateway"), "doctor", "--config", f.configPath)
+	doctorCmd.Env = append(isolatedChildEnv(f.workspace), "MPM_WORKSPACE="+f.workspace, "HOME="+f.workspace)
+	doctorRaw, _ := doctorCmd.CombinedOutput()
+	if !strings.Contains(string(doctorRaw), "CHECK remote_bash.prerequisites") ||
+		!strings.Contains(string(doctorRaw), "isolation probe verified") ||
+		strings.Contains(string(doctorRaw), "CHECK remote_bash.prerequisites FAIL") {
+		t.Fatalf("disabled doctor did not truthfully report verified prerequisites: %s", doctorRaw)
+	}
+	if got := rootStatLine(t, f.historyDir); got != "0 0 700" {
+		t.Fatalf("durable history dir owner/mode = %q, want root-owned 0700", got)
+	}
+
+	// Enable and create one durable history attempt, then verify permissions.
+	if out := gatewayRemoteBashCLI(t, f.workspace, f.helperBin, f.configPath, "on", "--json"); !strings.Contains(out, `"enabled": true`) {
+		t.Fatalf("enable failed: %s", out)
+	}
+	resp := callRemoteBashHelperSocket(t, filepath.Join(f.helperDir, "helper.sock"), remoteBashHelperRequest{
+		Version: 1, Operation: "run", Workspace: "proj", Command: "echo before-state-loss",
+	})
+	if !resp.OK || resp.Outcome != "success" {
+		t.Fatalf("pre-loss run failed: %+v", resp)
+	}
+	if got := rootStatLine(t, historyPath); got != "0 0 600" {
+		t.Fatalf("durable history file owner/mode = %q, want root-owned 0600", got)
+	}
+	if got := rootStatLine(t, stateDir); got != "0 0 700" {
+		t.Fatalf("volatile state dir owner/mode = %q, want root-owned 0700", got)
+	}
+	if got := rootStatLine(t, statePath); got != "0 0 600" {
+		t.Fatalf("volatile state file owner/mode = %q, want root-owned 0600", got)
+	}
+	// Gateway service uid and the restricted identity are both non-root and
+	// must not be able to read the root-only history path.
+	if os.Geteuid() != 0 {
+		if raw, err := os.ReadFile(historyPath); err == nil {
+			t.Fatalf("gateway uid could read root-only history: %s", raw)
+		}
+	} else {
+		probe := exec.Command("test", "!", "-r", historyPath)
+		probe.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 1, Gid: 1}}
+		if err := probe.Run(); err != nil {
+			t.Fatal("restricted non-root uid could read root-only history")
+		}
+	}
+
+	seedLossEntries := remoteBashHistoryEntries(t, historyPath)
+	if len(seedLossEntries) != 1 {
+		t.Fatalf("pre-loss history entries = %d, want 1", len(seedLossEntries))
+	}
+	firstID, _ := seedLossEntries[0]["id"].(string)
+	if firstID == "" {
+		t.Fatalf("pre-loss history missing id: %+v", seedLossEntries[0])
+	}
+
+	// Simulate loss of volatile runtime authorization state (reboot clearing
+	// /run) with helper restart; durable history must remain and authorization
+	// must default off.
+	stopRemoteBashHelper(t, f.helper)
+	_ = mustRoot(t, "rm", "-rf", stateDir)
+	if rootPathExists(t, statePath) {
+		t.Fatal("volatile state dir removal did not remove state")
+	}
+	f.helper = startRemoteBashHelper(t, f.helperBin, f.configPath, f.helperDir, os.Getuid(), os.Getgid())
+	retained := remoteBashHistoryEntries(t, historyPath)
+	if len(retained) != 1 || retained[0]["id"] != firstID {
+		t.Fatalf("durable history lost across volatile state loss: %+v", retained)
+	}
+	resp = callRemoteBashHelperSocket(t, filepath.Join(f.helperDir, "helper.sock"), remoteBashHelperRequest{
+		Version: 1, Operation: "run", Workspace: "proj", Command: "touch /workspace/must-stay-off",
+	})
+	if resp.OK || resp.Reason != "disabled" {
+		t.Fatalf("lost volatile state did not default off: %+v", resp)
+	}
+	if _, err := os.Stat(filepath.Join(f.approved, "must-stay-off")); !os.IsNotExist(err) {
+		t.Fatalf("lost volatile state executed command: %v", err)
+	}
+	if entries := remoteBashHistoryEntries(t, historyPath); len(entries) != 2 || entries[0]["id"] != firstID {
+		t.Fatalf("history not retained/recorded after state loss: %+v", entries)
+	}
+	if rootPathExists(t, stateDir) {
+		t.Fatal("disabled refusal recreated volatile state dir")
+	}
+	disabledStatus = gatewayRemoteBashCLI(t, f.workspace, f.helperBin, f.configPath, "status", "--json")
+	if err := json.Unmarshal([]byte(disabledStatus), &disabledDoc); err != nil {
+		t.Fatalf("decode post-loss disabled status: %v\n%s", err, disabledStatus)
+	}
+	if disabledDoc["enabled"] != false || disabledDoc["prerequisites_valid"] != true ||
+		disabledDoc["isolation_probe_verified"] != true || disabledDoc["history_count"] != float64(2) {
+		t.Fatalf("post-state-loss disabled status untruthful: %s", disabledStatus)
+	}
+
+	// Re-enable; history continues accumulating in the durable directory.
+	if out := gatewayRemoteBashCLI(t, f.workspace, f.helperBin, f.configPath, "on", "--json"); !strings.Contains(out, `"enabled": true`) {
+		t.Fatalf("re-enable after state loss failed: %s", out)
+	}
+	resp = callRemoteBashHelperSocket(t, filepath.Join(f.helperDir, "helper.sock"), remoteBashHelperRequest{
+		Version: 1, Operation: "run", Workspace: "proj", Command: "echo after-state-loss",
+	})
+	if !resp.OK || resp.Outcome != "success" {
+		t.Fatalf("post-state-loss run failed: %+v", resp)
+	}
+	entries := remoteBashHistoryEntries(t, historyPath)
+	if len(entries) != 3 || entries[0]["id"] != firstID {
+		t.Fatalf("durable history did not accumulate across state loss: %+v", entries)
+	}
+
+	// Rotation: seed exactly the 1000-entry cap, then two more helper attempts
+	// must keep the newest 1000 and drop only the oldest entries.
+	rotated := make([]map[string]interface{}, 0, 1000)
+	for i := 0; i < 1000; i++ {
+		rotated = append(rotated, map[string]interface{}{
+			"id": fmt.Sprintf("seed-%04d", i), "started_at": 1700000000 + i,
+			"started_at_rfc3339": "2023-11-14T22:13:20Z", "duration_ms": 0,
+			"outcome": "refused", "reason": "disabled", "workspace": "proj",
+			"command": "true", "command_redacted": false, "command_truncated": false,
+		})
+	}
+	installRootJSON(t, historyPath, rotated)
+	rootChmod(t, historyPath, "0600")
+	for i := 1; i <= 2; i++ {
+		resp = callRemoteBashHelperSocket(t, filepath.Join(f.helperDir, "helper.sock"), remoteBashHelperRequest{
+			Version: 1, Operation: "run", Workspace: "proj", Command: fmt.Sprintf("echo rotate-%d", i),
+		})
+		if !resp.OK || resp.Outcome != "success" {
+			t.Fatalf("rotation run %d failed: %+v", i, resp)
+		}
+	}
+	entries = remoteBashHistoryEntries(t, historyPath)
+	if len(entries) != 1000 {
+		t.Fatalf("rotated history length = %d, want 1000", len(entries))
+	}
+	if entries[0]["id"] != "seed-0002" {
+		t.Fatalf("rotation did not drop exactly the two oldest entries: first=%v", entries[0]["id"])
+	}
+	if got := rootStatLine(t, historyPath); got != "0 0 600" {
+		t.Fatalf("rotated history owner/mode = %q, want root-owned 0600", got)
+	}
+}
+
+func TestGatewayRemoteBashCandidateOnOffRestartContainmentHistoryAndRedaction(t *testing.T) {
+	f := setupRemoteBashFixture(t)
 
 	// Missing helper fail-closed proof: status and doctor must report a blocker
 	// and never PASS on a namespace-only check.
-	missingHelperDir := filepath.Join(root, "missing-helper")
-	if err := os.Mkdir(missingHelperDir, 0700); err != nil {
-		t.Fatal(err)
+	missOut, missErr := gatewayRemoteBashCLIAllowErr(t, f.workspace, f.helperBin, f.missingConfig, "status", "--json")
+	if missErr != nil {
+		t.Fatalf("missing-helper status command failed unexpectedly: %v\n%s", missErr, missOut)
 	}
-	missingCfg := cloneMap(cfgDoc)
-	missingCfg["remote_bash"].(map[string]interface{})["worker_helper"] = missingHelperDir
-	missingConfigPath := filepath.Join(releaseDir, "gateway-missing-helper.json")
-	writeActivationJSON(t, missingConfigPath, missingCfg)
-	missOut := gatewayRemoteBashCLI(t, workspace, gatewayBin, missingConfigPath, "status", "--json")
 	var missDoc map[string]interface{}
 	if err := json.Unmarshal([]byte(missOut), &missDoc); err != nil {
 		t.Fatalf("decode missing-helper status: %v\n%s", err, missOut)
@@ -277,8 +696,8 @@ func TestGatewayRemoteBashCandidateOnOffRestartContainmentHistoryAndRedaction(t 
 	if !strings.Contains(missOut, "worker helper socket") || !strings.Contains(missOut, "identity:") {
 		t.Fatalf("status blockers missing host identity helper failure: %s", missOut)
 	}
-	doctorCmd := exec.Command(gatewayBin, "doctor", "--config", missingConfigPath)
-	doctorCmd.Env = append(isolatedChildEnv(workspace), "MPM_WORKSPACE="+workspace, "HOME="+workspace)
+	doctorCmd := exec.Command(findReleaseBinary(t, "mpm-gateway"), "doctor", "--config", f.missingConfig)
+	doctorCmd.Env = append(isolatedChildEnv(f.workspace), "MPM_WORKSPACE="+f.workspace, "HOME="+f.workspace)
 	doctorRaw, doctorErr := doctorCmd.CombinedOutput()
 	if doctorErr == nil || !strings.Contains(string(doctorRaw), "remote_bash.prerequisites") ||
 		!strings.Contains(string(doctorRaw), "FAIL") {
@@ -287,42 +706,35 @@ func TestGatewayRemoteBashCandidateOnOffRestartContainmentHistoryAndRedaction(t 
 
 	// Refusal of the gateway-service host uid as the dedicated identity: the
 	// helper service itself refuses to start, and the config is fail-closed.
-	badHelperDir := filepath.Join(root, "bad-helper")
-	if err := os.Mkdir(badHelperDir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	badCfg := cloneMap(cfgDoc)
-	badCfg["remote_bash"].(map[string]interface{})["identity"] = map[string]interface{}{
-		"name": "mpm-remote-bash", "uid": os.Getuid(), "gid": os.Getgid(),
-	}
-	badCfg["remote_bash"].(map[string]interface{})["worker_helper"] = badHelperDir
-	badConfigPath := filepath.Join(releaseDir, "gateway-host-uid-identity.json")
-	writeActivationJSON(t, badConfigPath, badCfg)
-	badHelper := helperCommand(gatewayBin, badConfigPath, os.Getuid(), os.Getgid())
+	badHelper := helperCommand(f.helperBin, f.badConfig, os.Getuid(), os.Getgid())
 	badHelper.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=/nonexistent"}
 	badOut, badErr := badHelper.CombinedOutput()
 	if badErr == nil || !strings.Contains(string(badOut), "dedicated identity") {
 		t.Fatalf("helper accepted gateway host uid as dedicated identity: err=%v out=%s", badErr, badOut)
 	}
-	badDoctor := exec.Command(gatewayBin, "doctor", "--config", badConfigPath)
-	badDoctor.Env = append(isolatedChildEnv(workspace), "MPM_WORKSPACE="+workspace, "HOME="+workspace)
+	badDoctor := exec.Command(findReleaseBinary(t, "mpm-gateway"), "doctor", "--config", f.badConfig)
+	badDoctor.Env = append(isolatedChildEnv(f.workspace), "MPM_WORKSPACE="+f.workspace, "HOME="+f.workspace)
 	if out, err := badDoctor.CombinedOutput(); err == nil || !strings.Contains(string(out), "fall back") {
 		t.Fatalf("doctor accepted gateway host uid as dedicated identity: err=%v out=%s", err, out)
 	}
 
 	// Local operator-only control, separate from local `mpm bash`.
-	onOut := gatewayRemoteBashCLI(t, workspace, gatewayBin, configPath, "on", "--json")
+	onOut := gatewayRemoteBashCLI(t, f.workspace, f.helperBin, f.configPath, "on", "--json")
 	var onDoc map[string]interface{}
 	if err := json.Unmarshal([]byte(onOut), &onDoc); err != nil || onDoc["enabled"] != true || onDoc["default_enabled"] != false || onDoc["prerequisites_valid"] != true {
 		t.Fatalf("remote-bash on output = %q (%v)", onOut, err)
 	}
-	statusOut := gatewayRemoteBashCLI(t, workspace, gatewayBin, configPath, "status", "--json")
+	statePath := filepath.Join(f.helperDir, "state", "state.json")
+	if got := rootStatLine(t, statePath); got != "0 0 600" {
+		t.Fatalf("operator state owner/mode = %q, want root-owned 0600", got)
+	}
+	statusOut := gatewayRemoteBashCLI(t, f.workspace, f.helperBin, f.configPath, "status", "--json")
 	var statusDoc map[string]interface{}
 	if err := json.Unmarshal([]byte(statusOut), &statusDoc); err != nil || statusDoc["prerequisites_valid"] != true {
 		t.Fatalf("remote-bash status with real helper = %q (%v)", statusOut, err)
 	}
 	start := func() *gatewayLauncherSession {
-		sess := startGatewayLauncherSession(t, workspace, launcherDst, manifestPath, configPath)
+		sess := startGatewayLauncherSession(t, f.workspace, f.launcherDst, f.manifestPath, f.configPath)
 		sess.request(t, "initialize", map[string]interface{}{
 			"protocolVersion": "2025-06-18",
 			"capabilities":    map[string]interface{}{},
@@ -357,7 +769,7 @@ func TestGatewayRemoteBashCandidateOnOffRestartContainmentHistoryAndRedaction(t 
 			t.Fatalf("contained output missing %q: %q", want, output)
 		}
 	}
-	touchedPath := filepath.Join(approved, "touched")
+	touchedPath := filepath.Join(f.approved, "touched")
 	touchedInfo, err := os.Lstat(touchedPath)
 	if err != nil {
 		t.Fatalf("approved workspace was not writable: %v", err)
@@ -366,17 +778,21 @@ func TestGatewayRemoteBashCandidateOnOffRestartContainmentHistoryAndRedaction(t 
 	if !ok || int(touchedStat.Uid) != 1 || int(touchedStat.Gid) != 1 {
 		t.Fatalf("host-observed workspace file ownership = %+v, want dedicated uid/gid 1:1", touchedStat)
 	}
-	historyRaw, err := os.ReadFile(filepath.Join(workspace, "remote-bash", "history.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	historyPath := filepath.Join(f.historyDir, "history.json")
+	historyRaw := rootReadFile(t, historyPath)
 	if strings.Contains(string(historyRaw), "ok-hidden") {
 		t.Fatalf("output persisted in private history: %s", historyRaw)
 	}
 	if !strings.Contains(string(historyRaw), "id -u") {
 		t.Fatalf("redacted command metadata missing from history: %s", historyRaw)
 	}
-	auditRaw, err := os.ReadFile(auditPath)
+	if got := rootStatLine(t, historyPath); got != "0 0 600" {
+		t.Fatalf("history owner/mode = %q, want root-owned 0600", got)
+	}
+	if entries := remoteBashHistoryEntries(t, historyPath); len(entries) != 1 {
+		t.Fatalf("one gateway attempt produced %d history entries (duplicate records?)", len(entries))
+	}
+	auditRaw, err := os.ReadFile(f.auditPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -411,10 +827,13 @@ func TestGatewayRemoteBashCandidateOnOffRestartContainmentHistoryAndRedaction(t 
 		sess.close(t)
 		t.Fatalf("enabled state did not survive restart: %s", text)
 	}
+	if entries := remoteBashHistoryEntries(t, historyPath); len(entries) != 2 {
+		t.Fatalf("second gateway attempt produced %d total history entries, want 2", len(entries))
+	}
 
 	// Active disable terminates a running command and its descendants in the
 	// real host-identity sandbox.
-	survived := filepath.Join(approved, "survived-disable")
+	survived := filepath.Join(f.approved, "survived-disable")
 	type toolReturn struct {
 		text  string
 		isErr bool
@@ -427,7 +846,7 @@ func TestGatewayRemoteBashCandidateOnOffRestartContainmentHistoryAndRedaction(t 
 		})
 		activeDone <- toolReturn{txt, e}
 	}()
-	activeStart := filepath.Join(approved, "active-start")
+	activeStart := filepath.Join(f.approved, "active-start")
 	activeDeadline := time.Now().Add(5 * time.Second)
 	for {
 		if _, err := os.Stat(activeStart); err == nil {
@@ -439,7 +858,7 @@ func TestGatewayRemoteBashCandidateOnOffRestartContainmentHistoryAndRedaction(t 
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	offOut := gatewayRemoteBashCLI(t, workspace, gatewayBin, configPath, "off", "--json")
+	offOut := gatewayRemoteBashCLI(t, f.workspace, f.helperBin, f.configPath, "off", "--json")
 	var offDoc map[string]interface{}
 	if err := json.Unmarshal([]byte(offOut), &offDoc); err != nil || offDoc["enabled"] != false {
 		sess.close(t)
@@ -475,6 +894,293 @@ func TestGatewayRemoteBashCandidateOnOffRestartContainmentHistoryAndRedaction(t 
 	})
 	if !isErr || !strings.Contains(text, "disabled") {
 		t.Fatalf("disabled state did not survive restart: %s", text)
+	}
+}
+
+func TestGatewayRemoteBashHelperHardeningAcceptance(t *testing.T) {
+	f := setupRemoteBashFixture(t)
+	sock := filepath.Join(f.helperDir, "helper.sock")
+	historyPath := filepath.Join(f.historyDir, "history.json")
+	statePath := filepath.Join(f.helperDir, "state", "state.json")
+
+	// Default off: same-UID peer direct helper call is denied, cannot control
+	// enablement, executes nothing and is recorded in protected history.
+	marker := filepath.Join(f.approved, "direct-disabled-must-not-exist")
+	resp := callRemoteBashHelperSocket(t, sock, remoteBashHelperRequest{
+		Version: 1, Operation: "run", Workspace: "proj", Command: "touch /workspace/direct-disabled-must-not-exist",
+	})
+	if resp.OK || resp.Reason != "disabled" || resp.ErrorKind != "disabled" {
+		t.Fatalf("direct disabled helper run not refused: %+v", resp)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("disabled direct helper call executed command: %v", err)
+	}
+	if entries := remoteBashHistoryEntries(t, historyPath); len(entries) != 1 || entries[0]["outcome"] != "refused" || entries[0]["reason"] != "disabled" {
+		t.Fatalf("disabled refusal history = %+v", entries)
+	}
+	if got := rootStatLine(t, historyPath); got != "0 0 600" {
+		t.Fatalf("helper history owner/mode = %q, want root-owned 0600", got)
+	}
+	ctrl := callRemoteBashHelperSocket(t, sock, remoteBashHelperRequest{Version: 1, Operation: "on", Workspace: "proj"})
+	if ctrl.OK || ctrl.ErrorKind != "protocol" {
+		t.Fatalf("same-UID peer could issue operator control operation: %+v", ctrl)
+	}
+	if rootPathExists(t, statePath) {
+		t.Fatal("peer control operation created operator state")
+	}
+	val := callRemoteBashHelperSocket(t, sock, remoteBashHelperRequest{Version: 1, Operation: "validate", Workspace: "proj"})
+	if !val.OK || val.Enabled {
+		t.Fatalf("disabled validate response = %+v", val)
+	}
+	if entries := remoteBashHistoryEntries(t, historyPath); len(entries) != 1 {
+		t.Fatalf("read-only validate changed history count: %d", len(entries))
+	}
+
+	// Operator enablement is root-only and stored under the trusted helper dir.
+	onOut := gatewayRemoteBashCLI(t, f.workspace, f.helperBin, f.configPath, "on", "--json")
+	var onDoc map[string]interface{}
+	if err := json.Unmarshal([]byte(onOut), &onDoc); err != nil || onDoc["enabled"] != true || onDoc["prerequisites_valid"] != true {
+		t.Fatalf("operator on failed: %q (%v)", onOut, err)
+	}
+	if got := rootStatLine(t, statePath); got != "0 0 600" {
+		t.Fatalf("state owner/mode = %q, want root-owned 0600", got)
+	}
+	// Non-root local operator control must be refused.
+	nonRootCmd := exec.Command("env", "MPM_WORKSPACE="+f.workspace, "HOME="+f.workspace,
+		findReleaseBinary(t, "mpm-gateway"), "remote-bash", "--config", f.configPath, "off")
+	nonRootCmd.Env = append(isolatedChildEnv(f.workspace), "MPM_WORKSPACE="+f.workspace, "HOME="+f.workspace)
+	if out, err := nonRootCmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "root") {
+		// If the test runner is itself root this negative control is not meaningful.
+		if os.Geteuid() != 0 {
+			t.Fatalf("non-root operator control not refused: err=%v out=%s", err, out)
+		}
+	}
+
+	// Enabled direct same-UID peer runs are audited exactly once and redacted;
+	// output is never persisted.
+	before := len(remoteBashHistoryEntries(t, historyPath))
+	resp = callRemoteBashHelperSocket(t, sock, remoteBashHelperRequest{
+		Version: 1, Operation: "run", Workspace: "proj",
+		Command: "id -u; id -g; printf 'direct-%s\\n' hidden",
+	})
+	if !resp.OK || resp.Outcome != "success" || resp.ExitCode != 0 ||
+		!strings.Contains(resp.Output, "1\n1\n") || !strings.Contains(resp.Output, "direct-hidden") {
+		t.Fatalf("enabled direct helper run = %+v", resp)
+	}
+	entries := remoteBashHistoryEntries(t, historyPath)
+	if len(entries) != before+1 {
+		t.Fatalf("onedirect run created %d entries, want +1", len(entries)-before)
+	}
+	raw := string(rootReadFile(t, historyPath))
+	if strings.Contains(raw, "direct-hidden") {
+		t.Fatalf("direct output persisted in helper history: %s", raw)
+	}
+
+	// Failure and timeout are recorded; secrets are redacted before persistence.
+	resp = callRemoteBashHelperSocket(t, sock, remoteBashHelperRequest{
+		Version: 1, Operation: "run", Workspace: "proj", Command: "exit 7",
+	})
+	if !resp.OK || resp.Outcome != "failed" || resp.ExitCode != 7 {
+		t.Fatalf("failure result = %+v", resp)
+	}
+	if entries = remoteBashHistoryEntries(t, historyPath); len(entries) != before+2 || entries[len(entries)-1]["outcome"] != "failed" {
+		t.Fatalf("failure history = %+v", entries)
+	}
+	timeoutCfg := cloneMap(f.cfgDoc)
+	timeoutCfg["remote_bash"].(map[string]interface{})["limits"].(map[string]interface{})["default_timeout_seconds"] = 1
+	timeoutCfg["remote_bash"].(map[string]interface{})["limits"].(map[string]interface{})["max_timeout_seconds"] = 2
+	installRootJSON(t, f.configPath, timeoutCfg)
+	t0 := time.Now()
+	resp = callRemoteBashHelperSocket(t, sock, remoteBashHelperRequest{
+		Version: 1, Operation: "run", Workspace: "proj", Command: "sleep 5",
+	})
+	installRootJSON(t, f.configPath, f.cfgDoc)
+	if !resp.OK || resp.Outcome != "timeout" || resp.Reason != "timeout" {
+		t.Fatalf("timeout result = %+v", resp)
+	}
+	if time.Since(t0) > 4*time.Second {
+		t.Fatalf("helper timeout was not enforced promptly: %s", time.Since(t0))
+	}
+	if entries = remoteBashHistoryEntries(t, historyPath); len(entries) != before+3 || entries[len(entries)-1]["outcome"] != "timeout" {
+		t.Fatalf("timeout history = %+v", entries)
+	}
+	secret := "sk-helperhardeningacceptancesecret123456"
+	resp = callRemoteBashHelperSocket(t, sock, remoteBashHelperRequest{
+		Version: 1, Operation: "run", Workspace: "proj", Command: "echo " + secret,
+	})
+	if !resp.OK || !resp.CommandRedacted {
+		t.Fatalf("secret command result = %+v", resp)
+	}
+	if strings.Contains(string(rootReadFile(t, historyPath)), secret) {
+		t.Fatal("secret stored in helper history")
+	}
+
+	// Peer cannot disable operator authority or bypass workspace approval.
+	ctrl = callRemoteBashHelperSocket(t, sock, remoteBashHelperRequest{Version: 1, Operation: "off", Workspace: "proj"})
+	if ctrl.OK || ctrl.ErrorKind != "protocol" {
+		t.Fatalf("same-UID peer could disable/control helper: %+v", ctrl)
+	}
+	resp = callRemoteBashHelperSocket(t, sock, remoteBashHelperRequest{
+		Version: 1, Operation: "run", Workspace: "other", Command: "touch /workspace/unapproved-marker",
+	})
+	if resp.OK || resp.Reason != "workspace_not_approved" {
+		t.Fatalf("unapproved workspace not refused: %+v", resp)
+	}
+	if _, err := os.Stat(filepath.Join(f.approved, "unapproved-marker")); !os.IsNotExist(err) {
+		t.Fatalf("unapproved workspace command executed: %v", err)
+	}
+
+	// Active disable cancels a direct peer run and descendants.
+	directDone := make(chan remoteBashHelperResponse, 1)
+	go func() {
+		directDone <- callRemoteBashHelperSocket(t, sock, remoteBashHelperRequest{
+			Version: 1, Operation: "run", Workspace: "proj",
+			Command: "touch /workspace/direct-active-start; (sleep 1; echo survived > /workspace/direct-survived-disable) & sleep 30",
+		})
+	}()
+	startPath := filepath.Join(f.approved, "direct-active-start")
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(startPath); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("direct active command did not start")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	_ = gatewayRemoteBashCLI(t, f.workspace, f.helperBin, f.configPath, "off", "--json")
+	select {
+	case resp = <-directDone:
+		if !resp.OK || resp.Outcome != "cancelled" || resp.Reason != "disabled" {
+			t.Fatalf("direct active disable result = %+v", resp)
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatal("direct active disable did not terminate helper command")
+	}
+	time.Sleep(1500 * time.Millisecond)
+	if _, err := os.Stat(filepath.Join(f.approved, "direct-survived-disable")); !os.IsNotExist(err) {
+		t.Fatalf("direct descendant survived disable: %v", err)
+	}
+	resp = callRemoteBashHelperSocket(t, sock, remoteBashHelperRequest{
+		Version: 1, Operation: "run", Workspace: "proj", Command: "touch /workspace/off-marker",
+	})
+	if resp.OK || resp.Reason != "disabled" {
+		t.Fatalf("disabled direct run not refused: %+v", resp)
+	}
+
+	// Trusted prerequisites: unsafe ownership/modes/substitution fail closed
+	// consistently in execution, status and doctor.
+	_ = gatewayRemoteBashCLI(t, f.workspace, f.helperBin, f.configPath, "on", "--json")
+	doctorFail := func(label string) {
+		cmd := exec.Command(findReleaseBinary(t, "mpm-gateway"), "doctor", "--config", f.configPath)
+		cmd.Env = append(isolatedChildEnv(f.workspace), "MPM_WORKSPACE="+f.workspace, "HOME="+f.workspace)
+		out, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "remote_bash.prerequisites") || !strings.Contains(string(out), "FAIL") {
+			t.Fatalf("%s: doctor did not FAIL remote_bash.prerequisites: err=%v\n%s", label, err, out)
+		}
+	}
+	statusFails := func(label string) {
+		out, err := gatewayRemoteBashCLIAllowErr(t, f.workspace, f.helperBin, f.configPath, "status", "--json")
+		if err == nil {
+			var doc map[string]interface{}
+			if json.Unmarshal([]byte(out), &doc) == nil && doc["prerequisites_valid"] == true {
+				t.Fatalf("%s: status reported prerequisites_valid=true: %s", label, out)
+			}
+		}
+	}
+	// History mode tampering.
+	rootChmod(t, historyPath, "0644")
+	marker = filepath.Join(f.approved, "audit-trust-marker")
+	resp = callRemoteBashHelperSocket(t, sock, remoteBashHelperRequest{
+		Version: 1, Operation: "run", Workspace: "proj", Command: "touch /workspace/audit-trust-marker",
+	})
+	if resp.OK || resp.ErrorKind == "" {
+		t.Fatalf("unsafe history accepted: %+v", resp)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("unsafe history executed command: %v", err)
+	}
+	statusFails("history mode")
+	doctorFail("history mode")
+	rootChmod(t, historyPath, "0600")
+
+	// State mode tampering.
+	rootChmod(t, statePath, "0644")
+	resp = callRemoteBashHelperSocket(t, sock, remoteBashHelperRequest{
+		Version: 1, Operation: "run", Workspace: "proj", Command: "touch /workspace/state-trust-marker",
+	})
+	if resp.OK || resp.ErrorKind == "" {
+		t.Fatalf("unsafe state accepted: %+v", resp)
+	}
+	if _, err := os.Stat(filepath.Join(f.approved, "state-trust-marker")); !os.IsNotExist(err) {
+		t.Fatalf("unsafe state executed command: %v", err)
+	}
+	statusFails("state mode")
+	doctorFail("state mode")
+	rootChmod(t, statePath, "0600")
+
+	// Config mode tampering.
+	rootChmod(t, f.configPath, "0664")
+	resp = callRemoteBashHelperSocket(t, sock, remoteBashHelperRequest{
+		Version: 1, Operation: "run", Workspace: "proj", Command: "touch /workspace/config-trust-marker",
+	})
+	if resp.OK || resp.ErrorKind == "" {
+		t.Fatalf("unsafe config accepted: %+v", resp)
+	}
+	if _, err := os.Stat(filepath.Join(f.approved, "config-trust-marker")); !os.IsNotExist(err) {
+		t.Fatalf("unsafe config executed command: %v", err)
+	}
+	statusFails("config mode")
+	doctorFail("config mode")
+	rootChmod(t, f.configPath, "0644")
+
+	// Socket/helper directory mode tampering.
+	rootChmod(t, f.helperDir, "0777")
+	resp = callRemoteBashHelperSocket(t, sock, remoteBashHelperRequest{
+		Version: 1, Operation: "run", Workspace: "proj", Command: "touch /workspace/dir-trust-marker",
+	})
+	if resp.OK || resp.ErrorKind == "" {
+		t.Fatalf("unsafe helper directory accepted: %+v", resp)
+	}
+	if _, err := os.Stat(filepath.Join(f.approved, "dir-trust-marker")); !os.IsNotExist(err) {
+		t.Fatalf("unsafe helper directory executed command: %v", err)
+	}
+	statusFails("helper dir mode")
+	doctorFail("helper dir mode")
+	rootChmod(t, f.helperDir, "0755")
+
+	// Helper binary and config ownership/parent-path substitution refusal.
+	badBin := filepath.Join(f.helperRoot, "bad-bin-mpm-gateway")
+	installRootExecutable(t, f.helperBin, badBin)
+	_ = mustRoot(t, "chown", strconv.Itoa(os.Getuid())+":"+strconv.Itoa(os.Getgid()), badBin)
+	badBinCmd := helperCommand(badBin, f.configPath, os.Getuid(), os.Getgid())
+	badBinCmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=/nonexistent"}
+	if out, err := badBinCmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "executable") {
+		t.Fatalf("substituted helper binary not refused: err=%v out=%s", err, out)
+	}
+	badCfgPath := filepath.Join(f.helperRoot, "v-owned-config.json")
+	installRootBytes(t, badCfgPath, rootReadFile(t, f.configPath), "0644")
+	_ = mustRoot(t, "chown", strconv.Itoa(os.Getuid())+":"+strconv.Itoa(os.Getgid()), badCfgPath)
+	badCfgCmd := helperCommand(f.helperBin, badCfgPath, os.Getuid(), os.Getgid())
+	badCfgCmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=/nonexistent"}
+	if out, err := badCfgCmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "trusted") {
+		t.Fatalf("v-owned helper config not refused: err=%v out=%s", err, out)
+	}
+	substDir, err := os.MkdirTemp("", "mpm-v-owned-parent-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(substDir) })
+	if err := os.Chmod(substDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	substCfg := filepath.Join(substDir, "gateway.json")
+	installRootBytes(t, substCfg, rootReadFile(t, f.configPath), "0644")
+	substCmd := helperCommand(f.helperBin, substCfg, os.Getuid(), os.Getgid())
+	substCmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=/nonexistent"}
+	if out, err := substCmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "trusted parent") {
+		t.Fatalf("substitutable parent path not refused: err=%v out=%s", err, out)
 	}
 }
 
