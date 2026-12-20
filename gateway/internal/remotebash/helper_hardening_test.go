@@ -240,6 +240,33 @@ func TestTrustedPathSubstitutionChecks(t *testing.T) {
 	if err := validateTrustedRegularFile(good, uid, trustedFileOptions{executable: true}); err == nil {
 		t.Fatal("non-executable dependency accepted")
 	}
+	// A trusted executable symlink is accepted only when the link and its
+	// resolved target are both trusted; config/state/history remain strict.
+	if err := os.Chmod(good, 0755); err != nil {
+		t.Fatal(err)
+	}
+	execLink := filepath.Join(dir, "exec-link")
+	if err := os.Symlink(good, execLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateTrustedExecutable(execLink, uid); err != nil {
+		t.Fatalf("trusted executable symlink refused: %v", err)
+	}
+	if err := validateTrustedRegularFile(execLink, uid, trustedFileOptions{executable: true}); err == nil {
+		t.Fatal("symlink accepted for strict regular file validation")
+	}
+	if err := validateTrustedExecutable(execLink, uid+1); err == nil {
+		t.Fatal("executable symlink accepted with wrong trusted uid")
+	}
+	if err := os.Chmod(good, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateTrustedExecutable(execLink, uid); err == nil {
+		t.Fatal("executable symlink to non-executable target accepted")
+	}
+	if err := os.Chmod(good, 0644); err != nil {
+		t.Fatal(err)
+	}
 	// Private history/state requires 0600 or stricter.
 	if err := os.Chmod(good, 0640); err != nil {
 		t.Fatal(err)

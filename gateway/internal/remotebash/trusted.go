@@ -192,6 +192,36 @@ func trustedExecutableDependencies() []string {
 
 const defaultIDPath = "/usr/bin/id"
 
+// validateTrustedExecutable validates a fixed host executable. A root-owned
+// system symlink in a trusted, non-writable parent directory is allowed only
+// when its resolved target is itself a trusted regular executable; the final
+// target is opened O_NOFOLLOW and its own parent chain validated. Config,
+// state, history and helper-self paths remain strictly non-symlink.
+func validateTrustedExecutable(path string, trustedUID int) error {
+	if err := validateTrustedParentChain(path, trustedUID); err != nil {
+		return err
+	}
+	st, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("stat trusted executable %s: %w", path, err)
+	}
+	if st.Mode()&os.ModeSymlink != 0 {
+		uid, _, ok := fileOwnerGID(st)
+		if !ok || uid != trustedUID {
+			return fmt.Errorf("trusted executable symlink %s is owned by uid %d, want trusted uid %d", path, uid, trustedUID)
+		}
+		resolved, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			return fmt.Errorf("resolve trusted executable symlink %s: %w", path, err)
+		}
+		if !filepath.IsAbs(resolved) || filepath.Clean(resolved) != resolved {
+			return fmt.Errorf("trusted executable symlink %s resolves to unsafe path %q", path, resolved)
+		}
+		path = resolved
+	}
+	return validateTrustedRegularFile(path, trustedUID, trustedFileOptions{executable: true})
+}
+
 // validateHelperExecutableTrust validates the helper binary itself plus every
 // fixed executable dependency against ownership/mode/parent substitution.
 func validateHelperExecutableTrust(trustedUID int) (string, error) {
@@ -209,7 +239,7 @@ func validateHelperExecutableTrust(trustedUID int) (string, error) {
 		return "", fmt.Errorf("helper executable trust: %w", err)
 	}
 	for _, dep := range trustedExecutableDependencies() {
-		if err := validateTrustedRegularFile(dep, trustedUID, trustedFileOptions{executable: true}); err != nil {
+		if err := validateTrustedExecutable(dep, trustedUID); err != nil {
 			return "", fmt.Errorf("helper executable dependency trust: %w", err)
 		}
 	}
