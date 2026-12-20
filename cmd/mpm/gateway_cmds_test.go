@@ -154,9 +154,31 @@ func TestGatewaySiblingMissingFailsClosed(t *testing.T) {
 	}
 }
 
+func TestGatewayRemoteBashDelegationSurface(t *testing.T) {
+	for _, args := range [][]string{
+		{"on"}, {"off"}, {"status", "--json"}, {"history", "--limit", "5"},
+		{"--config", "/x", "status", "--json"}, {"help"},
+	} {
+		if err := validateGatewayArgs("remote-bash", args); err != nil {
+			t.Errorf("valid remote-bash args %v refused: %v", args, err)
+		}
+	}
+	for _, args := range [][]string{
+		{"enable"}, {"on", "extra"}, {"on", "--bogus"}, {"--config"},
+	} {
+		if err := validateGatewayArgs("remote-bash", args); err == nil {
+			t.Errorf("invalid remote-bash args %v accepted", args)
+		}
+	}
+	// Other gateway verbs keep the strict no-positional contract.
+	if err := validateGatewayArgs("status", []string{"positional"}); err == nil {
+		t.Fatal("positional accepted for status")
+	}
+}
+
 func TestGatewayContractSurface(t *testing.T) {
 	// Keep the delegated verb set aligned with the recorded sibling contract.
-	want := []string{"setup", "config", "doctor", "start", "stop", "restart", "status", "logs"}
+	want := []string{"setup", "config", "doctor", "start", "stop", "restart", "status", "logs", "remote-bash"}
 	if len(gatewayVerbs) != len(want) {
 		t.Fatalf("gateway verbs = %d, want %d", len(gatewayVerbs), len(want))
 	}

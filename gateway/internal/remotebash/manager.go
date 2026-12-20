@@ -1,0 +1,504 @@
+// Package remotebash implements the restricted remote Bash runner and its
+// bounded private attempt history for the MPM gateway.
+//
+// The package is used in two places:
+//   - the confined gateway worker executes remote Bash attempts in a nested
+//     bubblewrap sandbox under an operator-configured dedicated OS identity;
+//   - the local operator-only gateway CLI reads/writes the private enablement
+//     state and history on the host workspace.
+//
+// Remote callers cannot enable/disable the feature, change policy, limits,
+// permissions or identity. The default when state is missing is disabled.
+package remotebash
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/flowbyte-com/mpm-gateway/internal/config"
+)
+
+const (
+	DefaultTimeout      = config.RemoteBashDefaultTimeoutSeconds * time.Second
+	MaxTimeout          = config.RemoteBashHardMaxTimeoutSec * time.Second
+	DefaultMaxOutput    = config.RemoteBashDefaultMaxOutputBytes
+	MaxMaxOutput        = config.RemoteBashHardMaxOutputBytes
+	DefaultMaxCommand   = config.RemoteBashDefaultMaxCommand
+	MaxCommand          = config.RemoteBashHardMaxCommand
+	MaxHistoryEntries   = 1000
+	DefaultHistoryLimit = 50
+	StateVersion        = 1
+	DefaultDisablePoll  = 100 * time.Millisecond
+	DefaultKillGrace    = 500 * time.Millisecond
+	DefaultProbeTimeout = 10 * time.Second
+	DefaultCommandWait  = 250 * time.Millisecond
+)
+
+// Outcome and reason vocabulary shared by runner, history and CLI.
+const (
+	OutcomeRunning   = "running"
+	OutcomeSuccess   = "success"
+	OutcomeFailed    = "failed"
+	OutcomeTimeout   = "timeout"
+	OutcomeCancelled = "cancelled"
+	OutcomeRefused   = "refused"
+
+	ReasonDisabled           = "disabled"
+	ReasonStateInvalid       = "state_invalid"
+	ReasonConfigInvalid      = "config_invalid"
+	ReasonUnconfigured       = "remote_bash_unconfigured"
+	ReasonWorkspace          = "workspace_not_approved"
+	ReasonIdentity           = "identity_unavailable"
+	ReasonIsolation          = "isolation_unavailable"
+	ReasonAuditAvailable     = "audit_unavailable"
+	ReasonAuditWrite         = "audit_write_failed"
+	ReasonEmptyCommand       = "empty_command"
+	ReasonCommandTooLong     = "command_too_long"
+	ReasonInvalidWorkspace   = "invalid_workspace"
+	ReasonStartFailed        = "start_failed"
+	ReasonShellUnavailable   = "shell_unavailable"
+	ReasonLocalAuthority     = "local_authority_required"
+	ReasonTimeoutExpired     = "timeout"
+	ReasonCancelRequested    = "cancelled"
+	ReasonDisabledRun        = "disabled"
+	ReasonHistoryUnavailable = "history_unavailable"
+)
+
+// State is the local operator enablement state. Missing state means disabled.
+type State struct {
+	Version          int    `json:"version"`
+	Enabled          bool   `json:"enabled"`
+	UpdatedAt        int64  `json:"updated_at,omitempty"`
+	UpdatedAtRFC3339 string `json:"updated_at_rfc3339,omitempty"`
+}
+
+// Attempt is one bounded private history record. It deliberately carries no
+// stdout/stderr, environment, output path or raw command text.
+type Attempt struct {
+	ID                  string `json:"id"`
+	StartedAt           int64  `json:"started_at"`
+	StartedAtRFC3339    string `json:"started_at_rfc3339"`
+	CompletedAt         int64  `json:"completed_at,omitempty"`
+	CompletedAtRFC3339  string `json:"completed_at_rfc3339,omitempty"`
+	DurationMs          int64  `json:"duration_ms"`
+	Outcome             string `json:"outcome"`
+	ExitCode            *int   `json:"exit_code,omitempty"`
+	Reason              string `json:"reason,omitempty"`
+	Workspace           string `json:"workspace,omitempty"`
+	Command             string `json:"command"`
+	CommandRedacted     bool   `json:"command_redacted"`
+	CommandTruncated    bool   `json:"command_truncated"`
+	OutputBytes         int64  `json:"output_bytes,omitempty"`
+	OutputTruncated     bool   `json:"output_truncated,omitempty"`
+	ProcessGroupCleaned bool   `json:"process_group_cleaned,omitempty"`
+}
+
+// Status is the read-only projection returned by the local operator CLI.
+type Status struct {
+	Enabled                  bool     `json:"enabled"`
+	DefaultEnabled           bool     `json:"default_enabled"`
+	LocalOperatorControlOnly bool     `json:"local_operator_control_only"`
+	RemoteSurface            bool     `json:"remote_surface"`
+	StateValid               bool     `json:"state_valid"`
+	Configured               bool     `json:"configured"`
+	ApprovedWorkspaces       []string `json:"approved_workspaces"`
+	IdentityName             string   `json:"identity_name,omitempty"`
+	IdentityUID              int      `json:"identity_uid,omitempty"`
+	IdentityGID              int      `json:"identity_gid,omitempty"`
+	WorkerHelper             string   `json:"worker_helper,omitempty"`
+	PrerequisitesValid       bool     `json:"prerequisites_valid"`
+	PrerequisiteBlockers     []string `json:"prerequisite_blockers"`
+	HistoryCount             int      `json:"history_count"`
+	HistoryLimit             int      `json:"history_limit"`
+	HistoryRedactedCount     int      `json:"history_redacted_count"`
+	DefaultTimeoutSeconds    int64    `json:"default_timeout_seconds"`
+	MaxTimeoutSeconds        int64    `json:"max_timeout_seconds"`
+	DefaultMaxOutputBytes    int      `json:"default_max_output_bytes"`
+	MaxOutputBytesLimit      int      `json:"max_output_bytes_limit"`
+	MaxCommandBytes          int      `json:"max_command_bytes"`
+	HistoryProtection        string   `json:"history_protection"`
+	IsolationPolicy          string   `json:"isolation_policy"`
+}
+
+// Manager owns remote-bash state, history and execution for one workspace.
+type Manager struct {
+	// Root is the workspace root containing the private remote-bash directory.
+	// In the confined gateway worker this is /pilot; on the host it is the
+	// operator-configured pilot_root.
+	Root string
+	// Config is the operator-owned remote-bash policy. Nil means unconfigured.
+	Config *config.RemoteBash
+	// Now is the clock seam; nil means time.Now.
+	Now func() time.Time
+	// WaitDelay bounds pipe draining after a terminated child exits.
+	WaitDelay time.Duration
+	// DisablePollInterval bounds how quickly an operator disable terminates an
+	// active command.
+	DisablePollInterval time.Duration
+	// BwrapPath is the verified isolator binary.
+	BwrapPath string
+	// BashPath is the shell path inside the nested sandbox.
+	BashPath string
+	// PasswdPath is the account database used to verify the dedicated identity.
+	PasswdPath string
+
+	selfUID int
+	selfGID int
+
+	// runner is the sandbox execution boundary. Production always uses
+	// helperRunner, which requires the operator-provisioned privileged
+	// host-identity helper; tests in this package may substitute a
+	// deterministic supervision fixture without touching any production path.
+	runner sandboxRunner
+
+	activeMu sync.Mutex
+	active   map[string]bool
+}
+
+// New returns a Manager rooted at workspace.
+func New(workspace string, rb *config.RemoteBash) *Manager {
+	return &Manager{
+		Root:                workspace,
+		Config:              rb,
+		Now:                 time.Now,
+		WaitDelay:           DefaultCommandWait,
+		DisablePollInterval: DefaultDisablePoll,
+		BwrapPath:           "/usr/bin/bwrap",
+		BashPath:            "/usr/bin/bash",
+		PasswdPath:          "/etc/passwd",
+		selfUID:             os.Getuid(),
+		selfGID:             os.Getgid(),
+		runner:              helperRunner{},
+		active:              map[string]bool{},
+	}
+}
+
+func (m *Manager) now() time.Time {
+	if m != nil && m.Now != nil {
+		return m.Now()
+	}
+	return time.Now()
+}
+
+func (m *Manager) root() string {
+	if m != nil {
+		return m.Root
+	}
+	return ""
+}
+
+func (m *Manager) dir() string {
+	return filepath.Join(m.root(), "remote-bash")
+}
+
+func (m *Manager) statePath() string   { return filepath.Join(m.dir(), "state.json") }
+func (m *Manager) historyPath() string { return filepath.Join(m.dir(), "history.json") }
+func (m *Manager) lockPath() string    { return filepath.Join(m.dir(), ".lock") }
+
+func (m *Manager) selfIDs() (int, int) {
+	if m != nil && (m.selfUID != 0 || m.selfGID != 0) {
+		return m.selfUID, m.selfGID
+	}
+	return os.Getuid(), os.Getgid()
+}
+
+// SanitizeCommand applies the shared conservative secret/terminal sanitizer
+// and bounds the stored command text. It never returns raw credential material
+// when the sanitizer recognizes it.
+func SanitizeCommand(raw string) (text string, redacted, truncated bool) {
+	return SanitizeLine(raw, DefaultMaxCommand)
+}
+
+// CheckLocalAuthority refuses a process whose effective credentials differ
+// from its real credentials (a setuid/setgid binary or equivalent), ensuring
+// the local control surface never runs with elevated privilege.
+func CheckLocalAuthority() error {
+	return checkLocalAuthorityIDs(os.Getuid(), os.Geteuid(), os.Getgid(), os.Getegid())
+}
+
+func checkLocalAuthorityIDs(uid, euid, gid, egid int) error {
+	if uid != euid {
+		return fmt.Errorf("local operator authority required: effective uid %d differs from real uid %d; refusing privilege elevation", euid, uid)
+	}
+	if gid != egid {
+		return fmt.Errorf("local operator authority required: effective gid %d differs from real gid %d; refusing privilege elevation", egid, gid)
+	}
+	return nil
+}
+
+// State reads the remote-bash enablement state without creating any files or
+// directories. A missing file means default-off; malformed or insecure state
+// fails closed with an error.
+func (m *Manager) State() (State, error) {
+	if err := verifyPrivatePath(m.statePath()); err != nil {
+		return State{}, err
+	}
+	data, err := os.ReadFile(m.statePath())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return State{Version: StateVersion, Enabled: false}, nil
+		}
+		return State{}, fmt.Errorf("read remote bash state: %w", err)
+	}
+	var st State
+	if err := json.Unmarshal(data, &st); err != nil {
+		return State{}, fmt.Errorf("invalid remote bash state: %w", err)
+	}
+	if st.Version != 0 && st.Version != StateVersion {
+		return State{}, fmt.Errorf("unsupported remote bash state version %d", st.Version)
+	}
+	if st.Version == 0 {
+		st.Version = StateVersion
+	}
+	return st, nil
+}
+
+// SetEnabled atomically sets the local operator enablement state under the
+// workspace private remote-bash directory. It requires local operator
+// authority and enforces private permissions.
+func (m *Manager) SetEnabled(enabled bool) (State, error) {
+	if err := CheckLocalAuthority(); err != nil {
+		return State{}, err
+	}
+	if strings.TrimSpace(m.root()) == "" {
+		return State{}, fmt.Errorf("remote bash workspace root is unavailable")
+	}
+	now := m.now()
+	st := State{
+		Version:          StateVersion,
+		Enabled:          enabled,
+		UpdatedAt:        now.Unix(),
+		UpdatedAtRFC3339: now.UTC().Format(time.RFC3339),
+	}
+	err := m.withLock(func() error {
+		if err := verifyPrivatePath(m.statePath()); err != nil {
+			return err
+		}
+		data, err := json.Marshal(st)
+		if err != nil {
+			return fmt.Errorf("encode remote bash state: %w", err)
+		}
+		data = append(data, '\n')
+		return atomicWritePrivate(m.statePath(), data)
+	})
+	if err != nil {
+		return State{}, err
+	}
+	return st, nil
+}
+
+// Status returns the read-only remote-bash status projection. It creates no
+// files or directories.
+func (m *Manager) Status() (Status, error) {
+	st, stateErr := m.State()
+	status := Status{
+		Enabled:                  st.Enabled && stateErr == nil,
+		DefaultEnabled:           false,
+		LocalOperatorControlOnly: true,
+		RemoteSurface:            true,
+		StateValid:               stateErr == nil,
+		HistoryLimit:             MaxHistoryEntries,
+		DefaultTimeoutSeconds:    int64(DefaultTimeout / time.Second),
+		MaxTimeoutSeconds:        int64(MaxTimeout / time.Second),
+		DefaultMaxOutputBytes:    DefaultMaxOutput,
+		MaxOutputBytesLimit:      MaxMaxOutput,
+		MaxCommandBytes:          DefaultMaxCommand,
+		HistoryProtection:        "0600 file in 0700 directory; atomic replacement under flock",
+		IsolationPolicy:          "privileged host-identity helper, dedicated host uid/gid, nested bubblewrap, no network, minimal binds",
+	}
+	if m.Config != nil {
+		status.Configured = true
+		status.IdentityName = m.Config.Identity.Name
+		status.IdentityUID = m.Config.Identity.UID
+		status.IdentityGID = m.Config.Identity.GID
+		status.WorkerHelper = m.Config.WorkerHelper
+		for _, ws := range m.Config.ApprovedWorkspaces {
+			status.ApprovedWorkspaces = append(status.ApprovedWorkspaces, ws.Name)
+		}
+		lim := effectiveLimits(m.Config.Limits)
+		status.DefaultTimeoutSeconds = int64(lim.DefaultTimeoutSeconds)
+		status.MaxTimeoutSeconds = int64(lim.MaxTimeoutSeconds)
+		status.DefaultMaxOutputBytes = lim.MaxOutputBytes
+		status.MaxOutputBytesLimit = lim.MaxOutputBytes
+		status.MaxCommandBytes = lim.MaxCommandBytes
+	}
+	if status.ApprovedWorkspaces == nil {
+		status.ApprovedWorkspaces = []string{}
+	}
+	blockers := m.PrerequisiteBlockers()
+	status.PrerequisiteBlockers = blockers
+	status.PrerequisitesValid = len(blockers) == 0
+	entries, herr := m.readHistory()
+	if herr != nil {
+		return status, herr
+	}
+	status.HistoryCount = len(entries)
+	for _, e := range entries {
+		if e.CommandRedacted || e.CommandTruncated {
+			status.HistoryRedactedCount++
+		}
+	}
+	if stateErr != nil {
+		return status, stateErr
+	}
+	return status, nil
+}
+
+// effectiveLimits resolves zero-valued config fields to safe defaults.
+func effectiveLimits(in config.RemoteBashLimits) config.RemoteBashLimits {
+	out := in
+	if out.DefaultTimeoutSeconds == 0 {
+		out.DefaultTimeoutSeconds = config.RemoteBashDefaultTimeoutSeconds
+	}
+	if out.MaxTimeoutSeconds == 0 {
+		out.MaxTimeoutSeconds = config.RemoteBashDefaultMaxTimeoutSec
+	}
+	if out.MaxOutputBytes == 0 {
+		out.MaxOutputBytes = config.RemoteBashDefaultMaxOutputBytes
+	}
+	if out.MaxCommandBytes == 0 {
+		out.MaxCommandBytes = config.RemoteBashDefaultMaxCommand
+	}
+	if out.MaxMemoryBytes == 0 {
+		out.MaxMemoryBytes = config.RemoteBashDefaultMaxMemoryBytes
+	}
+	if out.MaxFileBytes == 0 {
+		out.MaxFileBytes = config.RemoteBashDefaultMaxFileBytes
+	}
+	if out.MaxOpenFiles == 0 {
+		out.MaxOpenFiles = config.RemoteBashDefaultMaxOpenFiles
+	}
+	return out
+}
+
+var processLockMu sync.Mutex
+
+// withLock creates/verifies the private remote-bash directory and performs fn
+// while holding both the in-process mutex and an exclusive kernel flock on the
+// workspace lock file.
+func (m *Manager) withLock(fn func() error) error {
+	if err := ensurePrivateDir(m.dir()); err != nil {
+		return err
+	}
+	processLockMu.Lock()
+	defer processLockMu.Unlock()
+
+	f, err := os.OpenFile(m.lockPath(), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return fmt.Errorf("open remote bash lock: %w", err)
+	}
+	defer f.Close()
+	if err := verifyPrivateFileInfo(m.lockPath(), f); err != nil {
+		return err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		return fmt.Errorf("flock remote bash lock: %w", err)
+	}
+	defer func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }()
+	return fn()
+}
+
+// ensurePrivateDir creates dir with 0700 when missing and verifies it is a
+// real directory owned by the current user with no group/other access.
+func ensurePrivateDir(dir string) error {
+	if strings.TrimSpace(dir) == "" || dir == "." {
+		return fmt.Errorf("remote bash directory is unavailable")
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create remote bash directory: %w", err)
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return fmt.Errorf("stat remote bash directory: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("remote bash directory %s is not a real directory", dir)
+	}
+	if uid, ok := fileOwner(info); ok && uid != os.Geteuid() {
+		return fmt.Errorf("remote bash directory %s is owned by uid %d, not current uid %d", dir, uid, os.Geteuid())
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return fmt.Errorf("remote bash directory %s has insecure permissions %04o (want 0700 or stricter)", dir, info.Mode().Perm())
+	}
+	return nil
+}
+
+// verifyPrivatePath checks an existing path for the expected private file
+// shape. Missing paths are allowed.
+func verifyPrivatePath(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("stat %s: %w", filepath.Base(path), err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return fmt.Errorf("remote bash private file %s is not a regular non-symlink file", path)
+	}
+	if uid, ok := fileOwner(info); ok && uid != os.Geteuid() {
+		return fmt.Errorf("remote bash private file %s is owned by uid %d, not current uid %d", path, uid, os.Geteuid())
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return fmt.Errorf("remote bash private file %s has insecure permissions %04o (want 0600 or stricter)", path, info.Mode().Perm())
+	}
+	return nil
+}
+
+func verifyPrivateFileInfo(path string, f *os.File) error {
+	info, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", filepath.Base(path), err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("remote bash private file %s is not a regular file", path)
+	}
+	if uid, ok := fileOwner(info); ok && uid != os.Geteuid() {
+		return fmt.Errorf("remote bash private file %s is owned by uid %d, not current uid %d", path, uid, os.Geteuid())
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return fmt.Errorf("remote bash private file %s has insecure permissions %04o (want 0600 or stricter)", path, info.Mode().Perm())
+	}
+	return nil
+}
+
+func atomicWritePrivate(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	tmp := filepath.Join(dir, fmt.Sprintf(".%s.tmp.%d.%s", filepath.Base(path), os.Getpid(), randomHex(8)))
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return fmt.Errorf("create temporary private file: %w", err)
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("chmod temporary private file: %w", err)
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("write temporary private file: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("sync temporary private file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close temporary private file: %w", err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return fmt.Errorf("replace private file: %w", err)
+	}
+	cleanup = false
+	return nil
+}

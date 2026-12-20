@@ -7,9 +7,10 @@ of any model, prompt, or tool description. Retrieved memory content is
 
 ## Default-deny surface
 
-- Exactly five operations exist (`mpm_search_*`, `mpm_get_*`). The MCP
-  server registers nothing else, so `tools/list` cannot leak the backend
-  inventory and `tools/call` of anything else fails at the MCP layer.
+- Exactly the allowlisted operations exist (`mpm_search_*`, `mpm_get_*`,
+  `omega_*`, including restricted `omega_bash_run`); the MCP server registers
+  nothing else, so `tools/list` cannot leak the backend inventory and
+  `tools/call` of anything else fails at the MCP layer.
 - Policy translation is exact-match on `(tool, action, params)` with a
   fixed allowlist; sibling actions (`save`, `record`, `delete`,
   `health_check`, …) are unreachable — there is no parameter combination
@@ -53,6 +54,33 @@ of any model, prompt, or tool description. Retrieved memory content is
   only serves the *next* caller-driven request.
 - Audit is metadata-only and write-failure is request-failure. Logs are
   0600, bounded error strings, no contents/queries/env/credentials.
+
+## Restricted remote Bash (issue #327)
+
+- `omega_bash_run` is a fixed-identity, operator-enabled gateway-local path; it
+  never calls the backend `mpm-mcp` child and has no remote enable/disable,
+  policy, permissions, limits or identity control.
+- The local operator switch (`mpm gateway remote-bash on|off`) is separate
+  from local `mpm bash on|off`; missing/corrupt/insecure state is disabled.
+- Execution requires an operator-provisioned privileged host-identity helper
+  (`mpm-gateway _remote-bash-helper`) serving `remote_bash.worker_helper/helper.sock`
+  to the gateway service identity (`SO_PEERCRED` checked). The helper starts a
+  post-setuid worker under the real host-kernel dedicated UID/GID, verifies
+  `/proc/<pid>/status` real/effective/saved/fs UID/GID and no supplementary
+  groups, releases it to exec the nested bubblewrap `--unshare-all --clearenv`
+  sandbox as that same host identity, and verifies host-observed probe-file
+  ownership equals the dedicated identity. Namespace-only UID mapping is not
+  accepted; missing/unverifiable separation fails closed in run, status and
+  doctor with no fallback to the host/gateway user. The launcher binds only
+  the helper directory (at `/run/mpm-remote-bash-helper`) and
+  operator-approved workspaces; the nested sandbox binds only the one selected
+  workspace and exposes no network, credentials, control plane, gateway
+  database, audit log or other workspaces.
+- Output and resource bounds are fixed by operator config; output is returned
+  but never persisted. Disable closes the helper request so the root helper
+  terminates active process groups/descendants. History is private
+  (0700/0600), redacted, bounded to 1000 attempts and never stores
+  stdout/stderr; gateway audit remains metadata-only.
 
 ## Residual risks (accepted for the pilot phase)
 

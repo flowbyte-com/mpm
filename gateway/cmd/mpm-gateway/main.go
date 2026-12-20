@@ -32,6 +32,7 @@ import (
 	"github.com/flowbyte-com/mpm-gateway/internal/gateway"
 	"github.com/flowbyte-com/mpm-gateway/internal/managed"
 	"github.com/flowbyte-com/mpm-gateway/internal/policy"
+	"github.com/flowbyte-com/mpm-gateway/internal/remotebash"
 	"github.com/flowbyte-com/mpm-gateway/internal/version"
 )
 
@@ -69,6 +70,12 @@ func main() {
 		cmdStatus(flagSet("status"))
 	case "logs":
 		cmdLogs(flagSet("logs"))
+	case "remote-bash":
+		os.Exit(cmdRemoteBash(os.Args[2:]))
+	case "_remote-bash-helper":
+		os.Exit(cmdRemoteBashHelper(os.Args[2:]))
+	case "_remote-bash-worker":
+		os.Exit(remotebash.RunHostWorker(os.Args[2:]))
 	case "_frameguard":
 		cmdFrameGuard(os.Args[2:])
 	case "_tunnel-run":
@@ -99,6 +106,9 @@ Commands (all use the per-user default config unless --config PATH is given):
   start|stop|restart        manage the operator-installed user service
   status                    sanitised service/health view [--json]
   logs                      bounded, redacted journal tail [--limit N]
+  remote-bash on|off|status|history
+                            local operator-only control for restricted remote
+                            Bash (separate from local mpm bash); default off
   version                   build + backend identity
   serve --config PATH       sealed-token stdio worker (explicit config only)
 
@@ -670,4 +680,315 @@ func lookupInt(fs *flag.FlagSet, name string) int {
 	}
 	n, _ := strconv.Atoi(f.Value.String())
 	return n
+}
+
+// cmdRemoteBash is the local operator-only control surface for restricted
+// remote Bash. It is deliberately separate from the local `mpm bash on|off`
+// switch: enabling local bash never enables remote bash. Remote callers have
+// no enable/disable, policy, limit or identity operation.
+// cmdRemoteBashHelper is the operator-provisioned privileged helper service.
+// It is intentionally hidden from the public command list and must run as
+// root from the same installed binary with the host gateway config.
+func cmdRemoteBashHelper(args []string) int {
+	cfgPath := ""
+	allowedUID, allowedGID := -1, -1
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		name, inline, hasInline := strings.Cut(a, "=")
+		take := func() (string, bool) {
+			if hasInline {
+				return inline, true
+			}
+			if i+1 >= len(args) {
+				return "", false
+			}
+			i++
+			return args[i], true
+		}
+		switch name {
+		case "--config":
+			v, ok := take()
+			if !ok {
+				fmt.Fprintln(os.Stderr, "remote-bash-helper: --config requires a value")
+				return 2
+			}
+			cfgPath = v
+		case "--allowed-uid":
+			v, ok := take()
+			if !ok {
+				fmt.Fprintln(os.Stderr, "remote-bash-helper: --allowed-uid requires a value")
+				return 2
+			}
+			n, err := strconv.Atoi(v)
+			if err != nil || n <= 0 {
+				fmt.Fprintln(os.Stderr, "remote-bash-helper: --allowed-uid must be a positive uid")
+				return 2
+			}
+			allowedUID = n
+		case "--allowed-gid":
+			v, ok := take()
+			if !ok {
+				fmt.Fprintln(os.Stderr, "remote-bash-helper: --allowed-gid requires a value")
+				return 2
+			}
+			n, err := strconv.Atoi(v)
+			if err != nil || n <= 0 {
+				fmt.Fprintln(os.Stderr, "remote-bash-helper: --allowed-gid must be a positive gid")
+				return 2
+			}
+			allowedGID = n
+		case "-h", "--help", "help":
+			fmt.Fprintln(os.Stderr, "usage: mpm-gateway _remote-bash-helper --config PATH --allowed-uid UID --allowed-gid GID")
+			return 0
+		default:
+			fmt.Fprintf(os.Stderr, "remote-bash-helper: unknown argument %q\n", a)
+			return 2
+		}
+	}
+	if cfgPath == "" || allowedUID <= 0 || allowedGID <= 0 {
+		fmt.Fprintln(os.Stderr, "usage: mpm-gateway _remote-bash-helper --config PATH --allowed-uid UID --allowed-gid GID")
+		return 2
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	if err := remotebash.RunHostHelper(ctx, remotebash.HostHelperOptions{
+		ConfigPath: cfgPath, AllowedUID: allowedUID, AllowedGID: allowedGID,
+	}); err != nil {
+		fmt.Fprintf(os.Stderr, "remote-bash-helper: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func cmdRemoteBash(args []string) int {
+	cfgPath := defaultConfig
+	jsonOut := false
+	limit := remotebash.DefaultHistoryLimit
+	verb := ""
+	usage := `Usage: mpm-gateway remote-bash [--config PATH] <on|off|status|history> [--json|-j] [--limit N]
+
+Local operator-only control for restricted remote Bash. Default is off.
+Remote callers cannot enable/disable, change policy, permissions, limits or
+identity. The policy (dedicated identity, approved workspaces and limits) is
+operator-owned gateway configuration; this command only controls the local
+enablement state and reads the private redacted history.`
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		name, inline, hasInline := strings.Cut(a, "=")
+		take := func() (string, bool) {
+			if hasInline {
+				return inline, true
+			}
+			if i+1 >= len(args) {
+				return "", false
+			}
+			i++
+			return args[i], true
+		}
+		switch {
+		case a == "-h" || a == "--help" || a == "help":
+			fmt.Println(usage)
+			return 0
+		case a == "--json" || a == "-j":
+			jsonOut = true
+		case name == "--config":
+			v, ok := take()
+			if !ok {
+				fmt.Fprintln(os.Stderr, "remote-bash: --config requires a value")
+				return 2
+			}
+			cfgPath = v
+		case name == "--limit":
+			v, ok := take()
+			if !ok {
+				fmt.Fprintln(os.Stderr, "remote-bash: --limit requires a value")
+				return 2
+			}
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 1 || n > remotebash.MaxHistoryEntries {
+				fmt.Fprintf(os.Stderr, "remote-bash: --limit must be between 1 and %d\n", remotebash.MaxHistoryEntries)
+				return 2
+			}
+			limit = n
+		case strings.HasPrefix(a, "-"):
+			fmt.Fprintf(os.Stderr, "remote-bash: unknown option %q\n", a)
+			return 2
+		default:
+			if verb != "" {
+				fmt.Fprintf(os.Stderr, "remote-bash: unexpected argument %q\n", a)
+				return 2
+			}
+			verb = a
+		}
+	}
+	if verb == "" {
+		fmt.Fprintln(os.Stderr, usage)
+		return 2
+	}
+	if verb != "on" && verb != "off" && verb != "status" && verb != "history" {
+		fmt.Fprintf(os.Stderr, "remote-bash: unknown verb %q (available: on, off, status, history)\n", verb)
+		return 2
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "remote-bash: config error: %v\n", err)
+		return 1
+	}
+	mgr := remotebash.New(cfg.Backend.PilotRoot, cfg.RemoteBash)
+	switch verb {
+	case "on", "off":
+		st, err := mgr.SetEnabled(verb == "on")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "remote-bash %s: %v\n", verb, err)
+			return 1
+		}
+		status, _ := mgr.Status()
+		if jsonOut {
+			doc := map[string]interface{}{
+				"success": true, "command": verb, "enabled": st.Enabled,
+				"default_enabled": false, "local_operator_control_only": true,
+				"remote_surface": true, "updated_at": st.UpdatedAt,
+				"updated_at_rfc3339":    st.UpdatedAtRFC3339,
+				"prerequisites_valid":   status.PrerequisitesValid,
+				"prerequisite_blockers": status.PrerequisiteBlockers,
+			}
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			if err := enc.Encode(doc); err != nil {
+				fmt.Fprintf(os.Stderr, "remote-bash %s: json encode failed: %v\n", verb, err)
+				return 1
+			}
+			return 0
+		}
+		if verb == "on" {
+			fmt.Println("remote bash enabled locally (operator-only; default off).")
+		} else {
+			fmt.Println("remote bash disabled locally; active commands are terminated.")
+		}
+		if len(status.PrerequisiteBlockers) > 0 {
+			fmt.Println("prerequisites incomplete (execution will fail closed):")
+			for _, b := range status.PrerequisiteBlockers {
+				fmt.Printf("  - %s\n", b)
+			}
+		}
+		return 0
+	case "status":
+		st, err := mgr.Status()
+		if err != nil {
+			if jsonOut {
+				doc := map[string]interface{}{
+					"success": false, "command": "status",
+					"state_valid": st.StateValid, "enabled": st.Enabled, "error": err.Error(),
+				}
+				enc := json.NewEncoder(os.Stdout)
+				enc.SetIndent("", "  ")
+				_ = enc.Encode(doc)
+			}
+			fmt.Fprintf(os.Stderr, "remote-bash status: %v\n", err)
+			return 1
+		}
+		if jsonOut {
+			doc := map[string]interface{}{
+				"success": true, "command": "status",
+				"enabled": st.Enabled, "default_enabled": st.DefaultEnabled,
+				"local_operator_control_only": st.LocalOperatorControlOnly,
+				"remote_surface":              st.RemoteSurface, "state_valid": st.StateValid,
+				"configured": st.Configured, "approved_workspaces": st.ApprovedWorkspaces,
+				"identity_name": st.IdentityName, "identity_uid": st.IdentityUID,
+				"identity_gid":          st.IdentityGID,
+				"worker_helper":         st.WorkerHelper,
+				"prerequisites_valid":   st.PrerequisitesValid,
+				"prerequisite_blockers": st.PrerequisiteBlockers,
+				"history_count":         st.HistoryCount, "history_limit": st.HistoryLimit,
+				"history_redacted_count":   st.HistoryRedactedCount,
+				"default_timeout_seconds":  st.DefaultTimeoutSeconds,
+				"max_timeout_seconds":      st.MaxTimeoutSeconds,
+				"default_max_output_bytes": st.DefaultMaxOutputBytes,
+				"max_output_bytes_limit":   st.MaxOutputBytesLimit,
+				"max_command_bytes":        st.MaxCommandBytes,
+				"history_protection":       st.HistoryProtection,
+				"isolation_policy":         st.IsolationPolicy,
+			}
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			if err := enc.Encode(doc); err != nil {
+				fmt.Fprintf(os.Stderr, "remote-bash status: json encode failed: %v\n", err)
+				return 1
+			}
+			return 0
+		}
+		stateLine := "○ disabled (default off)"
+		if st.Enabled {
+			stateLine = "✓ enabled (local operator control)"
+		}
+		fmt.Println("MPM · Remote Bash")
+		fmt.Printf("  state        %s\n", stateLine)
+		fmt.Printf("  policy       configured=%v workspaces=%v identity=%s(%d:%d) helper=%s\n",
+			st.Configured, st.ApprovedWorkspaces, st.IdentityName, st.IdentityUID, st.IdentityGID, st.WorkerHelper)
+		fmt.Printf("  prerequisites valid=%v\n", st.PrerequisitesValid)
+		for _, b := range st.PrerequisiteBlockers {
+			fmt.Printf("    blocker: %s\n", b)
+		}
+		fmt.Printf("  history      %d attempts stored · latest %d retained · %d redacted/truncated\n",
+			st.HistoryCount, st.HistoryLimit, st.HistoryRedactedCount)
+		fmt.Printf("  timeout      default %ds · max %ds\n", st.DefaultTimeoutSeconds, st.MaxTimeoutSeconds)
+		fmt.Printf("  output       %d bytes (stdout+stderr combined; never retained)\n", st.DefaultMaxOutputBytes)
+		fmt.Printf("  control      local operator only; remote cannot enable/change policy/limits/identity\n")
+		return 0
+	case "history":
+		entries, total, err := mgr.History(limit)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "remote-bash history: %v\n", err)
+			return 1
+		}
+		if jsonOut {
+			doc := map[string]interface{}{
+				"success": true, "command": "history",
+				"count": len(entries), "limit": limit, "total": total, "entries": entries,
+			}
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			if err := enc.Encode(doc); err != nil {
+				fmt.Fprintf(os.Stderr, "remote-bash history: json encode failed: %v\n", err)
+				return 1
+			}
+			return 0
+		}
+		fmt.Println("MPM · Remote Bash · history")
+		fmt.Printf("showing %d of %d stored attempts (latest %d retained; stdout/stderr never retained)\n",
+			len(entries), total, remotebash.MaxHistoryEntries)
+		if len(entries) == 0 {
+			fmt.Println("  (no remote bash attempts recorded)")
+			return 0
+		}
+		for _, e := range entries {
+			flags := ""
+			if e.CommandRedacted {
+				flags += " redacted"
+			}
+			if e.CommandTruncated {
+				flags += " truncated"
+			}
+			exit := ""
+			if e.ExitCode != nil {
+				exit = fmt.Sprintf(" exit=%d", *e.ExitCode)
+			}
+			reason := ""
+			if e.Reason != "" {
+				reason = " reason=" + e.Reason
+			}
+			ws := ""
+			if e.Workspace != "" {
+				ws = " workspace=" + e.Workspace
+			}
+			when := e.StartedAtRFC3339
+			if e.CompletedAtRFC3339 != "" {
+				when = e.CompletedAtRFC3339
+			}
+			fmt.Printf("  %s outcome=%s%s%s%s duration_ms=%d%s\n    %s\n",
+				when, e.Outcome, exit, reason, ws, e.DurationMs, flags, e.Command)
+		}
+		return 0
+	}
+	return 2
 }

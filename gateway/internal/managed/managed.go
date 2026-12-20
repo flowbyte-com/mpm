@@ -32,6 +32,7 @@ import (
 	"github.com/flowbyte-com/mpm-gateway/internal/config"
 	"github.com/flowbyte-com/mpm-gateway/internal/install"
 	"github.com/flowbyte-com/mpm-gateway/internal/policy"
+	"github.com/flowbyte-com/mpm-gateway/internal/remotebash"
 )
 
 // SetupOptions carries the operator-supplied inputs for `setup`.
@@ -156,7 +157,25 @@ func View(cfg *config.Config) map[string]interface{} {
 		"correspondence": map[string]interface{}{"allowed_recipients": cfg.Correspondence.AllowedRecipients},
 		"audit":          map[string]interface{}{"path": cfg.Audit.Path, "root": cfg.Audit.Root},
 		"isolation":      cfg.Isolation.Backend,
+		"remote_bash":    remoteBashView(cfg.RemoteBash),
 		"config":         configPathOf(cfg),
+	}
+}
+
+func remoteBashView(rb *config.RemoteBash) map[string]interface{} {
+	if rb == nil {
+		return map[string]interface{}{"configured": false}
+	}
+	workspaces := []map[string]interface{}{}
+	for _, ws := range rb.ApprovedWorkspaces {
+		workspaces = append(workspaces, map[string]interface{}{"name": ws.Name, "path": ws.Path})
+	}
+	return map[string]interface{}{
+		"configured":          true,
+		"identity":            map[string]interface{}{"name": rb.Identity.Name, "uid": rb.Identity.UID, "gid": rb.Identity.GID},
+		"worker_helper":       rb.WorkerHelper,
+		"approved_workspaces": workspaces,
+		"limits":              rb.Limits,
 	}
 }
 
@@ -267,6 +286,15 @@ func Doctor(cfg *config.Config) []Check {
 			add("audit.path", "FAIL", err.Error())
 		} else {
 			add("audit.path", "PASS", "metadata-only audit directory ready")
+		}
+	}
+	if cfg.RemoteBash != nil {
+		m := remotebash.New(cfg.Backend.Workspace, cfg.RemoteBash)
+		blockers := m.PrerequisiteBlockers()
+		if len(blockers) > 0 {
+			add("remote_bash.prerequisites", "FAIL", strings.Join(blockers, "; "))
+		} else {
+			add("remote_bash.prerequisites", "PASS", "privileged host-identity helper, dedicated host uid/gid ownership, approved workspaces and isolation probe verified")
 		}
 	}
 	return out

@@ -43,6 +43,7 @@ const (
 	OutcomeCorrespondenceAddress = "correspondence_address"
 	OutcomeActivationRequested   = "activation_requested"
 	OutcomeActivationStatus      = "activation_status"
+	OutcomeRemoteBashRun         = "remote_bash_run"
 )
 
 var categories = map[string]struct{}{
@@ -211,6 +212,7 @@ func (l *Logger) Record(e Entry) error {
 		OutcomeCorrespondenceAddress: true,
 		OutcomeActivationRequested:   true,
 		OutcomeActivationStatus:      true,
+		OutcomeRemoteBashRun:         true,
 	}[e.Outcome]; !ok {
 		e.Outcome = ""
 	}

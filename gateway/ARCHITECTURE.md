@@ -4,9 +4,10 @@
 MCP client (local tool / tunnel-client / curl)
   │  stdio  OR  Streamable HTTP on 127.0.0.1 (bearer)
   ▼
-internal/gateway — 5 tools, one handler path:
+internal/gateway — exact 26-operation allowlist, one handler path:
   size-check → strict unmarshal → policy translate → backend call
-  → size-check → audit → respond. Anything else: refused.
+  (or gateway-local restricted remote Bash) → size-check → audit → respond.
+  Anything else: refused.
   │  BackendCall{tool, action, params}
   ▼
 internal/backend — one sandboxed mpm-mcp child per gateway process:
@@ -28,8 +29,11 @@ pilot-workspace/src/db/mpm.db (WAL) — synthetic fixtures only.
   compare, 401 + `WWW-Authenticate` otherwise. No other auth exists;
   OAuth is explicitly RCN-003.
 - **Capability policy** (`internal/policy`): the only place that knows the
-  five operations. Pure function `ValidateAndTranslate(op, args, cfg) →
+  exact allowlisted operations. Pure function `ValidateAndTranslate(op, args, cfg) →
   BackendCall`. Both transports and both list/call paths enforce it.
+  `omega_bash_run` is executed by the gateway-local restricted runner through
+  the privileged host-identity helper (dedicated host uid/gid + nested
+  bubblewrap, issue #327) rather than the backend child.
 - **Request validation**: byte cap on raw args, object shape, exact keys,
   query length, id charset, integer limits — before translation.
 - **Backend adapter** (`internal/backend`): owns the child lifecycle,

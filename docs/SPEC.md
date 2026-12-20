@@ -78,6 +78,7 @@ Every section is self-contained enough to read in isolation. This document is th
    - 6.21 [Gateway consolidation (issue #315)](#621-gateway-consolidation-issue-315)
    - 6.22 [Bounded Omega remote activation (issue #317)](#622-bounded-omega-remote-activation-issue-317)
    - 6.24 [Local-only mpm bash runner and bounded history (issue #325)](#624-local-only-mpm-bash-runner-and-bounded-history-issue-325)
+   - 6.25 [Restricted remote Bash for fixed Omega/project through gateway (issue #327)](#625-restricted-remote-bash-for-fixed-omegaproject-through-gateway-issue-327)
 7. [Core Stability](#7-core-stability)
 8. [CLI Reference](#8-cli-reference)
 9. [Runtime Services](#9-runtime-services)
@@ -3875,8 +3876,9 @@ recovery path if rollback is incomplete). The versioned bundle path, updater
 GoBuilder and tagged release workflow all use the same staging helper. The
 manifest is release provenance checked by packaging validators, not an
 independent approval authority; the gateway keeps its sealed launcher,
-sandbox boundary, fixed Omega identity, 25-operation allowlist (§6.22 adds the two
-reviewed activation operations), credential
+sandbox boundary, fixed Omega identity, 26-operation allowlist (§6.22 adds the two
+reviewed activation operations and §6.25 adds the one restricted remote Bash
+operation), credential
 reference isolation, metadata-only audit and compiled executable pins.
 
 `mpm gateway` delegation resolves the executable in this order: a sibling
@@ -3920,7 +3922,8 @@ delegation (the gateway's direct `setup` parser applies the same conflict
 refusal). Existing live gateway/backend pins remain until a later explicit
 operator-approved installation; the #315 consolidation itself added no
 gateway #9 remote activation operations (issue #317 adds only the two
-reviewed operations in §6.22). A pre-consolidation pinned gateway backend is
+reviewed operations in §6.22 and issue #327 adds the one restricted remote
+Bash operation in §6.25). A pre-consolidation pinned gateway backend is
 unchanged and
 continues the old ascending `check` and unversioned cursor behavior until it
 is explicitly upgraded; the §6.18 cursor upgrade contract (versioned
@@ -4326,6 +4329,149 @@ mpm bash off [--json|-j]
   (stored rows) and `entries`. `status` is read-only and creates no files;
   it reports enabled state, history count/limit, bounds, and the
   local-only/no-privilege-elevation policy.
+
+### 6.25 Restricted remote Bash for fixed Omega/project through gateway (issue #327)
+
+Issue #327 adds one strict gateway operation, `omega_bash_run`, for the fixed
+authenticated Omega identity/project (`omega` / `cpj-f2fe1ca0fc4475d6` /
+`omega`). It is **separate from the local `mpm bash on|off` switch**: local
+Bash enablement never enables remote Bash, and remote Bash state is a separate
+private workspace `remote-bash` directory (0700) with `state.json` (0600).
+Missing or corrupt/insecure state is disabled/fail-closed; the default is off,
+including after gateway/broker restart. Only the local operator CLI can toggle
+enablement; no remote operation can enable/disable or change policy,
+permissions, limits or identity.
+
+```sh
+mpm gateway remote-bash on|off|status|history [--config PATH] [--json] [--limit N]
+```
+
+The operator owns a strict optional gateway config block
+(`remote_bash`) containing the dedicated restricted OS identity, the
+operator-approved workspace labels/paths and fixed limits. `mpm gateway
+doctor` reports prerequisite blockers when the block is configured. Example:
+
+```json
+"remote_bash": {
+  "identity": {"name": "mpm-remote-bash", "uid": 64100, "gid": 64100},
+  "worker_helper": "/run/mpm-remote-bash-helper",
+  "approved_workspaces": [{"name": "mpm", "path": "/home/v/projects/mpm"}],
+  "limits": {
+    "default_timeout_seconds": 30,
+    "max_timeout_seconds": 600,
+    "max_output_bytes": 4096,
+    "max_command_bytes": 2048,
+    "max_memory_bytes": 2147483648,
+    "max_file_bytes": 67108864,
+    "max_open_files": 256
+  }
+}
+```
+
+The remote operation accepts only `workspace` (an operator-approved label, not
+a path) and bounded `command` (1..max command bytes; NUL and disallowed control
+characters refused). Every override of project/sender/address/owner/identity/
+uid/gid/enabled/policy/permissions/limits/timeout/output/path/approved
+workspaces is refused before execution. There is no remote status/config/
+history/enable/disable operation; history and status are local-operator-only.
+
+**Operator prerequisites and fail-closed blockers.** The operator must
+provision a dedicated restricted non-root, non-login OS identity distinct from
+the invoking host user (for example a system account with shell
+`/usr/sbin/nologin`), install bubblewrap with user namespaces enabled, list
+only approved real non-symlink workspace directories writable by that dedicated
+identity, and run the privileged host-identity helper service as root:
+
+```sh
+mpm-gateway _remote-bash-helper --config <host-gateway.json> \
+  --allowed-uid <gateway-service-uid> --allowed-gid <gateway-service-gid>
+```
+
+The helper owns a dedicated directory configured by
+`remote_bash.worker_helper` (for example `/run/mpm-remote-bash-helper`), binds
+the socket `helper.sock` there (root-owned helper, credential 0600 for the
+gateway service identity), authenticates connecting peers by `SO_PEERCRED`, and
+never trusts caller-supplied identity, workspace paths or limits: it re-reads
+the operator config on each request and refuses root/nobody, login-shell,
+gateway-uid/gid or mismatched identities. The trusted launcher binds the
+`worker_helper` directory into the outer gateway boundary at
+`/run/mpm-remote-bash-helper`; approved workspaces are still bound at stable
+`/workspaces/<label>` paths and the worker policy is rewritten to those sandbox
+paths.
+
+**Host-kernel identity enforcement.** The unprivileged gateway worker cannot
+switch host UID/GID itself. Every probe and command goes through the helper,
+which starts a restricted handshake worker with real/effective/saved/fs host
+UID/GID set to the configured dedicated identity (no supplementary groups).
+The worker verifies its actual host `/proc/self/status` UID/GID fields, signals
+the helper, the helper independently reads `/proc/<pid>/status` and verifies
+all UID/GID fields equal the dedicated identity, and only then releases the
+worker to exec the nested bubblewrap sandbox as that same host identity. The
+probe additionally creates a host-visible file under the approved workspace
+and verifies its host-observed owner UID/GID equals the dedicated identity;
+namespace-only UID mapping is never accepted as proof. Each attempt verifies
+the configured identity against `/etc/passwd` (matching name/uid/gid,
+restricted non-login shell, never host uid/gid or root/nobody) and requires the
+helper probe plus host ownership proof. A missing/invalid identity, missing
+helper directory/socket, helper refusing the gateway service uid/gid,
+unverifiable host ownership, failed probe, missing workspace or any
+configuration mismatch fails closed in run, status and doctor with
+`identity_unavailable` / `isolation_unavailable` / `workspace_not_approved`
+and never falls back to executing as the host or gateway user.
+
+**Isolation and bounds.** The nested sandbox runs as the dedicated host
+identity and uses `bwrap --unshare-all --die-with-parent --clearenv
+--new-session` with minimal read-only `/usr`, `/lib`, `/lib64`, `/etc`, `/bin`,
+`/sbin`, only the selected workspace at `/workspace`, tmpfs `/tmp`, `/proc`,
+`/dev`, explicit uid/gid and a minimal PATH/HOME/TMPDIR/LANG environment (no
+host credentials, control plane, network or unapproved paths). Fixed operator limits bound wall-clock
+timeout (default 30s, hard max 3600s), combined stdout+stderr output
+(default 4096 bytes, validated against the gateway response cap so worst-case
+JSON escaping cannot exceed it), command size, CPU seconds, virtual memory,
+file size and open files; process-count `RLIMIT_NPROC` is deliberately not
+used because it would count the shared host service user's processes. Output
+is returned bounded to the remote caller and never persisted. No shell is
+executed unless the pre-execution private history record is written
+successfully (audit failure fails closed). Timeout/cancellation/disable sends
+SIGTERM to the sandbox process group, then SIGKILL after a short grace period,
+and `--die-with-parent`/nested PID namespace teardown plus process-group
+cleanup removes descendants.
+
+**Disable kills active work.** `mpm gateway remote-bash off` atomically writes
+the disabled state file; the runner polls that shared private state during
+execution, half-closes the helper connection to cancel the active helper-side
+process group, and the root helper terminates the command and descendants
+(SIGTERM then SIGKILL), blocking new runs and marking the active attempt
+cancelled with reason `disabled`. Gateway/worker restart with missing state
+stays off; a crash of the gateway parent closes the helper connection and the
+helper kills the sandbox process group; `--die-with-parent`/nested PID
+namespace teardown removes descendants.
+
+**Private redacted history and metadata-only audit.** The private
+`remote-bash/history.json` (0700 dir, 0600 file, owner/symlink/mode checks,
+flock + mutex + atomic temp+fsync+rename) retains the newest 1000 attempts
+including successes, failures, refusals, timeouts and disable cancellations,
+with UTC timestamps, outcome, optional exit code/reason, workspace label,
+bounded redacted command text and output byte count/truncation metadata.
+Stdout/stderr, environment, output paths and raw output are never stored.
+Commands are sanitized before persistence through the conservative
+credential/terminal-control sanitizer (heuristic; may miss unknown/obfuscated
+secrets and may over-redact benign text). Gateway audit adds only the
+allowlisted metadata outcome `remote_bash_run`; no command, output, workspace
+path, environment or raw error text is logged. Existing gateway security
+boundaries (sealed launcher, outer bubblewrap, fixed identity, metadata-only
+audit, pinned backend) are preserved; approved workspace binds are explicit
+operator configuration and the remote command cannot see the gateway state,
+database, audit log or other workspaces.
+
+**Exposure gate.** Existing gateway configs with explicit
+`permitted_operations` lists do not gain `omega_bash_run` automatically;
+`setup` writes all 26 operations, while `setup --adopt-release` preserves an
+existing list. After an approved release installation the operator adds
+`omega_bash_run`, configures `remote_bash` including the privileged
+host-identity helper service, runs `mpm gateway doctor`, and restarts the
+gateway. No live enablement, account, gateway config, service, connector or
+activation change is performed by the implementation.
 
 ## 7. Core Stability
 

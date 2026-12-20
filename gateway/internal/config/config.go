@@ -22,6 +22,26 @@ const (
 	ModeAuthorisedLive  = "authorised_live"
 )
 
+// Remote Bash operator bounds. Zero-valued config fields select these safe
+// defaults; the hard limits bound what an operator config may request.
+const (
+	RemoteBashDefaultTimeoutSeconds = 30
+	RemoteBashDefaultMaxTimeoutSec  = 600
+	RemoteBashHardMaxTimeoutSec     = 3600
+	RemoteBashDefaultMaxOutputBytes = 4096
+	RemoteBashHardMaxOutputBytes    = 16384
+	RemoteBashDefaultMaxCommand     = 2048
+	RemoteBashHardMaxCommand        = 4096
+	RemoteBashDefaultMaxMemoryBytes = int64(2 << 30)
+	RemoteBashMinMaxMemoryBytes     = int64(16 << 20)
+	RemoteBashHardMaxMemoryBytes    = int64(8 << 30)
+	RemoteBashDefaultMaxFileBytes   = int64(64 << 20)
+	RemoteBashMinMaxFileBytes       = int64(1 << 20)
+	RemoteBashHardMaxFileBytes      = int64(4 << 30)
+	RemoteBashDefaultMaxOpenFiles   = 256
+	RemoteBashHardMaxOpenFiles      = 4096
+)
+
 // Backend selects the pinned MPM backend.
 type Backend struct {
 	Binary         string `json:"binary"`
@@ -109,6 +129,48 @@ type Isolation struct {
 	Backend string `json:"backend"`
 }
 
+// RemoteBash selects the restricted remote Bash boundary. It is optional:
+// when absent or unconfigured every remote Bash call fails closed. The
+// operator owns identity, approved workspaces and limits; no remote caller can
+// change them.
+type RemoteBash struct {
+	Identity RemoteBashIdentity `json:"identity"`
+	// WorkerHelper is the operator-provisioned directory containing the
+	// privileged host-identity helper's helper.sock Unix socket. The gateway
+	// worker cannot switch host-kernel UID/GID itself; every probe and command
+	// must go through this helper, which starts the sandbox under the dedicated
+	// identity and verifies the host real/effective UID/GID and file ownership.
+	WorkerHelper       string                `json:"worker_helper,omitempty"`
+	ApprovedWorkspaces []RemoteBashWorkspace `json:"approved_workspaces,omitempty"`
+	Limits             RemoteBashLimits      `json:"limits"`
+}
+
+// RemoteBashIdentity names the dedicated restricted OS identity used inside
+// the nested remote-bash sandbox. It must never equal the invoking host user.
+type RemoteBashIdentity struct {
+	Name string `json:"name"`
+	UID  int    `json:"uid"`
+	GID  int    `json:"gid"`
+}
+
+// RemoteBashWorkspace is one operator-approved workspace label and path.
+type RemoteBashWorkspace struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+}
+
+// RemoteBashLimits are the fixed operator bounds for remote Bash attempts.
+// Zero values select the safe defaults documented in SPEC §6.25.
+type RemoteBashLimits struct {
+	DefaultTimeoutSeconds int   `json:"default_timeout_seconds"`
+	MaxTimeoutSeconds     int   `json:"max_timeout_seconds"`
+	MaxOutputBytes        int   `json:"max_output_bytes"`
+	MaxCommandBytes       int   `json:"max_command_bytes"`
+	MaxMemoryBytes        int64 `json:"max_memory_bytes"`
+	MaxFileBytes          int64 `json:"max_file_bytes"`
+	MaxOpenFiles          int   `json:"max_open_files"`
+}
+
 // Config is the full gateway configuration.
 type Config struct {
 	Mode           string         `json:"mode"`
@@ -118,6 +180,7 @@ type Config struct {
 	Managed        Managed        `json:"managed,omitempty"`
 	Operations     []string       `json:"permitted_operations,omitempty"`
 	Correspondence Correspondence `json:"correspondence,omitempty"`
+	RemoteBash     *RemoteBash    `json:"remote_bash,omitempty"`
 	Transports     Transports     `json:"transports"`
 	Limits         Limits         `json:"limits"`
 	Audit          Audit          `json:"audit"`
@@ -157,6 +220,7 @@ func LiveRootOverride() string { return allowedLiveRoot() }
 var (
 	tunnelIDPattern = regexp.MustCompile(`^tunnel_([a-z0-9]{4}_)?[a-z0-9]{32}$`)
 	envNamePattern  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	remoteBashName  = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 )
 
 // ValidateCredentialRef accepts only explicit reference forms. A bare literal
@@ -397,6 +461,126 @@ func (c *Config) Validate() error {
 	if l.MaxConcurrency <= 0 || l.MaxConcurrency > 32 {
 		return fmt.Errorf("config: limits.max_concurrency out of range (1..32)")
 	}
+	if err := validateRemoteBash(c.RemoteBash, l.MaxResponseBytes); err != nil {
+		return err
+	}
 	_ = net.SplitHostPort // HTTP deferred; import retained for compatibility
+	return nil
+}
+
+// validateRemoteBash fails closed on malformed operator remote-bash policy.
+// An absent or empty policy is valid but leaves every remote Bash call refused
+// until an operator provisions identity, workspaces and limits.
+func validateRemoteBash(rb *RemoteBash, maxResponseBytes int) error {
+	if rb == nil {
+		return nil
+	}
+	if rb.WorkerHelper != "" {
+		if !filepath.IsAbs(rb.WorkerHelper) || filepath.Clean(rb.WorkerHelper) != rb.WorkerHelper {
+			return fmt.Errorf("config: remote_bash.worker_helper must be an absolute clean directory path")
+		}
+		if strings.ContainsRune(rb.WorkerHelper, '\x00') {
+			return fmt.Errorf("config: remote_bash.worker_helper must not contain NUL")
+		}
+	}
+	id := rb.Identity
+	if id.Name != "" || id.UID != 0 || id.GID != 0 {
+		if id.Name == "" || id.UID == 0 || id.GID == 0 {
+			return fmt.Errorf("config: remote_bash.identity requires name, uid and gid together")
+		}
+		if !remoteBashName.MatchString(id.Name) {
+			return fmt.Errorf("config: remote_bash.identity.name must match [a-z0-9][a-z0-9_-]{0,63}")
+		}
+		if id.Name == "root" || id.Name == "nobody" {
+			return fmt.Errorf("config: remote_bash.identity must be a dedicated restricted identity, not %q", id.Name)
+		}
+		if id.UID <= 0 || id.GID <= 0 {
+			return fmt.Errorf("config: remote_bash.identity uid/gid must be positive")
+		}
+		if id.UID == os.Getuid() || id.UID == os.Geteuid() || id.GID == os.Getgid() || id.GID == os.Getegid() {
+			return fmt.Errorf("config: remote_bash.identity must never fall back to the invoking host user")
+		}
+	}
+	seenNames := map[string]bool{}
+	seenPaths := map[string]bool{}
+	for _, ws := range rb.ApprovedWorkspaces {
+		if !remoteBashName.MatchString(ws.Name) {
+			return fmt.Errorf("config: remote_bash workspace name must match [a-z0-9][a-z0-9_-]{0,63}")
+		}
+		if seenNames[ws.Name] {
+			return fmt.Errorf("config: duplicate remote_bash workspace name %q", ws.Name)
+		}
+		seenNames[ws.Name] = true
+		if ws.Path == "" || !filepath.IsAbs(ws.Path) || filepath.Clean(ws.Path) != ws.Path {
+			return fmt.Errorf("config: remote_bash workspace %q path must be an absolute clean path", ws.Name)
+		}
+		if seenPaths[ws.Path] {
+			return fmt.Errorf("config: duplicate remote_bash workspace path %q", ws.Path)
+		}
+		seenPaths[ws.Path] = true
+		st, err := os.Lstat(ws.Path)
+		if err != nil {
+			return fmt.Errorf("config: remote_bash workspace %q unavailable: %w", ws.Name, err)
+		}
+		if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+			return fmt.Errorf("config: remote_bash workspace %q must be a real non-symlink directory", ws.Name)
+		}
+		resolved, err := filepath.EvalSymlinks(ws.Path)
+		if err != nil || resolved != ws.Path {
+			return fmt.Errorf("config: remote_bash workspace %q must not traverse symlinks", ws.Name)
+		}
+	}
+	lim := rb.Limits
+	timeout := lim.DefaultTimeoutSeconds
+	if timeout == 0 {
+		timeout = RemoteBashDefaultTimeoutSeconds
+	}
+	maxTimeout := lim.MaxTimeoutSeconds
+	if maxTimeout == 0 {
+		maxTimeout = RemoteBashDefaultMaxTimeoutSec
+	}
+	if timeout < 1 || timeout > RemoteBashHardMaxTimeoutSec || maxTimeout < 1 || maxTimeout > RemoteBashHardMaxTimeoutSec || timeout > maxTimeout {
+		return fmt.Errorf("config: remote_bash timeout bounds out of range (1..%d, default<=max)", RemoteBashHardMaxTimeoutSec)
+	}
+	maxOutput := lim.MaxOutputBytes
+	if maxOutput == 0 {
+		maxOutput = RemoteBashDefaultMaxOutputBytes
+	}
+	if maxOutput < 1 || maxOutput > RemoteBashHardMaxOutputBytes {
+		return fmt.Errorf("config: remote_bash.limits.max_output_bytes out of range (1..%d)", RemoteBashHardMaxOutputBytes)
+	}
+	// The gateway caps the serialized response; worst-case JSON escaping is
+	// six bytes per output byte, so leave room for the envelope and metadata.
+	if maxResponseBytes <= 4096 || maxOutput > (maxResponseBytes-4096)/6 {
+		return fmt.Errorf("config: remote_bash.limits.max_output_bytes must fit the gateway response bound (max %d)", (maxResponseBytes-4096)/6)
+	}
+	maxCommand := lim.MaxCommandBytes
+	if maxCommand == 0 {
+		maxCommand = RemoteBashDefaultMaxCommand
+	}
+	if maxCommand < 1 || maxCommand > RemoteBashHardMaxCommand {
+		return fmt.Errorf("config: remote_bash.limits.max_command_bytes out of range (1..%d)", RemoteBashHardMaxCommand)
+	}
+	maxMem := lim.MaxMemoryBytes
+	if maxMem == 0 {
+		maxMem = RemoteBashDefaultMaxMemoryBytes
+	}
+	if maxMem < RemoteBashMinMaxMemoryBytes || maxMem > RemoteBashHardMaxMemoryBytes {
+		return fmt.Errorf("config: remote_bash.limits.max_memory_bytes out of range (%d..%d)", RemoteBashMinMaxMemoryBytes, RemoteBashHardMaxMemoryBytes)
+	}
+	maxFile := lim.MaxFileBytes
+	if maxFile == 0 {
+		maxFile = RemoteBashDefaultMaxFileBytes
+	}
+	if maxFile < RemoteBashMinMaxFileBytes || maxFile > RemoteBashHardMaxFileBytes {
+		return fmt.Errorf("config: remote_bash.limits.max_file_bytes out of range (%d..%d)", RemoteBashMinMaxFileBytes, RemoteBashHardMaxFileBytes)
+	}
+	maxOpen := lim.MaxOpenFiles
+	if maxOpen == 0 {
+		maxOpen = RemoteBashDefaultMaxOpenFiles
+	}
+	if maxOpen < 16 || maxOpen > RemoteBashHardMaxOpenFiles {
+		return fmt.Errorf("config: remote_bash.limits.max_open_files out of range (16..%d)", RemoteBashHardMaxOpenFiles)
+	}
 	return nil
 }

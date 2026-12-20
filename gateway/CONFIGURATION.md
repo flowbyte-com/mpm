@@ -79,7 +79,7 @@ would reject them today). Implementation is required before use.
 | `mode` | Exactly `synthetic_pilot` or `authorised_live`; operator-approved, never implicit, never caller-selectable. |
 | `workspace_root` / `db_path` | Synthetic mode: disposable pilot root with the accepted `config.Validate` semantics. Live mode: exact root `/home/v/.mpm` and DB `/home/v/.mpm/src/db/mpm.db` (plus WAL/SHM sidecars and the locking directory); no secondary store or replica. |
 | `fixed_identity` | `agent_id=omega`, `project_id=cpj-f2fe1ca0fc4475d6`, `address=omega`; trusted launch configuration, not caller input. |
-| `permitted_operations` | Exact allowlist of gateway operations; unknown operations and backend tool names refused. `setup` writes all 25 reviewed operations (including `omega_activation_request` and `omega_activation_status`). An existing explicit allowlist is not widened automatically by `setup --adopt-release`: after an approved release installation the operator adds the two activation names, runs `mpm gateway doctor` and restarts, then refreshes the connector/plugin tool schema from gateway `tools/list` to publish them. |
+| `permitted_operations` | Exact allowlist of gateway operations; unknown operations and backend tool names refused. `setup` writes all 26 reviewed operations (including `omega_activation_request`, `omega_activation_status` and `omega_bash_run`). An existing explicit allowlist is not widened automatically by `setup --adopt-release`: after an approved release installation the operator adds the new operation names, runs `mpm gateway doctor` and restarts, then refreshes the connector/plugin tool schema from gateway `tools/list` to publish them. |
 | `audit_path` / `log_path` | Metadata-only append-only audit (0600, inside the authorised root) and bounded operational log; no credentials or contents. |
 
 Shared verb flags (target): `--config PATH` required for every operational
@@ -197,6 +197,66 @@ allowlist stay unchanged until the operator deliberately adds
 `omega_activation_request` and `omega_activation_status` after the separately
 approved installation and connector schema refresh. See MPM SPEC §6.22 and
 `TOOL-CONTRACT.md` for the full contract and refusal catalogue.
+
+## Restricted remote Bash configuration (issue #327)
+
+Remote Bash is disabled by default and requires an optional operator-owned
+`remote_bash` block in the gateway config:
+
+```json
+"remote_bash": {
+  "identity": {"name": "mpm-remote-bash", "uid": 64100, "gid": 64100},
+  "worker_helper": "/run/mpm-remote-bash-helper",
+  "approved_workspaces": [{"name": "mpm", "path": "/home/v/projects/mpm"}],
+  "limits": {
+    "default_timeout_seconds": 30,
+    "max_timeout_seconds": 600,
+    "max_output_bytes": 4096,
+    "max_command_bytes": 2048,
+    "max_memory_bytes": 2147483648,
+    "max_file_bytes": 67108864,
+    "max_open_files": 256
+  }
+}
+```
+
+Prerequisites: a dedicated restricted non-root/non-login OS account distinct
+from the invoking host user (e.g. a system account with shell
+`/usr/sbin/nologin`), bubblewrap with user namespaces enabled, real
+non-symlink operator-approved workspace directories writable by that account,
+and an operator-provisioned privileged host-identity helper service run as
+root:
+
+```sh
+mpm-gateway _remote-bash-helper --config <host-gateway.json> \
+  --allowed-uid <gateway-service-uid> --allowed-gid <gateway-service-gid>
+```
+
+`worker_helper` names the helper's dedicated directory containing
+`helper.sock` (root-owned helper, socket chowned to the gateway service
+identity with mode 0600 and peer-checked via `SO_PEERCRED`). The launcher binds
+that directory at `/run/mpm-remote-bash-helper`, binds approved workspaces at
+`/workspaces/<label>`, and rewrites the worker policy paths. The helper
+re-reads the host config per request, starts the sandbox under the real
+host-kernel dedicated UID/GID, verifies `/proc/<pid>/status` real/effective
+UID/GID plus host-observed probe-file ownership, and refuses root/nobody,
+login-shell or gateway-service identities. Missing or unverifiable identity,
+helper socket, isolation or workspace fails closed in run, status and doctor
+and never falls back to the host/gateway user. See MPM SPEC §6.25.
+
+Local operator-only control is separate from `mpm bash on|off`:
+
+```sh
+mpm gateway remote-bash on|off|status|history [--config PATH] [--json] [--limit N]
+```
+
+`on`/`off` update the private workspace `remote-bash/state.json` (0700 dir,
+0600 file); missing/corrupt/insecure state fails closed as disabled. `off`
+also terminates active remote commands and descendants. Remote callers cannot
+enable/disable or change policy, permissions, limits or identity. Existing
+explicit `permitted_operations` lists do not gain `omega_bash_run`
+automatically; the operator adds it after an approved installation, configures
+the block, runs `mpm gateway doctor` and restarts.
 
 ## Never in configuration
 

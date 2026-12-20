@@ -96,7 +96,7 @@ at head `fd611b3`. Do not treat them as available.
 
 ## Bounded remote activation — issue #317 [IMPLEMENTED]
 
-Two reviewed operations extend the exact allowlist (25 operations total with
+Three reviewed operations extend the exact allowlist (26 operations total with
 the operations above):
 
 | Operation | Backend facility | Constraint |
@@ -115,6 +115,29 @@ session success never marks commissioned work verified. Audit outcomes
 `activation_requested` and `activation_status` are metadata-only; no choices,
 receipts, native session ids, workspace paths, reasons, bodies or prompts are
 logged.
+
+## Restricted remote Bash — issue #327 [IMPLEMENTED]
+
+One reviewed operation extends the exact allowlist (26 operations total with
+the operations above):
+
+| Operation | Backend facility | Constraint |
+|---|---|---|
+| `omega_bash_run` | gateway-local restricted runner (no backend mpm-mcp call) | Fixed Omega/project identity from trusted config. Accepts only an operator-approved workspace **label** and a bounded command string. No remote enable/disable/status/history/policy/permissions/limits/timeout/identity/path override or unknown field is accepted. Execution requires local operator enablement (separate from local `mpm bash on|off`; default off, including after restart), a verified privileged host-identity helper service enforcing the dedicated host-kernel non-login OS identity and host-observed ownership, and a successful nested bubblewrap isolation probe; otherwise it fails closed with a bounded refusal. |
+
+The helper (`mpm-gateway _remote-bash-helper --config <host-config> --allowed-uid <gateway-uid> --allowed-gid <gateway-gid>`) serves `remote_bash.worker_helper/helper.sock` with peer authentication, starts the sandbox under the real host-kernel dedicated uid/gid, verifies `/proc/<pid>/status` and host-observed probe-file ownership, and fails closed for missing/unverifiable separation, gateway-service UID/GID or namespace-only mapping. The nested sandbox binds only the selected operator-approved workspace at
+`/workspace`, unshares all namespaces (no network), clears the environment,
+and runs under the configured dedicated host uid/gid. Output is
+bounded and returned but never persisted; private redacted history (latest
+1000 attempts including refusals/failures/timeouts) lives under the workspace
+`remote-bash` directory. Disabling cancels active helper requests so the helper terminates commands and descendants.
+Gateway audit records only the allowlisted metadata outcome `remote_bash_run`
+and never command/output/workspace-path content. Local operator control is
+separate CLI-only: `mpm gateway remote-bash on|off|status|history` (see MPM
+SPEC §6.25). Existing explicit `permitted_operations` lists do not gain the
+operation automatically; after an approved release installation the operator
+adds `omega_bash_run`, configures `remote_bash`, runs `mpm gateway doctor` and
+restarts the gateway.
 
 **Deployment exposure gate:** an existing gateway config with an explicit
 `permitted_operations` allowlist does not gain these operations automatically.

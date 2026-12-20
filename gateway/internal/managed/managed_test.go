@@ -62,8 +62,8 @@ func TestSetupWritesSecureConfigWithoutLiteralCredentials(t *testing.T) {
 	if cfg.Mode != config.ModeSyntheticPilot || !cfg.Backend.ExposeAllTools {
 		t.Fatal("setup did not record mode/tool invariant")
 	}
-	if len(cfg.Operations) != 25 || !strings.Contains(string(raw), `"mpm_search_memories"`) || strings.Contains(string(raw), "omega_search_memories") {
-		t.Fatalf("configured allowlist drifted from the 25-operation policy: %v", cfg.Operations)
+	if len(cfg.Operations) != 26 || !strings.Contains(string(raw), `"mpm_search_memories"`) || strings.Contains(string(raw), "omega_search_memories") {
+		t.Fatalf("configured allowlist drifted from the 26-operation policy: %v", cfg.Operations)
 	}
 }
 
@@ -119,6 +119,35 @@ func TestDoctorChecksInvariants(t *testing.T) {
 		if c.Name == "backend.tool_exposure" && c.Status != "FAIL" {
 			t.Fatal("missing expose-all-tools must fail doctor")
 		}
+	}
+}
+
+func TestDoctorRemoteBashRequiresHostIdentityHelper(t *testing.T) {
+	o := setupOptions(t)
+	if err := os.WriteFile(strings.TrimPrefix(o.CredentialRef, "file:"), []byte("key"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Setup(o); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(o.ConfigPath)
+	var cfg config.Config
+	_ = json.Unmarshal(raw, &cfg)
+	cfg.RemoteBash = &config.RemoteBash{
+		Identity:           config.RemoteBashIdentity{Name: "daemon", UID: 1, GID: 1},
+		ApprovedWorkspaces: []config.RemoteBashWorkspace{{Name: "pilot", Path: cfg.Backend.Workspace}},
+	}
+	found := false
+	for _, c := range Doctor(&cfg) {
+		if c.Name == "remote_bash.prerequisites" {
+			found = true
+			if c.Status != "FAIL" || !strings.Contains(c.Detail, "worker_helper is not configured") {
+				t.Fatalf("doctor must fail closed without host identity helper: %+v", c)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("doctor omitted remote_bash.prerequisites check")
 	}
 }
 

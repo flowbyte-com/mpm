@@ -453,6 +453,8 @@ jobs:
           sudo apt-get install -y -qq bubblewrap
       - name: Release acceptance
         run: make test-release
+      - name: Remote Bash host-identity acceptance (non-short)
+        run: make test-release-remote-bash
 
   release-gate:
     name: Release gate (cross-agent continuity + public-CLI subprocess suite)
