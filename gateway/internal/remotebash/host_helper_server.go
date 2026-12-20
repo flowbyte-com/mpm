@@ -201,7 +201,17 @@ func RunHostHelper(ctx context.Context, opts HostHelperOptions) error {
 
 func handleHelperConn(ctx context.Context, conn *net.UnixConn, opts HostHelperOptions) {
 	uid, gid, err := peerCredentials(conn)
-	if err != nil || uid != uint32(opts.AllowedUID) || gid != uint32(opts.AllowedGID) {
+	if err != nil {
+		writeHelperResponse(conn, helperResponse{Version: helperProtocolVersion, OK: false, ErrorKind: "auth", Error: "unauthorized helper peer"})
+		return
+	}
+	// AllowedUID/AllowedGID identify the unprivileged gateway service
+	// transport. Root is the local trusted operator and may use the socket only
+	// for the read-only validate check needed by root-operated status/on/off
+	// readiness reporting; it never receives a run/control path here. Same-UID
+	// gateway peers are never treated as operators.
+	rootOperatorValidate := uid == 0
+	if !rootOperatorValidate && (uid != uint32(opts.AllowedUID) || gid != uint32(opts.AllowedGID)) {
 		writeHelperResponse(conn, helperResponse{Version: helperProtocolVersion, OK: false, ErrorKind: "auth", Error: "unauthorized helper peer"})
 		return
 	}
@@ -221,6 +231,10 @@ func handleHelperConn(ctx context.Context, conn *net.UnixConn, opts HostHelperOp
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&req); err != nil || req.Version != helperProtocolVersion {
 		writeHelperResponse(conn, helperResponse{Version: helperProtocolVersion, OK: false, ErrorKind: "protocol", Error: "invalid helper request"})
+		return
+	}
+	if rootOperatorValidate && req.Operation != "validate" {
+		writeHelperResponse(conn, helperResponse{Version: helperProtocolVersion, OK: false, ErrorKind: "auth", Error: "root operator socket peer may only validate"})
 		return
 	}
 
