@@ -79,7 +79,7 @@ would reject them today). Implementation is required before use.
 | `mode` | Exactly `synthetic_pilot` or `authorised_live`; operator-approved, never implicit, never caller-selectable. |
 | `workspace_root` / `db_path` | Synthetic mode: disposable pilot root with the accepted `config.Validate` semantics. Live mode: exact root `/home/v/.mpm` and DB `/home/v/.mpm/src/db/mpm.db` (plus WAL/SHM sidecars and the locking directory); no secondary store or replica. |
 | `fixed_identity` | `agent_id=omega`, `project_id=cpj-f2fe1ca0fc4475d6`, `address=omega`; trusted launch configuration, not caller input. |
-| `permitted_operations` | Exact allowlist of gateway operations; unknown operations and backend tool names refused. `setup` writes all 25 reviewed operations (including `omega_activation_request` and `omega_activation_status`). An existing explicit allowlist is not widened automatically by `setup --adopt-release`: after an approved release installation the operator adds the two activation names, runs `mpm gateway doctor` and restarts, then refreshes the connector/plugin tool schema from gateway `tools/list` to publish them. |
+| `permitted_operations` | Exact allowlist of gateway operations; unknown operations and backend tool names refused. `setup` writes all 26 reviewed operations (including `omega_activation_request`, `omega_activation_status` and `omega_bash_run`). An existing explicit allowlist is not widened automatically by `setup --adopt-release`: after an approved release installation the operator adds the new operation names, runs `mpm gateway doctor` and restarts, then refreshes the connector/plugin tool schema from gateway `tools/list` to publish them. |
 | `audit_path` / `log_path` | Metadata-only append-only audit (0600, inside the authorised root) and bounded operational log; no credentials or contents. |
 
 Shared verb flags (target): `--config PATH` required for every operational
@@ -197,6 +197,51 @@ allowlist stay unchanged until the operator deliberately adds
 `omega_activation_request` and `omega_activation_status` after the separately
 approved installation and connector schema refresh. See MPM SPEC §6.22 and
 `TOOL-CONTRACT.md` for the full contract and refusal catalogue.
+
+## Restricted remote Bash configuration (issue #327)
+
+Remote Bash is disabled by default and requires an optional operator-owned
+`remote_bash` block in the gateway config:
+
+```json
+"remote_bash": {
+  "identity": {"name": "mpm-remote-bash", "uid": 64100, "gid": 64100},
+  "approved_workspaces": [{"name": "mpm", "path": "/home/v/projects/mpm"}],
+  "limits": {
+    "default_timeout_seconds": 30,
+    "max_timeout_seconds": 600,
+    "max_output_bytes": 4096,
+    "max_command_bytes": 2048,
+    "max_memory_bytes": 2147483648,
+    "max_file_bytes": 67108864,
+    "max_open_files": 256
+  }
+}
+```
+
+Prerequisites: a dedicated restricted non-root/non-login OS account distinct
+from the invoking host user (e.g. a system account with shell
+`/usr/sbin/nologin`), bubblewrap with user namespaces enabled, and real
+non-symlink operator-approved workspace directories. The launcher binds only
+those workspaces at `/workspaces/<label>` in the outer boundary; the gateway's
+nested sandbox binds only the selected workspace at `/workspace`. Missing or
+invalid identity/isolation/workspace fails closed and never falls back to the
+host user. See MPM SPEC §6.25 for the explicit namespace-mapped host-uid
+limitation.
+
+Local operator-only control is separate from `mpm bash on|off`:
+
+```sh
+mpm gateway remote-bash on|off|status|history [--config PATH] [--json] [--limit N]
+```
+
+`on`/`off` update the private workspace `remote-bash/state.json` (0700 dir,
+0600 file); missing/corrupt/insecure state fails closed as disabled. `off`
+also terminates active remote commands and descendants. Remote callers cannot
+enable/disable or change policy, permissions, limits or identity. Existing
+explicit `permitted_operations` lists do not gain `omega_bash_run`
+automatically; the operator adds it after an approved installation, configures
+the block, runs `mpm gateway doctor` and restarts.
 
 ## Never in configuration
 

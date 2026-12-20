@@ -9,7 +9,7 @@ launcher; confined processes receive only the explicit allowlist below.
 Usage:
   launch-sandbox.py --manifest <operator-controlled.json> --config <gateway.json>
 """
-import argparse, ctypes, hashlib, json, os, secrets, subprocess, sys
+import argparse, ctypes, hashlib, json, os, re, secrets, subprocess, sys
 
 F_ADD_SEALS = 1033
 F_SEAL_SEAL = 0x0001
@@ -112,12 +112,49 @@ def main():
     if cfg["transports"]["stdio"]["enabled"] is not True:
         raise SystemExit("stdio transport must be enabled")
 
+    # Restricted remote Bash: bind only operator-approved workspaces into the
+    # outer sandbox at stable labels; the gateway worker's nested bwrap binds
+    # only the one selected workspace for each command. The private state dir
+    # is shared with the host so local operator off kills active commands.
+    rb = cfg.get("remote_bash") or {}
+    rb_configured = "remote_bash" in cfg and cfg["remote_bash"] is not None
+    workspace_binds = []
+    seen_ws_names, seen_ws_paths = set(), set()
+    label_re = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+    for entry in rb.get("approved_workspaces") or []:
+        if not isinstance(entry, dict):
+            raise SystemExit("remote_bash approved_workspaces entries must be objects")
+        name, path = entry.get("name"), entry.get("path")
+        if not isinstance(name, str) or not label_re.match(name) or name in seen_ws_names:
+            raise SystemExit("remote_bash workspace name must be a unique bounded label")
+        if not isinstance(path, str) or not os.path.isabs(path) or os.path.normpath(path) != path:
+            raise SystemExit("remote_bash workspace path must be an absolute clean path")
+        if path in seen_ws_paths:
+            raise SystemExit("remote_bash workspace paths must be unique")
+        if os.path.islink(path) or not os.path.isdir(path):
+            raise SystemExit("remote_bash workspace must be a real non-symlink directory")
+        if os.path.realpath(path) != path:
+            raise SystemExit("remote_bash workspace must not traverse symlinks")
+        seen_ws_names.add(name)
+        seen_ws_paths.add(path)
+        workspace_binds.append((name, path))
+    state_dir = os.path.join(root, "remote-bash")
+    if rb_configured:
+        if os.path.lexists(state_dir):
+            if os.path.islink(state_dir) or not os.path.isdir(state_dir):
+                raise SystemExit("remote_bash state directory must be a real non-symlink directory")
+        else:
+            os.makedirs(state_dir, mode=0o700)
+
     gw_fd = sealed_memfd(verified_bytes(man["gateway_binary"], man["gateway_sha256"], "gateway"), "gw-binary")
     be_fd = sealed_memfd(verified_bytes(man["backend_binary"], man["backend_sha256"], "backend"), "backend-binary")
     sandbox_cfg = json.loads(json.dumps(cfg))
     sandbox_cfg["backend"]["workspace"] = "/pilot"
     sandbox_cfg["backend"]["pilot_root"] = "/pilot"
     sandbox_cfg["backend"]["db_path"] = "/pilot/src/db/mpm.db"
+    if "remote_bash" in sandbox_cfg and sandbox_cfg["remote_bash"] is not None:
+        for ws in sandbox_cfg["remote_bash"].get("approved_workspaces") or []:
+            ws["path"] = "/workspaces/" + ws["name"]
     # Confined workers never see tunnel credentials or service metadata.
     sandbox_cfg["tunnel"] = {}
     sandbox_cfg.pop("managed", None)
@@ -152,13 +189,20 @@ def main():
         "--ro-bind-data", str(cfg_fd), "/gateway-config.json",
         "--ro-bind-data", str(proof_fd), "/gateway-boundary-proof",
     ]
+    if workspace_binds:
+        argv += ["--dir", "/workspaces"]
+        for name, host in workspace_binds:
+            argv += ["--bind", host, "/workspaces/" + name]
     if mode == "synthetic_pilot":
         argv += ["--bind", root, "/pilot"]
     else:
         # Authoritative live mode: expose only the exact database, its SQLite
-        # sidecars, the locking directory and narrowly determined read-only
-        # assets actually opened by allowlisted operations.
+        # sidecars, the locking directory, the private remote-bash state dir and
+        # narrowly determined read-only assets actually opened by allowlisted
+        # operations.
         argv += ["--tmpfs", "/pilot", "--dir", "/pilot/src", "--dir", "/pilot/src/db"]
+        if rb_configured:
+            argv += ["--dir", "/pilot/remote-bash", "--bind", state_dir, "/pilot/remote-bash"]
         db = os.path.join(root, "src", "db", "mpm.db")
         def require_no_symlink(host, label, required=False):
             if os.path.islink(host):

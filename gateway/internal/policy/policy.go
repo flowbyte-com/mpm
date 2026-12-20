@@ -66,7 +66,10 @@ var (
 	activationTargetPattern  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
 	activationModelPattern   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:/+=@~-]{0,255}$`)
 	activationVariantPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
+	remoteBashLabelPattern   = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 )
+
+const maxRemoteBashCommandBytes = 4096
 
 const (
 	maxSubjectBytes   = 200
@@ -131,6 +134,14 @@ var Ops = []Op{
 	{Name: "omega_activation_status", Description: "Read-only bounded activation status: armed pilot limits/budget and approved model+variant choices/defaults, or the exact request/attempt identity, receipt and truthful queued barriers for a req- receipt.", BackendTool: "mpm_activation", BackendAction: "status", Props: map[string]interface{}{
 		"receipt": strProp("Optional exact req-<16 hex> receipt; omit to read armed pilot policy, approved choices/defaults and budget."),
 	}, Required: []string{}},
+	// Issue #327 restricted remote Bash. Fixed Omega/project identity comes
+	// from trusted config; the operator owns identity, approved workspace
+	// labels, limits and enablement. Remote callers only run a bounded command
+	// in one approved workspace and can never change policy or controls.
+	{Name: "omega_bash_run", Description: "Run one bounded bash command in an operator-approved workspace under restricted remote-bash isolation (fixed Omega identity; no enable/disable, policy, limit or identity control).", BackendTool: "mpm_remote_bash", BackendAction: "run", Props: map[string]interface{}{
+		"workspace": strProp("Operator-approved workspace label (not a path)."),
+		"command":   strProp("Bounded bash command string."),
+	}, Required: []string{"workspace", "command"}},
 }
 
 var opByName = func() map[string]Op {
@@ -764,9 +775,79 @@ func ValidateAndTranslate(op string, args map[string]interface{}, cfg *config.Co
 			}
 		}
 		return BackendCall{Tool: o.BackendTool, Action: o.BackendAction, Params: params}, nil
+	case "omega_bash_run":
+		a := takeOnly(args, "workspace", "command",
+			"project_id", "sender", "address", "owner", "identity", "uid", "gid",
+			"enabled", "enable", "disable", "policy", "permissions", "limits", "limit",
+			"timeout", "timeout_seconds", "max_output", "max_output_bytes",
+			"path", "workspace_path", "approved_workspaces")
+		for _, k := range []string{"project_id", "sender", "address", "owner", "identity", "uid", "gid",
+			"enabled", "enable", "disable", "policy", "permissions", "limits", "limit",
+			"timeout", "timeout_seconds", "max_output", "max_output_bytes",
+			"path", "workspace_path", "approved_workspaces"} {
+			if _, present := a[k]; present {
+				return BackendCall{}, fmt.Errorf("%s is controlled by trusted operator remote-bash policy and cannot be supplied", k)
+			}
+		}
+		if err := rejectUnknown(a); err != nil {
+			return BackendCall{}, err
+		}
+		projectID, err := fixedActivationProject(cfg)
+		if err != nil {
+			return BackendCall{}, fmt.Errorf("remote bash requires the fixed trusted Omega/project identity")
+		}
+		if cfg.RemoteBash == nil {
+			return BackendCall{}, fmt.Errorf("remote bash is not configured by the operator")
+		}
+		ws, _ := a["workspace"].(string)
+		if !remoteBashLabelPattern.MatchString(ws) || noControl(ws) != nil {
+			return BackendCall{}, fmt.Errorf("workspace must be an operator-approved workspace label")
+		}
+		approved := false
+		for _, w := range cfg.RemoteBash.ApprovedWorkspaces {
+			if w.Name == ws {
+				approved = true
+				break
+			}
+		}
+		if !approved {
+			return BackendCall{}, fmt.Errorf("workspace is not in the operator-approved remote-bash workspace list")
+		}
+		cmd, err := validatedRemoteBashCommand(a)
+		if err != nil {
+			return BackendCall{}, err
+		}
+		return BackendCall{Tool: o.BackendTool, Action: o.BackendAction, Params: map[string]interface{}{
+			"workspace": ws, "command": cmd, "project_id": projectID,
+		}}, nil
 	default:
 		return BackendCall{}, fmt.Errorf("unknown operation %q (allowed: %s)", op, allowedNames())
 	}
+}
+
+// validatedRemoteBashCommand bounds the command text and refuses NUL/control
+// characters other than ordinary whitespace (newline, carriage return, tab).
+func validatedRemoteBashCommand(a map[string]interface{}) (string, error) {
+	raw, present := a["command"]
+	if !present || raw == nil {
+		return "", fmt.Errorf("command is required")
+	}
+	cmd, ok := raw.(string)
+	if !ok {
+		return "", fmt.Errorf("command must be a string")
+	}
+	if strings.TrimSpace(cmd) == "" {
+		return "", fmt.Errorf("command must not be empty")
+	}
+	if len([]byte(cmd)) > maxRemoteBashCommandBytes {
+		return "", fmt.Errorf("command exceeds %d bytes", maxRemoteBashCommandBytes)
+	}
+	for _, r := range cmd {
+		if r == 0 || (r < 0x20 && r != '\n' && r != '\r' && r != '\t') || r == 0x7f {
+			return "", fmt.Errorf("command contains disallowed control characters")
+		}
+	}
+	return cmd, nil
 }
 
 // CheckQueryLength enforces the configured bound before translation.

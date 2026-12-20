@@ -117,7 +117,7 @@ func TestGuidedSetupCreatesPrivateConfigAndArtifacts(t *testing.T) {
 	if cfg.Tunnel.CredentialRef != "file:"+filepath.Join(f.state, "runtime.key") {
 		t.Fatalf("unexpected credential reference: %s", cfg.Tunnel.CredentialRef)
 	}
-	if len(cfg.Operations) != 25 || cfg.Identity.AgentID != "omega" {
+	if len(cfg.Operations) != 26 || cfg.Identity.AgentID != "omega" {
 		t.Fatalf("authority drifted: ops=%d identity=%s", len(cfg.Operations), cfg.Identity.AgentID)
 	}
 	for _, p := range []string{
@@ -280,7 +280,7 @@ func TestGuidedSetupLiveModeUsesAuthoritativeRoot(t *testing.T) {
 	if cfg.Mode != config.ModeAuthorisedLive || cfg.Backend.DBPath != "/home/v/.mpm/src/db/mpm.db" {
 		t.Fatalf("live config not bound to authoritative root: %+v", cfg.Backend)
 	}
-	if cfg.Identity.Address != "omega" || len(cfg.Operations) != 25 {
+	if cfg.Identity.Address != "omega" || len(cfg.Operations) != 26 {
 		t.Fatal("fixed identity or allowlist drifted")
 	}
 	if cfg.Audit.Root == "" || cfg.Audit.Path == "" {
@@ -390,7 +390,7 @@ func TestGuidedSetupAdoptReleasePreservesStateAndBacksUp(t *testing.T) {
 		cfg.Tunnel.ID != old.options().TunnelID ||
 		cfg.Tunnel.CredentialRef != "file:"+credentialPath ||
 		cfg.Audit.Path != auditPath || cfg.Audit.Root != old.pilot ||
-		cfg.Identity.AgentID != "omega" || len(cfg.Operations) != 25 ||
+		cfg.Identity.AgentID != "omega" || len(cfg.Operations) != 26 ||
 		cfg.Backend.ExposeAllTools != true {
 		t.Fatalf("adoption changed preserved settings: %+v", cfg)
 	}
@@ -521,7 +521,7 @@ func TestGuidedSetupAdoptReleaseHandlesChangedPinsExplicitly(t *testing.T) {
 	if cfg.Backend.Binary != newBackendPath || cfg.Backend.SHA256 != newBackendSum {
 		t.Fatalf("adopted config backend = %s/%s, want %s/%s", cfg.Backend.Binary, cfg.Backend.SHA256, newBackendPath, newBackendSum)
 	}
-	if cfg.Tunnel.ID != old.options().TunnelID || cfg.Identity.AgentID != "omega" || len(cfg.Operations) != 25 {
+	if cfg.Tunnel.ID != old.options().TunnelID || cfg.Identity.AgentID != "omega" || len(cfg.Operations) != 26 {
 		t.Fatalf("adoption changed preserved authority: %+v", cfg)
 	}
 	gotConfig, _ := os.ReadFile(first.ConfigPath + ".pre-adopt-release")

@@ -26,6 +26,7 @@ import (
 	"github.com/flowbyte-com/mpm-gateway/internal/backend"
 	"github.com/flowbyte-com/mpm-gateway/internal/config"
 	"github.com/flowbyte-com/mpm-gateway/internal/policy"
+	"github.com/flowbyte-com/mpm-gateway/internal/remotebash"
 	"github.com/flowbyte-com/mpm-gateway/internal/stdiofilter"
 )
 
@@ -66,6 +67,7 @@ type Server struct {
 	cfg          *config.Config
 	be           *backend.Backend
 	audit        *audit.Logger
+	remoteBash   *remotebash.Manager
 	auditRefused bool
 	seq          int64
 	bearer       string
@@ -90,6 +92,9 @@ func auditDestinationOK(cfg *config.Config, log *audit.Logger) bool {
 // (empty when HTTP is disabled).
 func New(cfg *config.Config, be *backend.Backend, log *audit.Logger, bearer string) *Server {
 	s := &Server{cfg: cfg, be: be, audit: log, bearer: bearer}
+	if cfg != nil {
+		s.remoteBash = remotebash.New(cfg.Backend.Workspace, cfg.RemoteBash)
+	}
 	if !auditDestinationOK(cfg, log) {
 		// No usable audit destination: every request must fail closed.
 		s.auditRefused = true
@@ -154,6 +159,9 @@ func (s *Server) handle(op string) server.ToolHandlerFunc {
 			return s.finish(transport, reqID, op, "", "", audit.CategoryValidationFailed,
 				false, start, len(rawArgs), 0, "", err.Error(), "")
 		}
+		if op == "omega_bash_run" {
+			return s.handleRemoteBash(ctx, transport, reqID, op, call, rawArgs, start)
+		}
 		res, err := s.be.Call(ctx, call)
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			// Cancellation recognised at any point wins over a late backend
@@ -195,6 +203,79 @@ func (s *Server) handle(op string) server.ToolHandlerFunc {
 		}
 		return s.finish(transport, reqID, op, call.Tool, call.Action, "",
 			true, start, len(rawArgs), len(out), string(out), "", messageID)
+	}
+}
+
+// handleRemoteBash executes the gateway-local restricted remote-bash path.
+// It never reaches the backend mpm-mcp child and never logs the command,
+// output or workspace path; audit remains metadata-only.
+func (s *Server) handleRemoteBash(ctx context.Context, transport, reqID, op string, call policy.BackendCall, rawArgs []byte, start time.Time) (*mcp.CallToolResult, error) {
+	if s.remoteBash == nil {
+		return s.finish(transport, reqID, op, call.Tool, call.Action, audit.CategoryRefused,
+			false, start, len(rawArgs), 0, "", "remote bash unavailable: gateway has no workspace root", "")
+	}
+	ws, _ := call.Params["workspace"].(string)
+	cmd, _ := call.Params["command"].(string)
+	res, runErr := s.remoteBash.Run(ctx, remotebash.RunRequest{Workspace: ws, Command: cmd})
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return s.finish(transport, reqID, op, call.Tool, call.Action, audit.CategoryRefused,
+			false, start, len(rawArgs), 0, "", "request cancelled", "")
+	}
+	if runErr != nil || res.Outcome == remotebash.OutcomeRefused {
+		reason := res.Reason
+		if reason == "" && runErr != nil {
+			reason = remotebash.ReasonAuditWrite
+		}
+		return s.finish(transport, reqID, op, call.Tool, call.Action, audit.CategoryRefused,
+			false, start, len(rawArgs), 0, "", "remote bash refused: "+safeRemoteBashReason(reason), "")
+	}
+	out, err := json.Marshal(map[string]interface{}{
+		"success": true, "operation": op,
+		"backend_tool": call.Tool, "backend_action": call.Action,
+		"result": res,
+	})
+	if err != nil {
+		return s.finish(transport, reqID, op, call.Tool, call.Action, audit.CategoryEncodeFailed,
+			false, start, len(rawArgs), 0, "", "result encoding failed", "")
+	}
+	if len(out) > s.cfg.Limits.MaxResponseBytes {
+		return s.finish(transport, reqID, op, call.Tool, call.Action, audit.CategoryResponseTooLarge,
+			false, start, len(rawArgs), len(out), "", "response too large: refused", "")
+	}
+	return s.finish(transport, reqID, op, call.Tool, call.Action, "", true, start, len(rawArgs), len(out), string(out), "", "")
+}
+
+// safeRemoteBashReason maps a runner reason onto a bounded refusal token.
+func safeRemoteBashReason(reason string) string {
+	switch reason {
+	case remotebash.ReasonDisabled:
+		return "disabled"
+	case remotebash.ReasonStateInvalid:
+		return "state_invalid"
+	case remotebash.ReasonConfigInvalid:
+		return "config_invalid"
+	case remotebash.ReasonUnconfigured:
+		return "unconfigured"
+	case remotebash.ReasonWorkspace:
+		return "workspace_not_approved"
+	case remotebash.ReasonInvalidWorkspace:
+		return "invalid_workspace"
+	case remotebash.ReasonIdentity:
+		return "identity_unavailable"
+	case remotebash.ReasonIsolation:
+		return "isolation_unavailable"
+	case remotebash.ReasonEmptyCommand:
+		return "empty_command"
+	case remotebash.ReasonCommandTooLong:
+		return "command_too_long"
+	case remotebash.ReasonAuditAvailable, remotebash.ReasonAuditWrite:
+		return "audit_failure"
+	case remotebash.ReasonStartFailed, remotebash.ReasonShellUnavailable:
+		return "start_failed"
+	case remotebash.ReasonLocalAuthority:
+		return "local_authority_required"
+	default:
+		return "refused"
 	}
 }
 
@@ -264,6 +345,8 @@ func outcomeFor(op string, ok bool) string {
 		return audit.OutcomeActivationRequested
 	case "omega_activation_status":
 		return audit.OutcomeActivationStatus
+	case "omega_bash_run":
+		return audit.OutcomeRemoteBashRun
 	}
 	return ""
 }

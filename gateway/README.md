@@ -300,8 +300,9 @@ backend because it performs no preflight.
 
 ## Fixed-Omega correspondence `[IMPLEMENTED — RCN-003B2]`
 
-In addition to the 18 institutional read operations and the two bounded
-activation operations in the next section, the gateway exposes five
+In addition to the 18 institutional read operations, the two bounded
+activation operations and the one restricted remote Bash operation in the
+following sections, the gateway exposes five
 narrowly typed correspondence operations through the same allowlist mechanism:
 
 | Operation | Purpose |
@@ -394,6 +395,35 @@ refresh the published connector/plugin tool schema from the gateway
 `tools/list` schema so the two operations are exposed remotely. Source
 acceptance does not perform deployment, config mutation, connector update or
 live activation.
+
+## Restricted remote Bash — issue #327 `[IMPLEMENTED]`
+
+One additional reviewed operation, `omega_bash_run`, runs a bounded command in
+an operator-approved workspace label under the fixed Omega/project identity.
+It is disabled by default (separate from local `mpm bash on|off`), cannot be
+enabled or reconfigured remotely, and fails closed unless a dedicated
+restricted OS identity, nested bubblewrap isolation probe and approved
+workspace are all verified. The nested sandbox unshares all namespaces, clears
+the environment, binds only the selected workspace at `/workspace`, and runs
+as the configured non-host identity. Output is bounded and never persisted;
+private redacted history retains the latest 1000 attempts including
+refusals/failures/timeouts; gateway audit is metadata-only
+(`remote_bash_run`). `mpm gateway remote-bash off` blocks new runs and
+terminates active commands and descendants. See MPM SPEC §6.25 and
+`CONFIGURATION.md` for operator prerequisites, configuration and the explicit
+namespace-mapped host-uid limitation.
+
+Local operator-only control is separate from the local Bash switch:
+
+```sh
+mpm gateway remote-bash on|off|status|history [--config PATH] [--json] [--limit N]
+```
+
+**Operator exposure step:** existing `permitted_operations` allowlists do not
+gain `omega_bash_run` automatically; after an approved installation the
+operator adds it, configures `remote_bash`, runs `mpm gateway doctor` and
+restarts the gateway. No live enablement, account, config or service change is
+performed by this source change.
 
 ## Gates (run before any change)
 

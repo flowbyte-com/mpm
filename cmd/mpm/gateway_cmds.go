@@ -41,7 +41,7 @@ import (
 var gatewayVerbs = map[string]bool{
 	"setup": true, "config": true, "doctor": true,
 	"start": true, "stop": true, "restart": true,
-	"status": true, "logs": true,
+	"status": true, "logs": true, "remote-bash": true,
 }
 
 // gatewayFlags is the operator-facing flag contract. The gateway binary is
@@ -113,24 +113,37 @@ func gatewayFlagLabel(name string) string {
 // unexpected positionals, invalid boolean values and conflicting duplicate
 // values BEFORE resolution or delegation can cause any mutation.
 func parseGatewayFlags(args []string) (map[string]string, error) {
+	values, positionals, err := parseGatewayFlagsWithPositionals(args)
+	if err != nil {
+		return nil, err
+	}
+	if len(positionals) > 0 {
+		return nil, fmt.Errorf("unexpected positional argument %q", positionals[0])
+	}
+	return values, nil
+}
+
+func parseGatewayFlagsWithPositionals(args []string) (map[string]string, []string, error) {
 	values := map[string]string{}
+	var positionals []string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
 			if i+1 < len(args) {
-				return nil, fmt.Errorf("unexpected positional argument %q", args[i+1])
+				positionals = append(positionals, args[i+1:]...)
 			}
 			break
 		}
 		if !strings.HasPrefix(a, "-") || a == "-" {
-			return nil, fmt.Errorf("unexpected positional argument %q", a)
+			positionals = append(positionals, a)
+			continue
 		}
 		raw := a[1:]
 		if strings.HasPrefix(raw, "-") {
 			raw = raw[1:]
 		}
 		if raw == "" || strings.HasPrefix(raw, "-") {
-			return nil, fmt.Errorf("unknown flag %q", a)
+			return nil, nil, fmt.Errorf("unknown flag %q", a)
 		}
 		name, value := raw, ""
 		hasEq := false
@@ -138,7 +151,7 @@ func parseGatewayFlags(args []string) (map[string]string, error) {
 			name, value, hasEq = raw[:j], raw[j+1:], true
 		}
 		if !gatewayFlags[name] {
-			return nil, fmt.Errorf("unknown flag %q", a)
+			return nil, nil, fmt.Errorf("unknown flag %q", a)
 		}
 		if gatewayBoolFlags[name] {
 			if !hasEq {
@@ -146,7 +159,7 @@ func parseGatewayFlags(args []string) (map[string]string, error) {
 			} else {
 				b, err := strconv.ParseBool(value)
 				if err != nil {
-					return nil, fmt.Errorf("invalid boolean value %q for %s", value, gatewayFlagLabel(name))
+					return nil, nil, fmt.Errorf("invalid boolean value %q for %s", value, gatewayFlagLabel(name))
 				}
 				if b {
 					value = "true"
@@ -156,15 +169,39 @@ func parseGatewayFlags(args []string) (map[string]string, error) {
 			}
 		} else if !hasEq {
 			if i+1 >= len(args) {
-				return nil, fmt.Errorf("%s requires a value", gatewayFlagLabel(name))
+				return nil, nil, fmt.Errorf("%s requires a value", gatewayFlagLabel(name))
 			}
 			i++
 			value = args[i]
 		}
 		if prev, seen := values[name]; seen && prev != value {
-			return nil, fmt.Errorf("conflicting duplicate flag %s values %q and %q", gatewayFlagLabel(name), prev, value)
+			return nil, nil, fmt.Errorf("conflicting duplicate flag %s values %q and %q", gatewayFlagLabel(name), prev, value)
 		}
 		values[name] = value
+	}
+	return values, positionals, nil
+}
+
+// parseGatewayFlagsForVerb keeps the strict no-positional contract for every
+// gateway verb except remote-bash, which accepts exactly one local control
+// subverb (on|off|status|history|help).
+func parseGatewayFlagsForVerb(verb string, args []string) (map[string]string, error) {
+	if verb != "remote-bash" {
+		return parseGatewayFlags(args)
+	}
+	values, positionals, err := parseGatewayFlagsWithPositionals(args)
+	if err != nil {
+		return nil, err
+	}
+	if len(positionals) > 1 {
+		return nil, fmt.Errorf("unexpected positional argument %q", positionals[1])
+	}
+	if len(positionals) == 1 {
+		switch positionals[0] {
+		case "on", "off", "status", "history", "help", "-h", "--help":
+		default:
+			return nil, fmt.Errorf("unknown remote-bash subcommand %q", positionals[0])
+		}
 	}
 	return values, nil
 }
@@ -173,7 +210,7 @@ func parseGatewayFlags(args []string) (map[string]string, error) {
 // optional: the gateway sibling resolves its own stable per-user default from
 // the trusted installation, so this delegation layer never selects a config.
 func validateGatewayArgs(verb string, args []string) error {
-	if _, err := parseGatewayFlags(args); err != nil {
+	if _, err := parseGatewayFlagsForVerb(verb, args); err != nil {
 		return fmt.Errorf("%s: %v", verb, err)
 	}
 	return nil
@@ -346,7 +383,7 @@ func resolveGatewayExecutable(exe string, args []string) (string, error) {
 	siblingErr := regularExecutable(sibling)
 	siblingOK := siblingErr == nil
 
-	flags, err := parseGatewayFlags(args[1:])
+	flags, err := parseGatewayFlagsForVerb(verb, args[1:])
 	if err != nil {
 		return "", err
 	}

@@ -1021,7 +1021,7 @@ var commandsWithSubcommandDispatch = map[string]bool{
 	"onboard":     true, // report|models|hosts
 	"compact":     true, // deferred|requeue-deferred|help
 	"telemetry":   true, // ping|query|cost|observe|serve|version (delegated)
-	"gateway":     true, // setup|config|doctor|start|stop|restart|status|logs (delegated)
+	"gateway":     true, // setup|config|doctor|start|stop|restart|status|logs|remote-bash (delegated)
 }
 
 // subcommandHelpOwners lists the "<family> <subcommand>" paths whose
