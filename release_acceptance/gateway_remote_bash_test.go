@@ -48,7 +48,7 @@ func nestedBwrapAvailable() bool {
 func gatewayRemoteBashCLI(t *testing.T, workspace, gatewayBin, configPath string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command(gatewayBin, append([]string{"remote-bash", "--config", configPath}, args...)...)
-	cmd.Env = isolatedChildEnv(workspace)
+	cmd.Env = append(isolatedChildEnv(workspace), "MPM_WORKSPACE="+workspace, "HOME="+workspace)
 	raw, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("gateway remote-bash %v failed: %v\n%s", args, err, raw)
