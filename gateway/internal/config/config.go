@@ -196,13 +196,35 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read config %s: %w", path, err)
 	}
+	c, err := decodeConfig(raw)
+	if err != nil {
+		return nil, fmt.Errorf("parse config %s: %w", path, err)
+	}
+	if err := c.Validate(); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// Parse decodes and validates a strict JSON gateway configuration from bytes.
+// It is used by privileged trust-boundary callers that open and validate the
+// source path themselves rather than trusting os.ReadFile's path follow.
+func Parse(raw []byte) (*Config, error) {
+	c, err := decodeConfig(raw)
+	if err != nil {
+		return nil, fmt.Errorf("parse config: %w", err)
+	}
+	if err := c.Validate(); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func decodeConfig(raw []byte) (*Config, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	var c Config
 	if err := dec.Decode(&c); err != nil {
-		return nil, fmt.Errorf("parse config %s: %w", path, err)
-	}
-	if err := c.Validate(); err != nil {
 		return nil, err
 	}
 	return &c, nil

@@ -225,38 +225,62 @@ from the invoking host user (e.g. a system account with shell
 `/usr/sbin/nologin`), bubblewrap with user namespaces enabled, real
 non-symlink operator-approved workspace directories writable by that account,
 and an operator-provisioned privileged host-identity helper service run as
-root:
+root. Because the helper runs as root with operator trust, its config,
+executable, helper/socket directory and parent chain must be **root-owned
+non-substitutable paths** (no symlinks, no group/other write; directories
+world-traversable for the gateway peer, e.g. `0755`/`0711`). Install a
+root-owned copy of the installed `mpm-gateway` binary in a root-owned path and
+place the strict policy in a root-owned config file outside operator-writable
+directories (for example `/etc/mpm-gateway/remote-bash-helper.json`, mode
+`0600`/`0644`); the helper re-reads and revalidates that file on every request
+and also validates `bwrap`, `bash`, `id`, `/etc/passwd` and its own executable:
 
 ```sh
-mpm-gateway _remote-bash-helper --config <host-gateway.json> \
+sudo install -o root -g root -m 0755 <release>/bin/mpm-gateway /usr/local/libexec/mpm-gateway-helper
+sudo install -o root -g root -m 0644 <root-policy-copy.json> /etc/mpm-gateway/remote-bash-helper.json
+sudo install -d -o root -g root -m 0755 /run/mpm-remote-bash-helper
+sudo /usr/local/libexec/mpm-gateway-helper _remote-bash-helper \
+  --config /etc/mpm-gateway/remote-bash-helper.json \
   --allowed-uid <gateway-service-uid> --allowed-gid <gateway-service-gid>
 ```
 
-`worker_helper` names the helper's dedicated directory containing
-`helper.sock` (root-owned helper, socket chowned to the gateway service
-identity with mode 0600 and peer-checked via `SO_PEERCRED`). The launcher binds
-that directory at `/run/mpm-remote-bash-helper`, binds approved workspaces at
+`worker_helper` names the helper's dedicated root-owned directory containing
+`helper.sock` (root helper; socket owned by the gateway service identity with
+mode `0600`; `SO_PEERCRED` authenticates transport only) and root-owned
+`state/` (`0700`; `state.json`, `history.json`, `.lock` `0600`). The launcher
+also validates that directory's root ownership/safe mode/parent chain, binds
+it at `/run/mpm-remote-bash-helper`, binds approved workspaces at
 `/workspaces/<label>`, and rewrites the worker policy paths. The helper
-re-reads the host config per request, starts the sandbox under the real
-host-kernel dedicated UID/GID, verifies `/proc/<pid>/status` real/effective
-UID/GID plus host-observed probe-file ownership, and refuses root/nobody,
-login-shell or gateway-service identities. Missing or unverifiable identity,
-helper socket, isolation or workspace fails closed in run, status and doctor
-and never falls back to the host/gateway user. See MPM SPEC §6.25.
+independently enforces operator enablement and mandatory redacted history for
+every request (including direct same-UID socket peers): default off; missing or
+invalid authorization denied; refusals/failures/timeouts recorded; protected
+pre-execution audit; single in-place history record per attempt (latest 1000);
+state/trusted paths rechecked before execution; active work and descendants
+cancelled on disable. It starts the sandbox under the real host-kernel
+dedicated UID/GID, verifies `/proc/<pid>/status` real/effective UID/GID plus
+host-observed probe-file ownership, and refuses root/nobody, login-shell or
+gateway-service identities. Missing or unverifiable identity, helper socket,
+trusted path/mode/owner, isolation or workspace fails closed in run, status and
+doctor with no fallback to the host/gateway user. See MPM SPEC §6.25.
 
-Local operator-only control is separate from `mpm bash on|off`:
+Local operator-only control is separate from `mpm bash on|off` and requires
+root/sudo in helper-managed mode because state/history are root-owned and a
+same-UID gateway peer must not control enablement:
 
 ```sh
-mpm gateway remote-bash on|off|status|history [--config PATH] [--json] [--limit N]
+sudo mpm gateway remote-bash on|off|status|history [--config PATH] [--json] [--limit N]
 ```
 
-`on`/`off` update the private workspace `remote-bash/state.json` (0700 dir,
+`on`/`off` update `<worker_helper>/state/state.json` (root-owned 0700 dir,
 0600 file); missing/corrupt/insecure state fails closed as disabled. `off`
-also terminates active remote commands and descendants. Remote callers cannot
-enable/disable or change policy, permissions, limits or identity. Existing
-explicit `permitted_operations` lists do not gain `omega_bash_run`
-automatically; the operator adds it after an approved installation, configures
-the block, runs `mpm gateway doctor` and restarts.
+also terminates active remote commands and descendants (the helper polls the
+state). Remote callers and socket peers cannot enable/disable or change
+policy, permissions, limits or identity. Existing explicit
+`permitted_operations` lists do not gain `omega_bash_run` automatically; the
+operator adds it after an approved installation, configures the block, runs
+`mpm gateway doctor` and restarts. The gateway's operator-editable config may
+remain gateway-readable, but the privileged helper config must be the
+root-owned copy above and kept in sync by the operator.
 
 ## Never in configuration
 

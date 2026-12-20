@@ -9,7 +9,7 @@ launcher; confined processes receive only the explicit allowlist below.
 Usage:
   launch-sandbox.py --manifest <operator-controlled.json> --config <gateway.json>
 """
-import argparse, ctypes, hashlib, json, os, re, secrets, subprocess, sys
+import argparse, ctypes, hashlib, json, os, re, secrets, stat, subprocess, sys
 
 F_ADD_SEALS = 1033
 F_SEAL_SEAL = 0x0001
@@ -59,6 +59,34 @@ def verified_bytes(path, expected, label):
         raise SystemExit(f"{label}: digest mismatch (expected {expected}, found {digest(data)})")
     return data
 
+
+
+def validate_trusted_helper_dir(path):
+    """Root-owned non-substitutable helper/socket directory and parent chain."""
+    st = os.lstat(path)
+    if os.path.islink(path) or not os.path.isdir(path):
+        raise SystemExit("remote_bash worker_helper must be a real non-symlink directory")
+    if st.st_uid != 0:
+        raise SystemExit("remote_bash worker_helper must be owned by root")
+    if st.st_mode & 0o022:
+        raise SystemExit("remote_bash worker_helper must not be group/other writable")
+    if not (st.st_mode & 0o001):
+        raise SystemExit("remote_bash worker_helper must be traversable by the gateway peer")
+    if os.path.realpath(path) != path:
+        raise SystemExit("remote_bash worker_helper must not traverse symlinks")
+    parent = os.path.dirname(path)
+    while True:
+        pst = os.lstat(parent)
+        if os.path.islink(parent) or not os.path.isdir(parent):
+            raise SystemExit("remote_bash worker_helper parent must be a real non-symlink directory")
+        if pst.st_uid != 0:
+            raise SystemExit("remote_bash worker_helper parent must be owned by root")
+        if (pst.st_mode & 0o022) and not (pst.st_uid == 0 and (pst.st_mode & stat.S_ISVTX)):
+            raise SystemExit("remote_bash worker_helper parent must not be group/other writable")
+        nxt = os.path.dirname(parent)
+        if nxt == parent:
+            break
+        parent = nxt
 
 def main():
     ap = argparse.ArgumentParser()
@@ -126,10 +154,7 @@ def main():
                 or os.path.normpath(helper_dir) != helper_dir):
             raise SystemExit("remote_bash worker_helper must be an absolute clean directory path")
         if os.path.lexists(helper_dir):
-            if os.path.islink(helper_dir) or not os.path.isdir(helper_dir):
-                raise SystemExit("remote_bash worker_helper must be a real non-symlink directory")
-            if os.path.realpath(helper_dir) != helper_dir:
-                raise SystemExit("remote_bash worker_helper must not traverse symlinks")
+            validate_trusted_helper_dir(helper_dir)
             helper_bind = helper_dir
     seen_ws_names, seen_ws_paths = set(), set()
     label_re = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -150,8 +175,13 @@ def main():
         seen_ws_names.add(name)
         seen_ws_paths.add(path)
         workspace_binds.append((name, path))
+    # Helper-managed remote Bash keeps operator state/history under the
+    # root-owned worker_helper directory (helper_dir/state). The legacy
+    # workspace remote-bash directory is used only when no helper is
+    # configured; it is not bound in helper-managed live mode.
+    legacy_state = rb_configured and not rb.get("worker_helper")
     state_dir = os.path.join(root, "remote-bash")
-    if rb_configured:
+    if legacy_state:
         if os.path.lexists(state_dir):
             if os.path.islink(state_dir) or not os.path.isdir(state_dir):
                 raise SystemExit("remote_bash state directory must be a real non-symlink directory")
@@ -217,7 +247,7 @@ def main():
         # narrowly determined read-only assets actually opened by allowlisted
         # operations.
         argv += ["--tmpfs", "/pilot", "--dir", "/pilot/src", "--dir", "/pilot/src/db"]
-        if rb_configured:
+        if legacy_state:
             argv += ["--dir", "/pilot/remote-bash", "--bind", state_dir, "/pilot/remote-bash"]
         db = os.path.join(root, "src", "db", "mpm.db")
         def require_no_symlink(host, label, required=False):

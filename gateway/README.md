@@ -418,8 +418,14 @@ service invocation and configuration.
 Local operator-only control is separate from the local Bash switch:
 
 ```sh
-mpm gateway remote-bash on|off|status|history [--config PATH] [--json] [--limit N]
+sudo mpm gateway remote-bash on|off|status|history [--config PATH] [--json] [--limit N]
 ```
+
+In helper-managed mode operator state/history are root-owned under
+`<worker_helper>/state`; the privileged helper independently enforces
+enablement and mandatory redacted history (including direct same-UID socket
+peers) and validates trusted root-owned config/binary/socket-directory/
+executable-dependency/state/history paths before execution, status and doctor.
 
 **Operator exposure step:** existing `permitted_operations` allowlists do not
 gain `omega_bash_run` automatically; after an approved installation the

@@ -124,6 +124,15 @@ func (m *Manager) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// In helper-managed mode the privileged helper is the sole authority for
+	// enablement, trusted prerequisites, execution and protected history. It
+	// records every refusal/failure/timeout itself, so the gateway manager
+	// must not duplicate or pre-empt those records.
+	if m.helperManaged() {
+		if hr, ok := m.runner.(helperRunner); ok {
+			return hr.RunAttempt(ctx, m, req)
+		}
+	}
 	sanitized, redacted, cmdTruncated := SanitizeCommand(req.Command)
 	workspaceLabel := req.Workspace
 

@@ -157,6 +157,11 @@ type Manager struct {
 	// deterministic supervision fixture without touching any production path.
 	runner sandboxRunner
 
+	// stateDir overrides the private state/history directory. The privileged
+	// helper sets it to <worker_helper>/state; normal managers derive it from
+	// the workspace or helper directory.
+	stateDir string
+
 	activeMu sync.Mutex
 	active   map[string]bool
 }
@@ -194,7 +199,40 @@ func (m *Manager) root() string {
 }
 
 func (m *Manager) dir() string {
+	if m != nil && m.stateDir != "" {
+		return m.stateDir
+	}
+	if m != nil && m.Config != nil && strings.TrimSpace(m.Config.WorkerHelper) != "" {
+		return filepath.Join(m.Config.WorkerHelper, "state")
+	}
 	return filepath.Join(m.root(), "remote-bash")
+}
+
+// helperManaged reports whether the operator configured the privileged
+// host-identity helper. In that mode state and history live in the root-owned
+// helper state directory and the helper independently enforces enablement,
+// audit and trusted prerequisites.
+func (m *Manager) helperManaged() bool {
+	return m != nil && m.Config != nil && strings.TrimSpace(m.Config.WorkerHelper) != ""
+}
+
+// requireHelperOperator refuses privileged helper state reads/writes unless
+// the caller is the root operator and the helper/socket directory is trusted.
+// A same-UID gateway peer cannot use the local operator control surface.
+func (m *Manager) requireHelperOperator() error {
+	if !m.helperManaged() || m.stateDir != "" {
+		return nil
+	}
+	if os.Geteuid() != 0 {
+		return fmt.Errorf("remote bash operator control for the privileged helper requires root (run with sudo)")
+	}
+	if err := validateTrustedDir(m.Config.WorkerHelper, trustedOperatorUID, true, false); err != nil {
+		return fmt.Errorf("remote bash helper directory trust: %w", err)
+	}
+	if err := validateStoreTrust(m.dir(), trustedOperatorUID); err != nil {
+		return fmt.Errorf("remote bash helper state trust: %w", err)
+	}
+	return nil
 }
 
 func (m *Manager) statePath() string   { return filepath.Join(m.dir(), "state.json") }
@@ -236,6 +274,9 @@ func checkLocalAuthorityIDs(uid, euid, gid, egid int) error {
 // directories. A missing file means default-off; malformed or insecure state
 // fails closed with an error.
 func (m *Manager) State() (State, error) {
+	if err := m.requireHelperOperator(); err != nil {
+		return State{}, err
+	}
 	if err := verifyPrivatePath(m.statePath()); err != nil {
 		return State{}, err
 	}
@@ -266,7 +307,10 @@ func (m *Manager) SetEnabled(enabled bool) (State, error) {
 	if err := CheckLocalAuthority(); err != nil {
 		return State{}, err
 	}
-	if strings.TrimSpace(m.root()) == "" {
+	if err := m.requireHelperOperator(); err != nil {
+		return State{}, err
+	}
+	if strings.TrimSpace(m.root()) == "" && !m.helperManaged() {
 		return State{}, fmt.Errorf("remote bash workspace root is unavailable")
 	}
 	now := m.now()
@@ -296,6 +340,9 @@ func (m *Manager) SetEnabled(enabled bool) (State, error) {
 // Status returns the read-only remote-bash status projection. It creates no
 // files or directories.
 func (m *Manager) Status() (Status, error) {
+	if err := m.requireHelperOperator(); err != nil {
+		return Status{StateValid: false}, err
+	}
 	st, stateErr := m.State()
 	status := Status{
 		Enabled:                  st.Enabled && stateErr == nil,

@@ -160,6 +160,9 @@ func (m *Manager) recordRefusal(workspace, sanitized string, redacted, truncated
 // zero uses DefaultHistoryLimit. The total is the stored history size before
 // the page limit is applied.
 func (m *Manager) History(limit int) (entries []Attempt, total int, err error) {
+	if err := m.requireHelperOperator(); err != nil {
+		return nil, 0, err
+	}
 	if limit == 0 {
 		limit = DefaultHistoryLimit
 	}

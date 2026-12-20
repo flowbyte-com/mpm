@@ -1,0 +1,253 @@
+package remotebash
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+
+	"github.com/flowbyte-com/mpm-gateway/internal/config"
+)
+
+// trustedOperatorUID is the owner of privileged helper state, config,
+// executables and their parent paths. The helper runs as root, so only root
+// (the host operator trust boundary) may own or substitute those inputs.
+const trustedOperatorUID = 0
+
+const maxTrustedConfigBytes = 4 << 20
+
+// trustedFileOptions selects additional safety checks for a trusted path.
+type trustedFileOptions struct {
+	private    bool // no group/other permission bits at all (0600 or stricter)
+	executable bool // owner execute bit required
+	noExec     bool // reject executable files
+}
+
+// validateTrustedParentChain rejects symlinked or writable parent
+// directories. A sticky world-writable directory owned by root (for example
+// /tmp) is allowed because an untrusted user cannot rename or remove another
+// owner's entry inside it.
+func validateTrustedParentChain(path string, trustedUID int) error {
+	if strings.TrimSpace(path) == "" || !filepath.IsAbs(path) || filepath.Clean(path) != path || strings.ContainsRune(path, '\x00') {
+		return fmt.Errorf("trusted path must be absolute, clean and NUL-free: %q", path)
+	}
+	parent := filepath.Dir(path)
+	if parent == path {
+		return nil
+	}
+	var ancestors []string
+	for p := parent; ; p = filepath.Dir(p) {
+		ancestors = append(ancestors, p)
+		if p == "/" || p == "." || p == string(filepath.Separator) {
+			break
+		}
+	}
+	for i := len(ancestors) - 1; i >= 0; i-- {
+		dir := ancestors[i]
+		st, err := os.Lstat(dir)
+		if err != nil {
+			return fmt.Errorf("trusted parent %s unavailable: %w", dir, err)
+		}
+		if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+			return fmt.Errorf("trusted parent %s must be a real non-symlink directory", dir)
+		}
+		uid, _, ok := fileOwnerGID(st)
+		if !ok {
+			return fmt.Errorf("trusted parent %s ownership unavailable", dir)
+		}
+		// In an unprivileged user namespace the host root may appear as the
+		// overflow uid 65534; only the non-production test seam uses a
+		// non-zero trustedUID and accepts that root-like mapping.
+		rootLike := uid == 0 || (trustedUID != 0 && uid == 65534)
+		if uid != trustedUID && !rootLike {
+			return fmt.Errorf("trusted parent %s is owned by uid %d, not trusted uid %d", dir, uid, trustedUID)
+		}
+		perm := st.Mode().Perm()
+		if perm&0o022 != 0 && !(rootLike && st.Mode()&os.ModeSticky != 0) {
+			return fmt.Errorf("trusted parent %s has unsafe writable mode %04o", dir, perm)
+		}
+	}
+	return nil
+}
+
+// validateTrustedDir checks a trusted directory and its parent chain.
+func validateTrustedDir(path string, trustedUID int, peerTraverse bool, private bool) error {
+	if err := validateTrustedParentChain(path, trustedUID); err != nil {
+		return err
+	}
+	st, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("trusted directory %s unavailable: %w", path, err)
+	}
+	if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+		return fmt.Errorf("trusted directory %s must be a real non-symlink directory", path)
+	}
+	uid, _, ok := fileOwnerGID(st)
+	if !ok || uid != trustedUID {
+		return fmt.Errorf("trusted directory %s is owned by uid %d, want trusted uid %d", path, uid, trustedUID)
+	}
+	if st.Mode()&(os.ModeSetuid|os.ModeSetgid) != 0 {
+		return fmt.Errorf("trusted directory %s has forbidden setuid/setgid mode %04o", path, st.Mode().Perm())
+	}
+	perm := st.Mode().Perm()
+	if perm&0o022 != 0 {
+		return fmt.Errorf("trusted directory %s has unsafe writable mode %04o", path, perm)
+	}
+	if private && perm&0o077 != 0 {
+		return fmt.Errorf("trusted private directory %s has insecure mode %04o", path, perm)
+	}
+	if peerTraverse && perm&0o001 == 0 {
+		return fmt.Errorf("trusted socket directory %s is not traversable by the gateway peer (mode %04o)", path, perm)
+	}
+	return nil
+}
+
+// openTrustedRegular opens a regular file with O_NOFOLLOW after validating its
+// parent path and descriptor ownership/mode. It does not trust the path
+// resolution beyond the root-owned non-writable parents.
+func openTrustedRegular(path string, trustedUID int, opts trustedFileOptions) (*os.File, os.FileInfo, error) {
+	if err := validateTrustedParentChain(path, trustedUID); err != nil {
+		return nil, nil, err
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open trusted file %s: %w", path, err)
+	}
+	st, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("stat trusted file %s: %w", path, err)
+	}
+	if !st.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("trusted file %s is not a regular non-symlink file", path)
+	}
+	uid, _, ok := fileOwnerGID(st)
+	if !ok || uid != trustedUID {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("trusted file %s is owned by uid %d, want trusted uid %d", path, uid, trustedUID)
+	}
+	if st.Mode()&(os.ModeSetuid|os.ModeSetgid) != 0 {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("trusted file %s has forbidden setuid/setgid mode %04o", path, st.Mode().Perm())
+	}
+	perm := st.Mode().Perm()
+	if perm&0o022 != 0 {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("trusted file %s has unsafe writable mode %04o", path, perm)
+	}
+	if opts.private && perm&0o077 != 0 {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("trusted private file %s has insecure mode %04o (want 0600 or stricter)", path, perm)
+	}
+	if opts.executable && perm&0o100 == 0 {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("trusted executable %s is not owner-executable (mode %04o)", path, perm)
+	}
+	if opts.noExec && perm&0o111 != 0 {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("trusted file %s must not be executable (mode %04o)", path, perm)
+	}
+	return f, st, nil
+}
+
+func validateTrustedRegularFile(path string, trustedUID int, opts trustedFileOptions) error {
+	f, _, err := openTrustedRegular(path, trustedUID, opts)
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+
+// readTrustedConfig reads and parses the helper's operator config from a
+// root-owned non-substitutable path with O_NOFOLLOW and bounded bytes.
+func readTrustedConfig(path string, trustedUID int) (*config.Config, error) {
+	f, _, err := openTrustedRegular(path, trustedUID, trustedFileOptions{noExec: true})
+	if err != nil {
+		return nil, fmt.Errorf("remote-bash helper config: %w", err)
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxTrustedConfigBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read remote-bash helper config: %w", err)
+	}
+	if len(raw) > maxTrustedConfigBytes {
+		return nil, fmt.Errorf("remote-bash helper config exceeds %d bytes", maxTrustedConfigBytes)
+	}
+	cfg, err := config.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("remote-bash helper config: %w", err)
+	}
+	return cfg, nil
+}
+
+// trustedExecutableDependencies returns the fixed host executables the helper
+// invokes. The paths are not operator-configurable so they cannot be redirected.
+func trustedExecutableDependencies() []string {
+	return []string{defaultBwrapPath, defaultBashPath, defaultIDPath}
+}
+
+const defaultIDPath = "/usr/bin/id"
+
+// validateHelperExecutableTrust validates the helper binary itself plus every
+// fixed executable dependency against ownership/mode/parent substitution.
+func validateHelperExecutableTrust(trustedUID int) (string, error) {
+	exe, err := os.Readlink("/proc/self/exe")
+	if err != nil {
+		exe, err = os.Executable()
+		if err != nil {
+			return "", fmt.Errorf("resolve helper executable: %w", err)
+		}
+	}
+	if strings.HasSuffix(exe, " (deleted)") {
+		return "", fmt.Errorf("helper executable was deleted or replaced: %s", exe)
+	}
+	if err := validateTrustedRegularFile(exe, trustedUID, trustedFileOptions{executable: true}); err != nil {
+		return "", fmt.Errorf("helper executable trust: %w", err)
+	}
+	for _, dep := range trustedExecutableDependencies() {
+		if err := validateTrustedRegularFile(dep, trustedUID, trustedFileOptions{executable: true}); err != nil {
+			return "", fmt.Errorf("helper executable dependency trust: %w", err)
+		}
+	}
+	if err := validateTrustedRegularFile("/etc/passwd", trustedUID, trustedFileOptions{noExec: true}); err != nil {
+		return "", fmt.Errorf("helper passwd database trust: %w", err)
+	}
+	return exe, nil
+}
+
+// validateStoreTrust validates the optional operator state/history files and
+// their private state directory under the trusted socket/helper directory.
+func validateStoreTrust(stateDir string, trustedUID int) error {
+	if st, err := os.Lstat(stateDir); err == nil {
+		if err := validateTrustedDir(stateDir, trustedUID, false, true); err != nil {
+			return err
+		}
+		_ = st
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat trusted state directory %s: %w", stateDir, err)
+	}
+	for _, entry := range []struct {
+		name string
+		opts trustedFileOptions
+	}{
+		{"state.json", trustedFileOptions{private: true, noExec: true}},
+		{"history.json", trustedFileOptions{private: true, noExec: true}},
+		{".lock", trustedFileOptions{private: true, noExec: true}},
+	} {
+		path := filepath.Join(stateDir, entry.name)
+		if _, err := os.Lstat(path); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return fmt.Errorf("stat trusted state entry %s: %w", path, err)
+		}
+		if err := validateTrustedRegularFile(path, trustedUID, entry.opts); err != nil {
+			return err
+		}
+	}
+	return nil
+}

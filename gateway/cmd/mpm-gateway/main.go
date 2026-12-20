@@ -107,8 +107,10 @@ Commands (all use the per-user default config unless --config PATH is given):
   status                    sanitised service/health view [--json]
   logs                      bounded, redacted journal tail [--limit N]
   remote-bash on|off|status|history
-                            local operator-only control for restricted remote
-                            Bash (separate from local mpm bash); default off
+                            local root-operator-only control for restricted
+                            remote Bash (separate from local mpm bash);
+                            default off; helper-managed state/history are
+                            root-owned under worker_helper/state
   version                   build + backend identity
   serve --config PATH       sealed-token stdio worker (explicit config only)
 
@@ -765,13 +767,16 @@ func cmdRemoteBash(args []string) int {
 	jsonOut := false
 	limit := remotebash.DefaultHistoryLimit
 	verb := ""
-	usage := `Usage: mpm-gateway remote-bash [--config PATH] <on|off|status|history> [--json|-j] [--limit N]
+	usage := `Usage: sudo mpm-gateway remote-bash [--config PATH] <on|off|status|history> [--json|-j] [--limit N]
 
-Local operator-only control for restricted remote Bash. Default is off.
-Remote callers cannot enable/disable, change policy, permissions, limits or
-identity. The policy (dedicated identity, approved workspaces and limits) is
-operator-owned gateway configuration; this command only controls the local
-enablement state and reads the private redacted history.`
+Local root-operator-only control for restricted remote Bash. Default is off.
+In helper-managed mode state and redacted history live root-owned under
+<worker_helper>/state (0700/0600); the privileged helper independently enforces
+enablement, protected pre-execution audit and trusted paths for every request.
+Remote callers and socket peers cannot enable/disable, change policy,
+permissions, limits or identity. The policy (dedicated identity, approved
+workspaces and limits) is operator-owned gateway configuration; this command
+only controls the local enablement state and reads the private redacted history.`
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		name, inline, hasInline := strings.Cut(a, "=")

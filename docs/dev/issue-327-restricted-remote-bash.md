@@ -8,6 +8,14 @@ review at rejected head `84c891a03b725034560f58ffc2cf5b4d279b8dd5` / tree
 permission, gateway config, service, connector or activation change was
 performed.
 
+**Update (issue #330):** the privileged helper was subsequently hardened to
+own root-only operator state/history under `<worker_helper>/state`, enforce
+enablement/audit/trusted paths for every request (including same-UID direct
+peers), and require root/sudo operator control. Where this historical issue
+note says workspace `remote-bash` state/history or non-root control, issue #330
+(`docs/dev/issue-330-remote-bash-helper-hardening.md`) and MPM SPEC §6.25 are
+authoritative.
+
 **Scope:** add one strict gateway operation, `omega_bash_run`, for the fixed
 authenticated Omega identity/project (`omega` / `cpj-f2fe1ca0fc4475d6` /
 `omega`) over the existing gateway allowlist. It is separate from the local

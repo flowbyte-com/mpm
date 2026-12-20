@@ -294,7 +294,7 @@ func Doctor(cfg *config.Config) []Check {
 		if len(blockers) > 0 {
 			add("remote_bash.prerequisites", "FAIL", strings.Join(blockers, "; "))
 		} else {
-			add("remote_bash.prerequisites", "PASS", "privileged host-identity helper, dedicated host uid/gid ownership, approved workspaces and isolation probe verified")
+			add("remote_bash.prerequisites", "PASS", "privileged host-identity helper, root-owned trusted paths/state/history, dedicated host uid/gid ownership, approved workspaces and isolation probe verified")
 		}
 	}
 	return out
