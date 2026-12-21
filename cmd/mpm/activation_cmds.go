@@ -363,11 +363,30 @@ there is no remote enable/disable/config/budget-reset operation.
              mutate the activation ledger/occupancy); [--json]
   monitor    read-only live view of active and recently completed scheduler
              sessions plus recent agent-report metadata; uses Linux inotify
-             for event detection, never mutates ledger/correspondence state
+             plus bounded deadline timers for event/watchdog detection, never
+             mutates ledger/correspondence state
                [--notify]   desktop notifications via notify-send on launch,
                             completion, failure and incoming agent reports
                [--once]     print one snapshot and exit
                [--json|-j]  emit structured JSON (one object per update)
+               [--long-run <d>]    per-attempt long-run warning threshold
+                                   (default 1h; elapsed runtime while active)
+               [--inactivity <d>]  no-observable-session-activity warning
+                                   threshold (default 15m; telemetry
+                                   unavailable is reported separately and
+                                   never called inactivity or a hang)
+               [--reply-grace <d>] grace after a successful commissioned run
+                                   before flagging no exact matching reply
+                                   (default 5m; exact commission, project,
+                                   sender/recipient; coalesced requests
+                                   matched individually; receipt alone does
+                                   not verify the work)
+             Watchdog alerts are structured metadata only, deduplicated once
+             per attempt/condition, silent for historical state at startup,
+             and never infer a timeout: terminal_class=failed is a generic
+             failure, stale is ambiguous, and confirmed_timeout requires
+             explicit producer evidence (not recorded today; producer changes
+             are scoped separately).
              A terminal native session outcome is explicitly distinguished
              from verified commissioned-work completion (never asserted).
 

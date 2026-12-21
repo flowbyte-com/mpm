@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -18,21 +19,83 @@ import (
 )
 
 type activationMonitorFlags struct {
-	notify bool
-	once   bool
-	json   bool
+	notify     bool
+	once       bool
+	json       bool
+	longRun    time.Duration
+	inactivity time.Duration
+	replyGrace time.Duration
 }
 
 func parseActivationMonitorFlags(args []string) (*activationMonitorFlags, error) {
-	f := &activationMonitorFlags{}
-	for _, arg := range args {
-		switch arg {
-		case "--notify":
-			f.notify = true
-		case "--once":
-			f.once = true
-		case "--json", "-j":
-			f.json = true
+	f := &activationMonitorFlags{
+		longRun:    activationmonitor.DefaultLongRunThreshold,
+		inactivity: activationmonitor.DefaultInactivityThreshold,
+		replyGrace: activationmonitor.DefaultReplyGrace,
+	}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		name, inline, hasInline := strings.Cut(arg, "=")
+		take := func() (string, error) {
+			if hasInline {
+				return inline, nil
+			}
+			if i+1 >= len(args) {
+				return "", fmt.Errorf("%s requires a value", name)
+			}
+			i++
+			return args[i], nil
+		}
+		parseDuration := func(label, raw string) (time.Duration, error) {
+			d, err := time.ParseDuration(strings.TrimSpace(raw))
+			if err != nil || d <= 0 {
+				return 0, fmt.Errorf("%s must be a positive duration (for example 45m or 15m), got %q", label, raw)
+			}
+			return d, nil
+		}
+		switch name {
+		case "--notify", "--once", "--json", "-j":
+			if hasInline {
+				return nil, fmt.Errorf("%s does not take a value", name)
+			}
+			switch name {
+			case "--notify":
+				f.notify = true
+			case "--once":
+				f.once = true
+			case "--json", "-j":
+				f.json = true
+			}
+		case "--long-run":
+			v, err := take()
+			if err != nil {
+				return nil, err
+			}
+			d, err := parseDuration(name, v)
+			if err != nil {
+				return nil, err
+			}
+			f.longRun = d
+		case "--inactivity":
+			v, err := take()
+			if err != nil {
+				return nil, err
+			}
+			d, err := parseDuration(name, v)
+			if err != nil {
+				return nil, err
+			}
+			f.inactivity = d
+		case "--reply-grace":
+			v, err := take()
+			if err != nil {
+				return nil, err
+			}
+			d, err := parseDuration(name, v)
+			if err != nil {
+				return nil, err
+			}
+			f.replyGrace = d
 		default:
 			return nil, fmt.Errorf("unknown flag: %s", arg)
 		}
@@ -56,8 +119,14 @@ func handleActivationMonitor(args []string) int {
 		return 1
 	}
 	opts := activationmonitor.Options{
-		Now:          time.Now,
-		OutputReader: newActivationMonitorOutputReader(),
+		Now:                 time.Now,
+		LongRunThreshold:    f.longRun,
+		InactivityThreshold: f.inactivity,
+		ReplyGrace:          f.replyGrace,
+	}
+	if reader := newActivationMonitorRuntimeReader(); reader != nil {
+		opts.OutputReader = reader
+		opts.TelemetryReader = reader
 	}
 	if f.once {
 		defer ro.Close()
@@ -126,10 +195,18 @@ func handleActivationMonitor(args []string) int {
 	return 0
 }
 
-// newActivationMonitorOutputReader returns the existing read-only OpenCode
+// activationMonitorRuntimeReader adapts the existing read-only OpenCode
+// inspector to the monitor's output and timing-telemetry interfaces. It never
+// launches or mutates a session and exposes no session text through telemetry.
+type activationMonitorRuntimeReader struct {
+	insp *oc.Inspector
+}
+
+// newActivationMonitorRuntimeReader returns the existing read-only OpenCode
 // inspector when the runtime executable is available. Missing runtime support
-// is not fatal: the monitor reports recent output as unavailable.
-func newActivationMonitorOutputReader() activationmonitor.OutputReader {
+// is not fatal: the monitor reports recent output and timing telemetry as
+// unavailable.
+func newActivationMonitorRuntimeReader() *activationMonitorRuntimeReader {
 	bin := os.Getenv(oc.EnvOpenCodeBin)
 	if strings.TrimSpace(bin) == "" {
 		bin = "opencode"
@@ -142,5 +219,46 @@ func newActivationMonitorOutputReader() activationmonitor.OutputReader {
 	if err != nil {
 		return nil
 	}
-	return insp
+	return &activationMonitorRuntimeReader{insp: insp}
+}
+
+func (r *activationMonitorRuntimeReader) RecentAssistantMessages(ctx context.Context, sessionID string, maxMessages int) ([]string, error) {
+	if r == nil || r.insp == nil {
+		return nil, errors.New("opencode inspector is unavailable")
+	}
+	return r.insp.RecentAssistantMessages(ctx, sessionID, maxMessages)
+}
+
+func (r *activationMonitorRuntimeReader) SessionTelemetry(ctx context.Context, sessionID string) (activationmonitor.SessionTelemetry, error) {
+	base := activationmonitor.SessionTelemetry{
+		Source: activationmonitor.TelemetrySourceLabel,
+	}
+	if r == nil || r.insp == nil {
+		base.Reason = "inspector_unavailable"
+		return base, nil
+	}
+	state, err := r.insp.GetSession(ctx, sessionID)
+	if err != nil {
+		if errors.Is(err, oc.ErrSessionNotFound) {
+			base.Reason = "session_not_found"
+			return base, nil
+		}
+		base.Reason = "query_failed"
+		return base, err
+	}
+	if state == nil || state.Time == nil || state.Time.Updated <= 0 {
+		base.Reason = "metadata_missing"
+		return base, nil
+	}
+	busyOpen := state.Time.Busy != nil && (state.Time.Idle == nil || *state.Time.Busy > *state.Time.Idle)
+	idleClosed := state.Time.Idle != nil && (state.Time.Busy == nil || *state.Time.Idle >= *state.Time.Busy)
+	return activationmonitor.SessionTelemetry{
+		Available:  true,
+		Source:     activationmonitor.TelemetrySourceLabel,
+		Outcome:    state.Outcome,
+		CreatedAt:  state.Time.Created,
+		UpdatedAt:  state.Time.Updated,
+		BusyOpen:   busyOpen,
+		IdleClosed: idleClosed,
+	}, nil
 }

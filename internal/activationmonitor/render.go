@@ -16,6 +16,7 @@ type renderEnvelope struct {
 	GeneratedAt         int64             `json:"generated_at"`
 	GeneratedAtRFC3339  string            `json:"generated_at_rfc3339"`
 	RecentWindowSeconds int64             `json:"recent_window_seconds"`
+	Watchdog            WatchdogConfig    `json:"watchdog"`
 	ActiveSessions      []SessionView     `json:"active_sessions"`
 	RecentSessions      []SessionView     `json:"recent_sessions"`
 	RecentAgentReports  []AgentReportView `json:"recent_agent_reports"`
@@ -37,6 +38,7 @@ func RenderJSON(w io.Writer, update Update) error {
 		GeneratedAt:         update.Snapshot.GeneratedAt,
 		GeneratedAtRFC3339:  update.Snapshot.GeneratedAtRFC3339,
 		RecentWindowSeconds: update.Snapshot.RecentWindowSeconds,
+		Watchdog:            update.Snapshot.Watchdog,
 		ActiveSessions:      nonNilSessions(update.Snapshot.ActiveSessions),
 		RecentSessions:      nonNilSessions(update.Snapshot.RecentSessions),
 		RecentAgentReports:  nonNilReports(update.Snapshot.RecentAgentReports),
@@ -104,8 +106,30 @@ func writeSessionSection(b *strings.Builder, title string, sessions []SessionVie
 				outcome = *s.TerminalOutcome
 			}
 			fmt.Fprintf(b, "    terminal outcome: %s (native session terminal)\n", safeLabel(outcome, 32))
+			fmt.Fprintf(b, "    terminal class=%s timeout_status=%s timeout_evidence=%s\n",
+				safeLabel(s.Watchdog.TerminalClass, 32),
+				safeLabel(s.Watchdog.TimeoutStatus, 32),
+				safeLabel(s.Watchdog.TimeoutEvidence, 128))
+			if s.Watchdog.ReplyStatus != "" {
+				fmt.Fprintf(b, "    reply status=%s commission=%s grace=%s remaining=%ds — %s\n",
+					safeLabel(s.Watchdog.ReplyStatus, 32),
+					safeLabel(s.Watchdog.CommissionMessageID, 64),
+					safeLabel(s.Watchdog.ReplyGrace, 32),
+					s.Watchdog.ReplyGraceRemainingSeconds,
+					replyEvidenceNote(s.Watchdog.ReplyStatus, safeLabel(s.Watchdog.ReplyEvidence, 128)))
+			}
 		} else {
 			fmt.Fprintln(b, "    terminal outcome: none (native session active)")
+			fmt.Fprintf(b, "    watchdog long_run_threshold=%s exceeded=%t inactivity_threshold=%s activity=%s inactivity_elapsed=%s telemetry=%s",
+				safeLabel(s.Watchdog.LongRunThreshold, 32), s.Watchdog.LongRunExceeded,
+				safeLabel(s.Watchdog.InactivityThreshold, 32),
+				safeLabel(s.Watchdog.ActivityStatus, 32),
+				safeLabel(s.Watchdog.InactivityElapsed, 32),
+				safeLabel(s.Watchdog.TelemetryStatus, 32))
+			if s.Watchdog.TelemetryNote != "" {
+				fmt.Fprintf(b, " (%s)", safeLabel(s.Watchdog.TelemetryNote, 128))
+			}
+			b.WriteByte('\n')
 		}
 		fmt.Fprintf(b, "    completion scope=%s commissioned_work_verified=%t — %s\n",
 			CompletionScopeNativeOnly, s.CommissionedWorkVerified, CommissionedWorkNote)
