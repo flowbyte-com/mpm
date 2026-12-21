@@ -4662,8 +4662,19 @@ refused; reads never create a project, thread or checkpoint.
   or absolute `https://` URLs. `active_commissions` entries are typed:
   `status` plus optional `message_id`, `receipt`, `idempotency_key`, `target`,
   `reply_to`, `subject`, `body`, `reason`, `reference`, `model`, `variant`;
-  each entry needs `message_id`, `receipt` or `idempotency_key`, and
-  `pending_*` recovery entries require an idempotency key.
+  each entry needs `message_id`, `receipt` or `idempotency_key`; all fields
+  must be valid UTF-8 without control characters. Pending recovery entries
+  require a status-specific minimally sufficient replay envelope validated
+  identically by backend and gateway: `pending_send` requires
+  `idempotency_key`, `target`, `subject` and a `body` or `reference` (and may
+  not carry `reply_to`/`message_id`/`receipt`/`reason`/`model`/`variant`);
+  `pending_reply` requires `idempotency_key`, `reply_to` and a `body` or
+  `reference`, with optional `subject` (and may not carry `target`/
+  `message_id`/`receipt`/`reason`/`model`/`variant`); `pending_activation`
+  requires `idempotency_key`, `target`, `message_id` and `reason`, with `model`
+  and `variant` supplied together or both omitted (and may not carry
+  `reply_to`/`receipt`/`subject`/`body`/`reference`). Partial, contradictory,
+  whitespace-only or invalid UTF-8 fields are refused.
 
 **Atomicity, CAS and idempotency.** Replace runs in one transaction: insert
 one new checkpoint (recording the pre-increment revision and supersedes
@@ -4698,6 +4709,17 @@ any backend call:
   detail. The replace operation is annotated non-read-only, non-destructive
   and idempotent; read stays read-only.
 
+**Truthful mutating transport outcome.** A transport/backend error or
+post-dispatch cancellation on a mutating call (`omega_working_context_replace`,
+`omega_pigeonhole_send`, `omega_pigeonhole_reply`,
+`omega_activation_request`) may occur after the commit succeeded. The gateway
+reports these distinctly as an **unknown outcome** (audit category
+`backend_outcome_unknown`) and instructs the caller to retry the exact same
+request with the same idempotency key and never mint a new key; it does not
+call them a confirmed refusal. Structured backend `success:false` envelopes
+remain confirmed refusals with no durable write, and read-only backend
+failures remain bounded `backend_unavailable` refusals.
+
 **Recovery, write-through and reconciliation.** Working context is
 informational state, never authority: operator directives, commissions,
 activation provenance/ledger, assignment/work state and scope checks remain
@@ -4708,15 +4730,36 @@ activation receipt, authority/constraint change, blocker appears/resolves, and
 before likely context loss), not every turn. For an outgoing side effect, write
 a durable checkpoint intent (`pending_send` / `pending_reply` /
 `pending_activation`) carrying the exact stable idempotency key and retry
-envelope before acting, then retry that exact stored operation after a crash or
-lost response: pigeonhole send/reply and activation request return the original
-`msg-` / `req-` receipt with `duplicate:true`, without duplicate operations;
-conflicting key reuse is refused. Startup reconciliation reads the current
-checkpoint, replays any pending intent with its exact stored envelope/key, and
-checks recorded message/receipt/work/GitHub evidence pointers against live MPM
-and GitHub evidence; unresolved drift is surfaced as a blocker before action,
-never inferred away from stale text. The current `read` returns only the
-newest checkpoint; superseded checkpoints remain append-only audit history.
+envelope before acting. Recovery after a crash or lost response proceeds in
+this order:
+
+1. `read` returns the current checkpoint only; inspect pending entries. The
+   persisted intent is informational, not authority.
+2. Reconcile live evidence and independently established operator authority
+   from authoritative sources (operator directives/decisions/approvals,
+   assignment/commission state, scope, trusted recipient allowlist, registered
+   orientation, current activation policy/armed choices, provenance message
+   state, and live MPM/GitHub evidence) **before any potentially mutating
+   replay**. Stale, revoked, ambiguous or unproven authority blocks fresh
+   action: record a blocker and keep the intent unresolved; do not replay it.
+3. Classify outcome separately from authority: a known committed outcome
+   proven by live read-only evidence (durable message id or activation
+   receipt/status) is recorded as resolved without replay; an unresolved
+   transport result keeps the stored exact key with no new key minted. An
+   idempotent replay is a potentially mutating call, not a read: it may create
+   a new side effect if the original did not commit. It is permitted only
+   after step 2 establishes current authority. If the existing interface
+   cannot discover the outcome without risking a new unauthorised action, keep
+   the intent unresolved pending authorised reconciliation.
+4. Only after live reconciliation and current authority, replay the exact
+   stored operation with its exact stored envelope/key. Pigeonhole send/reply
+   and activation request return the original `msg-` / `req-` receipt with
+   `duplicate:true` and create no duplicate operation; conflicting key reuse is
+   refused.
+5. Replace the checkpoint with resolved ids/status and surface unresolved drift
+   as a blocker; never infer authority from stale text. The current `read`
+   returns only the newest checkpoint; superseded checkpoints remain
+   append-only audit history.
 
 **Non-goals and deployment.** No live context/policy/registry mutation, install,
 service restart, provisioning or activation-limit change is performed by

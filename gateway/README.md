@@ -461,11 +461,15 @@ recovery intents, next actions, authority/evidence references, blockers,
 hypotheses; 4096 bytes total canonical cap). Older checkpoints remain
 append-only audit history and are never returned as current. Working context
 is informational, never authority: commissions, activations, directives and
-scope checks remain authoritative. Pending send/activation intents carry the
-exact stable idempotency key and retry envelope so recovery retries the same
-operation and receives the same durable `msg-`/`req-` receipt
-(`duplicate:true`), avoiding duplicate side effects; unresolved drift is
-surfaced as a blocker. See MPM SPEC §6.26 and `TOOL-CONTRACT.md`.
+scope checks remain authoritative. Pending send/reply/activation intents carry
+the exact stable idempotency key and a status-specific minimally sufficient
+retry envelope so recovery retries the same operation and receives the same
+durable `msg-`/`req-` receipt (`duplicate:true`), avoiding duplicate side
+effects; unresolved drift is surfaced as a blocker. Recovery reconciles live
+evidence and independently established operator authority before any
+potentially mutating replay, and mutating transport failures are reported as
+an unknown outcome requiring exact-key retry (never a new key). See MPM SPEC
+§6.26 and `TOOL-CONTRACT.md`.
 
 Gateway audit records only metadata outcomes `working_context_read` /
 `working_context_replaced`, never context content, objectives, bodies,

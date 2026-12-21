@@ -147,12 +147,25 @@ operations above):
 
 Working context is informational, never authority: it cannot authorise a
 commission, activation, merge, launch or scope change. Pending send/reply/
-activation recovery intents carry the exact stable idempotency key and retry
-envelope so recovery after a lost response replays the same operation and
-receives the same durable `msg-`/`req-` receipt without duplicates; unresolved
-drift against live MPM/GitHub evidence is surfaced as a blocker. Gateway audit
-records only metadata outcomes `working_context_read` /
+activation recovery intents carry the exact stable idempotency key and a
+status-specific minimally sufficient retry envelope (validated consistently
+with the backend), so recovery after a lost response replays the same
+operation and receives the same durable `msg-`/`req-` receipt without
+duplicates; unresolved drift against live MPM/GitHub evidence is surfaced as a
+blocker. Recovery reconciles live evidence and independently established
+operator authority before any potentially mutating replay; persisted intent is
+not authority, and stale/revoked/ambiguous/unproven authority blocks fresh
+action. Gateway audit records only metadata outcomes `working_context_read` /
 `working_context_replaced`, never content, keys, references or checkpoint ids.
+
+**Unknown mutating outcome.** A backend/transport error or post-dispatch
+cancellation on a mutating call (`omega_working_context_replace`,
+`omega_pigeonhole_send`, `omega_pigeonhole_reply`,
+`omega_activation_request`) may have committed. The gateway reports this
+distinctly as an unknown outcome (`backend_outcome_unknown` audit category)
+and instructs exact-key retry of the same request; callers must never mint a
+new idempotency key after that failure. Structured `success:false` envelopes
+remain confirmed refusals.
 
 **Deployment exposure gate:** existing explicit `permitted_operations` lists
 do not gain `omega_working_context_read` or `omega_working_context_replace`
@@ -179,7 +192,11 @@ its approved pair · target outside the correspondence recipient allowlist ·
 invalid/unknown receipt or backend activation refusal · working-context
 identity/thread override or unknown field · missing/fractional/negative
 `expected_revision` · oversize or malformed compact content (no truncation) ·
-stale revision / conflicting idempotency key / backend working-context refusal.
+stale revision / conflicting idempotency key / backend working-context refusal ·
+partial, contradictory or invalid-UTF-8 pending recovery envelope ·
+backend/transport failure or post-dispatch cancellation on a mutating call
+(reported as unknown outcome with exact-key retry instruction, never a
+confirmed refusal).
 
 ## Enforcement invariants
 

@@ -25,13 +25,14 @@ import (
 // success) and nothing else. Callers must never pass err.Error(), query
 // text, field names, or any other caller-/backend-controlled string here.
 const (
-	CategoryValidationFailed   = "validation_failed"
-	CategoryBackendUnavailable = "backend_unavailable"
-	CategoryResponseTooLarge   = "response_too_large"
-	CategoryAuditFailed        = "audit_failed"
-	CategoryRefused            = "refused"
-	CategoryRequestTooLarge    = "request_too_large"
-	CategoryEncodeFailed       = "encode_failed"
+	CategoryValidationFailed      = "validation_failed"
+	CategoryBackendUnavailable    = "backend_unavailable"
+	CategoryBackendOutcomeUnknown = "backend_outcome_unknown"
+	CategoryResponseTooLarge      = "response_too_large"
+	CategoryAuditFailed           = "audit_failed"
+	CategoryRefused               = "refused"
+	CategoryRequestTooLarge       = "request_too_large"
+	CategoryEncodeFailed          = "encode_failed"
 )
 
 // Correspondence outcomes are allowlisted metadata, never message content.
@@ -49,13 +50,14 @@ const (
 )
 
 var categories = map[string]struct{}{
-	CategoryValidationFailed:   {},
-	CategoryBackendUnavailable: {},
-	CategoryResponseTooLarge:   {},
-	CategoryAuditFailed:        {},
-	CategoryRefused:            {},
-	CategoryRequestTooLarge:    {},
-	CategoryEncodeFailed:       {},
+	CategoryValidationFailed:      {},
+	CategoryBackendUnavailable:    {},
+	CategoryBackendOutcomeUnknown: {},
+	CategoryResponseTooLarge:      {},
+	CategoryAuditFailed:           {},
+	CategoryRefused:               {},
+	CategoryRequestTooLarge:       {},
+	CategoryEncodeFailed:          {},
 }
 
 // category maps any value onto the allowlist. Unrecognised values (raw

@@ -303,6 +303,9 @@ func workingContextBoundedText(field, s string, max int, required bool) error {
 }
 
 func workingContextBoundedRef(field, s string) error {
+	if !utf8.ValidString(s) {
+		return workingContextErr("invalid_input", field+" must be valid UTF-8")
+	}
 	if len([]byte(s)) > OmegaWorkingContextMaxRefBytes {
 		return workingContextErr("invalid_input", fmt.Sprintf("%s exceeds %d bytes", field, OmegaWorkingContextMaxRefBytes))
 	}
@@ -379,6 +382,84 @@ func validateWorkingContextCommission(i int, c *WorkingContextCommission) error 
 	}
 	if c.Variant != "" && !workingContextVariantPattern.MatchString(c.Variant) {
 		return workingContextErr("invalid_input", prefix+".variant must be a bounded variant token")
+	}
+	if (c.Model == "") != (c.Variant == "") {
+		return workingContextErr("invalid_input", prefix+".model and "+prefix+".variant must be supplied together")
+	}
+	// Pending recovery intents must be replayable exactly as stored: each
+	// status needs its operation's minimal sufficient envelope and may not
+	// carry fields belonging to a different operation.
+	rejectPendingField := func(name, value string, allowed bool) error {
+		if !allowed && value != "" {
+			return workingContextErr("invalid_input", prefix+"."+name+" is not valid for "+c.Status+" recovery entries")
+		}
+		return nil
+	}
+	switch c.Status {
+	case "pending_send":
+		if strings.TrimSpace(c.Target) == "" {
+			return workingContextErr("invalid_input", prefix+".target is required for pending_send recovery entries")
+		}
+		if strings.TrimSpace(c.Subject) == "" {
+			return workingContextErr("invalid_input", prefix+".subject is required for pending_send recovery entries")
+		}
+		if strings.TrimSpace(c.Body) == "" && c.Reference == "" {
+			return workingContextErr("invalid_input", prefix+" requires a body or reference for pending_send recovery entries")
+		}
+		for _, f := range []struct {
+			name  string
+			value string
+		}{
+			{"reply_to", c.ReplyTo}, {"message_id", c.MessageID}, {"receipt", c.Receipt},
+			{"reason", c.Reason}, {"model", c.Model}, {"variant", c.Variant},
+		} {
+			if err := rejectPendingField(f.name, f.value, false); err != nil {
+				return err
+			}
+		}
+	case "pending_reply":
+		if c.ReplyTo == "" {
+			return workingContextErr("invalid_input", prefix+".reply_to is required for pending_reply recovery entries")
+		}
+		if strings.TrimSpace(c.Body) == "" && c.Reference == "" {
+			return workingContextErr("invalid_input", prefix+" requires a body or reference for pending_reply recovery entries")
+		}
+		for _, f := range []struct {
+			name  string
+			value string
+		}{
+			{"target", c.Target}, {"message_id", c.MessageID}, {"receipt", c.Receipt},
+			{"reason", c.Reason}, {"model", c.Model}, {"variant", c.Variant},
+		} {
+			if err := rejectPendingField(f.name, f.value, false); err != nil {
+				return err
+			}
+		}
+	case "pending_activation":
+		if strings.TrimSpace(c.Target) == "" {
+			return workingContextErr("invalid_input", prefix+".target is required for pending_activation recovery entries")
+		}
+		if c.MessageID == "" {
+			return workingContextErr("invalid_input", prefix+".message_id is required for pending_activation recovery entries")
+		}
+		if strings.TrimSpace(c.Reason) == "" {
+			return workingContextErr("invalid_input", prefix+".reason is required for pending_activation recovery entries")
+		}
+		for _, f := range []struct {
+			name  string
+			value string
+		}{
+			{"reply_to", c.ReplyTo}, {"receipt", c.Receipt}, {"subject", c.Subject},
+			{"body", c.Body}, {"reference", c.Reference},
+		} {
+			if err := rejectPendingField(f.name, f.value, false); err != nil {
+				return err
+			}
+		}
+	default:
+		if strings.HasPrefix(c.Status, "pending_") && c.IdempotencyKey == "" {
+			return workingContextErr("invalid_input", prefix+".idempotency_key is required for pending_* recovery entries")
+		}
 	}
 	if c.MessageID == "" && c.Receipt == "" && c.IdempotencyKey == "" {
 		return workingContextErr("invalid_input", prefix+" requires message_id, receipt or idempotency_key")

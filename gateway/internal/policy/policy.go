@@ -71,23 +71,23 @@ func workingContextCommissionsProp() map[string]interface{} {
 		"items": map[string]interface{}{
 			"type": "object",
 			"properties": map[string]interface{}{
-				"status":          strProp("Bounded lowercase status token (pending_send, sent, pending_activation, queued, running, complete, ...)."),
-				"message_id":      strProp("msg-<16 hex> commission/result or source message id."),
+				"status":          strProp("Bounded lowercase status token (pending_send, sent, pending_reply, pending_activation, queued, running, complete, ...)."),
+				"message_id":      strProp("msg-<16 hex> commission/result or source message id (required for pending_activation)."),
 				"receipt":         strProp("req-<16 hex> activation receipt."),
-				"idempotency_key": strProp("Stable retry key (required for pending_* recovery entries)."),
-				"target":          strProp("Bounded recipient/target address."),
-				"reply_to":        strProp("Optional msg-<16 hex> original for a pending reply."),
-				"subject":         strProp("Optional pending-send subject (<=200 bytes)."),
-				"body":            strProp("Optional compact pending-send body (<=1024 bytes)."),
-				"reason":          strProp("Optional pending-activation reason (<=128 bytes)."),
-				"reference":       strProp("Optional allowlisted mpm:// pointer or https:// URL."),
-				"model":           strProp("Optional pending-activation approved provider/model."),
-				"variant":         strProp("Optional pending-activation approved native variant."),
+				"idempotency_key": strProp("Stable retry key (required for pending_send, pending_reply and pending_activation recovery entries)."),
+				"target":          strProp("Bounded recipient/target address (required for pending_send and pending_activation)."),
+				"reply_to":        strProp("msg-<16 hex> original message (required for pending_reply)."),
+				"subject":         strProp("Pending-send subject (<=200 bytes; required for pending_send)."),
+				"body":            strProp("Compact message body (<=1024 bytes; a body or reference is required for pending_send and pending_reply)."),
+				"reason":          strProp("Activation reason (<=128 bytes; required for pending_activation)."),
+				"reference":       strProp("Allowlisted mpm:// pointer or https:// URL (valid for pending_send and pending_reply)."),
+				"model":           strProp("Pending-activation approved provider/model (pair with variant)."),
+				"variant":         strProp("Pending-activation approved native variant (pair with model)."),
 			},
 			"required":             []string{"status"},
 			"additionalProperties": false,
 		},
-		"description": "Typed active commission/receipt pointers and pending recovery intents (<=8 items). Each entry needs message_id, receipt or idempotency_key.",
+		"description": "Typed active commission/receipt pointers and pending recovery intents (<=8 items). Each entry needs message_id, receipt or idempotency_key; pending_send requires target+subject+body-or-reference, pending_reply requires reply_to+body-or-reference, pending_activation requires target+message_id+reason and pairs model with variant.",
 	}
 }
 
@@ -716,6 +716,68 @@ func validatedWorkingContextCommissions(args map[string]interface{}) ([]workingC
 		}
 		if (c.Model == "") != (c.Variant == "") {
 			return nil, fmt.Errorf("%s.model and %s.variant must be supplied together", prefix, prefix)
+		}
+		// Pending recovery intents must be replayable exactly as stored:
+		// require the operation's minimal sufficient envelope and refuse
+		// fields belonging to a different operation.
+		rejectForStatus := func(name, value string) error {
+			if value != "" {
+				return fmt.Errorf("%s.%s is not valid for %s recovery entries", prefix, name, status)
+			}
+			return nil
+		}
+		switch status {
+		case "pending_send":
+			if strings.TrimSpace(c.Target) == "" {
+				return nil, fmt.Errorf("%s.target is required for pending_send recovery entries", prefix)
+			}
+			if strings.TrimSpace(c.Subject) == "" {
+				return nil, fmt.Errorf("%s.subject is required for pending_send recovery entries", prefix)
+			}
+			if strings.TrimSpace(c.Body) == "" && c.Reference == "" {
+				return nil, fmt.Errorf("%s requires a body or reference for pending_send recovery entries", prefix)
+			}
+			for _, f := range []struct{ name, value string }{
+				{"reply_to", c.ReplyTo}, {"message_id", c.MessageID}, {"receipt", c.Receipt},
+				{"reason", c.Reason}, {"model", c.Model}, {"variant", c.Variant},
+			} {
+				if err := rejectForStatus(f.name, f.value); err != nil {
+					return nil, err
+				}
+			}
+		case "pending_reply":
+			if c.ReplyTo == "" {
+				return nil, fmt.Errorf("%s.reply_to is required for pending_reply recovery entries", prefix)
+			}
+			if strings.TrimSpace(c.Body) == "" && c.Reference == "" {
+				return nil, fmt.Errorf("%s requires a body or reference for pending_reply recovery entries", prefix)
+			}
+			for _, f := range []struct{ name, value string }{
+				{"target", c.Target}, {"message_id", c.MessageID}, {"receipt", c.Receipt},
+				{"reason", c.Reason}, {"model", c.Model}, {"variant", c.Variant},
+			} {
+				if err := rejectForStatus(f.name, f.value); err != nil {
+					return nil, err
+				}
+			}
+		case "pending_activation":
+			if strings.TrimSpace(c.Target) == "" {
+				return nil, fmt.Errorf("%s.target is required for pending_activation recovery entries", prefix)
+			}
+			if c.MessageID == "" {
+				return nil, fmt.Errorf("%s.message_id is required for pending_activation recovery entries", prefix)
+			}
+			if strings.TrimSpace(c.Reason) == "" {
+				return nil, fmt.Errorf("%s.reason is required for pending_activation recovery entries", prefix)
+			}
+			for _, f := range []struct{ name, value string }{
+				{"reply_to", c.ReplyTo}, {"receipt", c.Receipt}, {"subject", c.Subject},
+				{"body", c.Body}, {"reference", c.Reference},
+			} {
+				if err := rejectForStatus(f.name, f.value); err != nil {
+					return nil, err
+				}
+			}
 		}
 		if c.MessageID == "" && c.Receipt == "" && c.IdempotencyKey == "" {
 			return nil, fmt.Errorf("%s requires message_id, receipt or idempotency_key", prefix)

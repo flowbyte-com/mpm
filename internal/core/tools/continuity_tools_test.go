@@ -2,6 +2,8 @@ package tools
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -427,4 +429,280 @@ func continuityActivationCount(t *testing.T, dm mpminternal.CoreDB, key string) 
 		t.Fatal(err)
 	}
 	return n
+}
+
+func TestContinuityPendingReplyRecovery(t *testing.T) {
+	dm := newTestDMForTools(t)
+	continuitySeedFixedProject(t, dm)
+
+	incoming := pigeonToolCall(t, dm, "send", map[string]interface{}{
+		"project_id": mpminternal.OmegaWorkingContextProjectID, "sender": "charlie",
+		"recipient": "omega", "subject": "Please reply", "body": "status?",
+		"idempotency_key": "charlie-incoming-1",
+	})
+	if incoming["success"] != true {
+		t.Fatalf("seed incoming message = %+v", incoming)
+	}
+	originalID, _ := incoming["message_id"].(string)
+	if !strings.HasPrefix(originalID, "msg-") {
+		t.Fatalf("incoming message id = %q", originalID)
+	}
+
+	// Durable pre-action intent. The envelope stores reply_to (the gateway
+	// maps that to omega_pigeonhole_reply.message_id), body, reference and
+	// the exact stable idempotency key.
+	intent := map[string]interface{}{
+		"status": "pending_reply", "idempotency_key": "omega-reply-1",
+		"reply_to": originalID, "subject": "Re: Please reply",
+		"body": "on it", "reference": "https://github.com/flowbyte-com/mpm/pull/337",
+	}
+	continuityReplaceContent(t, dm, 0, "wc-reply-intent-1", []map[string]interface{}{intent}, []string{"send reply"})
+	entry := continuityPendingEntry(t, dm, "omega-reply-1")
+	if entry["status"] != "pending_reply" || entry["reply_to"] != originalID {
+		t.Fatalf("pending reply intent = %+v", entry)
+	}
+	if n := continuityMessageCount(t, dm, "omega-reply-1"); n != 0 {
+		t.Fatalf("reply existed before recovery: %d", n)
+	}
+
+	replyParams := map[string]interface{}{
+		"message_id": entry["reply_to"], "sender": "omega",
+		"subject": entry["subject"], "body": entry["body"],
+		"reference": entry["reference"], "idempotency_key": entry["idempotency_key"],
+	}
+	reply1 := pigeonToolCall(t, dm, "reply", replyParams)
+	if reply1["success"] != true || reply1["duplicate"] != false || reply1["reply_to"] != originalID {
+		t.Fatalf("recovery reply = %+v", reply1)
+	}
+	replyID, _ := reply1["message_id"].(string)
+	if !strings.HasPrefix(replyID, "msg-") || replyID == originalID {
+		t.Fatalf("recovery reply id = %q original=%q", replyID, originalID)
+	}
+	if n := continuityMessageCount(t, dm, "omega-reply-1"); n != 1 {
+		t.Fatalf("reply row count after recovery = %d", n)
+	}
+
+	// Lost response: retrying the exact stored envelope/key returns the same
+	// durable message id with duplicate:true and still one row.
+	recovered := pigeonToolCall(t, dm, "reply", replyParams)
+	if recovered["success"] != true || recovered["duplicate"] != true || recovered["message_id"] != replyID || recovered["reply_to"] != originalID {
+		t.Fatalf("lost-response reply retry = %+v", recovered)
+	}
+	if n := continuityMessageCount(t, dm, "omega-reply-1"); n != 1 {
+		t.Fatalf("lost-response reply duplicated row: %d", n)
+	}
+
+	// Conflicting reuse of the recovered key is refused, never a second reply.
+	conflict := map[string]interface{}{}
+	for k, v := range replyParams {
+		conflict[k] = v
+	}
+	conflict["body"] = "changed body"
+	if out := pigeonToolCall(t, dm, "reply", conflict); out["success"] != false || out["reason"] != "pigeonhole_conflict" {
+		t.Fatalf("conflicting reply retry = %+v", out)
+	}
+	if n := continuityMessageCount(t, dm, "omega-reply-1"); n != 1 {
+		t.Fatalf("conflicting reply wrote a row: %d", n)
+	}
+
+	continuityReplaceContent(t, dm, 1, "wc-reply-sent-1", []map[string]interface{}{{
+		"status": "sent", "message_id": replyID, "idempotency_key": "omega-reply-1",
+		"reply_to": originalID,
+	}}, []string{})
+}
+
+func TestContinuityStaleRevokedOrUnprovenIntentCreatesNoFreshAction(t *testing.T) {
+	withdrawProject := func(t *testing.T, dm *mpminternal.DatabaseManager) {
+		t.Helper()
+		if _, err := dm.SQLDB().Exec(
+			`UPDATE projects SET deleted_at = ? WHERE id = ?`,
+			time.Now().Unix(), mpminternal.OmegaWorkingContextProjectID,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("stale_pending_send_withdrawn_project", func(t *testing.T) {
+		dm := newTestDMForTools(t)
+		continuitySeedFixedProject(t, dm)
+		intent := map[string]interface{}{
+			"status": "pending_send", "idempotency_key": "stale-send-1",
+			"target": "alpha", "subject": "GO", "body": "implement",
+		}
+		continuityReplaceContent(t, dm, 0, "wc-stale-send", []map[string]interface{}{intent}, []string{"send"})
+		entry := continuityPendingEntry(t, dm, "stale-send-1")
+		withdrawProject(t, dm)
+		out := pigeonToolCall(t, dm, "send", map[string]interface{}{
+			"project_id": mpminternal.OmegaWorkingContextProjectID, "sender": "omega",
+			"recipient": entry["target"], "subject": entry["subject"], "body": entry["body"],
+			"idempotency_key": entry["idempotency_key"],
+		})
+		if out["success"] != false {
+			t.Fatalf("stale pending send succeeded after project withdrawal: %+v", out)
+		}
+		if n := continuityMessageCount(t, dm, "stale-send-1"); n != 0 {
+			t.Fatalf("stale pending send created %d message row(s)", n)
+		}
+	})
+
+	t.Run("stale_pending_reply_withdrawn_project", func(t *testing.T) {
+		dm := newTestDMForTools(t)
+		continuitySeedFixedProject(t, dm)
+		incoming := pigeonToolCall(t, dm, "send", map[string]interface{}{
+			"project_id": mpminternal.OmegaWorkingContextProjectID, "sender": "charlie",
+			"recipient": "omega", "subject": "Question", "body": "status?",
+			"idempotency_key": "incoming-stale-reply",
+		})
+		originalID, _ := incoming["message_id"].(string)
+		intent := map[string]interface{}{
+			"status": "pending_reply", "idempotency_key": "stale-reply-1",
+			"reply_to": originalID, "body": "reply body",
+		}
+		continuityReplaceContent(t, dm, 0, "wc-stale-reply", []map[string]interface{}{intent}, []string{"reply"})
+		entry := continuityPendingEntry(t, dm, "stale-reply-1")
+		withdrawProject(t, dm)
+		out := pigeonToolCall(t, dm, "reply", map[string]interface{}{
+			"message_id": entry["reply_to"], "sender": "omega",
+			"body": entry["body"], "idempotency_key": entry["idempotency_key"],
+		})
+		if out["success"] != false {
+			t.Fatalf("stale pending reply succeeded after project withdrawal: %+v", out)
+		}
+		if n := continuityMessageCount(t, dm, "stale-reply-1"); n != 0 {
+			t.Fatalf("stale pending reply created %d message row(s)", n)
+		}
+	})
+
+	t.Run("revoked_pending_reply_wrong_original", func(t *testing.T) {
+		dm := newTestDMForTools(t)
+		continuitySeedFixedProject(t, dm)
+		// Original is addressed to alpha, not Omega; a persisted reply intent
+		// cannot retarget it.
+		other := pigeonToolCall(t, dm, "send", map[string]interface{}{
+			"project_id": mpminternal.OmegaWorkingContextProjectID, "sender": "charlie",
+			"recipient": "alpha", "subject": "Not Omega's", "body": "hello",
+			"idempotency_key": "incoming-for-alpha",
+		})
+		originalID, _ := other["message_id"].(string)
+		intent := map[string]interface{}{
+			"status": "pending_reply", "idempotency_key": "revoked-reply-1",
+			"reply_to": originalID, "body": "reply body",
+		}
+		continuityReplaceContent(t, dm, 0, "wc-revoked-reply", []map[string]interface{}{intent}, []string{"reply"})
+		entry := continuityPendingEntry(t, dm, "revoked-reply-1")
+		out := pigeonToolCall(t, dm, "reply", map[string]interface{}{
+			"message_id": entry["reply_to"], "sender": "omega",
+			"body": entry["body"], "idempotency_key": entry["idempotency_key"],
+		})
+		if out["success"] != false {
+			t.Fatalf("pending reply against another address succeeded: %+v", out)
+		}
+		if n := continuityMessageCount(t, dm, "revoked-reply-1"); n != 0 {
+			t.Fatalf("revoked pending reply created %d message row(s)", n)
+		}
+	})
+
+	t.Run("stale_pending_activation_consumed_provenance", func(t *testing.T) {
+		setActivationTestPolicy(t)
+		dm := newTestDMForTools(t)
+		continuitySeedFixedProject(t, dm)
+		trigger := pigeonToolCall(t, dm, "send", map[string]interface{}{
+			"project_id": mpminternal.OmegaWorkingContextProjectID, "sender": "omega",
+			"recipient": "charlie", "subject": "activation trigger", "body": "review",
+			"idempotency_key": "trigger-consumed-1",
+		})
+		messageID, _ := trigger["message_id"].(string)
+		intent := map[string]interface{}{
+			"status": "pending_activation", "idempotency_key": "stale-activation-1",
+			"target": "charlie", "message_id": messageID, "reason": "review",
+		}
+		continuityReplaceContent(t, dm, 0, "wc-stale-activation", []map[string]interface{}{intent}, []string{"activate"})
+		entry := continuityPendingEntry(t, dm, "stale-activation-1")
+		// The pending provenance message is consumed before recovery, so the
+		// stale intent no longer has current authority to activate.
+		if out := pigeonToolCall(t, dm, "read", map[string]interface{}{
+			"message_id": messageID, "address": "charlie",
+		}); out["success"] != true {
+			t.Fatalf("consume provenance = %+v", out)
+		}
+		out := activationCall(t, dm, "request", map[string]interface{}{
+			"project_id": mpminternal.OmegaWorkingContextProjectID,
+			"target":     entry["target"], "message_id": entry["message_id"],
+			"reason": entry["reason"], "idempotency_key": entry["idempotency_key"],
+		})
+		if out["success"] != false {
+			t.Fatalf("stale activation intent succeeded after provenance consumed: %+v", out)
+		}
+		if n := continuityActivationCount(t, dm, "stale-activation-1"); n != 0 {
+			t.Fatalf("stale activation created %d activation row(s)", n)
+		}
+	})
+
+	t.Run("revoked_pending_activation_target_and_selection", func(t *testing.T) {
+		cfgPath := setActivationTestPolicy(t)
+		dm := newTestDMForTools(t)
+		continuitySeedFixedProject(t, dm)
+		trigger := pigeonToolCall(t, dm, "send", map[string]interface{}{
+			"project_id": mpminternal.OmegaWorkingContextProjectID, "sender": "omega",
+			"recipient": "charlie", "subject": "activation trigger", "body": "review",
+			"idempotency_key": "trigger-revoked-1",
+		})
+		messageID, _ := trigger["message_id"].(string)
+		intent := map[string]interface{}{
+			"status": "pending_activation", "idempotency_key": "revoked-activation-1",
+			"target": "charlie", "message_id": messageID, "reason": "review",
+			"model": "test/model", "variant": "max",
+		}
+		continuityReplaceContent(t, dm, 0, "wc-revoked-activation", []map[string]interface{}{intent}, []string{"activate"})
+		entry := continuityPendingEntry(t, dm, "revoked-activation-1")
+		// Operator revokes charlie's approved target and the max variant after
+		// the intent was persisted.
+		revokedPolicy := `{"targets":{"alpha":{"workspace":"` + filepath.Dir(cfgPath) + `","agent":"build","timeout_seconds":30,"approved_choices":[{"model":"test/model","variant":"default","default":true}]}}}`
+		if err := os.WriteFile(cfgPath, []byte(revokedPolicy), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		reqParams := map[string]interface{}{
+			"project_id": mpminternal.OmegaWorkingContextProjectID,
+			"target":     entry["target"], "message_id": entry["message_id"],
+			"reason": entry["reason"], "idempotency_key": entry["idempotency_key"],
+			"model": entry["model"], "variant": entry["variant"],
+		}
+		if out := activationCall(t, dm, "request", reqParams); out["success"] != false {
+			t.Fatalf("revoked activation target/selection succeeded: %+v", out)
+		}
+		if n := continuityActivationCount(t, dm, "revoked-activation-1"); n != 0 {
+			t.Fatalf("revoked activation created %d activation row(s)", n)
+		}
+	})
+
+	t.Run("unproven_pending_activation_policy_unavailable", func(t *testing.T) {
+		setActivationTestPolicy(t)
+		dm := newTestDMForTools(t)
+		continuitySeedFixedProject(t, dm)
+		trigger := pigeonToolCall(t, dm, "send", map[string]interface{}{
+			"project_id": mpminternal.OmegaWorkingContextProjectID, "sender": "omega",
+			"recipient": "charlie", "subject": "activation trigger", "body": "review",
+			"idempotency_key": "trigger-unproven-1",
+		})
+		messageID, _ := trigger["message_id"].(string)
+		intent := map[string]interface{}{
+			"status": "pending_activation", "idempotency_key": "unproven-activation-1",
+			"target": "charlie", "message_id": messageID, "reason": "review",
+		}
+		continuityReplaceContent(t, dm, 0, "wc-unproven-activation", []map[string]interface{}{intent}, []string{"activate"})
+		entry := continuityPendingEntry(t, dm, "unproven-activation-1")
+		// Operator authority becomes unreadable/unproven after the intent.
+		t.Setenv("MPM_ACTIVATION_LAUNCH_CONFIG", filepath.Join(t.TempDir(), "missing-policy.json"))
+		out := activationCall(t, dm, "request", map[string]interface{}{
+			"project_id": mpminternal.OmegaWorkingContextProjectID,
+			"target":     entry["target"], "message_id": entry["message_id"],
+			"reason": entry["reason"], "idempotency_key": entry["idempotency_key"],
+		})
+		if out["success"] != false {
+			t.Fatalf("activation intent succeeded without proven policy: %+v", out)
+		}
+		if n := continuityActivationCount(t, dm, "unproven-activation-1"); n != 0 {
+			t.Fatalf("unproven activation created %d activation row(s)", n)
+		}
+	})
 }

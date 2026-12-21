@@ -3,8 +3,10 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -41,12 +43,23 @@ func (f *workingContextFakeBackend) count() int {
 
 func workingContextServer(t *testing.T, be *workingContextFakeBackend) (*Server, string) {
 	t.Helper()
+	return workingContextServerWithOps(t, be, []string{"omega_working_context_read", "omega_working_context_replace"})
+}
+
+func workingContextServerWithOps(t *testing.T, be *workingContextFakeBackend, ops []string) (*Server, string) {
+	t.Helper()
+	return workingContextServerWithOpsAndMutate(t, be, ops, nil)
+}
+
+func workingContextServerWithOpsAndMutate(t *testing.T, be *workingContextFakeBackend, ops []string, mutate func(*config.Config)) (*Server, string) {
+	t.Helper()
 	root := t.TempDir()
 	auditPath := filepath.Join(root, "audit.log")
 	cfg := &config.Config{
-		Mode:       config.ModeSyntheticPilot,
-		Identity:   config.Identity{AgentID: "omega", ProjectID: "cpj-f2fe1ca0fc4475d6", Address: "omega"},
-		Operations: []string{"omega_working_context_read", "omega_working_context_replace"},
+		Mode:           config.ModeSyntheticPilot,
+		Identity:       config.Identity{AgentID: "omega", ProjectID: "cpj-f2fe1ca0fc4475d6", Address: "omega"},
+		Operations:     ops,
+		Correspondence: config.Correspondence{AllowedRecipients: []string{"charlie", "alpha"}},
 		Limits: config.Limits{
 			MaxQueryChars: 300, DefaultLimit: 10, MaxLimit: 25,
 			MaxRequestBytes: 8192, MaxResponseBytes: 32768,
@@ -58,6 +71,9 @@ func workingContextServer(t *testing.T, be *workingContextFakeBackend) (*Server,
 			SessionID: "gw-wc-test",
 		},
 		Isolation: config.Isolation{Backend: "bubblewrap"},
+	}
+	if mutate != nil {
+		mutate(cfg)
 	}
 	log, err := audit.Open(auditPath)
 	if err != nil {
@@ -335,5 +351,168 @@ func TestWorkingContextAuditOutcomesAllowlisted(t *testing.T) {
 	}
 	if got := outcomeFor("omega_working_context_replace", true); got != audit.OutcomeWorkingContextReplaced {
 		t.Fatalf("replace outcome = %q", got)
+	}
+}
+
+func TestMutatingBackendFailureIsUnknownOutcomeNotRefusal(t *testing.T) {
+	be := &workingContextFakeBackend{fn: func(_ context.Context, _ policy.BackendCall) (interface{}, error) {
+		return nil, errors.New("simulated transport loss after dispatch")
+	}}
+	s, auditPath := workingContextServerWithOps(t, be, []string{
+		"omega_working_context_read", "omega_working_context_replace",
+		"omega_pigeonhole_send", "omega_pigeonhole_reply", "omega_activation_request",
+	})
+
+	replaceArgs := map[string]interface{}{
+		"expected_revision": float64(0), "idempotency_key": "wc-unknown-1",
+		"objective": "objective",
+	}
+	cases := []struct {
+		op   string
+		args map[string]interface{}
+	}{
+		{"omega_working_context_replace", replaceArgs},
+		{"omega_pigeonhole_send", map[string]interface{}{
+			"recipient": "charlie", "subject": "s", "body": "b", "idempotency_key": "send-unknown-1",
+		}},
+		{"omega_pigeonhole_reply", map[string]interface{}{
+			"message_id": "msg-0123456789abcdef", "body": "b", "idempotency_key": "reply-unknown-1",
+		}},
+		{"omega_activation_request", map[string]interface{}{
+			"message_id": "msg-0123456789abcdef", "target": "charlie", "reason": "review", "idempotency_key": "act-unknown-1",
+		}},
+	}
+	for _, tc := range cases {
+		res := workingContextCall(t, s, tc.op, tc.args)
+		if !res.IsError {
+			t.Fatalf("%s: backend error not reported as error", tc.op)
+		}
+		text := strings.ToLower(workingContextResultText(res))
+		if !strings.Contains(text, "unknown") || !strings.Contains(text, "same idempotency_key") || !strings.Contains(text, "never a new key") {
+			t.Errorf("%s: mutating transport failure not surfaced as unknown-outcome exact-key retry: %q", tc.op, text)
+		}
+		if strings.Contains(text, "request refused") {
+			t.Errorf("%s: mutating transport failure mis-surfaced as confirmed refusal: %q", tc.op, text)
+		}
+		entries := workingContextAuditEntries(t, auditPath)
+		last := entries[len(entries)-1]
+		if last.OK || last.Error != audit.CategoryBackendOutcomeUnknown || last.Outcome != "" {
+			t.Errorf("%s: unknown-outcome audit = %+v", tc.op, last)
+		}
+	}
+
+	// A read-only backend error stays a bounded unavailable refusal.
+	readRes := workingContextCall(t, s, "omega_working_context_read", map[string]interface{}{})
+	readText := strings.ToLower(workingContextResultText(readRes))
+	if !readRes.IsError || !strings.Contains(readText, "backend unavailable: request refused") || strings.Contains(readText, "unknown") {
+		t.Fatalf("read backend error = %q", readText)
+	}
+	entries := workingContextAuditEntries(t, auditPath)
+	last := entries[len(entries)-1]
+	if last.OK || last.Error != audit.CategoryBackendUnavailable || last.Outcome != "" {
+		t.Fatalf("read backend failure audit = %+v", last)
+	}
+}
+
+func TestPendingReplyRecoveryGatewayMappingKeepsExactEnvelope(t *testing.T) {
+	const replyID = "msg-0123456789abcdef"
+	var replyCalls []policy.BackendCall
+	be := &workingContextFakeBackend{}
+	be.fn = func(_ context.Context, call policy.BackendCall) (interface{}, error) {
+		switch call.Action {
+		case "replace":
+			return mcp.NewToolResultText(`{"success":true,"duplicate":false,"checkpoint_id":"ck-0123456789abcdef"}`), nil
+		case "reply":
+			replyCalls = append(replyCalls, call)
+			dup := len(replyCalls) > 1
+			return mcp.NewToolResultText(`{"success":true,"duplicate":` + strconv.FormatBool(dup) + `,"message_id":"` + replyID + `","reply_to":"msg-1111111111111111"}`), nil
+		default:
+			return mcp.NewToolResultText(`{"success":false}`), nil
+		}
+	}
+	s, _ := workingContextServerWithOps(t, be, []string{
+		"omega_working_context_replace", "omega_pigeonhole_reply",
+	})
+	replaceArgs := map[string]interface{}{
+		"expected_revision": float64(0), "idempotency_key": "wc-pending-reply",
+		"objective": "reply recovery",
+		"active_commissions": []interface{}{map[string]interface{}{
+			"status": "pending_reply", "idempotency_key": "reply-gw-1",
+			"reply_to": "msg-1111111111111111", "subject": "Re: status",
+			"body": "reply body", "reference": "https://github.com/flowbyte-com/mpm/pull/337",
+		}},
+	}
+	if res := workingContextCall(t, s, "omega_working_context_replace", replaceArgs); res.IsError {
+		t.Fatalf("pending_reply replace refused: %s", workingContextResultText(res))
+	}
+	replyArgs := map[string]interface{}{
+		"message_id": "msg-1111111111111111", "subject": "Re: status",
+		"body": "reply body", "reference": "https://github.com/flowbyte-com/mpm/pull/337",
+		"idempotency_key": "reply-gw-1",
+	}
+	first := workingContextCall(t, s, "omega_pigeonhole_reply", replyArgs)
+	if first.IsError {
+		t.Fatalf("first reply refused: %s", workingContextResultText(first))
+	}
+	retry := workingContextCall(t, s, "omega_pigeonhole_reply", replyArgs)
+	if retry.IsError {
+		t.Fatalf("exact-key retry refused: %s", workingContextResultText(retry))
+	}
+	if len(replyCalls) != 2 {
+		t.Fatalf("reply backend calls = %d, want 2", len(replyCalls))
+	}
+	for i, call := range replyCalls {
+		if call.Tool != "mpm_pigeonhole" || call.Action != "reply" ||
+			call.Params["message_id"] != "msg-1111111111111111" ||
+			call.Params["subject"] != "Re: status" ||
+			call.Params["body"] != "reply body" ||
+			call.Params["reference"] != "https://github.com/flowbyte-com/mpm/pull/337" ||
+			call.Params["idempotency_key"] != "reply-gw-1" ||
+			call.Params["sender"] != "omega" {
+			t.Fatalf("reply backend call %d = %+v", i, call)
+		}
+	}
+	retryText := workingContextResultText(retry)
+	if !strings.Contains(retryText, `duplicate\":true`) ||
+		!strings.Contains(retryText, replyID) {
+		t.Fatalf("exact-key retry result = %s", retryText)
+	}
+}
+
+func TestRecoveryReplayBlockedByRevokedAuthorityReachesNoBackend(t *testing.T) {
+	be := &workingContextFakeBackend{fn: func(_ context.Context, _ policy.BackendCall) (interface{}, error) {
+		return mcp.NewToolResultText(`{"success":true}`), nil
+	}}
+	s, auditPath := workingContextServerWithOpsAndMutate(t, be, []string{
+		"omega_pigeonhole_send", "omega_activation_request",
+	}, func(c *config.Config) {
+		// Operator revokes the trusted recipient/target allowlist after the
+		// pending intent was persisted.
+		c.Correspondence.AllowedRecipients = nil
+	})
+	sendRes := workingContextCall(t, s, "omega_pigeonhole_send", map[string]interface{}{
+		"recipient": "alpha", "subject": "GO", "body": "implement #336", "idempotency_key": "pending-send-1",
+	})
+	if !sendRes.IsError {
+		t.Fatal("replay send with revoked allowlist was accepted")
+	}
+	actRes := workingContextCall(t, s, "omega_activation_request", map[string]interface{}{
+		"message_id": "msg-0123456789abcdef", "target": "charlie",
+		"reason": "review", "idempotency_key": "pending-activation-1",
+	})
+	if !actRes.IsError {
+		t.Fatal("replay activation with revoked allowlist was accepted")
+	}
+	if be.count() != 0 {
+		t.Fatalf("revoked recovery reached backend %d time(s)", be.count())
+	}
+	entries := workingContextAuditEntries(t, auditPath)
+	if len(entries) != 2 {
+		t.Fatalf("audit entries = %d, want 2", len(entries))
+	}
+	for i, entry := range entries {
+		if entry.OK || entry.Error != audit.CategoryValidationFailed || entry.Outcome != "" {
+			t.Fatalf("audit entry %d = %+v", i, entry)
+		}
 	}
 }

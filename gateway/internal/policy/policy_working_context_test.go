@@ -171,6 +171,57 @@ func TestWorkingContextReplaceRefusals(t *testing.T) {
 		{"pending commission missing key", mutate(func(a map[string]interface{}) {
 			a["active_commissions"] = []interface{}{map[string]interface{}{"status": "pending_send", "target": "alpha"}}
 		})},
+		{"pending send missing target", mutate(func(a map[string]interface{}) {
+			a["active_commissions"] = []interface{}{map[string]interface{}{"status": "pending_send", "idempotency_key": "k", "subject": "s", "body": "b"}}
+		})},
+		{"pending send missing subject", mutate(func(a map[string]interface{}) {
+			a["active_commissions"] = []interface{}{map[string]interface{}{"status": "pending_send", "idempotency_key": "k", "target": "alpha", "body": "b"}}
+		})},
+		{"pending send missing content", mutate(func(a map[string]interface{}) {
+			a["active_commissions"] = []interface{}{map[string]interface{}{"status": "pending_send", "idempotency_key": "k", "target": "alpha", "subject": "s"}}
+		})},
+		{"pending send contradictory reply_to", mutate(func(a map[string]interface{}) {
+			a["active_commissions"] = []interface{}{map[string]interface{}{"status": "pending_send", "idempotency_key": "k", "target": "alpha", "subject": "s", "body": "b", "reply_to": "msg-0123456789abcdef"}}
+		})},
+		{"pending send contradictory message_id", mutate(func(a map[string]interface{}) {
+			a["active_commissions"] = []interface{}{map[string]interface{}{"status": "pending_send", "idempotency_key": "k", "target": "alpha", "subject": "s", "body": "b", "message_id": "msg-0123456789abcdef"}}
+		})},
+		{"pending reply missing reply_to", mutate(func(a map[string]interface{}) {
+			a["active_commissions"] = []interface{}{map[string]interface{}{"status": "pending_reply", "idempotency_key": "k", "body": "b"}}
+		})},
+		{"pending reply missing content", mutate(func(a map[string]interface{}) {
+			a["active_commissions"] = []interface{}{map[string]interface{}{"status": "pending_reply", "idempotency_key": "k", "reply_to": "msg-0123456789abcdef"}}
+		})},
+		{"pending reply contradictory target", mutate(func(a map[string]interface{}) {
+			a["active_commissions"] = []interface{}{map[string]interface{}{"status": "pending_reply", "idempotency_key": "k", "reply_to": "msg-0123456789abcdef", "body": "b", "target": "alpha"}}
+		})},
+		{"pending reply contradictory message_id", mutate(func(a map[string]interface{}) {
+			a["active_commissions"] = []interface{}{map[string]interface{}{"status": "pending_reply", "idempotency_key": "k", "reply_to": "msg-0123456789abcdef", "message_id": "msg-0123456789abcdef", "body": "b"}}
+		})},
+		{"pending activation missing target", mutate(func(a map[string]interface{}) {
+			a["active_commissions"] = []interface{}{map[string]interface{}{"status": "pending_activation", "idempotency_key": "k", "message_id": "msg-0123456789abcdef", "reason": "r"}}
+		})},
+		{"pending activation missing message_id", mutate(func(a map[string]interface{}) {
+			a["active_commissions"] = []interface{}{map[string]interface{}{"status": "pending_activation", "idempotency_key": "k", "target": "charlie", "reason": "r"}}
+		})},
+		{"pending activation missing reason", mutate(func(a map[string]interface{}) {
+			a["active_commissions"] = []interface{}{map[string]interface{}{"status": "pending_activation", "idempotency_key": "k", "target": "charlie", "message_id": "msg-0123456789abcdef"}}
+		})},
+		{"pending activation contradictory subject", mutate(func(a map[string]interface{}) {
+			a["active_commissions"] = []interface{}{map[string]interface{}{"status": "pending_activation", "idempotency_key": "k", "target": "charlie", "message_id": "msg-0123456789abcdef", "reason": "r", "subject": "s"}}
+		})},
+		{"pending activation contradictory reply_to", mutate(func(a map[string]interface{}) {
+			a["active_commissions"] = []interface{}{map[string]interface{}{"status": "pending_activation", "idempotency_key": "k", "target": "charlie", "message_id": "msg-0123456789abcdef", "reason": "r", "reply_to": "msg-0123456789abcdef"}}
+		})},
+		{"pending activation variant without model", mutate(func(a map[string]interface{}) {
+			a["active_commissions"] = []interface{}{map[string]interface{}{"status": "pending_activation", "idempotency_key": "k", "target": "charlie", "message_id": "msg-0123456789abcdef", "reason": "r", "variant": "max"}}
+		})},
+		{"commission invalid UTF-8 reference", mutate(func(a map[string]interface{}) {
+			a["active_commissions"] = []interface{}{map[string]interface{}{"status": "sent", "message_id": "msg-0123456789abcdef", "reference": "https://example.com/\xff"}}
+		})},
+		{"commission invalid UTF-8 body", mutate(func(a map[string]interface{}) {
+			a["active_commissions"] = []interface{}{map[string]interface{}{"status": "sent", "message_id": "msg-0123456789abcdef", "body": "bad\xffbody"}}
+		})},
 		{"commission missing identifiers", mutate(func(a map[string]interface{}) {
 			a["active_commissions"] = []interface{}{map[string]interface{}{"status": "done"}}
 		})},
@@ -253,5 +304,82 @@ func TestWorkingContextReplaceRefusals(t *testing.T) {
 		if _, err := ValidateAndTranslate("omega_working_context_replace", base(), drifted); err == nil {
 			t.Error("replace accepted under drifted fixed identity")
 		}
+	}
+}
+
+func TestWorkingContextPendingEnvelopesAndReplyMapping(t *testing.T) {
+	cfg := workingContextPolicyConfig()
+	args := workingContextValidArgs()
+	args["active_commissions"] = []interface{}{
+		map[string]interface{}{
+			"status": "pending_reply", "idempotency_key": "reply-key-1",
+			"reply_to": "msg-0123456789abcdef", "subject": "Re: GO",
+			"body": "reply body", "reference": "https://github.com/flowbyte-com/mpm/pull/337",
+		},
+		map[string]interface{}{
+			"status": "pending_activation", "idempotency_key": "act-key-1",
+			"target": "charlie", "message_id": "msg-0123456789abcdef",
+			"reason": "independent review", "model": "test/model", "variant": "max",
+		},
+	}
+	call, err := ValidateAndTranslate("omega_working_context_replace", args, cfg)
+	if err != nil {
+		t.Fatalf("valid pending reply/activation envelopes refused: %v", err)
+	}
+	commissions, ok := call.Params["active_commissions"].([]workingContextCommissionDoc)
+	if !ok || len(commissions) != 2 {
+		t.Fatalf("commissions = %#v", call.Params["active_commissions"])
+	}
+	replyEntry := commissions[0]
+	if replyEntry.Status != "pending_reply" || replyEntry.ReplyTo != "msg-0123456789abcdef" || replyEntry.IdempotencyKey != "reply-key-1" {
+		t.Fatalf("pending_reply envelope = %+v", replyEntry)
+	}
+	// Recover the reply through the actual gateway mapping: the stored
+	// reply_to becomes the backend reply message_id while the exact stored
+	// body/reference/subject/key are preserved for idempotent retry.
+	replyArgs := map[string]interface{}{
+		"message_id": replyEntry.ReplyTo, "subject": replyEntry.Subject,
+		"body": replyEntry.Body, "reference": replyEntry.Reference,
+		"idempotency_key": replyEntry.IdempotencyKey,
+	}
+	replyCall, err := ValidateAndTranslate("omega_pigeonhole_reply", replyArgs, cfg)
+	if err != nil {
+		t.Fatalf("pending_reply envelope did not map to reply: %v", err)
+	}
+	if replyCall.Tool != "mpm_pigeonhole" || replyCall.Action != "reply" {
+		t.Fatalf("reply mapping = %+v", replyCall)
+	}
+	if replyCall.Params["message_id"] != "msg-0123456789abcdef" ||
+		replyCall.Params["body"] != "reply body" ||
+		replyCall.Params["reference"] != "https://github.com/flowbyte-com/mpm/pull/337" ||
+		replyCall.Params["idempotency_key"] != "reply-key-1" ||
+		replyCall.Params["sender"] != "omega" {
+		t.Fatalf("reply params = %+v", replyCall.Params)
+	}
+
+	actEntry := commissions[1]
+	actArgs := map[string]interface{}{
+		"target": actEntry.Target, "message_id": actEntry.MessageID,
+		"reason": actEntry.Reason, "model": actEntry.Model,
+		"variant": actEntry.Variant, "idempotency_key": actEntry.IdempotencyKey,
+	}
+	if _, err := ValidateAndTranslate("omega_activation_request", actArgs, cfg); err != nil {
+		t.Fatalf("pending_activation envelope did not map to activation request: %v", err)
+	}
+
+	// Revoked live authority blocks recovery mapping: a target removed from
+	// the trusted recipient allowlist cannot be reached by either a pending
+	// send or a pending activation.
+	revoked := workingContextPolicyConfig()
+	revoked.Correspondence.AllowedRecipients = nil
+	sendArgs := map[string]interface{}{
+		"recipient": "alpha", "subject": "GO", "body": "implement #336", "idempotency_key": "commission-1",
+	}
+	if _, err := ValidateAndTranslate("omega_pigeonhole_send", sendArgs, revoked); err == nil {
+		t.Fatal("pending send mapped with revoked recipient allowlist")
+	}
+	actArgs["target"] = "charlie"
+	if _, err := ValidateAndTranslate("omega_activation_request", actArgs, revoked); err == nil {
+		t.Fatal("pending activation mapped with revoked target allowlist")
 	}
 }

@@ -176,11 +176,22 @@ func (s *Server) handle(op string) server.ToolHandlerFunc {
 		res, err := s.be.Call(ctx, call)
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			// Cancellation recognised at any point wins over a late backend
-			// result: no knowledge is delivered.
+			// result: no knowledge is delivered. For a mutating operation the
+			// call may already have committed, so the outcome is unknown, not
+			// a confirmed refusal.
+			if mutatingOperation(op) {
+				return s.finish(transport, reqID, op, call.Tool, call.Action,
+					audit.CategoryBackendOutcomeUnknown, false, start, len(rawArgs), 0, "",
+					"request cancelled after dispatch: outcome unknown; retry the exact same request with the same idempotency_key; do not mint a new key", "")
+			}
 			return s.finish(transport, reqID, op, call.Tool, call.Action,
 				audit.CategoryRefused, false, start, len(rawArgs), 0, "", "request cancelled", "")
 		}
 		if err != nil {
+			if mutatingOperation(op) {
+				return s.finish(transport, reqID, op, call.Tool, call.Action, audit.CategoryBackendOutcomeUnknown,
+					false, start, len(rawArgs), 0, "", "backend result unknown: the operation may have committed; retry the exact same request with the same idempotency_key, never a new key", "")
+			}
 			return s.finish(transport, reqID, op, call.Tool, call.Action, audit.CategoryBackendUnavailable,
 				false, start, len(rawArgs), 0, "", "backend unavailable: request refused", "")
 		}
@@ -295,6 +306,18 @@ func safeRemoteBashReason(reason string) string {
 }
 
 var correspondenceMessageIDPattern = regexp.MustCompile(`^msg-[0-9a-f]{16}$`)
+
+// mutatingOperation reports whether a backend call can create a durable side
+// effect. A transport/backend error or post-dispatch cancellation on such a
+// call leaves the outcome unknown: the commit may already have happened.
+func mutatingOperation(op string) bool {
+	switch op {
+	case "omega_pigeonhole_send", "omega_pigeonhole_reply", "omega_activation_request",
+		"omega_working_context_replace":
+		return true
+	}
+	return false
+}
 
 // backendEnvelopeFailed detects a backend tool that returned a structured
 // success:false envelope. A mutation must never be reported as delivered when

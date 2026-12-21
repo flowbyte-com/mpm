@@ -369,3 +369,74 @@ func TestWorkingContextInjectedFailureRollsBackCheckpointAndThread(t *testing.T)
 		t.Fatal("retry did not leave exactly one thread/checkpoint")
 	}
 }
+
+func TestWorkingContextPendingEnvelopeValidation(t *testing.T) {
+	valid := map[string]WorkingContextCommission{
+		"pending_send": {
+			Status: "pending_send", IdempotencyKey: "k", Target: "alpha",
+			Subject: "GO", Body: "implement",
+		},
+		"pending_reply": {
+			Status: "pending_reply", IdempotencyKey: "k", ReplyTo: "msg-0123456789abcdef",
+			Body: "reply body",
+		},
+		"pending_activation": {
+			Status: "pending_activation", IdempotencyKey: "k", Target: "charlie",
+			MessageID: "msg-0123456789abcdef", Reason: "review",
+			Model: "test/model", Variant: "max",
+		},
+	}
+	for name, commission := range valid {
+		content := workingContextBaseContent("valid " + name)
+		content.ActiveCommissions = []WorkingContextCommission{commission}
+		if err := ValidateWorkingContextContent(&content); err != nil {
+			t.Errorf("valid %s envelope refused: %v", name, err)
+		}
+	}
+
+	invalid := []struct {
+		name       string
+		commission WorkingContextCommission
+	}{
+		{"pending_send missing target", WorkingContextCommission{Status: "pending_send", IdempotencyKey: "k", Subject: "s", Body: "b"}},
+		{"pending_send missing subject", WorkingContextCommission{Status: "pending_send", IdempotencyKey: "k", Target: "alpha", Body: "b"}},
+		{"pending_send missing content", WorkingContextCommission{Status: "pending_send", IdempotencyKey: "k", Target: "alpha", Subject: "s"}},
+		{"pending_send only key", WorkingContextCommission{Status: "pending_send", IdempotencyKey: "only-key"}},
+		{"pending_send contradictory reply_to", WorkingContextCommission{Status: "pending_send", IdempotencyKey: "k", Target: "alpha", Subject: "s", Body: "b", ReplyTo: "msg-0123456789abcdef"}},
+		{"pending_send contradictory message_id", WorkingContextCommission{Status: "pending_send", IdempotencyKey: "k", Target: "alpha", Subject: "s", Body: "b", MessageID: "msg-0123456789abcdef"}},
+		{"pending_send contradictory receipt", WorkingContextCommission{Status: "pending_send", IdempotencyKey: "k", Target: "alpha", Subject: "s", Body: "b", Receipt: "req-0123456789abcdef"}},
+		{"pending_send contradictory reason", WorkingContextCommission{Status: "pending_send", IdempotencyKey: "k", Target: "alpha", Subject: "s", Body: "b", Reason: "r"}},
+		{"pending_send contradictory model pair", WorkingContextCommission{Status: "pending_send", IdempotencyKey: "k", Target: "alpha", Subject: "s", Body: "b", Model: "test/model", Variant: "max"}},
+		{"pending_reply missing reply_to", WorkingContextCommission{Status: "pending_reply", IdempotencyKey: "k", Body: "b"}},
+		{"pending_reply missing content", WorkingContextCommission{Status: "pending_reply", IdempotencyKey: "k", ReplyTo: "msg-0123456789abcdef"}},
+		{"pending_reply only key", WorkingContextCommission{Status: "pending_reply", IdempotencyKey: "only-key"}},
+		{"pending_reply contradictory target", WorkingContextCommission{Status: "pending_reply", IdempotencyKey: "k", ReplyTo: "msg-0123456789abcdef", Body: "b", Target: "alpha"}},
+		{"pending_reply contradictory message_id", WorkingContextCommission{Status: "pending_reply", IdempotencyKey: "k", ReplyTo: "msg-0123456789abcdef", MessageID: "msg-0123456789abcdef", Body: "b"}},
+		{"pending_reply contradictory reason", WorkingContextCommission{Status: "pending_reply", IdempotencyKey: "k", ReplyTo: "msg-0123456789abcdef", Body: "b", Reason: "r"}},
+		{"pending_activation missing target", WorkingContextCommission{Status: "pending_activation", IdempotencyKey: "k", MessageID: "msg-0123456789abcdef", Reason: "r"}},
+		{"pending_activation missing message_id", WorkingContextCommission{Status: "pending_activation", IdempotencyKey: "k", Target: "charlie", Reason: "r"}},
+		{"pending_activation missing reason", WorkingContextCommission{Status: "pending_activation", IdempotencyKey: "k", Target: "charlie", MessageID: "msg-0123456789abcdef"}},
+		{"pending_activation only key", WorkingContextCommission{Status: "pending_activation", IdempotencyKey: "only-key"}},
+		{"pending_activation contradictory reply_to", WorkingContextCommission{Status: "pending_activation", IdempotencyKey: "k", Target: "charlie", MessageID: "msg-0123456789abcdef", Reason: "r", ReplyTo: "msg-0123456789abcdef"}},
+		{"pending_activation contradictory subject", WorkingContextCommission{Status: "pending_activation", IdempotencyKey: "k", Target: "charlie", MessageID: "msg-0123456789abcdef", Reason: "r", Subject: "s"}},
+		{"pending_activation contradictory reference", WorkingContextCommission{Status: "pending_activation", IdempotencyKey: "k", Target: "charlie", MessageID: "msg-0123456789abcdef", Reason: "r", Reference: "https://example.com/ref"}},
+		{"pending_activation model without variant", WorkingContextCommission{Status: "pending_activation", IdempotencyKey: "k", Target: "charlie", MessageID: "msg-0123456789abcdef", Reason: "r", Model: "test/model"}},
+		{"pending_activation variant without model", WorkingContextCommission{Status: "pending_activation", IdempotencyKey: "k", Target: "charlie", MessageID: "msg-0123456789abcdef", Reason: "r", Variant: "max"}},
+		{"invalid UTF-8 reference", WorkingContextCommission{Status: "pending_send", IdempotencyKey: "k", Target: "alpha", Subject: "s", Reference: "https://example.com/\xff"}},
+		{"invalid UTF-8 body", WorkingContextCommission{Status: "pending_send", IdempotencyKey: "k", Target: "alpha", Subject: "s", Body: "bad\xffbody"}},
+		{"whitespace body without reference", WorkingContextCommission{Status: "pending_send", IdempotencyKey: "k", Target: "alpha", Subject: "s", Body: "   "}},
+	}
+	for _, tc := range invalid {
+		content := workingContextBaseContent(tc.name)
+		content.ActiveCommissions = []WorkingContextCommission{tc.commission}
+		err := ValidateWorkingContextContent(&content)
+		if err == nil {
+			t.Errorf("%s: malformed pending envelope accepted", tc.name)
+			continue
+		}
+		var we *WorkingContextError
+		if !errors.As(err, &we) || we.Code != "invalid_input" {
+			t.Errorf("%s: error = %#v, want invalid_input", tc.name, err)
+		}
+	}
+}

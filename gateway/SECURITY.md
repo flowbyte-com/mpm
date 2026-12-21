@@ -65,7 +65,10 @@ is append-only over existing Stage-1 continuity history and uses required
 `expected_revision` CAS plus retry-safe idempotency; working context is
 informational and never authority. Audit records only metadata outcomes
 (`working_context_read` / `working_context_replaced`) and never context
-content, objective, body, references, keys or checkpoint ids.
+content, objective, body, references, keys or checkpoint ids. A mutating
+transport/backend failure or post-dispatch cancellation is recorded as
+`backend_outcome_unknown` and surfaced as an unknown outcome requiring
+exact-key retry, distinct from a confirmed refusal.
 
 ## Restricted remote Bash (issue #327, hardened by #330)
 
