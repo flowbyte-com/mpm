@@ -13,23 +13,24 @@ import (
 const activationToolProject = "cpj-bbbbbbbbbbbbbbbb"
 
 // setActivationTestPolicy installs a disposable strict launch config with
-// approved model+variant choices/defaults for both narrow targets and points
-// the activation policy loader at it.
+// approved model+variant choices/defaults for alpha and charlie on separate
+// worktree paths and points the activation policy loader at it.
 func setActivationTestPolicy(t *testing.T) string {
 	t.Helper()
-	ws := t.TempDir()
+	alphaWorkspace := t.TempDir()
+	charlieWorkspace := t.TempDir()
 	cfgPath := filepath.Join(t.TempDir(), "activation-launch.json")
 	body := `{
   "targets": {
     "alpha": {
-      "workspace": "` + ws + `", "agent": "build", "timeout_seconds": 30,
+      "workspace": "` + alphaWorkspace + `", "agent": "build", "timeout_seconds": 30,
       "approved_choices": [
         {"model":"test/model","variant":"default","default":true},
         {"model":"test/model","variant":"max"}
       ]
     },
     "charlie": {
-      "workspace": "` + ws + `", "agent": "build", "timeout_seconds": 30,
+      "workspace": "` + charlieWorkspace + `", "agent": "build", "timeout_seconds": 30,
       "approved_choices": [
         {"model":"test/model","variant":"default","default":true},
         {"model":"test/model","variant":"max"}

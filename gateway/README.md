@@ -359,7 +359,13 @@ mpm activation disarm [--json]
 object read through the safe descriptor-checked loader, including exact
 approved model+variant choices/defaults per target), writes the bounded
 limits, budget baseline and sanitised approved policy snapshot to the
-workspace `system_config` store, and enables the schedule. The live gateway backend can
+workspace `system_config` store, and enables the schedule. On re-arm omitted
+limit flags preserve currently armed limits; explicit flags override, and
+`--max-launches` remains required and re-baselines the budget. Target keys are
+limited to `alpha`, `bravo`, `charlie`, `delta`; every target requires its own
+disjoint canonical worktree path, and explicit `bravo`/`delta` registration
+also requires recipient allowlist permission, orientation identity,
+target-local model choices and re-arm. The live gateway backend can
 therefore expose approved choices/defaults from the sealed DB even though the
 launch config file is not mounted; the host scheduler still reads the live
 config each tick and fails closed if its approved policy or complete operator

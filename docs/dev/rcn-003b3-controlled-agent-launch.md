@@ -42,10 +42,17 @@ Bounds and allowlist:
 - target keys must be within the narrow allowlist `alpha`, `bravo`, `charlie`, `delta`
   (configured keys are also the production scheduler allowlist);
 - Each additional target needs its own orientation, project-bound workspace,
-  gateway recipient permission and an explicit operator re-arm. Existing
-  configurations gain no new recipients or launch permissions.
+  gateway recipient permission, target-local approved model choices and an
+  explicit operator re-arm. Existing configurations gain no new recipients,
+  model choices, caps or launch permissions; arm keeps existing `alpha`/
+  `charlie` choices when the full config is preserved and preserves omitted
+  limit flags on re-arm. The reversible operator runbook for explicit
+  Bravo/Delta registration and a two-session pilot is
+  [`rcn-003b3-bravo-delta-provisioning.md`](rcn-003b3-bravo-delta-provisioning.md).
 - `workspace` must be a cleaned absolute path that is the exact canonical
-  directory (no symlinks) and an existing directory;
+  directory (no symlinks) and an existing directory; every configured target
+  must use its own disjoint canonical worktree path (equal, nested or symlink
+  aliases are refused — strict separate worktrees);
 - `agent` is a bounded safe identifier (1..64 bytes), and becomes the only
   runtime allow-listed agent definition;
 - `model` is optional, bounded and safe (provider/model), and when set is

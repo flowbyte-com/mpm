@@ -282,7 +282,42 @@ func (c Config) Validate() error {
 			return fmt.Errorf("target %q must mark exactly one approved choice default", target)
 		}
 	}
+	// Strict separate worktrees: every configured target owns one distinct
+	// canonical directory. Equal or ancestor/descendant paths could let two
+	// sessions share writable checkout state, so they fail closed here as
+	// well as serializing at the worker barrier.
+	names := c.TargetNames()
+	for i := 0; i < len(names); i++ {
+		for j := i + 1; j < len(names); j++ {
+			if worktreePathsOverlap(c.Targets[names[i]].Workspace, c.Targets[names[j]].Workspace) {
+				return fmt.Errorf("targets %q and %q must use separate worktree paths (equal or overlapping canonical paths are refused)", names[i], names[j])
+			}
+		}
+	}
 	return nil
+}
+
+// worktreePathsOverlap reports whether two already-validated canonical
+// absolute directories are equal or one contains the other.
+func worktreePathsOverlap(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	rel, err := filepath.Rel(a, b)
+	if err != nil {
+		return true
+	}
+	if rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return true
+	}
+	rel, err = filepath.Rel(b, a)
+	if err != nil {
+		return true
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // hasControl refuses every C0/DEL control character (including newlines)

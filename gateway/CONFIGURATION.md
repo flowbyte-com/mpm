@@ -186,7 +186,14 @@ live gateway backend read approved choices/defaults without mounting the
 launch config file. The host scheduler still reads the live launch config on
 each tick and refuses to claim if its approved policy or complete operator
 config digest differs from the armed snapshot (or if no arm snapshot exists);
-re-run `arm` after an intentional config change. `disarm` sets
+re-run `arm` after an intentional config change. Omitted
+`--max-inflight`/`--min-interval-seconds`/`--max-queue` on re-arm preserve the
+currently armed limits; explicit flags override them, while `--max-launches`
+remains required and re-baselines the budget. Target keys are limited to
+`alpha`, `bravo`, `charlie`, `delta`; every configured target needs its own
+disjoint canonical worktree path, and adding `bravo`/`delta` also requires
+explicit recipient allowlist permission, orientation identity, target-local
+approved model choices and re-arm (no implicit expansion). `disarm` sets
 `activation.enabled=0` only and preserves policy, limits, budget baseline and
 ledger/occupancy rows.
 

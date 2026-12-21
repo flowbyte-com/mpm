@@ -176,14 +176,24 @@ func TestActivationStatusPolicyAndReceiptReadback(t *testing.T) {
 	}
 }
 
-func TestDeltaRequiresCorrespondencePermission(t *testing.T) {
+func TestAdditionalTargetsRequireExplicitRecipientPermission(t *testing.T) {
 	cfg := activationPolicyConfig()
-	req := map[string]interface{}{"message_id": "msg-0123456789abcdef", "target": "delta", "reason": "review", "idempotency_key": "delta-1"}
-	if _, err := ValidateAndTranslate("omega_activation_request", req, cfg); err == nil {
-		t.Fatal("unlisted delta accepted")
-	}
-	cfg.Correspondence.AllowedRecipients = append(cfg.Correspondence.AllowedRecipients, "delta")
-	if _, err := ValidateAndTranslate("omega_activation_request", req, cfg); err != nil {
-		t.Fatal(err)
+	cfg.Correspondence.AllowedRecipients = []string{"alpha", "charlie"}
+	for _, target := range []string{"bravo", "delta"} {
+		req := map[string]interface{}{
+			"message_id": "msg-0123456789abcdef", "target": target,
+			"reason": "review", "idempotency_key": target + "-1",
+		}
+		if _, err := ValidateAndTranslate("omega_activation_request", req, cfg); err == nil {
+			t.Fatalf("unlisted %s accepted", target)
+		}
+		cfg.Correspondence.AllowedRecipients = append(cfg.Correspondence.AllowedRecipients, target)
+		call, err := ValidateAndTranslate("omega_activation_request", req, cfg)
+		if err != nil {
+			t.Fatalf("allowlisted %s refused: %v", target, err)
+		}
+		if call.Params["target"] != target || call.Params["project_id"] != cfg.Identity.ProjectID {
+			t.Fatalf("allowlisted %s translation = %+v", target, call.Params)
+		}
 	}
 }
