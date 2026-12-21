@@ -66,7 +66,15 @@ type Options struct {
 	OutputMaxMessages     int
 	OutputMaxBytes        int
 	OutputReader          OutputReader
-	Now                   func() time.Time
+	// Watchdog settings (issue #329). Zero values normalize to the documented
+	// defaults: long-run 1h, inactivity 15m, reply grace 5m, telemetry refresh
+	// throttle 30s.
+	LongRunThreshold         time.Duration
+	InactivityThreshold      time.Duration
+	ReplyGrace               time.Duration
+	TelemetryRefreshInterval time.Duration
+	TelemetryReader          SessionTelemetryReader
+	Now                      func() time.Time
 	// ReopenDB re-opens the authoritative database read-only after the file
 	// identity is replaced or its path disappears and reappears. Nil keeps
 	// the supplied handle fixed (unit fixtures / --once).
@@ -101,6 +109,18 @@ func (o Options) normalized() Options {
 	if o.OutputMaxBytes <= 0 {
 		o.OutputMaxBytes = DefaultOutputMaxBytes
 	}
+	if o.LongRunThreshold <= 0 {
+		o.LongRunThreshold = DefaultLongRunThreshold
+	}
+	if o.InactivityThreshold <= 0 {
+		o.InactivityThreshold = DefaultInactivityThreshold
+	}
+	if o.ReplyGrace <= 0 {
+		o.ReplyGrace = DefaultReplyGrace
+	}
+	if o.TelemetryRefreshInterval <= 0 {
+		o.TelemetryRefreshInterval = DefaultTelemetryRefreshInterval
+	}
 	if o.Now == nil {
 		o.Now = time.Now
 	}
@@ -119,27 +139,29 @@ type SessionOutputView struct {
 }
 
 type SessionView struct {
-	AttemptID                string            `json:"attempt_id"`
-	RequestID                string            `json:"request_id"`
-	ProjectID                string            `json:"project_id"`
-	MessageID                string            `json:"message_id,omitempty"`
-	Agent                    string            `json:"agent"`
-	Model                    string            `json:"model"`
-	ModelVariant             string            `json:"model_variant,omitempty"`
-	NativeSessionID          string            `json:"native_session_id"`
-	State                    string            `json:"state"`
-	RequestState             string            `json:"request_state"`
-	Active                   bool              `json:"active"`
-	Terminal                 bool              `json:"terminal"`
-	TerminalOutcome          *string           `json:"terminal_outcome"`
-	NativeSessionTerminal    bool              `json:"native_session_terminal"`
-	CompletionScope          string            `json:"completion_scope"`
-	CommissionedWorkVerified bool              `json:"commissioned_work_verified"`
-	CommissionedWorkNote     string            `json:"commissioned_work_note"`
-	StartedAt                int64             `json:"started_at"`
-	ElapsedSeconds           int64             `json:"elapsed_seconds"`
-	Elapsed                  string            `json:"elapsed"`
-	Output                   SessionOutputView `json:"output"`
+	AttemptID                string              `json:"attempt_id"`
+	RequestID                string              `json:"request_id"`
+	ProjectID                string              `json:"project_id"`
+	Requester                string              `json:"requester,omitempty"`
+	MessageID                string              `json:"message_id,omitempty"`
+	Agent                    string              `json:"agent"`
+	Model                    string              `json:"model"`
+	ModelVariant             string              `json:"model_variant,omitempty"`
+	NativeSessionID          string              `json:"native_session_id"`
+	State                    string              `json:"state"`
+	RequestState             string              `json:"request_state"`
+	Active                   bool                `json:"active"`
+	Terminal                 bool                `json:"terminal"`
+	TerminalOutcome          *string             `json:"terminal_outcome"`
+	NativeSessionTerminal    bool                `json:"native_session_terminal"`
+	CompletionScope          string              `json:"completion_scope"`
+	CommissionedWorkVerified bool                `json:"commissioned_work_verified"`
+	CommissionedWorkNote     string              `json:"commissioned_work_note"`
+	StartedAt                int64               `json:"started_at"`
+	ElapsedSeconds           int64               `json:"elapsed_seconds"`
+	Elapsed                  string              `json:"elapsed"`
+	Output                   SessionOutputView   `json:"output"`
+	Watchdog                 SessionWatchdogView `json:"watchdog"`
 }
 
 type AgentReportView struct {
@@ -159,6 +181,7 @@ type Snapshot struct {
 	GeneratedAt         int64             `json:"generated_at"`
 	GeneratedAtRFC3339  string            `json:"generated_at_rfc3339"`
 	RecentWindowSeconds int64             `json:"recent_window_seconds"`
+	Watchdog            WatchdogConfig    `json:"watchdog"`
 	ActiveSessions      []SessionView     `json:"active_sessions"`
 	RecentSessions      []SessionView     `json:"recent_sessions"`
 	RecentAgentReports  []AgentReportView `json:"recent_agent_reports"`
@@ -176,6 +199,18 @@ type Event struct {
 	SessionID string `json:"native_session_id,omitempty"`
 	Sender    string `json:"sender,omitempty"`
 	Recipient string `json:"recipient,omitempty"`
+
+	RequestID        string `json:"request_id,omitempty"`
+	MessageID        string `json:"message_id,omitempty"`
+	Threshold        string `json:"threshold,omitempty"`
+	ThresholdSeconds int64  `json:"threshold_seconds,omitempty"`
+	Elapsed          string `json:"elapsed,omitempty"`
+	ElapsedSeconds   int64  `json:"elapsed_seconds,omitempty"`
+	TelemetryStatus  string `json:"telemetry_status,omitempty"`
+	TerminalClass    string `json:"terminal_class,omitempty"`
+	TimeoutStatus    string `json:"timeout_status,omitempty"`
+	TimeoutEvidence  string `json:"timeout_evidence,omitempty"`
+	ReplyStatus      string `json:"reply_status,omitempty"`
 }
 
 type Update struct {
@@ -193,15 +228,19 @@ type outputCacheEntry struct {
 
 // Monitor reconciles the read-only view and deduplicates event notifications.
 type Monitor struct {
-	db          core.CoreDB
-	dbPath      string
-	dbInfo      os.FileInfo
-	opts        Options
-	seen        map[string]struct{}
-	outputCache map[string]outputCacheEntry
-	initialized bool
-	lastSig     string
-	last        Snapshot
+	db             core.CoreDB
+	dbPath         string
+	dbInfo         os.FileInfo
+	opts           Options
+	seen           map[string]struct{}
+	outputCache    map[string]outputCacheEntry
+	telemetryCache map[string]telemetryCacheEntry
+	activity       map[string]*activityTrack
+	replyTracks    map[string]*replyTrack
+	nextDeadline   time.Time
+	initialized    bool
+	lastSig        string
+	last           Snapshot
 }
 
 // New builds a read-only monitor over an existing database handle. It never
@@ -211,11 +250,14 @@ func New(db core.CoreDB, opts Options) (*Monitor, error) {
 		return nil, errors.New("activation monitor: database is required")
 	}
 	m := &Monitor{
-		db:          db,
-		dbPath:      db.DBPath(),
-		opts:        opts.normalized(),
-		seen:        map[string]struct{}{},
-		outputCache: map[string]outputCacheEntry{},
+		db:             db,
+		dbPath:         db.DBPath(),
+		opts:           opts.normalized(),
+		seen:           map[string]struct{}{},
+		outputCache:    map[string]outputCacheEntry{},
+		telemetryCache: map[string]telemetryCacheEntry{},
+		activity:       map[string]*activityTrack{},
+		replyTracks:    map[string]*replyTrack{},
 	}
 	if m.opts.ReopenDB != nil && m.dbPath != "" {
 		if info, err := os.Stat(m.dbPath); err == nil {
@@ -244,6 +286,17 @@ func (m *Monitor) dropDatabase() {
 	}
 	m.dbInfo = nil
 	m.outputCache = map[string]outputCacheEntry{}
+	m.telemetryCache = map[string]telemetryCacheEntry{}
+	// Reconnect/replacement restarts observation anchors and grace timing at
+	// the next successful observation; dedupe seen keys are intentionally
+	// retained so already-delivered alerts never repeat across reconnects.
+	for _, tr := range m.activity {
+		tr.anchor = time.Time{}
+		tr.unavailableSince = time.Time{}
+		tr.lastAvailable = false
+		tr.lastUpdated = 0
+	}
+	m.replyTracks = map[string]*replyTrack{}
 }
 
 // ensureDatabase verifies the authoritative path still refers to the same
@@ -331,6 +384,7 @@ func (m *Monitor) snapshotOnce(ctx context.Context) (Snapshot, error) {
 		return Snapshot{}, err
 	}
 	m.enrichOutput(ctx, now, active, recent)
+	m.enrichWatchdog(ctx, now, active, recent)
 	if active == nil {
 		active = []SessionView{}
 	}
@@ -344,6 +398,7 @@ func (m *Monitor) snapshotOnce(ctx context.Context) (Snapshot, error) {
 		GeneratedAt:         now.Unix(),
 		GeneratedAtRFC3339:  now.Format(time.RFC3339),
 		RecentWindowSeconds: int64(m.opts.RecentWindow / time.Second),
+		Watchdog:            watchdogConfigFor(m.opts),
 		ActiveSessions:      active,
 		RecentSessions:      recent,
 		RecentAgentReports:  reports,
@@ -360,12 +415,15 @@ func (m *Monitor) Refresh(ctx context.Context) (Update, error) {
 	}
 	events := make([]Event, 0)
 	baseline := !m.initialized
+	now := m.opts.Now().UTC()
 	if baseline {
 		m.markBaselineSeen(snap)
 		m.initialized = true
 	} else {
 		events = m.collectEvents(snap)
+		events = append(events, m.collectWatchdogEvents(snap, now)...)
 	}
+	m.nextDeadline = m.computeNextDeadline(snap, now)
 	sig := snapshotSignature(snap)
 	changed := baseline || sig != m.lastSig || len(events) > 0
 	m.last = snap
@@ -373,11 +431,31 @@ func (m *Monitor) Refresh(ctx context.Context) (Update, error) {
 	return Update{Snapshot: snap, Events: events, Baseline: baseline, Changed: changed}, nil
 }
 
+// NextDeadline reports the next absolute watchdog deadline the live runner
+// should arm a timer for, or the zero time when no deadline is pending.
+func (m *Monitor) NextDeadline() time.Time {
+	if m == nil {
+		return time.Time{}
+	}
+	return m.nextDeadline
+}
+
 func (m *Monitor) markBaselineSeen(snap Snapshot) {
-	for _, s := range append(append([]SessionView{}, snap.ActiveSessions...), snap.RecentSessions...) {
+	all := append(append([]SessionView{}, snap.ActiveSessions...), snap.RecentSessions...)
+	for _, s := range all {
 		m.seen[sessionLaunchKey(s.AttemptID)] = struct{}{}
 		if key := sessionTerminalKey(s); key != "" {
 			m.seen[key] = struct{}{}
+		}
+		if s.Active && s.Watchdog.LongRunExceeded {
+			// Silent startup: an already-exceeded long-run condition is
+			// historical and must not notify after the baseline.
+			m.seen[sessionWatchdogKey(s.AttemptID, "long_run")] = struct{}{}
+		}
+		if s.Terminal && s.State == "succeeded" {
+			// Silent startup: historical successful runs do not trigger a
+			// missing-reply alert after the baseline.
+			m.seen[sessionWatchdogKey(s.AttemptID, "missing_reply")] = struct{}{}
 		}
 	}
 	for _, r := range snap.RecentAgentReports {
@@ -425,8 +503,16 @@ func (m *Monitor) collectEvents(snap Snapshot) []Event {
 				}
 				push(Event{
 					Key: key, Kind: kind, Title: title,
-					Body:      sessionEventBody(s, kind),
-					AttemptID: s.AttemptID, Agent: s.Agent, State: s.State, SessionID: s.NativeSessionID,
+					Body:            sessionEventBody(s, kind),
+					AttemptID:       s.AttemptID,
+					RequestID:       s.RequestID,
+					MessageID:       s.MessageID,
+					Agent:           s.Agent,
+					State:           s.State,
+					SessionID:       s.NativeSessionID,
+					TerminalClass:   s.Watchdog.TerminalClass,
+					TimeoutStatus:   s.Watchdog.TimeoutStatus,
+					TimeoutEvidence: s.Watchdog.TimeoutEvidence,
 				})
 			}
 		}
@@ -455,6 +541,434 @@ func (m *Monitor) collectEvents(snap Snapshot) []Event {
 	return events
 }
 
+func (m *Monitor) collectWatchdogEvents(snap Snapshot, now time.Time) []Event {
+	events := make([]Event, 0)
+	push := func(ev Event) {
+		if ev.Key == "" {
+			return
+		}
+		if _, ok := m.seen[ev.Key]; ok {
+			return
+		}
+		m.seen[ev.Key] = struct{}{}
+		events = append(events, ev)
+	}
+	sessions := append(append([]SessionView{}, snap.ActiveSessions...), snap.RecentSessions...)
+	for _, s := range sessions {
+		if s.AttemptID == "" {
+			continue
+		}
+		agent := safeLabel(s.Agent, 64)
+		if s.Active {
+			if s.Watchdog.LongRunExceeded {
+				key := sessionWatchdogKey(s.AttemptID, "long_run")
+				if _, seen := m.seen[key]; !seen {
+					threshold := m.opts.LongRunThreshold
+					elapsed := time.Duration(s.ElapsedSeconds) * time.Second
+					push(Event{
+						Key:              key,
+						Kind:             "long_run",
+						Title:            "MPM agent long run: " + agent,
+						Body:             "agent=" + agent + " · state=" + safeLabel(s.State, 32) + " · session=" + safeLabel(s.NativeSessionID, 128) + " · elapsed=" + formatDuration(elapsed) + " · threshold=" + formatDuration(threshold) + " · note=elapsed runtime threshold exceeded; session still active",
+						AttemptID:        s.AttemptID,
+						RequestID:        s.RequestID,
+						MessageID:        s.MessageID,
+						Agent:            s.Agent,
+						State:            s.State,
+						SessionID:        s.NativeSessionID,
+						Threshold:        formatDuration(threshold),
+						ThresholdSeconds: durationSeconds(threshold),
+						Elapsed:          formatDuration(elapsed),
+						ElapsedSeconds:   s.ElapsedSeconds,
+					})
+				}
+			}
+			tr := m.activity[s.AttemptID]
+			switch s.Watchdog.ActivityStatus {
+			case ActivityStatusObservedInactive:
+				key := sessionWatchdogKey(s.AttemptID, "inactivity")
+				if _, seen := m.seen[key]; !seen {
+					threshold := m.opts.InactivityThreshold
+					elapsed := time.Duration(s.Watchdog.InactivitySeconds) * time.Second
+					if tr != nil && !tr.anchor.IsZero() {
+						elapsed = now.Sub(tr.anchor)
+					}
+					push(Event{
+						Key:              key,
+						Kind:             "inactivity",
+						Title:            "MPM agent inactivity: " + agent,
+						Body:             "agent=" + agent + " · state=" + safeLabel(s.State, 32) + " · session=" + safeLabel(s.NativeSessionID, 128) + " · inactivity_elapsed=" + formatDuration(elapsed) + " · threshold=" + formatDuration(threshold) + " · telemetry=available · observed_inactivity=true · note=no observable session activity; quiet work or CI waits may be legitimate; not a confirmed hang",
+						AttemptID:        s.AttemptID,
+						RequestID:        s.RequestID,
+						MessageID:        s.MessageID,
+						Agent:            s.Agent,
+						State:            s.State,
+						SessionID:        s.NativeSessionID,
+						Threshold:        formatDuration(threshold),
+						ThresholdSeconds: durationSeconds(threshold),
+						Elapsed:          formatDuration(elapsed),
+						ElapsedSeconds:   int64(elapsed / time.Second),
+						TelemetryStatus:  TelemetryStatusAvailable,
+					})
+				}
+			case ActivityStatusTelemetryUnavailable:
+				key := sessionWatchdogKey(s.AttemptID, "activity_unknown")
+				if _, seen := m.seen[key]; seen {
+					continue
+				}
+				if tr == nil || tr.lastAvailable || tr.unavailableSince.IsZero() ||
+					now.Sub(tr.unavailableSince) < m.opts.InactivityThreshold {
+					continue
+				}
+				threshold := m.opts.InactivityThreshold
+				elapsed := now.Sub(tr.unavailableSince)
+				push(Event{
+					Key:              key,
+					Kind:             "activity_unknown",
+					Title:            "MPM agent activity unknown: " + agent,
+					Body:             "agent=" + agent + " · state=" + safeLabel(s.State, 32) + " · session=" + safeLabel(s.NativeSessionID, 128) + " · telemetry=unavailable · unknown_for=" + formatDuration(elapsed) + " · threshold=" + formatDuration(threshold) + " · observed_inactivity=false · note=session telemetry unavailable; inactivity cannot be observed; no hang claimed",
+					AttemptID:        s.AttemptID,
+					RequestID:        s.RequestID,
+					MessageID:        s.MessageID,
+					Agent:            s.Agent,
+					State:            s.State,
+					SessionID:        s.NativeSessionID,
+					Threshold:        formatDuration(threshold),
+					ThresholdSeconds: durationSeconds(threshold),
+					Elapsed:          formatDuration(elapsed),
+					ElapsedSeconds:   int64(elapsed / time.Second),
+					TelemetryStatus:  TelemetryStatusUnavailable,
+				})
+			}
+			continue
+		}
+		if s.Terminal && s.State == "succeeded" && s.RequestState == "succeeded" &&
+			s.Watchdog.ReplyStatus == ReplyStatusMissingReply {
+			key := sessionWatchdogKey(s.AttemptID, "missing_reply")
+			if _, seen := m.seen[key]; seen {
+				continue
+			}
+			threshold := m.opts.ReplyGrace
+			var elapsed time.Duration
+			if tr := m.replyTracks[s.AttemptID]; tr != nil && !tr.observedAt.IsZero() {
+				elapsed = now.Sub(tr.observedAt)
+			} else {
+				elapsed = threshold
+			}
+			push(Event{
+				Key:              key,
+				Kind:             "missing_reply",
+				Title:            "MPM agent reply missing: " + agent,
+				Body:             "agent=" + agent + " · state=" + safeLabel(s.State, 32) + " · session=" + safeLabel(s.NativeSessionID, 128) + " · commission=" + safeLabel(s.MessageID, 64) + " · grace=" + formatDuration(threshold) + " · matching_reply=absent · reply_status=" + ReplyStatusMissingReply + " · commissioned_work_verified=false · note=no exact matching reply after grace; receipt of a reply alone does not verify the work",
+				AttemptID:        s.AttemptID,
+				RequestID:        s.RequestID,
+				MessageID:        s.MessageID,
+				Agent:            s.Agent,
+				State:            s.State,
+				SessionID:        s.NativeSessionID,
+				Threshold:        formatDuration(threshold),
+				ThresholdSeconds: durationSeconds(threshold),
+				Elapsed:          formatDuration(elapsed),
+				ElapsedSeconds:   int64(elapsed / time.Second),
+				TerminalClass:    s.Watchdog.TerminalClass,
+				ReplyStatus:      s.Watchdog.ReplyStatus,
+			})
+		}
+	}
+	return events
+}
+
+func (m *Monitor) computeNextDeadline(snap Snapshot, now time.Time) time.Time {
+	var next time.Time
+	consider := func(t time.Time) {
+		if t.IsZero() {
+			return
+		}
+		if next.IsZero() || t.Before(next) {
+			next = t
+		}
+	}
+	sessions := append(append([]SessionView{}, snap.ActiveSessions...), snap.RecentSessions...)
+	for _, s := range sessions {
+		if s.AttemptID == "" {
+			continue
+		}
+		if s.Active {
+			if m.opts.LongRunThreshold > 0 && s.StartedAt > 0 {
+				key := sessionWatchdogKey(s.AttemptID, "long_run")
+				if _, seen := m.seen[key]; !seen {
+					t := time.Unix(s.StartedAt, 0).UTC().Add(m.opts.LongRunThreshold)
+					if t.Before(now) {
+						t = now
+					}
+					consider(t)
+				}
+			}
+			if m.opts.InactivityThreshold > 0 {
+				if tr := m.activity[s.AttemptID]; tr != nil {
+					if tr.lastAvailable && !tr.anchor.IsZero() {
+						if _, seen := m.seen[sessionWatchdogKey(s.AttemptID, "inactivity")]; !seen {
+							t := tr.anchor.Add(m.opts.InactivityThreshold)
+							if t.Before(now) {
+								t = now
+							}
+							consider(t)
+						}
+					} else if !tr.lastAvailable && !tr.unavailableSince.IsZero() {
+						if _, seen := m.seen[sessionWatchdogKey(s.AttemptID, "activity_unknown")]; !seen {
+							t := tr.unavailableSince.Add(m.opts.InactivityThreshold)
+							if t.Before(now) {
+								t = now
+							}
+							consider(t)
+						}
+					}
+				}
+			}
+			continue
+		}
+		if s.Terminal && s.State == "succeeded" && s.RequestState == "succeeded" &&
+			s.Watchdog.ReplyStatus == ReplyStatusPendingGrace {
+			if _, seen := m.seen[sessionWatchdogKey(s.AttemptID, "missing_reply")]; !seen {
+				if tr := m.replyTracks[s.AttemptID]; tr != nil && !tr.observedAt.IsZero() {
+					t := tr.observedAt.Add(m.opts.ReplyGrace)
+					if t.Before(now) {
+						t = now
+					}
+					consider(t)
+				}
+			}
+		}
+	}
+	return next
+}
+
+func (m *Monitor) enrichWatchdog(ctx context.Context, now time.Time, active, recent []SessionView) {
+	for i := range active {
+		m.enrichSessionWatchdog(ctx, now, &active[i])
+	}
+	for i := range recent {
+		m.enrichSessionWatchdog(ctx, now, &recent[i])
+	}
+}
+
+func (m *Monitor) enrichSessionWatchdog(ctx context.Context, now time.Time, s *SessionView) {
+	wd := SessionWatchdogView{
+		LongRunThreshold:           formatDuration(m.opts.LongRunThreshold),
+		LongRunThresholdSeconds:    durationSeconds(m.opts.LongRunThreshold),
+		InactivityThreshold:        formatDuration(m.opts.InactivityThreshold),
+		InactivityThresholdSeconds: durationSeconds(m.opts.InactivityThreshold),
+		ReplyGrace:                 formatDuration(m.opts.ReplyGrace),
+		ReplyGraceSeconds:          durationSeconds(m.opts.ReplyGrace),
+		CommissionMessageID:        sanitizeMetadata(s.MessageID, 64),
+	}
+	if s.Active {
+		wd.LongRunExceeded = s.StartedAt > 0 &&
+			now.Sub(time.Unix(s.StartedAt, 0).UTC()) >= m.opts.LongRunThreshold
+		m.observeActivity(ctx, now, s, &wd)
+	} else {
+		wd.ActivityStatus = ActivityStatusNotApplicable
+		wd.TelemetryStatus = TelemetryStatusNotCollected
+		wd.TerminalClass, wd.TimeoutStatus, wd.TimeoutEvidence =
+			ClassifyTerminal(s.State, TimeoutEvidence{})
+		m.evaluateReplyWatchdog(ctx, now, s, &wd)
+	}
+	s.Watchdog = wd
+}
+
+func (m *Monitor) observeActivity(ctx context.Context, now time.Time, s *SessionView, wd *SessionWatchdogView) {
+	if m.opts.InactivityThreshold <= 0 {
+		wd.ActivityStatus = ActivityStatusNotApplicable
+		wd.TelemetryStatus = TelemetryStatusUnavailable
+		wd.TelemetryNote = "inactivity watchdog disabled"
+		return
+	}
+	tr := m.activity[s.AttemptID]
+	if tr == nil {
+		tr = &activityTrack{}
+		m.activity[s.AttemptID] = tr
+	}
+	var deadline time.Time
+	if tr.lastAvailable && !tr.anchor.IsZero() {
+		deadline = tr.anchor.Add(m.opts.InactivityThreshold)
+	} else if !tr.lastAvailable && !tr.unavailableSince.IsZero() {
+		deadline = tr.unavailableSince.Add(m.opts.InactivityThreshold)
+	}
+	res := m.fetchTelemetry(ctx, now, s.NativeSessionID, deadline)
+	if res.Available {
+		if !tr.lastAvailable || tr.anchor.IsZero() {
+			tr.anchor = now
+		} else if res.UpdatedAt > 0 && tr.lastUpdated > 0 && res.UpdatedAt != tr.lastUpdated {
+			// Observable activity changed since the previous observation. Anchor
+			// conservatively at observation time so we never falsely claim
+			// inactivity; resolution is bounded by the telemetry throttle.
+			tr.anchor = now
+		}
+		tr.lastAvailable = true
+		tr.lastUpdated = res.UpdatedAt
+		tr.unavailableSince = time.Time{}
+		elapsed := now.Sub(tr.anchor)
+		wd.ActivityStatus = ActivityStatusActive
+		if elapsed >= m.opts.InactivityThreshold {
+			wd.ActivityStatus = ActivityStatusObservedInactive
+		}
+		wd.InactivityElapsed = formatDuration(elapsed)
+		wd.InactivitySeconds = int64(elapsed / time.Second)
+		wd.TelemetryStatus = TelemetryStatusAvailable
+		wd.TelemetrySource = sanitizeMetadata(firstNonEmpty(res.Source, TelemetrySourceLabel), 128)
+		wd.ObservedSessionUpdatedAt = res.UpdatedAt
+		wd.TelemetryNote = "observable activity is the runtime session updated timestamp"
+		return
+	}
+	if tr.lastAvailable || tr.unavailableSince.IsZero() {
+		tr.unavailableSince = now
+	}
+	tr.lastAvailable = false
+	tr.lastUpdated = 0
+	elapsed := now.Sub(tr.unavailableSince)
+	wd.ActivityStatus = ActivityStatusTelemetryUnavailable
+	wd.InactivityElapsed = formatDuration(elapsed)
+	wd.InactivitySeconds = int64(elapsed / time.Second)
+	wd.TelemetryStatus = TelemetryStatusUnavailable
+	wd.TelemetrySource = sanitizeMetadata(firstNonEmpty(res.Source, TelemetrySourceLabel), 128)
+	reason := sanitizeMetadata(res.Reason, 64)
+	if reason == "" {
+		reason = "unavailable"
+	}
+	wd.TelemetryNote = "session telemetry unavailable (" + reason + "); inactivity cannot be observed"
+}
+
+func (m *Monitor) fetchTelemetry(ctx context.Context, now time.Time, sessionID string, deadline time.Time) SessionTelemetry {
+	if entry, ok := m.telemetryCache[sessionID]; ok {
+		dueDeadline := !deadline.IsZero() && !now.Before(deadline) && entry.at.Before(deadline)
+		if now.Sub(entry.at) < m.opts.TelemetryRefreshInterval && !dueDeadline {
+			return entry.result
+		}
+	}
+	var res SessionTelemetry
+	if m.opts.TelemetryReader == nil {
+		res = SessionTelemetry{Available: false, Source: TelemetrySourceLabel, Reason: "reader_unavailable"}
+	} else if sanitizeMetadata(sessionID, 128) == "" {
+		res = SessionTelemetry{Available: false, Source: TelemetrySourceLabel, Reason: "no_session_id"}
+	} else {
+		got, err := m.opts.TelemetryReader.SessionTelemetry(ctx, sessionID)
+		if err != nil {
+			res = SessionTelemetry{Available: false, Source: TelemetrySourceLabel, Reason: "query_failed"}
+		} else if !got.Available {
+			res = got
+			if res.Source == "" {
+				res.Source = TelemetrySourceLabel
+			}
+			if res.Reason == "" {
+				res.Reason = "unavailable"
+			}
+		} else if got.UpdatedAt <= 0 {
+			res = SessionTelemetry{Available: false, Source: firstNonEmpty(got.Source, TelemetrySourceLabel), Reason: "metadata_missing"}
+		} else {
+			res = got
+			if res.Source == "" {
+				res.Source = TelemetrySourceLabel
+			}
+			res.Outcome = sanitizeMetadata(res.Outcome, 32)
+		}
+	}
+	m.telemetryCache[sessionID] = telemetryCacheEntry{result: res, at: now}
+	return res
+}
+
+func (m *Monitor) evaluateReplyWatchdog(ctx context.Context, now time.Time, s *SessionView, wd *SessionWatchdogView) {
+	if m.opts.ReplyGrace <= 0 {
+		wd.ReplyStatus = ReplyStatusDisabled
+		wd.ReplyEvidence = replyEvidenceNote(ReplyStatusDisabled, "")
+		return
+	}
+	if !s.Terminal || s.State != "succeeded" || s.RequestState != "succeeded" {
+		wd.ReplyStatus = ReplyStatusNotApplicable
+		return
+	}
+	// The grace window starts at the first observation of the successful
+	// commissioned run, even if reply evidence is temporarily unavailable.
+	tr := m.replyTracks[s.AttemptID]
+	if tr == nil {
+		tr = &replyTrack{observedAt: now, baseline: !m.initialized}
+		m.replyTracks[s.AttemptID] = tr
+	}
+	evidence, detail := m.lookupReplyEvidence(ctx, *s)
+	switch evidence {
+	case "reply_received":
+		wd.ReplyStatus = ReplyStatusReplyReceived
+		if detail != "" {
+			detail += "; receipt alone does not verify the work"
+		}
+		wd.ReplyEvidence = detail
+		return
+	case "evidence_unavailable":
+		wd.ReplyStatus = ReplyStatusEvidenceUnavailable
+		wd.ReplyEvidence = detail
+		return
+	}
+	deadline := tr.observedAt.Add(m.opts.ReplyGrace)
+	if now.Before(deadline) {
+		wd.ReplyStatus = ReplyStatusPendingGrace
+		wd.ReplyEvidence = replyEvidenceNote(ReplyStatusPendingGrace, detail)
+		wd.ReplyGraceRemainingSeconds = durationSeconds(deadline.Sub(now))
+		return
+	}
+	wd.ReplyStatus = ReplyStatusMissingReply
+	wd.ReplyEvidence = replyEvidenceNote(ReplyStatusMissingReply, detail)
+}
+
+// lookupReplyEvidence matches the exact commission message, project and
+// expected sender/recipient. It returns "reply_received", "missing_pending"
+// (confirmed no matching reply yet) or "evidence_unavailable".
+func (m *Monitor) lookupReplyEvidence(ctx context.Context, s SessionView) (string, string) {
+	commissionID := strings.TrimSpace(s.MessageID)
+	if commissionID == "" {
+		return "evidence_unavailable", "commission_message_id_missing"
+	}
+	var sender, recipient string
+	err := m.db.SQLDB().QueryRowContext(ctx,
+		`SELECT sender, recipient FROM pigeonhole_messages WHERE id = ? AND project_id = ?`,
+		commissionID, s.ProjectID,
+	).Scan(&sender, &recipient)
+	if err != nil {
+		if ctx.Err() != nil {
+			return "evidence_unavailable", "query_cancelled"
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			return "evidence_unavailable", "commission_message_unavailable"
+		}
+		return "evidence_unavailable", "commission_query_failed"
+	}
+	expectedSender := strings.TrimSpace(s.Requester)
+	if expectedSender == "" {
+		expectedSender = "omega"
+	}
+	expectedRecipient := strings.TrimSpace(s.Agent)
+	if !strings.EqualFold(strings.TrimSpace(sender), expectedSender) ||
+		!strings.EqualFold(strings.TrimSpace(recipient), expectedRecipient) {
+		return "evidence_unavailable", "commission_identity_mismatch"
+	}
+	var replyID string
+	err = m.db.SQLDB().QueryRowContext(ctx,
+		`SELECT id FROM pigeonhole_messages
+		  WHERE project_id = ? AND reply_to = ? AND lower(sender) = lower(?)
+		    AND lower(recipient) = lower(?) AND id <> ?
+		  ORDER BY created_at ASC, id ASC LIMIT 1`,
+		s.ProjectID, commissionID, expectedRecipient, expectedSender, commissionID,
+	).Scan(&replyID)
+	if err != nil {
+		if ctx.Err() != nil {
+			return "evidence_unavailable", "query_cancelled"
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			return "missing_reply", "no exact matching reply"
+		}
+		return "evidence_unavailable", "reply_query_failed"
+	}
+	return "reply_received", "matching_reply_id=" + sanitizeMetadata(replyID, 64)
+}
+
 func sessionLaunchKey(attemptID string) string { return "session:" + attemptID + ":launch" }
 
 func sessionTerminalKey(s SessionView) string {
@@ -476,6 +990,15 @@ func sessionEventBody(s SessionView, kind string) string {
 	switch kind {
 	case "completion", "failure":
 		parts = append(parts, "completion_scope="+CompletionScopeNativeOnly, "commissioned_work_verified=false")
+		if s.Watchdog.TerminalClass != "" {
+			parts = append(parts, "terminal_class="+safeLabel(s.Watchdog.TerminalClass, 32))
+		}
+		if s.Watchdog.TimeoutStatus != "" {
+			parts = append(parts, "timeout_status="+safeLabel(s.Watchdog.TimeoutStatus, 32))
+		}
+		if s.Watchdog.TimeoutEvidence != "" {
+			parts = append(parts, "timeout_evidence="+safeLabel(s.Watchdog.TimeoutEvidence, 128))
+		}
 	}
 	return strings.Join(parts, " · ")
 }
@@ -504,16 +1027,24 @@ func snapshotSignature(s Snapshot) string {
 	clone := s
 	clone.GeneratedAt = 0
 	clone.GeneratedAtRFC3339 = ""
+	clone.Watchdog = WatchdogConfig{}
 	clone.ActiveSessions = append([]SessionView{}, s.ActiveSessions...)
 	clone.RecentSessions = append([]SessionView{}, s.RecentSessions...)
 	clone.RecentAgentReports = append([]AgentReportView{}, s.RecentAgentReports...)
+	clearWatchdogTransient := func(v *SessionView) {
+		v.Watchdog.InactivityElapsed = ""
+		v.Watchdog.InactivitySeconds = 0
+		v.Watchdog.ReplyGraceRemainingSeconds = 0
+	}
 	for i := range clone.ActiveSessions {
 		clone.ActiveSessions[i].Elapsed = ""
 		clone.ActiveSessions[i].ElapsedSeconds = 0
+		clearWatchdogTransient(&clone.ActiveSessions[i])
 	}
 	for i := range clone.RecentSessions {
 		clone.RecentSessions[i].Elapsed = ""
 		clone.RecentSessions[i].ElapsedSeconds = 0
+		clearWatchdogTransient(&clone.RecentSessions[i])
 	}
 	for i := range clone.RecentAgentReports {
 		clone.RecentAgentReports[i].Elapsed = ""
@@ -527,7 +1058,7 @@ func snapshotSignature(s Snapshot) string {
 // the active and recently completed session views. It never reads message
 // content or mutates ledger state.
 func (m *Monitor) querySessions(ctx context.Context, now time.Time) ([]SessionView, []SessionView, error) {
-	query := `SELECT a.id, a.request_id, r.project_id, r.message_id, r.target,
+	query := `SELECT a.id, a.request_id, r.project_id, r.requester, r.message_id, r.target,
 	                 a.native_session_id, a.state, r.state, a.created_at,
 	                 a.selected_model, a.selected_variant,
 	                 a.effective_model, a.effective_variant,
@@ -551,7 +1082,8 @@ func (m *Monitor) querySessions(ctx context.Context, now time.Time) ([]SessionVi
 		var attModel, attVariant, attEffModel, attEffVariant string
 		var reqModel, reqVariant, reqSelModel, reqSelVariant, reqEffModel, reqEffVariant string
 		var messageID string
-		if err := rows.Scan(&v.AttemptID, &v.RequestID, &v.ProjectID, &messageID, &v.Agent,
+		var requester string
+		if err := rows.Scan(&v.AttemptID, &v.RequestID, &v.ProjectID, &requester, &messageID, &v.Agent,
 			&v.NativeSessionID, &v.State, &v.RequestState, &v.StartedAt,
 			&attModel, &attVariant, &attEffModel, &attEffVariant,
 			&reqModel, &reqVariant, &reqSelModel, &reqSelVariant, &reqEffModel, &reqEffVariant); err != nil {
@@ -562,6 +1094,7 @@ func (m *Monitor) querySessions(ctx context.Context, now time.Time) ([]SessionVi
 		v.AttemptID = sanitizeMetadata(v.AttemptID, 64)
 		v.RequestID = sanitizeMetadata(v.RequestID, 64)
 		v.ProjectID = sanitizeMetadata(v.ProjectID, 64)
+		v.Requester = sanitizeMetadata(requester, 64)
 		v.Agent = sanitizeMetadata(v.Agent, 64)
 		v.Model = sanitizeMetadata(firstNonEmpty(attEffModel, reqEffModel, attModel, reqSelModel, reqModel), 256)
 		v.ModelVariant = sanitizeMetadata(firstNonEmpty(attEffVariant, reqEffVariant, attVariant, reqSelVariant, reqVariant), 64)
