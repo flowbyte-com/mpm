@@ -234,8 +234,7 @@ func main() {
 	// (MPM_ACTIVATION_LAUNCH_CONFIG / activation-launch.json); missing or
 	// invalid configuration fails closed without claiming.
 	// See internal/scheduler/activation_handler.go and package activationlaunch.
-	s.RegisterActivationHandler(
-		scheduler.NewActivationTickHandler(dm, logger).TickHandler())
+	s.RegisterAgentActivation(scheduler.NewActivationTickHandler(dm, logger))
 
 	ctx, cancel := signal.NotifyContext(context.Background(),
 		syscall.SIGINT, syscall.SIGTERM)
