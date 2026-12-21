@@ -53,14 +53,14 @@ class ToolSurfaceInventory(unittest.TestCase):
     def test_source_counts_match_documented_baseline(self):
         registry_names = re.findall(r'Name:\s*"(mpm_[a-z_]+)"', REGISTRY.read_text())
         native_names = re.findall(r'\bname:\s*"(mpm_[a-z_]+)"', PLUGIN.read_text())
-        self.assertEqual(len(registry_names), 25, registry_names)
+        self.assertEqual(len(registry_names), 26, registry_names)
         self.assertEqual(len(native_names), 17, native_names)
 
     def test_preamble_is_not_stale(self):
         text = SNIPPETS.read_text(encoding="utf-8")
         for stale in ("22-tool substrate", "21 Registry entries", "mpm_work` is the exception"):
             self.assertNotIn(stale, text, f"stale inventory claim: {stale}")
-        for current in ("24 Registry entries", "exposes 26", "17 native tools", "static subset of eight"):
+        for current in ("26 Registry entries", "exposes 28", "17 native tools", "static subset of eight"):
             self.assertIn(current, text, f"missing current inventory claim: {current}")
         for non_native in ("mpm_work", "mpm_assignment", "mpm_orientation",
                            "mpm_pigeonhole", "mpm_resolve"):
@@ -74,10 +74,10 @@ class ToolSurfaceInventory(unittest.TestCase):
                                   '{"action":"list"}'], env=env, text=True,
                                  capture_output=True, timeout=60)
             self.assertEqual(out.returncode, 0, out.stderr)
-            self.assertEqual(len(json.loads(out.stdout)["tools"]), 25)
+            self.assertEqual(len(json.loads(out.stdout)["tools"]), 26)
         if MCP.is_file():
             self.assertEqual(mcp_tools(MCP, False), 3)
-            self.assertEqual(mcp_tools(MCP, True), 27)
+            self.assertEqual(mcp_tools(MCP, True), 28)
 
 
 if __name__ == "__main__":

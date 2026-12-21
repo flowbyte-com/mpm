@@ -44,10 +44,16 @@ func notificationPayload(ev Event) (title, body string) {
 			verb = "completed"
 		case "failure":
 			verb = "failed"
+			switch ev.TerminalClass {
+			case TerminalClassAmbiguousStale:
+				verb = "state ambiguous"
+			case TerminalClassConfirmedTimeout:
+				verb = "timed out"
+			}
 		}
 		agent := safeLabel(ev.Agent, 64)
 		title = "MPM agent " + verb + ": " + agent
-		parts := make([]string, 0, 5)
+		parts := make([]string, 0, 8)
 		if strings.TrimSpace(ev.Agent) != "" {
 			parts = append(parts, "agent="+safeLabel(ev.Agent, 64))
 		}
@@ -59,10 +65,92 @@ func notificationPayload(ev Event) (title, body string) {
 		}
 		if ev.Kind == "completion" || ev.Kind == "failure" {
 			parts = append(parts, "completion_scope="+CompletionScopeNativeOnly, "commissioned_work_verified=false")
+			if strings.TrimSpace(ev.TerminalClass) != "" {
+				parts = append(parts, "terminal_class="+safeLabel(ev.TerminalClass, 32))
+			}
+			if strings.TrimSpace(ev.TimeoutStatus) != "" {
+				parts = append(parts, "timeout_status="+safeLabel(ev.TimeoutStatus, 32))
+			}
+			if strings.TrimSpace(ev.TimeoutEvidence) != "" {
+				parts = append(parts, "timeout_evidence="+safeLabel(ev.TimeoutEvidence, 128))
+			}
 		}
 		if len(parts) == 0 {
 			parts = append(parts, "activation state changed")
 		}
+		body = strings.Join(parts, " · ")
+	case "long_run":
+		agent := safeLabel(ev.Agent, 64)
+		title = "MPM agent long run: " + agent
+		parts := []string{"agent=" + agent}
+		if strings.TrimSpace(ev.State) != "" {
+			parts = append(parts, "state="+safeLabel(ev.State, 32))
+		}
+		if strings.TrimSpace(ev.SessionID) != "" {
+			parts = append(parts, "session="+safeLabel(ev.SessionID, 128))
+		}
+		if strings.TrimSpace(ev.Elapsed) != "" {
+			parts = append(parts, "elapsed="+safeLabel(ev.Elapsed, 32))
+		}
+		if strings.TrimSpace(ev.Threshold) != "" {
+			parts = append(parts, "threshold="+safeLabel(ev.Threshold, 32))
+		}
+		parts = append(parts, "session_still_active=true")
+		body = strings.Join(parts, " · ")
+	case "inactivity":
+		agent := safeLabel(ev.Agent, 64)
+		title = "MPM agent inactivity: " + agent
+		parts := []string{"agent=" + agent}
+		if strings.TrimSpace(ev.State) != "" {
+			parts = append(parts, "state="+safeLabel(ev.State, 32))
+		}
+		if strings.TrimSpace(ev.SessionID) != "" {
+			parts = append(parts, "session="+safeLabel(ev.SessionID, 128))
+		}
+		if strings.TrimSpace(ev.Elapsed) != "" {
+			parts = append(parts, "inactivity="+safeLabel(ev.Elapsed, 32))
+		}
+		if strings.TrimSpace(ev.Threshold) != "" {
+			parts = append(parts, "threshold="+safeLabel(ev.Threshold, 32))
+		}
+		parts = append(parts, "telemetry=available", "observed_inactivity=true", "confirmed_hang=false")
+		body = strings.Join(parts, " · ")
+	case "activity_unknown":
+		agent := safeLabel(ev.Agent, 64)
+		title = "MPM agent activity unknown: " + agent
+		parts := []string{"agent=" + agent}
+		if strings.TrimSpace(ev.State) != "" {
+			parts = append(parts, "state="+safeLabel(ev.State, 32))
+		}
+		if strings.TrimSpace(ev.SessionID) != "" {
+			parts = append(parts, "session="+safeLabel(ev.SessionID, 128))
+		}
+		parts = append(parts, "telemetry=unavailable", "observed_inactivity=false")
+		if strings.TrimSpace(ev.Elapsed) != "" {
+			parts = append(parts, "unknown_for="+safeLabel(ev.Elapsed, 32))
+		}
+		if strings.TrimSpace(ev.Threshold) != "" {
+			parts = append(parts, "threshold="+safeLabel(ev.Threshold, 32))
+		}
+		parts = append(parts, "confirmed_hang=false")
+		body = strings.Join(parts, " · ")
+	case "missing_reply":
+		agent := safeLabel(ev.Agent, 64)
+		title = "MPM agent reply missing: " + agent
+		parts := []string{"agent=" + agent}
+		if strings.TrimSpace(ev.State) != "" {
+			parts = append(parts, "state="+safeLabel(ev.State, 32))
+		}
+		if strings.TrimSpace(ev.SessionID) != "" {
+			parts = append(parts, "session="+safeLabel(ev.SessionID, 128))
+		}
+		if strings.TrimSpace(ev.Threshold) != "" {
+			parts = append(parts, "grace="+safeLabel(ev.Threshold, 32))
+		}
+		if strings.TrimSpace(ev.MessageID) != "" {
+			parts = append(parts, "commission="+safeLabel(ev.MessageID, 64))
+		}
+		parts = append(parts, "matching_reply=absent", "commissioned_work_verified=false")
 		body = strings.Join(parts, " · ")
 	case "report":
 		sender := safeLabel(ev.Sender, 64)

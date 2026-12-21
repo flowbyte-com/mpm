@@ -21,12 +21,15 @@ var schedulerActivationSeed atomic.Int64
 
 func seedSchedulerActivationFixture(t *testing.T, dm *core.DatabaseManager) (string, string) {
 	t.Helper()
+	return seedSchedulerTarget(t, dm, "charlie", time.Now().Unix())
+}
+
+func seedSchedulerTarget(t *testing.T, dm *core.DatabaseManager, target string, now int64) (string, string) {
+	t.Helper()
 	project := "cpj-aaaaaaaaaaaaaaaa"
-	target := "charlie"
 	if _, err := dm.SQLDB().Exec(`INSERT OR IGNORE INTO projects (id) VALUES (?)`, project); err != nil {
 		t.Fatal(err)
 	}
-	now := time.Now().Unix()
 	if _, err := dm.SQLDB().Exec(
 		`INSERT OR IGNORE INTO agent_orientations
 		 (agent_id, project_id, address, is_current, created_at, updated_at, created_by)

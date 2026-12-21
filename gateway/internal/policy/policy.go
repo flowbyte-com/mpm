@@ -7,10 +7,12 @@
 package policy
 
 import (
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/flowbyte-com/mpm-gateway/internal/config"
 )
@@ -55,21 +57,74 @@ func queryProps() map[string]interface{} {
 	}
 }
 
+func stringArrayProp(desc string) map[string]interface{} {
+	return map[string]interface{}{
+		"type":        "array",
+		"items":       map[string]interface{}{"type": "string"},
+		"description": desc,
+	}
+}
+
+func workingContextCommissionsProp() map[string]interface{} {
+	return map[string]interface{}{
+		"type": "array",
+		"items": map[string]interface{}{
+			"type": "object",
+			"properties": map[string]interface{}{
+				"status":          strProp("Bounded lowercase status token (pending_send, sent, pending_reply, pending_activation, queued, running, complete, ...)."),
+				"message_id":      strProp("msg-<16 hex> commission/result or source message id (required for pending_activation)."),
+				"receipt":         strProp("req-<16 hex> activation receipt."),
+				"idempotency_key": strProp("Stable retry key (required for pending_send, pending_reply and pending_activation recovery entries)."),
+				"target":          strProp("Bounded recipient/target address (required for pending_send and pending_activation)."),
+				"reply_to":        strProp("msg-<16 hex> original message (required for pending_reply)."),
+				"subject":         strProp("Pending-send subject (<=200 bytes; required for pending_send)."),
+				"body":            strProp("Compact message body (<=1024 bytes; a body or reference is required for pending_send and pending_reply)."),
+				"reason":          strProp("Activation reason (<=128 bytes; required for pending_activation)."),
+				"reference":       strProp("Allowlisted mpm:// pointer or https:// URL (pending_send/pending_reply require the correspondence-replayable mpm:// kinds memory/work/lesson/theory/blob/assignment/handoff or https://)."),
+				"model":           strProp("Pending-activation approved provider/model (pair with variant)."),
+				"variant":         strProp("Pending-activation approved native variant (pair with model)."),
+			},
+			"required":             []string{"status"},
+			"additionalProperties": false,
+		},
+		"description": "Typed active commission/receipt pointers and pending recovery intents (<=8 items). Each entry needs message_id, receipt or idempotency_key; pending_send requires target+subject+body-or-reference (correspondence-replayable reference), pending_reply requires reply_to+body-or-reference (correspondence-replayable reference), pending_activation requires target+message_id+reason with the activation target grammar excluding reserved omega and pairs model with variant.",
+	}
+}
+
 var (
-	idPattern                = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
-	recordIDPattern          = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
-	messageIDPattern         = regexp.MustCompile(`^msg-[0-9a-f]{16}$`)
-	typedRefPattern          = regexp.MustCompile(`^mpm://(memory|work|lesson|theory|blob|assignment|handoff)/[A-Za-z0-9_-]{1,128}$`)
-	httpsRefPattern          = regexp.MustCompile(`^https://[^\s<>]+$`)
-	activationProjectPattern = regexp.MustCompile(`^cpj-[0-9a-f]{16}$`)
-	activationRequestPattern = regexp.MustCompile(`^req-[0-9a-f]{16}$`)
-	activationTargetPattern  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
-	activationModelPattern   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:/+=@~-]{0,255}$`)
-	activationVariantPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
-	remoteBashLabelPattern   = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+	idPattern                   = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+	recordIDPattern             = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+	messageIDPattern            = regexp.MustCompile(`^msg-[0-9a-f]{16}$`)
+	typedRefPattern             = regexp.MustCompile(`^mpm://(memory|work|lesson|theory|blob|assignment|handoff)/[A-Za-z0-9_-]{1,128}$`)
+	httpsRefPattern             = regexp.MustCompile(`^https://[^\s<>]+$`)
+	activationProjectPattern    = regexp.MustCompile(`^cpj-[0-9a-f]{16}$`)
+	activationRequestPattern    = regexp.MustCompile(`^req-[0-9a-f]{16}$`)
+	activationTargetPattern     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
+	activationModelPattern      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:/+=@~-]{0,255}$`)
+	activationVariantPattern    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
+	remoteBashLabelPattern      = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+	workingContextRefPattern    = regexp.MustCompile(`^mpm://(memory|work|lesson|theory|blob|assignment|handoff|decision|evidence)/[A-Za-z0-9_-]{1,128}$`)
+	workingContextStatusPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
 )
 
 const maxRemoteBashCommandBytes = 4096
+
+const (
+	maxWorkingContextContentBytes   = 4096
+	maxWorkingContextObjectiveBytes = 200
+	maxWorkingContextListItems      = 12
+	maxWorkingContextHypotheses     = 8
+	maxWorkingContextTextBytes      = 512
+	maxWorkingContextRefBytes       = 512
+	maxWorkingContextCommissions    = 8
+	maxWorkingContextSubjectBytes   = 200
+	maxWorkingContextBodyBytes      = 1024
+	maxWorkingContextReasonBytes    = 128
+	maxWorkingContextTargetBytes    = 64
+	maxWorkingContextModelBytes     = 256
+	maxWorkingContextVariantBytes   = 64
+	maxWorkingContextSafeInteger    = int64(9007199254740991)
+)
 
 const (
 	maxSubjectBytes   = 200
@@ -134,6 +189,21 @@ var Ops = []Op{
 	{Name: "omega_activation_status", Description: "Read-only bounded activation status: armed pilot limits/budget and approved model+variant choices/defaults, or the exact request/attempt identity, receipt and truthful queued barriers for a req- receipt.", BackendTool: "mpm_activation", BackendAction: "status", Props: map[string]interface{}{
 		"receipt": strProp("Optional exact req-<16 hex> receipt; omit to read armed pilot policy, approved choices/defaults and budget."),
 	}, Required: []string{}},
+	// Issue #336 durable Omega working-context continuity. Fixed identity and
+	// thread only; no generic continuity API, no project/agent/thread override.
+	{Name: "omega_working_context_read", Description: "Read the current durable Omega working-context checkpoint from the fixed project/agent thread (non-consuming; returns only the current checkpoint; context is informational, never authority).", BackendTool: "mpm_continuity", BackendAction: "read", Props: map[string]interface{}{}, Required: []string{}},
+	{Name: "omega_working_context_replace", Description: "Atomically replace the bounded compact Omega working-context checkpoint with expected-revision compare-and-swap and retry-safe idempotency (<=4096 bytes canonical content; explicit oversize refusal, no truncation). Older checkpoints remain append-only audit history. Context never authorises operations.", BackendTool: "mpm_continuity", BackendAction: "replace", Props: map[string]interface{}{
+		"expected_revision":    intProp("Required current thread revision observed before replacement (0 initial).", 0, 9007199254740991),
+		"idempotency_key":      strProp("Required stable 1..128 byte retry key; identical retries return the original receipt, conflicting reuse is refused."),
+		"objective":            strProp("Required current objective (1..200 bytes)."),
+		"verified_baseline":    stringArrayProp("Verified baseline statements (<=12 items, each <=512 bytes)."),
+		"active_commissions":   workingContextCommissionsProp(),
+		"next_actions":         stringArrayProp("Ordered next actions (<=12 items, each <=512 bytes)."),
+		"authority_references": stringArrayProp("Allowlisted mpm:// pointers or https:// URLs to authoritative records (<=12 items)."),
+		"blockers":             stringArrayProp("Current blockers (<=12 items, each <=512 bytes)."),
+		"evidence_references":  stringArrayProp("Allowlisted mpm:// pointers or https:// URLs to evidence (<=16 items)."),
+		"hypotheses":           stringArrayProp("Unverified assumptions (<=8 items, each <=512 bytes)."),
+	}, Required: []string{"expected_revision", "idempotency_key", "objective"}},
 	// Issue #327 restricted remote Bash. Fixed Omega/project identity comes
 	// from trusted config; the operator owns identity, approved workspace
 	// labels, limits and enablement. Remote callers only run a bounded command
@@ -411,6 +481,405 @@ func validatedActivationPair(a map[string]interface{}) (model, variant string, s
 		return "", "", false, fmt.Errorf("variant must be a bounded native model variant token")
 	}
 	return m, v, true, nil
+}
+
+type workingContextCommissionDoc struct {
+	Status         string `json:"status"`
+	MessageID      string `json:"message_id,omitempty"`
+	Receipt        string `json:"receipt,omitempty"`
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
+	Target         string `json:"target,omitempty"`
+	ReplyTo        string `json:"reply_to,omitempty"`
+	Subject        string `json:"subject,omitempty"`
+	Body           string `json:"body,omitempty"`
+	Reason         string `json:"reason,omitempty"`
+	Reference      string `json:"reference,omitempty"`
+	Model          string `json:"model,omitempty"`
+	Variant        string `json:"variant,omitempty"`
+}
+
+type workingContextContentDoc struct {
+	Objective           string                        `json:"objective"`
+	VerifiedBaseline    []string                      `json:"verified_baseline"`
+	ActiveCommissions   []workingContextCommissionDoc `json:"active_commissions"`
+	NextActions         []string                      `json:"next_actions"`
+	AuthorityReferences []string                      `json:"authority_references"`
+	Blockers            []string                      `json:"blockers"`
+	EvidenceReferences  []string                      `json:"evidence_references"`
+	Hypotheses          []string                      `json:"hypotheses"`
+}
+
+func workingContextTextValue(field string, raw interface{}, max int, required bool) (string, error) {
+	if raw == nil {
+		if required {
+			return "", fmt.Errorf("%s is required", field)
+		}
+		return "", nil
+	}
+	s, ok := raw.(string)
+	if !ok {
+		return "", fmt.Errorf("%s must be a string", field)
+	}
+	if !utf8.ValidString(s) {
+		return "", fmt.Errorf("%s must be valid UTF-8", field)
+	}
+	if required && strings.TrimSpace(s) == "" {
+		return "", fmt.Errorf("%s must not be empty", field)
+	}
+	if len([]byte(s)) > max {
+		return "", fmt.Errorf("%s exceeds %d bytes", field, max)
+	}
+	if err := noControl(s); err != nil {
+		return "", fmt.Errorf("%s: %w", field, err)
+	}
+	return s, nil
+}
+
+func workingContextRefValue(field string, raw interface{}) (string, error) {
+	s, err := workingContextTextValue(field, raw, maxWorkingContextRefBytes, true)
+	if err != nil {
+		return "", err
+	}
+	if !workingContextRefPattern.MatchString(s) && !httpsRefPattern.MatchString(s) {
+		return "", fmt.Errorf("%s must be an allowlisted mpm:// pointer or https:// URL", field)
+	}
+	return s, nil
+}
+
+func validatedWorkingContextRevision(args map[string]interface{}) (int64, error) {
+	raw, present := args["expected_revision"]
+	if !present || raw == nil {
+		return 0, fmt.Errorf("expected_revision is required")
+	}
+	var n int64
+	switch v := raw.(type) {
+	case float64:
+		if v != float64(int64(v)) || v < 0 || v > float64(maxWorkingContextSafeInteger) {
+			return 0, fmt.Errorf("expected_revision must be a non-negative integer within the safe integer range")
+		}
+		n = int64(v)
+	case int:
+		if v < 0 || int64(v) > maxWorkingContextSafeInteger {
+			return 0, fmt.Errorf("expected_revision must be a non-negative integer within the safe integer range")
+		}
+		n = int64(v)
+	case int64:
+		if v < 0 || v > maxWorkingContextSafeInteger {
+			return 0, fmt.Errorf("expected_revision must be a non-negative integer within the safe integer range")
+		}
+		n = v
+	default:
+		return 0, fmt.Errorf("expected_revision must be an integer")
+	}
+	return n, nil
+}
+
+func validatedWorkingContextStringArray(args map[string]interface{}, key string, maxItems int, refs bool) ([]string, error) {
+	raw, present := args[key]
+	if !present || raw == nil {
+		return []string{}, nil
+	}
+	var items []interface{}
+	switch v := raw.(type) {
+	case []interface{}:
+		items = v
+	case []string:
+		items = make([]interface{}, len(v))
+		for i := range v {
+			items[i] = v[i]
+		}
+	default:
+		return nil, fmt.Errorf("%s must be an array of strings", key)
+	}
+	if len(items) > maxItems {
+		return nil, fmt.Errorf("%s exceeds %d items", key, maxItems)
+	}
+	out := make([]string, 0, len(items))
+	for i, item := range items {
+		field := fmt.Sprintf("%s[%d]", key, i)
+		var s string
+		var err error
+		if refs {
+			s, err = workingContextRefValue(field, item)
+		} else {
+			s, err = workingContextTextValue(field, item, maxWorkingContextTextBytes, true)
+		}
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, nil
+}
+
+func validatedWorkingContextCommissions(args map[string]interface{}) ([]workingContextCommissionDoc, error) {
+	raw, present := args["active_commissions"]
+	if !present || raw == nil {
+		return []workingContextCommissionDoc{}, nil
+	}
+	var items []interface{}
+	switch v := raw.(type) {
+	case []interface{}:
+		items = v
+	case []map[string]interface{}:
+		items = make([]interface{}, len(v))
+		for i := range v {
+			items[i] = v[i]
+		}
+	default:
+		return nil, fmt.Errorf("active_commissions must be an array of objects")
+	}
+	if len(items) > maxWorkingContextCommissions {
+		return nil, fmt.Errorf("active_commissions exceeds %d items", maxWorkingContextCommissions)
+	}
+	allowed := map[string]bool{
+		"status": true, "message_id": true, "receipt": true, "idempotency_key": true,
+		"target": true, "reply_to": true, "subject": true, "body": true, "reason": true,
+		"reference": true, "model": true, "variant": true,
+	}
+	out := make([]workingContextCommissionDoc, 0, len(items))
+	for i, item := range items {
+		m, ok := item.(map[string]interface{})
+		if !ok {
+			return nil, fmt.Errorf("active_commissions[%d] must be an object", i)
+		}
+		for k := range m {
+			if !allowed[k] {
+				return nil, fmt.Errorf("active_commissions[%d] has unknown field %q", i, k)
+			}
+		}
+		prefix := fmt.Sprintf("active_commissions[%d]", i)
+		get := func(name string) interface{} { return m[name] }
+		status, err := workingContextTextValue(prefix+".status", get("status"), workingContextStatusLimit(), true)
+		if err != nil {
+			return nil, err
+		}
+		if !workingContextStatusPattern.MatchString(status) {
+			return nil, fmt.Errorf("%s.status must be a bounded lowercase status token", prefix)
+		}
+		c := workingContextCommissionDoc{Status: status}
+		if c.MessageID, err = workingContextOptionalString(prefix+".message_id", get("message_id"), 128); err != nil {
+			return nil, err
+		}
+		if c.MessageID != "" && !messageIDPattern.MatchString(c.MessageID) {
+			return nil, fmt.Errorf("%s.message_id must be msg-<16 hex>", prefix)
+		}
+		if c.Receipt, err = workingContextOptionalString(prefix+".receipt", get("receipt"), 128); err != nil {
+			return nil, err
+		}
+		if c.Receipt != "" && !activationRequestPattern.MatchString(c.Receipt) {
+			return nil, fmt.Errorf("%s.receipt must be req-<16 hex>", prefix)
+		}
+		if c.ReplyTo, err = workingContextOptionalString(prefix+".reply_to", get("reply_to"), 128); err != nil {
+			return nil, err
+		}
+		if c.ReplyTo != "" && !messageIDPattern.MatchString(c.ReplyTo) {
+			return nil, fmt.Errorf("%s.reply_to must be msg-<16 hex>", prefix)
+		}
+		if c.IdempotencyKey, err = workingContextOptionalString(prefix+".idempotency_key", get("idempotency_key"), maxKeyBytes); err != nil {
+			return nil, err
+		}
+		if c.IdempotencyKey != "" && strings.TrimSpace(c.IdempotencyKey) == "" {
+			return nil, fmt.Errorf("%s.idempotency_key must not be whitespace-only", prefix)
+		}
+		if strings.HasPrefix(status, "pending_") && c.IdempotencyKey == "" {
+			return nil, fmt.Errorf("%s.idempotency_key is required for pending_* recovery entries", prefix)
+		}
+		if c.Target, err = workingContextOptionalString(prefix+".target", get("target"), maxWorkingContextTargetBytes); err != nil {
+			return nil, err
+		}
+		if c.Subject, err = workingContextOptionalString(prefix+".subject", get("subject"), maxWorkingContextSubjectBytes); err != nil {
+			return nil, err
+		}
+		if c.Body, err = workingContextOptionalString(prefix+".body", get("body"), maxWorkingContextBodyBytes); err != nil {
+			return nil, err
+		}
+		if c.Reason, err = workingContextOptionalString(prefix+".reason", get("reason"), maxWorkingContextReasonBytes); err != nil {
+			return nil, err
+		}
+		if rawRef := get("reference"); rawRef != nil {
+			if c.Reference, err = workingContextRefValue(prefix+".reference", rawRef); err != nil {
+				return nil, err
+			}
+		}
+		if c.Model, err = workingContextOptionalString(prefix+".model", get("model"), maxWorkingContextModelBytes); err != nil {
+			return nil, err
+		}
+		if c.Variant, err = workingContextOptionalString(prefix+".variant", get("variant"), maxWorkingContextVariantBytes); err != nil {
+			return nil, err
+		}
+		if c.Model != "" && (!activationModelPattern.MatchString(c.Model) || strings.Contains(c.Model, "#") || strings.Index(c.Model, "/") <= 0 || strings.Index(c.Model, "/") >= len(c.Model)-1) {
+			return nil, fmt.Errorf("%s.model must be a bounded provider/model without a variant suffix", prefix)
+		}
+		if c.Variant != "" && !activationVariantPattern.MatchString(c.Variant) {
+			return nil, fmt.Errorf("%s.variant must be a bounded native model variant token", prefix)
+		}
+		if (c.Model == "") != (c.Variant == "") {
+			return nil, fmt.Errorf("%s.model and %s.variant must be supplied together", prefix, prefix)
+		}
+		// Pending recovery intents must be replayable exactly as stored:
+		// require the operation's minimal sufficient envelope and refuse
+		// fields belonging to a different operation.
+		rejectForStatus := func(name, value string) error {
+			if value != "" {
+				return fmt.Errorf("%s.%s is not valid for %s recovery entries", prefix, name, status)
+			}
+			return nil
+		}
+		switch status {
+		case "pending_send":
+			if strings.TrimSpace(c.Target) == "" {
+				return nil, fmt.Errorf("%s.target is required for pending_send recovery entries", prefix)
+			}
+			if strings.TrimSpace(c.Subject) == "" {
+				return nil, fmt.Errorf("%s.subject is required for pending_send recovery entries", prefix)
+			}
+			if strings.TrimSpace(c.Body) == "" && c.Reference == "" {
+				return nil, fmt.Errorf("%s requires a body or reference for pending_send recovery entries", prefix)
+			}
+			if c.Reference != "" && !typedRefPattern.MatchString(c.Reference) && !httpsRefPattern.MatchString(c.Reference) {
+				return nil, fmt.Errorf("%s.reference must be an allowlisted mpm:// pointer or https:// URL", prefix)
+			}
+			for _, f := range []struct{ name, value string }{
+				{"reply_to", c.ReplyTo}, {"message_id", c.MessageID}, {"receipt", c.Receipt},
+				{"reason", c.Reason}, {"model", c.Model}, {"variant", c.Variant},
+			} {
+				if err := rejectForStatus(f.name, f.value); err != nil {
+					return nil, err
+				}
+			}
+		case "pending_reply":
+			if c.ReplyTo == "" {
+				return nil, fmt.Errorf("%s.reply_to is required for pending_reply recovery entries", prefix)
+			}
+			if strings.TrimSpace(c.Body) == "" && c.Reference == "" {
+				return nil, fmt.Errorf("%s requires a body or reference for pending_reply recovery entries", prefix)
+			}
+			if c.Reference != "" && !typedRefPattern.MatchString(c.Reference) && !httpsRefPattern.MatchString(c.Reference) {
+				return nil, fmt.Errorf("%s.reference must be an allowlisted mpm:// pointer or https:// URL", prefix)
+			}
+			for _, f := range []struct{ name, value string }{
+				{"target", c.Target}, {"message_id", c.MessageID}, {"receipt", c.Receipt},
+				{"reason", c.Reason}, {"model", c.Model}, {"variant", c.Variant},
+			} {
+				if err := rejectForStatus(f.name, f.value); err != nil {
+					return nil, err
+				}
+			}
+		case "pending_activation":
+			if strings.TrimSpace(c.Target) == "" {
+				return nil, fmt.Errorf("%s.target is required for pending_activation recovery entries", prefix)
+			}
+			if !activationTargetPattern.MatchString(c.Target) || noControl(c.Target) != nil {
+				return nil, fmt.Errorf("%s.target must be a bounded registered agent label", prefix)
+			}
+			if strings.EqualFold(c.Target, "omega") {
+				return nil, fmt.Errorf("%s.target omega is reserved and cannot be activated", prefix)
+			}
+			if c.MessageID == "" {
+				return nil, fmt.Errorf("%s.message_id is required for pending_activation recovery entries", prefix)
+			}
+			if strings.TrimSpace(c.Reason) == "" {
+				return nil, fmt.Errorf("%s.reason is required for pending_activation recovery entries", prefix)
+			}
+			for _, f := range []struct{ name, value string }{
+				{"reply_to", c.ReplyTo}, {"receipt", c.Receipt}, {"subject", c.Subject},
+				{"body", c.Body}, {"reference", c.Reference},
+			} {
+				if err := rejectForStatus(f.name, f.value); err != nil {
+					return nil, err
+				}
+			}
+		}
+		if c.MessageID == "" && c.Receipt == "" && c.IdempotencyKey == "" {
+			return nil, fmt.Errorf("%s requires message_id, receipt or idempotency_key", prefix)
+		}
+		out = append(out, c)
+	}
+	return out, nil
+}
+
+func workingContextStatusLimit() int {
+	// Status is constrained by the regex below; keep the same 32-byte
+	// bound as the backend so an oversized token is refused cheaply.
+	return 32
+}
+
+func workingContextOptionalString(field string, raw interface{}, max int) (string, error) {
+	if raw == nil {
+		return "", nil
+	}
+	s, ok := raw.(string)
+	if !ok {
+		return "", fmt.Errorf("%s must be a string", field)
+	}
+	if s == "" {
+		return "", fmt.Errorf("%s must not be empty when present", field)
+	}
+	if len([]byte(s)) > max {
+		return "", fmt.Errorf("%s exceeds %d bytes", field, max)
+	}
+	if !utf8.ValidString(s) {
+		return "", fmt.Errorf("%s must be valid UTF-8", field)
+	}
+	if strings.TrimSpace(s) == "" {
+		return "", fmt.Errorf("%s must not be whitespace-only", field)
+	}
+	if err := noControl(s); err != nil {
+		return "", fmt.Errorf("%s: %w", field, err)
+	}
+	return s, nil
+}
+
+func validatedWorkingContextContent(args map[string]interface{}) (workingContextContentDoc, error) {
+	var doc workingContextContentDoc
+	objective, err := workingContextTextValue("objective", args["objective"], maxWorkingContextObjectiveBytes, true)
+	if err != nil {
+		return doc, err
+	}
+	doc.Objective = objective
+	if doc.VerifiedBaseline, err = validatedWorkingContextStringArray(args, "verified_baseline", maxWorkingContextListItems, false); err != nil {
+		return doc, err
+	}
+	if doc.ActiveCommissions, err = validatedWorkingContextCommissions(args); err != nil {
+		return doc, err
+	}
+	if doc.NextActions, err = validatedWorkingContextStringArray(args, "next_actions", maxWorkingContextListItems, false); err != nil {
+		return doc, err
+	}
+	if doc.AuthorityReferences, err = validatedWorkingContextStringArray(args, "authority_references", maxWorkingContextListItems, true); err != nil {
+		return doc, err
+	}
+	if doc.Blockers, err = validatedWorkingContextStringArray(args, "blockers", maxWorkingContextListItems, false); err != nil {
+		return doc, err
+	}
+	if doc.EvidenceReferences, err = validatedWorkingContextStringArray(args, "evidence_references", maxWorkingContextListItems+4, true); err != nil {
+		return doc, err
+	}
+	if doc.Hypotheses, err = validatedWorkingContextStringArray(args, "hypotheses", maxWorkingContextHypotheses, false); err != nil {
+		return doc, err
+	}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		return doc, fmt.Errorf("working context content encode: %w", err)
+	}
+	if len(raw) > maxWorkingContextContentBytes {
+		return doc, fmt.Errorf("compact context content exceeds %d bytes; narrow the state (no truncation is performed)", maxWorkingContextContentBytes)
+	}
+	return doc, nil
+}
+
+func rejectWorkingContextOverrides(args map[string]interface{}) error {
+	for _, k := range []string{
+		"project_id", "agent_id", "agent", "thread_id", "thread", "focus", "address",
+		"sender", "recipient", "owner", "native_session_id", "epoch", "receipt",
+		"workspace", "provider", "prompt", "state",
+	} {
+		if _, present := args[k]; present {
+			return fmt.Errorf("%s is fixed by trusted configuration and cannot be supplied", k)
+		}
+	}
+	return nil
 }
 
 // ValidateAndTranslate checks args against the op schema and returns the
@@ -775,6 +1244,55 @@ func ValidateAndTranslate(op string, args map[string]interface{}, cfg *config.Co
 			}
 		}
 		return BackendCall{Tool: o.BackendTool, Action: o.BackendAction, Params: params}, nil
+	case "omega_working_context_read":
+		if err := rejectWorkingContextOverrides(args); err != nil {
+			return BackendCall{}, err
+		}
+		a := takeOnly(args)
+		if err := rejectUnknown(a); err != nil {
+			return BackendCall{}, err
+		}
+		projectID, err := fixedActivationProject(cfg)
+		if err != nil {
+			return BackendCall{}, fmt.Errorf("working context requires the fixed trusted Omega/project identity")
+		}
+		return BackendCall{Tool: o.BackendTool, Action: o.BackendAction, Params: map[string]interface{}{
+			"project_id": projectID, "agent_id": cfg.Identity.AgentID,
+		}}, nil
+	case "omega_working_context_replace":
+		if err := rejectWorkingContextOverrides(args); err != nil {
+			return BackendCall{}, err
+		}
+		a := takeOnly(args, "expected_revision", "idempotency_key", "objective",
+			"verified_baseline", "active_commissions", "next_actions", "authority_references",
+			"blockers", "evidence_references", "hypotheses")
+		if err := rejectUnknown(a); err != nil {
+			return BackendCall{}, err
+		}
+		projectID, err := fixedActivationProject(cfg)
+		if err != nil {
+			return BackendCall{}, fmt.Errorf("working context requires the fixed trusted Omega/project identity")
+		}
+		expected, err := validatedWorkingContextRevision(args)
+		if err != nil {
+			return BackendCall{}, err
+		}
+		key, err := workingContextTextValue("idempotency_key", args["idempotency_key"], maxKeyBytes, true)
+		if err != nil {
+			return BackendCall{}, err
+		}
+		doc, err := validatedWorkingContextContent(args)
+		if err != nil {
+			return BackendCall{}, err
+		}
+		return BackendCall{Tool: o.BackendTool, Action: o.BackendAction, Params: map[string]interface{}{
+			"project_id": projectID, "agent_id": cfg.Identity.AgentID,
+			"expected_revision": expected, "idempotency_key": key,
+			"objective": doc.Objective, "verified_baseline": doc.VerifiedBaseline,
+			"active_commissions": doc.ActiveCommissions, "next_actions": doc.NextActions,
+			"authority_references": doc.AuthorityReferences, "blockers": doc.Blockers,
+			"evidence_references": doc.EvidenceReferences, "hypotheses": doc.Hypotheses,
+		}}, nil
 	case "omega_bash_run":
 		a := takeOnly(args, "workspace", "command",
 			"project_id", "sender", "address", "owner", "identity", "uid", "gid",

@@ -71,8 +71,18 @@ func NewActivationTickHandler(dm *core.DatabaseManager, logger *slog.Logger) *Ac
 	}
 }
 
-// TickHandler returns the function suitable for Scheduler.RegisterTickHandler.
+// TickHandler runs a synchronous pass. Daemons use RegisterAgentActivation.
 func (h *ActivationTickHandler) TickHandler() func(ctx context.Context) error {
+	return h.workerTickHandler(nil)
+}
+
+// RegisterAgentActivation connects the daemon to one launch pool. Run joins
+// the coordinator first, then its children before closing the database.
+func (s *Scheduler) RegisterAgentActivation(h *ActivationTickHandler) {
+	s.RegisterActivationHandler(h.workerTickHandler(&s.launches))
+}
+
+func (h *ActivationTickHandler) workerTickHandler(workers *core.ActivationWorkers) func(context.Context) error {
 	return func(ctx context.Context) error {
 		if h == nil || h.dm == nil {
 			return nil
@@ -82,6 +92,7 @@ func (h *ActivationTickHandler) TickHandler() func(ctx context.Context) error {
 			// occupancy/launcher state.
 			return nil
 		}
+		workspaces := make(map[string]string)
 		launcher := h.launcher
 		allowlist := h.allowlist
 		var selectionResolver func(target, requestedModel, requestedVariant string) (string, string, error)
@@ -131,6 +142,9 @@ func (h *ActivationTickHandler) TickHandler() func(ctx context.Context) error {
 			launcher = prodLauncher
 			// The narrow configured target keys are the production allowlist.
 			allowlist = cfg.TargetNames()
+			for name, target := range cfg.Targets {
+				workspaces[name] = target.Workspace
+			}
 		}
 		settings := activationlaunch.LoadPilotSettings(h.dm)
 		if settings.MaxTotalLaunches <= 0 {
@@ -161,6 +175,8 @@ func (h *ActivationTickHandler) TickHandler() func(ctx context.Context) error {
 			allowlist = []string{"alpha", "charlie"}
 		}
 		opts := core.ActivationSchedulerOptions{
+			Workers:            workers,
+			Workspaces:         workspaces,
 			Owner:              core.ActivationSchedulerOwner,
 			MaxInflight:        maxInflight,
 			MinLaunchInterval:  time.Duration(minIntervalSec) * time.Second,
