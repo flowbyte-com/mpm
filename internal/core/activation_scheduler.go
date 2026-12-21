@@ -122,6 +122,10 @@ func (f ActivationLauncherFunc) LaunchActivation(ctx context.Context, req Activa
 // one scheduler handler pass. Zero values are normalised to safe defaults
 // by RunActivationScheduler.
 type ActivationSchedulerOptions struct {
+	// The daemon supplies one pool across passes and canonical paths from
+	// the same verified operator configuration. Nil keeps synchronous calls.
+	Workers           *ActivationWorkers
+	Workspaces        map[string]string
 	Owner             string
 	MaxInflight       int
 	MinLaunchInterval time.Duration
@@ -302,6 +306,11 @@ func RunActivationScheduler(ctx context.Context, dm CoreDB, opts ActivationSched
 		return report, nil
 	}
 
+	if w := opts.Workers; w != nil {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		w.reap()
+	}
 	if err := reconcileActivationInFlight(ctx, dm, opts, &report); err != nil {
 		return report, err
 	}
@@ -543,6 +552,10 @@ func liveOccupancyForSession(dm CoreDB, projectID, owner, sessionID string) ([]a
 }
 
 func processActivationGroup(ctx context.Context, dm CoreDB, opts ActivationSchedulerOptions, g activationQueuedGroup, address string, report *ActivationRunReport) (bool, error) {
+	if reason := opts.Workers.barrier(opts, g, address); reason != "" {
+		report.add(ActivationOutcome{ProjectID: g.ProjectID, Target: g.Target, RequestIDs: activationRequestIDs(g.Requests), State: "deferred", Reason: reason})
+		return true, nil
+	}
 	// A live occupancy on the registered address must be authoritatively
 	// reconciled before this target can be claimed. Active is a temporary
 	// blocker (defer); unknown/unverifiable is fail-closed unavailable.
@@ -696,6 +709,16 @@ func processActivationGroup(ctx context.Context, dm CoreDB, opts ActivationSched
 		SelectedModel:   claimed.SelectedModel,
 		SelectedVariant: claimed.SelectedVariant,
 	}
+	if opts.Workers != nil && opts.MaxInflight > 1 {
+		opts.Workers.start(ctx, dm, opts, claimed, launchReq, now)
+		report.Launched++
+		report.add(ActivationOutcome{ProjectID: g.ProjectID, Target: g.Target, RequestIDs: launchReq.RequestIDs, NativeSessionID: launchReq.NativeSessionID, State: ActivationStateRunning, Reason: "dispatched"})
+		return true, nil
+	}
+	return finishActivation(ctx, dm, opts, claimed, launchReq, report, now)
+}
+
+func finishActivation(ctx context.Context, dm CoreDB, opts ActivationSchedulerOptions, claimed *activationClaimedGroup, launchReq ActivationLaunchRequest, report *ActivationRunReport, now time.Time) (bool, error) {
 	result, launchErr := safeLaunchActivation(ctx, opts.Launcher, launchReq)
 	report.Launched++
 	if launchErr != nil {
@@ -880,6 +903,18 @@ func claimActivationGroupTx(ctx context.Context, dm CoreDB, opts ActivationSched
 			  WHERE r.state IN ('claimed','running') AND a.state IN ('claimed','running')`,
 		).Scan(&activeSessions); err != nil {
 			return err
+		}
+		// Recovered sessions may belong to a different workspace snapshot.
+		// Do not overlap them until ordinary reconciliation resolves ownership.
+		if opts.Workers != nil && opts.MaxInflight > 1 {
+			blocked, err := opts.Workers.untracked(node, opts.Owner)
+			if err != nil {
+				return err
+			}
+			if blocked {
+				deferredReason = ActivationReasonOccupancyUnknown
+				return errActivationClaimConflict
+			}
 		}
 		if activeSessions >= opts.MaxInflight {
 			deferredReason = ActivationReasonInflightCap
@@ -1349,6 +1384,9 @@ func reconcileActivationInFlight(ctx context.Context, dm CoreDB, opts Activation
 	for _, k := range order {
 		if err := ctx.Err(); err != nil {
 			return nil
+		}
+		if opts.Workers.local(k.session) {
+			continue
 		}
 		if err := reconcileActivationGroupRows(dm, opts, groups[k], report); err != nil {
 			return err

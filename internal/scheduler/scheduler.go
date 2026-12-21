@@ -155,6 +155,7 @@ type HandlerFunc func(ctx context.Context, w Wake) error
 
 // Scheduler is the long-running wake executor.
 type Scheduler struct {
+	launches       core.ActivationWorkers
 	activationBusy atomic.Bool
 	activationWG   sync.WaitGroup
 
@@ -783,6 +784,7 @@ func (s *Scheduler) Run(ctx context.Context, interval time.Duration) error {
 	defer deadlineTimer.Stop()
 
 	// Join the cancelled launcher before the caller closes the DB or singleton lock.
+	defer s.launches.Wait()
 	defer s.activationWG.Wait()
 
 	// Run once immediately so pre-existing pending work does not wait
