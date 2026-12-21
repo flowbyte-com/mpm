@@ -18,7 +18,7 @@
 >
 > **Tool surfaces (measured at the AR-001C baseline):** the default
 > compact MCP surface exposes three tools (`mpm_memory`, `mpm_context`,
-> `mpm_help`); `MPM_EXPOSE_ALL_TOOLS=1` exposes 26 (24 Registry entries
+> `mpm_help`); `MPM_EXPOSE_ALL_TOOLS=1` exposes 28 (26 Registry entries
 > plus the `mpm_help` and `mpm_route` closures). The OpenCode adapter
 > registers 17 native tools; the HAL integration exposes a curated
 > static subset of eight. Registry-backed operations not registered as

@@ -301,8 +301,8 @@ backend because it performs no preflight.
 ## Fixed-Omega correspondence `[IMPLEMENTED — RCN-003B2]`
 
 In addition to the 18 institutional read operations, the two bounded
-activation operations and the one restricted remote Bash operation in the
-following sections, the gateway exposes five
+activation operations, the two durable working-context operations and the one
+restricted remote Bash operation in the following sections, the gateway exposes five
 narrowly typed correspondence operations through the same allowlist mechanism:
 
 | Operation | Purpose |
@@ -440,6 +440,45 @@ gain `omega_bash_run` automatically; after an approved installation the
 operator adds it, configures `remote_bash`, runs `mpm gateway doctor` and
 restarts the gateway. No live enablement, account, config or service change is
 performed by this source change.
+
+## Durable Omega working-context continuity — issue #336 `[IMPLEMENTED]`
+
+Two strict operations expose the fixed-scope Omega working-context checkpoint
+over the existing Stage-1 `continuity_threads` / `continuity_checkpoints`
+schema (no new table, migration or datastore) through the backend tool
+`mpm_continuity`:
+
+| Operation | Purpose |
+|---|---|
+| `omega_working_context_read` | Non-consuming read of the current checkpoint on the fixed Omega/project thread; returns only `last_checkpoint_id` content plus revision, writer, age and size metadata. |
+| `omega_working_context_replace` | Atomically append one bounded compact checkpoint and advance the thread pointer under required `expected_revision` CAS and retry-safe `idempotency_key`. Oversize input is refused, never truncated; stale/conflicting writes return typed conflicts. |
+
+Fixed identity (`omega` / `cpj-f2fe1ca0fc4475d6`) comes only from trusted
+config; caller-supplied project/agent/thread/identity overrides and unknown
+fields are refused before the backend call. Content is typed and bounded
+(objective, verified baseline, typed active commissions/receipts or pending
+recovery intents, next actions, authority/evidence references, blockers,
+hypotheses; 4096 bytes total canonical cap). Older checkpoints remain
+append-only audit history and are never returned as current. Working context
+is informational, never authority: commissions, activations, directives and
+scope checks remain authoritative. Pending send/activation intents carry the
+exact stable idempotency key and retry envelope so recovery retries the same
+operation and receives the same durable `msg-`/`req-` receipt
+(`duplicate:true`), avoiding duplicate side effects; unresolved drift is
+surfaced as a blocker. See MPM SPEC §6.26 and `TOOL-CONTRACT.md`.
+
+Gateway audit records only metadata outcomes `working_context_read` /
+`working_context_replaced`, never context content, objectives, bodies,
+references, keys or checkpoint ids. Write-through is documented at meaningful
+transitions and startup reconciliation uses current MPM and GitHub evidence.
+
+**Operator exposure step:** existing explicit `permitted_operations` allowlists
+do not gain these operations automatically. After an operator-approved release
+installation, add `omega_working_context_read` and
+`omega_working_context_replace`, run `mpm gateway doctor`, restart the gateway,
+refresh the connector/plugin tool schema from gateway `tools/list`, and run the
+approved recovery smoke test. Keep `max_inflight=1` and all existing activation
+limits unchanged; no live mutation/install/restart is performed by this change.
 
 ## Gates (run before any change)
 

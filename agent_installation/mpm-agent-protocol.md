@@ -1109,7 +1109,7 @@ These are documented limitations of the host interface, not new identity
 mechanisms; check `artifact_provenance` and `tool_invocations` when exact
 attribution matters.
 
-The full substrate exposes 24 registry-backed operations (26 tools on the
+The full substrate exposes 26 registry-backed operations (28 tools on the
 full MCP surface), the default compact MCP surface exposes 3, the OpenCode
 adapter registers 17 native tools, and HAL exposes a curated static subset
 of 8. Operations that are not native (work, assignment, orientation,

@@ -36,14 +36,16 @@ const (
 
 // Correspondence outcomes are allowlisted metadata, never message content.
 const (
-	OutcomeCorrespondenceSent    = "correspondence_sent"
-	OutcomeCorrespondenceReplied = "correspondence_replied"
-	OutcomeCorrespondenceRead    = "correspondence_read"
-	OutcomeCorrespondenceChecked = "correspondence_checked"
-	OutcomeCorrespondenceAddress = "correspondence_address"
-	OutcomeActivationRequested   = "activation_requested"
-	OutcomeActivationStatus      = "activation_status"
-	OutcomeRemoteBashRun         = "remote_bash_run"
+	OutcomeCorrespondenceSent     = "correspondence_sent"
+	OutcomeCorrespondenceReplied  = "correspondence_replied"
+	OutcomeCorrespondenceRead     = "correspondence_read"
+	OutcomeCorrespondenceChecked  = "correspondence_checked"
+	OutcomeCorrespondenceAddress  = "correspondence_address"
+	OutcomeActivationRequested    = "activation_requested"
+	OutcomeActivationStatus       = "activation_status"
+	OutcomeWorkingContextRead     = "working_context_read"
+	OutcomeWorkingContextReplaced = "working_context_replaced"
+	OutcomeRemoteBashRun          = "remote_bash_run"
 )
 
 var categories = map[string]struct{}{
@@ -209,10 +211,12 @@ func (l *Logger) Record(e Entry) error {
 	if _, ok := map[string]bool{
 		OutcomeCorrespondenceSent: true, OutcomeCorrespondenceReplied: true,
 		OutcomeCorrespondenceRead: true, OutcomeCorrespondenceChecked: true,
-		OutcomeCorrespondenceAddress: true,
-		OutcomeActivationRequested:   true,
-		OutcomeActivationStatus:      true,
-		OutcomeRemoteBashRun:         true,
+		OutcomeCorrespondenceAddress:  true,
+		OutcomeActivationRequested:    true,
+		OutcomeActivationStatus:       true,
+		OutcomeWorkingContextRead:     true,
+		OutcomeWorkingContextReplaced: true,
+		OutcomeRemoteBashRun:          true,
 	}[e.Outcome]; !ok {
 		e.Outcome = ""
 	}
