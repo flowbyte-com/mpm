@@ -155,6 +155,9 @@ type HandlerFunc func(ctx context.Context, w Wake) error
 
 // Scheduler is the long-running wake executor.
 type Scheduler struct {
+	activationBusy atomic.Bool
+	activationWG   sync.WaitGroup
+
 	db           *sql.DB
 	dbPath       string
 	log          *slog.Logger
@@ -369,6 +372,27 @@ func (s *Scheduler) RegisterTickHandler(name string, fn func(ctx context.Context
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.tickHandlers[name] = fn
+}
+
+// RegisterActivationHandler schedules one activation pass at a time.
+// Only the Run loop submits work. A busy tick is skipped, never queued:
+// the next idle tick reloads policy and reconciles the durable ledger.
+func (s *Scheduler) RegisterActivationHandler(pass func(context.Context) error) {
+	s.RegisterTickHandler("agent_activation", func(ctx context.Context) error {
+		if ctx.Err() != nil || !s.activationBusy.CompareAndSwap(false, true) {
+			return nil
+		}
+		s.activationWG.Go(func() {
+			defer s.activationBusy.Store(false)
+			if ctx.Err() != nil {
+				return
+			}
+			if err := pass(ctx); err != nil {
+				s.log.Error("tick handler failed", "handler", "agent_activation", "err", err)
+			}
+		})
+		return nil
+	})
 }
 
 // QueryDueWakes returns all unfired wakes with target_time <= now.
@@ -758,8 +782,11 @@ func (s *Scheduler) Run(ctx context.Context, interval time.Duration) error {
 	deadlineTimer := time.NewTimer(time.Hour) // dummy; first Reset replaces it
 	defer deadlineTimer.Stop()
 
-	// Run once immediately so pre-existing pending work doesn't wait
-	// an interval to be observed; also seeds initial scheduler.state.
+	// Join the cancelled launcher before the caller closes the DB or singleton lock.
+	defer s.activationWG.Wait()
+
+	// Run once immediately so pre-existing pending work does not wait
+	// an interval to be observed. This also seeds scheduler.state.
 	s.runOnce(ctx)
 
 	// Initial deadline timer arm (after runOnce so newly-injected cron
