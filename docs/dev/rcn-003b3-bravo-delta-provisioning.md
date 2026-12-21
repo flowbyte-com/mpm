@@ -20,7 +20,11 @@ launch permission is inherited or added implicitly.
   existing, canonical, non-symlink worktree path. `Config.Validate` refuses
   equal, nested or aliased workspace paths, and the launcher still checks the
   exact canonical directory and operator project binding before spawn.
-  Existing configs that share a worktree must be split before re-arming.
+  Existing configs that share a worktree must be split before PR #333 is
+  installed (see the pre-install ordering below), because after installation
+  the pre-change overlapping config is refused by local `activation status`
+  and `activation arm` and the scheduler refuses to claim, while the old
+  armed policy snapshot can still admit queued requests until it is disarmed.
 - **Identity.** The target name must resolve as a live operator-registered
   orientation in the fixed project (`project_id`, `agent_id` = target,
   `address` = target). The target's bootstrap prompt derives only from the
@@ -47,19 +51,34 @@ launch permission is inherited or added implicitly.
   allowlist, unchanged `permitted_operations`, and unchanged caps unless the
   operator explicitly changes them.
 
-## Preconditions (read-only)
+## Preconditions and pre-install ordering (before installing PR #333)
 
-1. Confirm the running release contains the reviewed PR #333 changes and is
-   installed only after its separate approval. Until then this runbook is
-   source acceptance documentation only.
-2. Capture read-only evidence before editing anything:
+Perform this phase with the **currently installed pre-#333 binary**, before
+installing the PR #333 release (installation is a separate approval; never
+performed by PR #333). Once PR #333 is installed, an activation config with
+equal, nested or symlink-aliased `alpha`/`charlie` workspaces is refused by
+`LoadConfig`/`Config.Validate`: local `mpm activation status --json` and
+`mpm activation arm` fail closed, and the scheduler handler refuses to claim
+while the old armed policy snapshot can still admit queued requests.
+
+1. **Confirm install state.** Confirm whether the running release contains
+   the reviewed PR #333 changes. Until a separate approval installs it, this
+   runbook is source acceptance documentation only. Capture the pre-change
+   evidence in step 2 before installing PR #333.
+2. **Capture read-only pre-change evidence with the pre-#333 binary:**
    - `mpm activation status --json` (record enabled, limits, budget, armed
-     policy choices and `config_matches_armed_policy`);
+     policy choices and `config_matches_armed_policy`). This command reads and
+     validates the current launch config, so the pre-#333 binary is what
+     captures the overlapping `alpha`/`charlie` baseline; after PR #333 is
+     installed the same command against an overlapping config fails closed
+     with a validation error.
    - the gateway configuration's identity, `correspondence.allowed_recipients`
      and `permitted_operations` (record exact values and a 0600 backup);
    - the current activation launch configuration (0600 copy as backup);
    - `mpm orientation list --json` and, for each target, an explicit resolve
-     check with `--agent`, `--project` and `--project-dir`.
+     check with `--agent`, `--project` and `--project-dir`;
+   - inspect the activation launch config for any equal, nested or
+     symlink-aliased workspace paths among configured targets.
 3. Confirm the gateway `permitted_operations` already contains
    `omega_activation_request` and `omega_activation_status` from the approved
    issue #317 exposure. Do not widen `permitted_operations` as part of this
@@ -68,6 +87,37 @@ launch permission is inherited or added implicitly.
    so no ambiguous attempt or occupied target blocks the pilot. Never
    blind-relaunch an ambiguous attempt; resolve it through the existing
    supported recovery path first.
+5. **Disarm and drain before install.** Run `mpm activation disarm --json`
+   with the pre-#333 binary still installed (safe even if already disabled).
+   Wait for any active sessions to reach a truthful terminal state; resolve
+   ambiguous attempts through the existing supported recovery path and never
+   blind-relaunch; confirm no queued activation request remains that the old
+   armed policy could admit, any active attempt is terminal, and occupancy is
+   released. This ordering is required so that after PR #333 is installed the
+   old armed policy cannot admit requests that a fail-closed scheduler cannot
+   claim. `disarm` sets `enabled=0` only and preserves policy, limits, budget
+   baseline and ledger/occupancy history.
+6. **Split shared worktrees before install.** For every configured target
+   that shares a workspace with another configured target (on the current
+   baseline this is `alpha`/`charlie`), create its own existing canonical
+   non-symlink worktree on a distinct branch and update the strict activation
+   launch config so each target has its own disjoint canonical `workspace`
+   path. Preserve every non-workspace field and approved model choice
+   (`agent`, `timeout_seconds`, `approved_choices` or legacy
+   `model`/`variant`, `bootstrap_prompt`) unchanged; at least one of the
+   previously shared workspace paths must change, and the old identical path
+   is invalid under PR #333. Keep the file mode 0600 and validate the split
+   config with the pre-#333 binary: `mpm activation status --config
+   <split-config> --json` (omit `--config` if edited in place at the default
+   path) must succeed with activation still disabled and
+   `config_matches_armed_policy=false` until a later explicit re-arm.
+7. **Install PR #333 only under separate approval**, then verify with the new
+   binary that `mpm activation status --config <split-config> --json` succeeds
+   (no validation error) and shows activation disabled; if the split changed
+   the launch config, `config_matches_armed_policy=false` until a later
+   explicit re-arm. If it reports equal/nested/aliased paths, complete the
+   split before continuing. Do not proceed to provisioning on an overlapping
+   config.
 
 ## Provisioning steps (operator, reversible)
 
@@ -75,8 +125,9 @@ Use separate operator-owned worktrees; never use `cp -a` on a linked worktree.
 Keep branch names distinct and coordinate merges centrally.
 
 1. **Create separate worktrees** for every configured target that will be
-   enabled, in particular `bravo` and `delta`, with distinct canonical paths
-   and separate branches, for example:
+   enabled, in particular `bravo` and `delta` (the pre-install split above
+   already gave any previously shared `alpha`/`charlie` workspaces distinct
+   paths), with distinct canonical paths and separate branches, for example:
    ```sh
    git worktree add <bravo-worktree-path> <bravo-branch>
    git worktree add <delta-worktree-path> <delta-branch>
@@ -95,9 +146,16 @@ Keep branch names distinct and coordinate merges centrally.
    identity, not authority.
 3. **Edit the strict activation launch config** (regular non-symlink file,
    mode 0600) with the full desired target set. Keep existing `alpha` and
-   `charlie` definitions and approved model choices byte-for-byte as they
-   were, and give each of `bravo` and `delta` its own `workspace`, `agent`,
-   `timeout_seconds` and `approved_choices` (or legacy `model`/`variant`).
+   `charlie` non-workspace fields and approved model choices unchanged
+   (`agent`, `timeout_seconds`, `approved_choices` or legacy
+   `model`/`variant`, `bootstrap_prompt`), but retain the distinct split
+   `workspace` paths from the pre-install split: if `alpha`/`charlie` shared a
+   path on the baseline, at least one workspace path must differ from that
+   shared value, and restoring equal, nested or symlink-aliased paths is
+   refused by `Config.Validate`. Give each of `bravo` and `delta` its own
+   `workspace`, `agent`, `timeout_seconds` and `approved_choices` (or legacy
+   `model`/`variant`). Every configured target must have an existing canonical
+   non-symlink directory, and no pair may be equal, nested or aliased.
    Example shape for one added target:
    ```json
    "bravo": {
@@ -114,8 +172,11 @@ Keep branch names distinct and coordinate merges centrally.
 4. **Append gateway recipients** for `bravo` and/or `delta` in
    `correspondence.allowed_recipients`, preserving existing entries and all
    other gateway fields. Keep `permitted_operations` unchanged. Stage the
-   edit as a 0600 file and validate with `mpm gateway doctor`; restart only
-   under a separate approved change window.
+   edit as a 0600 file and validate the staged file with
+   `mpm gateway doctor --config <staged-file>` before replacing the active
+   config; `mpm gateway doctor` without `--config` validates only the active
+   config. After replacing the active config, run `mpm gateway doctor` on it
+   and restart only under a separate approved change window.
 5. **Re-arm explicitly** from the local operator host:
    ```sh
    mpm activation arm --config <activation-launch.json> --max-launches <N> \
@@ -137,7 +198,9 @@ Keep branch names distinct and coordinate merges centrally.
    - `mpm activation status --config <activation-launch.json> --json` reports
      enabled, `config_matches_armed_policy=true`, expected limits and
      `approved_choices` containing every intended target with unchanged
-     `alpha`/`charlie` pairs and explicit `bravo`/`delta` defaults;
+     `alpha`/`charlie` pairs and explicit `bravo`/`delta` defaults. A
+     validation error here (for example equal/nested workspace paths) is a
+     failed verification, not a healthy status;
    - remote `omega_activation_status` (no receipt) returns the same bounded
      policy/budget readback and no workspace/path/prompt leakage;
    - gateway `tools/list` / connector schema still exposes only the previously
@@ -165,7 +228,12 @@ Keep branch names distinct and coordinate merges centrally.
 5. Keep the pilot bounded: disarm or stop after the planned requests/attempts
    and do not expand targets, budgets or credentials during the pilot.
 
-## Rollback (reversible, in order)
+## Rollback (executable, in order)
+
+PR #333's strict worktree validation means the pre-change overlapping
+`alpha`/`charlie` config is **not** re-armable or status-readable on PR #333.
+Choose one of the two executable rollback paths below in step 3; do not
+restore an overlapping config while still running PR #333.
 
 1. **Stop new claims first:** `mpm activation disarm --json`. This sets
    `activation.enabled=0` only; it preserves policy, limits, budget baseline
@@ -173,34 +241,63 @@ Keep branch names distinct and coordinate merges centrally.
    Wait for active work to reach a truthful terminal state; if an attempt is
    ambiguous, keep occupancy occupied and follow the existing recovery
    protocol — never blind-relaunch.
-2. **Restore gateway config** from the 0600 backup taken before step 4
-   (removing any newly added `bravo`/`delta` recipient entries and restoring
-   all unchanged fields), or edit those entries back explicitly. Confirm
-   `permitted_operations` never changed, run `mpm gateway doctor`, and
-   restart the gateway only in the approved rollback window. Refresh the
+2. **Restore gateway config** from the 0600 backup taken before provisioning
+   step 4 (removing any newly added `bravo`/`delta` recipient entries and
+   restoring all unchanged fields), or edit those entries back explicitly.
+   Confirm `permitted_operations` never changed. Validate a staged rollback
+   file with `mpm gateway doctor --config <staged-file>` before replacing the
+   active config, then run `mpm gateway doctor` on the restored active config
+   and restart the gateway only in the approved rollback window. Refresh the
    connector/plugin schema if recipients changed tool visibility.
-3. **Restore the activation launch config** from its 0600 backup (the exact
-   pre-change target set and definitions), then either leave activation
-   disarmed or, if the operator explicitly elects to re-arm the prior policy,
-   run `mpm activation arm --config <pre-change-config> --max-launches <prior
-   effective budget value> --max-inflight <prior-max-inflight>
-   --min-interval-seconds <prior-min-interval-seconds> --max-queue
-   <prior-max-queue> --json`. Note that re-arming re-baselines the budget; if
-   exact remaining-budget preservation matters, re-arm with the recorded
-   remaining count or keep the pilot disarmed until separately approved.
-4. **Worktrees and orientations:** do not delete worktrees while any session
-   retains occupancy. After all sessions are terminal and occupancy is
-   released, remove only the newly created worktrees with `git worktree
-   remove <path>` (never delete shared metadata or `rm -rf` a live worktree).
-   Do not revoke orientation rows merely for rollback: address ownership is
-   retained and revocation is a separate operator decision; `bravo`/`delta`
-   orientations were already operator-registered identities. Never mutate or
-   delete activation ledger/occupancy rows.
-5. Verify post-rollback: `mpm activation status --json` shows the expected
-   target policy/limits (or disabled state), gateway `mpm gateway doctor`
-   passes, `omega_activation_request` for `bravo`/`delta` is refused again
-   when they are no longer on the recipient allowlist, and no unintended live
-   state changed.
+3. **Activation config and binary — pick one path:**
+   - **Stay on PR #333 (preferred):** retain the split `alpha`/`charlie`
+     activation launch config (remove the added `bravo`/`delta` target entries,
+     or restore the 0600 split pre-provisioning config backup) and its split
+     `alpha`/`charlie` worktrees, and leave activation disarmed. If the
+     operator separately elects to re-arm, re-arm only the split config with
+     `mpm activation arm --config <split-config> --max-launches <prior
+     effective budget value> --max-inflight <prior-max-inflight>
+     --min-interval-seconds <prior-min-interval-seconds> --max-queue
+     <prior-max-queue> --json`. Re-arming re-baselines the budget; if exact
+     remaining-budget preservation matters, re-arm with the recorded remaining
+     count or stay disarmed until separately approved. Never re-arm or restore
+     the overlapping pre-change config on PR #333 — `Config.Validate` refuses
+     it.
+   - **Exact pre-change config required:** first revert the installed runtime
+     to the pre-#333 binary under a separate approved installation, then
+     restore the 0600 pre-change activation launch config backup (including
+     the prior overlapping `alpha`/`charlie` workspace), and only if separately
+     approved re-arm the prior policy with explicit limits and `--max-launches`.
+     On the reverted binary `mpm activation status --json` reads the restored
+     overlapping config again. Restoring that config before reverting the
+     binary is invalid and fails closed.
+4. **Worktrees and orientations:** never remove or mutate a worktree that is
+   referenced by the current activation launch config, occupied by a session,
+   or needed by the retained rollback path; keep the split `alpha`/`charlie`
+   worktrees in both paths above. After all sessions are terminal and
+   occupancy is released, remove only newly created `bravo`/`delta` worktrees
+   that the current config no longer references, using `git worktree remove
+   <path>` (never delete shared metadata or `rm -rf` a live worktree). Any
+   extra split worktree may be retained safely; removing it is a separate
+   decision only when it is unreferenced and unoccupied. Do not revoke
+   orientation rows merely for rollback: address ownership is retained and
+   revocation is a separate operator decision; `bravo`/`delta` orientations
+   were already operator-registered identities. Never mutate or delete
+   activation ledger/occupancy rows.
+5. **Verify post-rollback truthfully:**
+   - Staying on PR #333 with the split config: `mpm activation status
+     --config <split-config> --json` succeeds and shows the expected target
+     policy/limits (or disabled state) with `config_matches_armed_policy`
+     matching the chosen arm state. Do not run it against an overlapping
+     config on PR #333: the expected result there is a validation error, not a
+     healthy status.
+   - After reverting to the pre-#333 binary and restoring the pre-change
+     config: `mpm activation status --json` shows the prior target
+     policy/limits (disabled or re-armed as separately approved).
+   - Gateway `mpm gateway doctor` passes against the active config,
+     `omega_activation_request` for `bravo`/`delta` is refused again when they
+     are no longer on the recipient allowlist, and no unintended live state
+     changed.
 
 ## Out of scope
 
