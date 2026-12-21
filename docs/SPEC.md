@@ -4142,7 +4142,7 @@ expose the two new schemas. Existing `setup --adopt-release` preserves
 production config, plugin/manifest or live activation is modified by source
 implementation or synthetic acceptance.
 
-### 6.23 Activation session monitor (issue #323)
+### 6.23 Activation session monitor and watchdog alerts (issues #323, #329)
 
 `mpm activation monitor` is a read-only CLI view over the existing activation
 ledger and correspondence tables. It adds no table, daemon, MCP tool, terminal
@@ -4152,8 +4152,16 @@ mutates request/attempt state, or consumes correspondence (no `read_at` /
 
 ```sh
 mpm activation monitor [--once] [--json|-j]
-mpm activation monitor --notify [--json|-j]
+mpm activation monitor --notify [--json|-j] \
+    [--long-run <duration>] [--inactivity <duration>] [--reply-grace <duration>]
 ```
+
+Watchdog settings are positive Go durations with documented defaults:
+`--long-run` 1h, `--inactivity` 15m, `--reply-grace` 5m. They may be combined
+with `--once`, `--json` and `--notify`. Per-session watchdog state appears
+under `watchdog` in JSON and as bounded metadata lines in human output;
+`watchdog` in the snapshot envelope reports the configured thresholds and
+timeout-evidence status.
 
 - **Session view.** Active scheduler sessions are attempts in
   `claimed`/`running`; recently completed sessions are terminal attempts
@@ -4215,16 +4223,99 @@ mpm activation monitor --notify [--json|-j]
 - **Notifications.** `--notify` resolves the host `notify-send` executable
   (never via a shell) and emits bounded structured-metadata notifications for
   new agent launches, `succeeded` completions, `failed`/`stale` failures, and
-  new incoming agent report metadata. Notification payloads are constructed
-  only from structured fields: launch/completion/failure title from the
-  sanitized agent and bounded agent/state/session metadata plus completion
-  boundary literals; report title/body from sanitized sender/recipient only.
-  Free-form subjects, references, arbitrary event title/body text, session
-  output, prompts and message bodies are excluded; unknown event kinds fail
-  closed to generic text. The same shared sanitizer/bounds apply. If
-  `notify-send` is unavailable, the command exits non-zero with a clear
-  diagnostic; a runtime send failure is reported on stderr and does not
-  terminate monitoring.
+  new incoming agent report metadata, plus structured watchdog alerts for
+  `long_run`, `inactivity`, `activity_unknown` and `missing_reply`.
+  Notification payloads are constructed only from structured fields:
+  launch/completion/failure title from the sanitized agent and bounded
+  agent/state/session metadata plus completion boundary literals and terminal
+  classification/timeout status; report title/body from sanitized
+  sender/recipient only; watchdog alerts carry only agent/state/session,
+  bounded durations/thresholds, the commission message id for missing-reply
+  alerts, and fixed policy literals (`telemetry`, `observed_inactivity`,
+  `confirmed_hang=false`, `matching_reply=absent`,
+  `commissioned_work_verified=false`). Free-form subjects, references,
+  arbitrary event title/body text, session output, prompts, telemetry error
+  text and message bodies are excluded; unknown event kinds fail closed to
+  generic text. The same shared sanitizer/bounds apply. If `notify-send` is
+  unavailable, the command exits non-zero with a clear diagnostic; a runtime
+  send failure is reported on stderr and does not terminate monitoring.
+  Example structured notifications:
+  - `MPM agent long run: alpha` — `agent=alpha · state=running · session=ses_... · elapsed=1h0m0s · threshold=1h0m0s · session_still_active=true`
+  - `MPM agent inactivity: alpha` — `agent=alpha · state=running · session=ses_... · inactivity=15m0s · threshold=15m0s · telemetry=available · observed_inactivity=true · confirmed_hang=false`
+  - `MPM agent activity unknown: alpha` — `agent=alpha · state=running · session=ses_... · telemetry=unavailable · observed_inactivity=false · unknown_for=15m0s · threshold=15m0s · confirmed_hang=false`
+  - `MPM agent reply missing: charlie` — `agent=charlie · state=succeeded · session=ses_... · grace=5m0s · commission=msg-... · matching_reply=absent · commissioned_work_verified=false`
+  - `MPM agent failed: alpha` — includes `terminal_class=generic_failure · timeout_status=unavailable · timeout_evidence=producer_does_not_record_timeout_evidence`; stale attempts use `MPM agent state ambiguous: <agent> · terminal_class=ambiguous_stale`.
+- **Watchdog deadlines and observable activity (issue #329).** Pending
+  per-session watchdog deadlines arm one bounded timer alongside the existing
+  inotify wait: elapsed long-run per active attempt, inactivity window per
+  active attempt and reply grace per successful terminal attempt. The live
+  runner waits on inotify/event-source `poll(2)` plus that deadline channel, so
+  a deadline still fires during complete filesystem silence with no database
+  writes and no polling loop; the next deadline is recomputed on every
+  reconcile and timers are suspended while the database is unavailable.
+  Idle attempts perform no runtime query until a deadline is actually due.
+  Deduplication keys are retained in the existing monitor `seen` map across
+  reconnects/replacement. Startup remains silent for historical state:
+  already-exceeded long-run and historical missing-reply conditions present at
+  the baseline are not notified, and baseline activity anchors start at
+  monitor observation time.
+  - **Long run.** Warn once per active attempt when elapsed runtime
+    (`now - started_at`) crosses `--long-run`, including during complete
+    filesystem silence. The structured alert says elapsed runtime threshold
+    exceeded and session still active; it is not proof of failure or
+    completion and does not change ledger state.
+  - **Inactivity versus unavailable telemetry.** Observable session activity
+    is the existing read-only exact-session runtime timing metadata
+    (`opencode --standalone api session.get`): a change in the runtime's
+    persisted `time.updated` value. Queries are throttled (default 30s) and
+    one bounded query is forced when the inactivity deadline is due; quiet
+    idle state performs no repeated subprocess polling. A change anchors
+    inactivity conservatively at observation time. Once the configured
+    `--inactivity` window passes without observable activity while telemetry
+    is available, one structured `inactivity` alert reports
+    `telemetry=available`, `observed_inactivity=true`,
+    `confirmed_hang=false` and notes that quiet work or CI waits can be
+    legitimate. Unavailable session telemetry is reported separately as
+    `activity_status=telemetry_unavailable` and one `activity_unknown` alert
+    (`telemetry=unavailable`, `observed_inactivity=false`, no hang claimed) —
+    it is never called observed inactivity. Telemetry recovery resets the
+    activity anchor at recovery observation time. Runtime prompt text, session
+    output, raw diagnostic/error strings and correspondence bodies never enter
+    telemetry state or notifications.
+  - **Terminal classification and timeout evidence.** Each terminal attempt
+    carries `terminal_class` plus `timeout_status`/`timeout_evidence`.
+    `failed` is `generic_failure`; `stale` is `ambiguous_stale`; a confirmed
+    timeout is `confirmed_timeout` ONLY when explicit structured timeout
+    evidence with a non-empty source is supplied (`ClassifyTerminal` accepts
+    that evidence). The current activation producer persists only
+    failed/stale state and records no structured timeout reason, so the
+    monitor reports `timeout_status=unavailable` with
+    `timeout_evidence=producer_does_not_record_timeout_evidence` and never
+    infers a timeout from elapsed time, attempt state or launch config.
+    Persisting structured timeout evidence in the producer is a separate
+    future change, not part of this read-only monitor work.
+  - **Missing commissioned reply.** For a terminal attempt whose attempt and
+    request both succeeded, the grace clock starts at the first monitor
+    observation of that success (not from any historical completion time).
+    After `--reply-grace`, flag once when no exact matching reply exists. The
+    match requires the exact commission message id from the request's
+    `message_id`, the same project, the commission record still present with
+    sender matching the requester (`omega`) and recipient matching the target,
+    and a correspondence row in that project whose `reply_to` is that exact
+    commission id, sender is the target and recipient is the requester.
+    Unrelated mail, a different commission, wrong sender/recipient/project
+    and replies to nested notices do not satisfy it. Early replies (before
+    success) and replies arriving within grace satisfy the check; a late reply
+    after an alert resolves the status to `reply_received` without a duplicate
+    alert. Coalesced activation requests are separate request/attempt rows
+    sharing a native session and are matched independently by their exact
+    commission ids, so a reply to one coalesced commission cannot satisfy
+    another. Missing/mismatched commission records or query failure are
+    reported as `reply_status=evidence_unavailable` and never as a confirmed
+    missing reply. Receipt of a reply alone does not verify commissioned work:
+    the alert includes `commissioned_work_verified=false`. Only metadata is
+    read; subjects and bodies are never selected and messages are never marked
+    read or acknowledged.
 - **Immediate detection and recovery.** On Linux, event detection uses inotify
   on the SQLite database directory for `mpm.db`, `-wal`, `-shm` and `-journal`
   changes. The monitor blocks in `poll(2)` while idle (no polling loop).
