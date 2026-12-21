@@ -62,9 +62,20 @@ var (
 	workingContextMessageIDPattern = regexp.MustCompile(`^msg-[0-9a-f]{16}$`)
 	workingContextReceiptPattern   = regexp.MustCompile(`^req-[0-9a-f]{16}$`)
 	workingContextRefPattern       = regexp.MustCompile(`^mpm://(memory|work|lesson|theory|blob|assignment|handoff|decision|evidence)/[A-Za-z0-9_-]{1,128}$`)
-	workingContextHTTPSRefPattern  = regexp.MustCompile(`^https://[^\s<>]+$`)
-	workingContextModelPattern     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:/+=@~-]{0,255}$`)
-	workingContextVariantPattern   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
+	// workingContextCorrespondenceRefPattern mirrors the gateway
+	// correspondence reference allowlist exactly: pending send/reply
+	// recovery envelopes must replay through omega_pigeonhole_send/reply,
+	// which rejects decision/evidence pointers. Context-only references
+	// (authority_references, evidence_references and non-pending commission
+	// references) keep workingContextRefPattern above.
+	workingContextCorrespondenceRefPattern = regexp.MustCompile(`^mpm://(memory|work|lesson|theory|blob|assignment|handoff)/[A-Za-z0-9_-]{1,128}$`)
+	workingContextHTTPSRefPattern          = regexp.MustCompile(`^https://[^\s<>]+$`)
+	workingContextModelPattern             = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:/+=@~-]{0,255}$`)
+	workingContextVariantPattern           = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
+	// workingContextActivationTargetPattern mirrors the gateway activation
+	// target grammar so a persisted pending_activation envelope can replay
+	// through omega_activation_request.
+	workingContextActivationTargetPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
 )
 
 // WorkingContextCommission is one typed active-commission/receipt pointer.
@@ -303,6 +314,14 @@ func workingContextBoundedText(field, s string, max int, required bool) error {
 }
 
 func workingContextBoundedRef(field, s string) error {
+	return workingContextBoundedRefWithPattern(field, s, workingContextRefPattern)
+}
+
+func workingContextCorrespondenceRef(field, s string) error {
+	return workingContextBoundedRefWithPattern(field, s, workingContextCorrespondenceRefPattern)
+}
+
+func workingContextBoundedRefWithPattern(field, s string, typed *regexp.Regexp) error {
 	if !utf8.ValidString(s) {
 		return workingContextErr("invalid_input", field+" must be valid UTF-8")
 	}
@@ -312,7 +331,7 @@ func workingContextBoundedRef(field, s string) error {
 	if workingContextHasControl(s) {
 		return workingContextErr("invalid_input", field+" contains control characters")
 	}
-	if !workingContextRefPattern.MatchString(s) && !workingContextHTTPSRefPattern.MatchString(s) {
+	if !typed.MatchString(s) && !workingContextHTTPSRefPattern.MatchString(s) {
 		return workingContextErr("invalid_input", field+" must be an allowlisted mpm:// pointer or https:// URL")
 	}
 	return nil
@@ -406,6 +425,11 @@ func validateWorkingContextCommission(i int, c *WorkingContextCommission) error 
 		if strings.TrimSpace(c.Body) == "" && c.Reference == "" {
 			return workingContextErr("invalid_input", prefix+" requires a body or reference for pending_send recovery entries")
 		}
+		if c.Reference != "" {
+			if err := workingContextCorrespondenceRef(prefix+".reference", c.Reference); err != nil {
+				return err
+			}
+		}
 		for _, f := range []struct {
 			name  string
 			value string
@@ -424,6 +448,11 @@ func validateWorkingContextCommission(i int, c *WorkingContextCommission) error 
 		if strings.TrimSpace(c.Body) == "" && c.Reference == "" {
 			return workingContextErr("invalid_input", prefix+" requires a body or reference for pending_reply recovery entries")
 		}
+		if c.Reference != "" {
+			if err := workingContextCorrespondenceRef(prefix+".reference", c.Reference); err != nil {
+				return err
+			}
+		}
 		for _, f := range []struct {
 			name  string
 			value string
@@ -438,6 +467,12 @@ func validateWorkingContextCommission(i int, c *WorkingContextCommission) error 
 	case "pending_activation":
 		if strings.TrimSpace(c.Target) == "" {
 			return workingContextErr("invalid_input", prefix+".target is required for pending_activation recovery entries")
+		}
+		if !workingContextActivationTargetPattern.MatchString(c.Target) {
+			return workingContextErr("invalid_input", prefix+".target must be a bounded registered agent label")
+		}
+		if strings.EqualFold(c.Target, "omega") {
+			return workingContextErr("invalid_input", prefix+".target omega is reserved and cannot be activated")
 		}
 		if c.MessageID == "" {
 			return workingContextErr("invalid_input", prefix+".message_id is required for pending_activation recovery entries")

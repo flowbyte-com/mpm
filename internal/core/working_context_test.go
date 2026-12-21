@@ -374,16 +374,20 @@ func TestWorkingContextPendingEnvelopeValidation(t *testing.T) {
 	valid := map[string]WorkingContextCommission{
 		"pending_send": {
 			Status: "pending_send", IdempotencyKey: "k", Target: "alpha",
-			Subject: "GO", Body: "implement",
+			Subject: "GO", Body: "implement", Reference: "mpm://memory/0123456789abcdef",
 		},
 		"pending_reply": {
 			Status: "pending_reply", IdempotencyKey: "k", ReplyTo: "msg-0123456789abcdef",
-			Body: "reply body",
+			Body: "reply body", Reference: "mpm://work/0123456789abcdef",
 		},
 		"pending_activation": {
 			Status: "pending_activation", IdempotencyKey: "k", Target: "charlie",
 			MessageID: "msg-0123456789abcdef", Reason: "review",
 			Model: "test/model", Variant: "max",
+		},
+		"non-pending context reference": {
+			Status: "sent", MessageID: "msg-0123456789abcdef",
+			Reference: "mpm://decision/0123456789abcdef",
 		},
 	}
 	for name, commission := range valid {
@@ -422,6 +426,18 @@ func TestWorkingContextPendingEnvelopeValidation(t *testing.T) {
 		{"pending_activation contradictory reference", WorkingContextCommission{Status: "pending_activation", IdempotencyKey: "k", Target: "charlie", MessageID: "msg-0123456789abcdef", Reason: "r", Reference: "https://example.com/ref"}},
 		{"pending_activation model without variant", WorkingContextCommission{Status: "pending_activation", IdempotencyKey: "k", Target: "charlie", MessageID: "msg-0123456789abcdef", Reason: "r", Model: "test/model"}},
 		{"pending_activation variant without model", WorkingContextCommission{Status: "pending_activation", IdempotencyKey: "k", Target: "charlie", MessageID: "msg-0123456789abcdef", Reason: "r", Variant: "max"}},
+		{"pending_send reference decision context-only", WorkingContextCommission{Status: "pending_send", IdempotencyKey: "k", Target: "alpha", Subject: "s", Reference: "mpm://decision/abc123"}},
+		{"pending_send reference evidence context-only", WorkingContextCommission{Status: "pending_send", IdempotencyKey: "k", Target: "alpha", Subject: "s", Reference: "mpm://evidence/abc123"}},
+		{"pending_reply reference decision context-only", WorkingContextCommission{Status: "pending_reply", IdempotencyKey: "k", ReplyTo: "msg-0123456789abcdef", Reference: "mpm://decision/abc123"}},
+		{"pending_reply reference evidence context-only", WorkingContextCommission{Status: "pending_reply", IdempotencyKey: "k", ReplyTo: "msg-0123456789abcdef", Reference: "mpm://evidence/abc123"}},
+		{"pending_activation target bad grammar", WorkingContextCommission{Status: "pending_activation", IdempotencyKey: "k", Target: "bad target", MessageID: "msg-0123456789abcdef", Reason: "r"}},
+		{"pending_activation target reserved omega", WorkingContextCommission{Status: "pending_activation", IdempotencyKey: "k", Target: "omega", MessageID: "msg-0123456789abcdef", Reason: "r"}},
+		{"pending_activation target reserved Omega", WorkingContextCommission{Status: "pending_activation", IdempotencyKey: "k", Target: "Omega", MessageID: "msg-0123456789abcdef", Reason: "r"}},
+		{"pending_activation target reserved OMEGA", WorkingContextCommission{Status: "pending_activation", IdempotencyKey: "k", Target: "OMEGA", MessageID: "msg-0123456789abcdef", Reason: "r"}},
+		{"pending_activation target leading space", WorkingContextCommission{Status: "pending_activation", IdempotencyKey: "k", Target: " charlie", MessageID: "msg-0123456789abcdef", Reason: "r"}},
+		{"pending_activation target trailing space", WorkingContextCommission{Status: "pending_activation", IdempotencyKey: "k", Target: "charlie ", MessageID: "msg-0123456789abcdef", Reason: "r"}},
+		{"pending_activation target punctuation prefix", WorkingContextCommission{Status: "pending_activation", IdempotencyKey: "k", Target: "-charlie", MessageID: "msg-0123456789abcdef", Reason: "r"}},
+		{"pending_activation target oversize", WorkingContextCommission{Status: "pending_activation", IdempotencyKey: "k", Target: strings.Repeat("t", 65), MessageID: "msg-0123456789abcdef", Reason: "r"}},
 		{"invalid UTF-8 reference", WorkingContextCommission{Status: "pending_send", IdempotencyKey: "k", Target: "alpha", Subject: "s", Reference: "https://example.com/\xff"}},
 		{"invalid UTF-8 body", WorkingContextCommission{Status: "pending_send", IdempotencyKey: "k", Target: "alpha", Subject: "s", Body: "bad\xffbody"}},
 		{"whitespace body without reference", WorkingContextCommission{Status: "pending_send", IdempotencyKey: "k", Target: "alpha", Subject: "s", Body: "   "}},
@@ -438,5 +454,18 @@ func TestWorkingContextPendingEnvelopeValidation(t *testing.T) {
 		if !errors.As(err, &we) || we.Code != "invalid_input" {
 			t.Errorf("%s: error = %#v, want invalid_input", tc.name, err)
 		}
+	}
+}
+
+func TestWorkingContextContextOnlyReferencesKeepDecisionEvidence(t *testing.T) {
+	content := workingContextBaseContent("context-only references")
+	content.AuthorityReferences = []string{"mpm://decision/0123456789abcdef", "mpm://evidence/0123456789abcdef"}
+	content.EvidenceReferences = []string{"mpm://evidence/0123456789abcdef", "mpm://decision/0123456789abcdef"}
+	content.ActiveCommissions = []WorkingContextCommission{{
+		Status: "sent", MessageID: "msg-0123456789abcdef",
+		Reference: "mpm://evidence/0123456789abcdef",
+	}}
+	if err := ValidateWorkingContextContent(&content); err != nil {
+		t.Fatalf("context-only decision/evidence references refused: %v", err)
 	}
 }

@@ -1275,7 +1275,7 @@ Use when: you need to leave an addressed message for another stable agent addres
 							"subject": {"type": "string", "description": "Optional pending-send subject (<=200 bytes)."},
 							"body": {"type": "string", "description": "Optional compact pending-send body (<=1024 bytes); use a reference for larger material."},
 							"reason": {"type": "string", "description": "Optional pending-activation reason (<=128 bytes)."},
-							"reference": {"type": "string", "description": "Optional allowlisted mpm:// pointer or https:// URL."},
+							"reference": {"type": "string", "description": "Optional allowlisted mpm:// pointer or https:// URL (pending_send/pending_reply require correspondence-replayable mpm:// kinds memory/work/lesson/theory/blob/assignment/handoff or https://)."},
 							"model": {"type": "string", "description": "Optional pending-activation approved provider/model."},
 							"variant": {"type": "string", "description": "Optional pending-activation approved variant."}
 						}, "required": ["status"], "additionalProperties": false}, "description": "Typed active commission/receipt pointers and pending recovery intents (<=8 items). Each entry needs message_id, receipt or idempotency_key."},

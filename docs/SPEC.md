@@ -4673,8 +4673,21 @@ refused; reads never create a project, thread or checkpoint.
   `message_id`/`receipt`/`reason`/`model`/`variant`); `pending_activation`
   requires `idempotency_key`, `target`, `message_id` and `reason`, with `model`
   and `variant` supplied together or both omitted (and may not carry
-  `reply_to`/`receipt`/`subject`/`body`/`reference`). Partial, contradictory,
-  whitespace-only or invalid UTF-8 fields are refused.
+  `reply_to`/`receipt`/`subject`/`body`/`reference`). Pending `pending_send`
+  and `pending_reply` `reference` values are restricted to the
+  correspondence-replayable allowlist (`memory`, `work`, `lesson`, `theory`,
+  `blob`, `assignment`, `handoff`, or `https://`); `decision`/`evidence`
+  pointers remain valid only as context-only references
+  (`authority_references`, `evidence_references` and non-pending commission
+  references).
+  `pending_activation` `target` must match the activation target grammar
+  (`[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`) and clear the case-insensitive reserved
+  `omega` check; recipient/target allowlists and activation policy/provenance
+  remain action-time authority checks. Pending envelope field validation is a
+  replay-safe subset of the actual gateway send/reply/activation field
+  validation (types, byte bounds, trimming, formats, optional combinations,
+  reserved labels). Partial, contradictory, whitespace-only or invalid UTF-8
+  fields are refused.
 
 **Atomicity, CAS and idempotency.** Replace runs in one transaction: insert
 one new checkpoint (recording the pre-increment revision and supersedes

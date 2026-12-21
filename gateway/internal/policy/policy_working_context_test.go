@@ -207,6 +207,30 @@ func TestWorkingContextReplaceRefusals(t *testing.T) {
 		{"pending activation missing reason", mutate(func(a map[string]interface{}) {
 			a["active_commissions"] = []interface{}{map[string]interface{}{"status": "pending_activation", "idempotency_key": "k", "target": "charlie", "message_id": "msg-0123456789abcdef"}}
 		})},
+		{"pending send decision reference is context-only", mutate(func(a map[string]interface{}) {
+			a["active_commissions"] = []interface{}{map[string]interface{}{"status": "pending_send", "idempotency_key": "k", "target": "alpha", "subject": "s", "reference": "mpm://decision/abc123"}}
+		})},
+		{"pending send evidence reference is context-only", mutate(func(a map[string]interface{}) {
+			a["active_commissions"] = []interface{}{map[string]interface{}{"status": "pending_send", "idempotency_key": "k", "target": "alpha", "subject": "s", "reference": "mpm://evidence/abc123"}}
+		})},
+		{"pending reply decision reference is context-only", mutate(func(a map[string]interface{}) {
+			a["active_commissions"] = []interface{}{map[string]interface{}{"status": "pending_reply", "idempotency_key": "k", "reply_to": "msg-0123456789abcdef", "reference": "mpm://decision/abc123"}}
+		})},
+		{"pending reply evidence reference is context-only", mutate(func(a map[string]interface{}) {
+			a["active_commissions"] = []interface{}{map[string]interface{}{"status": "pending_reply", "idempotency_key": "k", "reply_to": "msg-0123456789abcdef", "reference": "mpm://evidence/abc123"}}
+		})},
+		{"pending activation target bad grammar", mutate(func(a map[string]interface{}) {
+			a["active_commissions"] = []interface{}{map[string]interface{}{"status": "pending_activation", "idempotency_key": "k", "target": "bad target", "message_id": "msg-0123456789abcdef", "reason": "r"}}
+		})},
+		{"pending activation target reserved omega", mutate(func(a map[string]interface{}) {
+			a["active_commissions"] = []interface{}{map[string]interface{}{"status": "pending_activation", "idempotency_key": "k", "target": "omega", "message_id": "msg-0123456789abcdef", "reason": "r"}}
+		})},
+		{"pending activation target reserved Omega", mutate(func(a map[string]interface{}) {
+			a["active_commissions"] = []interface{}{map[string]interface{}{"status": "pending_activation", "idempotency_key": "k", "target": "Omega", "message_id": "msg-0123456789abcdef", "reason": "r"}}
+		})},
+		{"pending activation target reserved OMEGA", mutate(func(a map[string]interface{}) {
+			a["active_commissions"] = []interface{}{map[string]interface{}{"status": "pending_activation", "idempotency_key": "k", "target": "OMEGA", "message_id": "msg-0123456789abcdef", "reason": "r"}}
+		})},
 		{"pending activation contradictory subject", mutate(func(a map[string]interface{}) {
 			a["active_commissions"] = []interface{}{map[string]interface{}{"status": "pending_activation", "idempotency_key": "k", "target": "charlie", "message_id": "msg-0123456789abcdef", "reason": "r", "subject": "s"}}
 		})},
@@ -381,5 +405,333 @@ func TestWorkingContextPendingEnvelopesAndReplyMapping(t *testing.T) {
 	actArgs["target"] = "charlie"
 	if _, err := ValidateAndTranslate("omega_activation_request", actArgs, revoked); err == nil {
 		t.Fatal("pending activation mapped with revoked target allowlist")
+	}
+}
+
+func pendingRecoveryActualArgs(op string, commission map[string]interface{}) map[string]interface{} {
+	args := map[string]interface{}{}
+	for k, v := range commission {
+		if k == "status" {
+			continue
+		}
+		if op == "omega_pigeonhole_send" && k == "target" {
+			continue
+		}
+		if op == "omega_pigeonhole_reply" && k == "reply_to" {
+			continue
+		}
+		args[k] = v
+	}
+	switch op {
+	case "omega_pigeonhole_send":
+		if v, ok := commission["target"]; ok {
+			args["recipient"] = v
+		}
+	case "omega_pigeonhole_reply":
+		if v, ok := commission["reply_to"]; ok {
+			args["message_id"] = v
+		}
+	}
+	return args
+}
+
+// TestPendingRecoveryValidationParityWithActualGatewayOperations compares the
+// pending_send/pending_reply/pending_activation field validation with the
+// actual gateway operations they replay through. Live authority checks
+// (recipient/target allowlist, activation policy/provenance) are excluded by
+// configuring the allowlist for the test targets; every accepted pending
+// envelope must translate to its actual operation unchanged.
+func TestPendingRecoveryValidationParityWithActualGatewayOperations(t *testing.T) {
+	cfg := workingContextPolicyConfig()
+	cfg.Correspondence.AllowedRecipients = []string{"alpha", "charlie", "bravo"}
+
+	sendBase := func() map[string]interface{} {
+		return map[string]interface{}{
+			"status": "pending_send", "idempotency_key": "k",
+			"target": "alpha", "subject": "s", "body": "b",
+		}
+	}
+	replyBase := func() map[string]interface{} {
+		return map[string]interface{}{
+			"status": "pending_reply", "idempotency_key": "k",
+			"reply_to": "msg-0123456789abcdef", "body": "b",
+		}
+	}
+	actBase := func() map[string]interface{} {
+		return map[string]interface{}{
+			"status": "pending_activation", "idempotency_key": "k",
+			"target": "charlie", "message_id": "msg-0123456789abcdef", "reason": "r",
+		}
+	}
+	mut := func(base map[string]interface{}, fn func(map[string]interface{})) map[string]interface{} {
+		out := map[string]interface{}{}
+		for k, v := range base {
+			out[k] = v
+		}
+		fn(out)
+		return out
+	}
+
+	type parityCase struct {
+		name        string
+		op          string
+		commission  map[string]interface{}
+		wantPending bool
+		wantActual  bool
+	}
+	cases := []parityCase{
+		// pending_send
+		{"send valid body", "omega_pigeonhole_send", sendBase(), true, true},
+		{"send valid https reference", "omega_pigeonhole_send", mut(sendBase(), func(m map[string]interface{}) {
+			m["reference"] = "https://github.com/flowbyte-com/mpm/pull/337"
+		}), true, true},
+		{"send valid typed mpm reference without body", "omega_pigeonhole_send", mut(sendBase(), func(m map[string]interface{}) {
+			delete(m, "body")
+			m["reference"] = "mpm://memory/0123456789abcdef"
+		}), true, true},
+		{"send missing target", "omega_pigeonhole_send", mut(sendBase(), func(m map[string]interface{}) { delete(m, "target") }), false, false},
+		{"send missing subject", "omega_pigeonhole_send", mut(sendBase(), func(m map[string]interface{}) { delete(m, "subject") }), false, false},
+		{"send missing body and reference", "omega_pigeonhole_send", mut(sendBase(), func(m map[string]interface{}) { delete(m, "body") }), false, false},
+		{"send missing key", "omega_pigeonhole_send", mut(sendBase(), func(m map[string]interface{}) { delete(m, "idempotency_key") }), false, false},
+		{"send whitespace target", "omega_pigeonhole_send", mut(sendBase(), func(m map[string]interface{}) { m["target"] = "   " }), false, false},
+		{"send oversize target", "omega_pigeonhole_send", mut(sendBase(), func(m map[string]interface{}) { m["target"] = strings.Repeat("t", 65) }), false, false},
+		{"send whitespace subject", "omega_pigeonhole_send", mut(sendBase(), func(m map[string]interface{}) { m["subject"] = "   " }), false, false},
+		{"send oversize subject", "omega_pigeonhole_send", mut(sendBase(), func(m map[string]interface{}) { m["subject"] = strings.Repeat("s", 201) }), false, false},
+		{"send control subject", "omega_pigeonhole_send", mut(sendBase(), func(m map[string]interface{}) { m["subject"] = "bad\x01subject" }), false, false},
+		{"send body above compact bound passes actual", "omega_pigeonhole_send", mut(sendBase(), func(m map[string]interface{}) { m["body"] = strings.Repeat("b", 1025) }), false, true},
+		{"send body above actual bound", "omega_pigeonhole_send", mut(sendBase(), func(m map[string]interface{}) { m["body"] = strings.Repeat("b", 16385) }), false, false},
+		{"send decision reference", "omega_pigeonhole_send", mut(sendBase(), func(m map[string]interface{}) { m["reference"] = "mpm://decision/abc123" }), false, false},
+		{"send evidence reference", "omega_pigeonhole_send", mut(sendBase(), func(m map[string]interface{}) { m["reference"] = "mpm://evidence/abc123" }), false, false},
+		{"send http reference", "omega_pigeonhole_send", mut(sendBase(), func(m map[string]interface{}) { m["reference"] = "http://example.com/ref" }), false, false},
+		{"send reference above compact bound passes actual", "omega_pigeonhole_send", mut(sendBase(), func(m map[string]interface{}) {
+			m["reference"] = "https://example.com/" + strings.Repeat("r", 500)
+		}), false, true},
+		{"send reference above actual bound", "omega_pigeonhole_send", mut(sendBase(), func(m map[string]interface{}) {
+			m["reference"] = "https://example.com/" + strings.Repeat("r", 2048)
+		}), false, false},
+		{"send whitespace key", "omega_pigeonhole_send", mut(sendBase(), func(m map[string]interface{}) { m["idempotency_key"] = "   " }), false, false},
+		{"send oversize key", "omega_pigeonhole_send", mut(sendBase(), func(m map[string]interface{}) { m["idempotency_key"] = strings.Repeat("k", 129) }), false, false},
+		{"send control key", "omega_pigeonhole_send", mut(sendBase(), func(m map[string]interface{}) { m["idempotency_key"] = "bad\nkey" }), false, false},
+		{"send contradictory reply_to", "omega_pigeonhole_send", mut(sendBase(), func(m map[string]interface{}) { m["reply_to"] = "msg-0123456789abcdef" }), false, false},
+		{"send contradictory message_id", "omega_pigeonhole_send", mut(sendBase(), func(m map[string]interface{}) { m["message_id"] = "msg-0123456789abcdef" }), false, false},
+		{"send contradictory receipt", "omega_pigeonhole_send", mut(sendBase(), func(m map[string]interface{}) { m["receipt"] = "req-0123456789abcdef" }), false, false},
+		{"send contradictory reason", "omega_pigeonhole_send", mut(sendBase(), func(m map[string]interface{}) { m["reason"] = "r" }), false, false},
+		{"send contradictory model pair", "omega_pigeonhole_send", mut(sendBase(), func(m map[string]interface{}) {
+			m["model"] = "test/model"
+			m["variant"] = "max"
+		}), false, false},
+		{"send non-string target", "omega_pigeonhole_send", mut(sendBase(), func(m map[string]interface{}) { m["target"] = 7 }), false, false},
+		{"send non-string subject", "omega_pigeonhole_send", mut(sendBase(), func(m map[string]interface{}) { m["subject"] = 7 }), false, false},
+		{"send non-string body", "omega_pigeonhole_send", mut(sendBase(), func(m map[string]interface{}) { m["body"] = 7 }), false, false},
+		{"send non-string reference", "omega_pigeonhole_send", mut(sendBase(), func(m map[string]interface{}) { m["reference"] = 7 }), false, false},
+		{"send non-string key", "omega_pigeonhole_send", mut(sendBase(), func(m map[string]interface{}) { m["idempotency_key"] = 7 }), false, false},
+
+		// pending_reply
+		{"reply valid body", "omega_pigeonhole_reply", replyBase(), true, true},
+		{"reply valid subject and https reference", "omega_pigeonhole_reply", mut(replyBase(), func(m map[string]interface{}) {
+			m["subject"] = "Re: status"
+			m["reference"] = "https://github.com/flowbyte-com/mpm/pull/337"
+		}), true, true},
+		{"reply valid typed mpm reference without body", "omega_pigeonhole_reply", mut(replyBase(), func(m map[string]interface{}) {
+			delete(m, "body")
+			m["reference"] = "mpm://work/0123456789abcdef"
+		}), true, true},
+		{"reply missing reply_to", "omega_pigeonhole_reply", mut(replyBase(), func(m map[string]interface{}) { delete(m, "reply_to") }), false, false},
+		{"reply bad reply_to", "omega_pigeonhole_reply", mut(replyBase(), func(m map[string]interface{}) { m["reply_to"] = "msg-xyz" }), false, false},
+		{"reply missing body and reference", "omega_pigeonhole_reply", mut(replyBase(), func(m map[string]interface{}) { delete(m, "body") }), false, false},
+		{"reply whitespace subject", "omega_pigeonhole_reply", mut(replyBase(), func(m map[string]interface{}) { m["subject"] = "   " }), false, true},
+		{"reply oversize subject", "omega_pigeonhole_reply", mut(replyBase(), func(m map[string]interface{}) { m["subject"] = strings.Repeat("s", 201) }), false, false},
+		{"reply control subject", "omega_pigeonhole_reply", mut(replyBase(), func(m map[string]interface{}) { m["subject"] = "bad\x01subject" }), false, false},
+		{"reply decision reference", "omega_pigeonhole_reply", mut(replyBase(), func(m map[string]interface{}) { m["reference"] = "mpm://decision/abc123" }), false, false},
+		{"reply evidence reference", "omega_pigeonhole_reply", mut(replyBase(), func(m map[string]interface{}) { m["reference"] = "mpm://evidence/abc123" }), false, false},
+		{"reply reference above compact bound passes actual", "omega_pigeonhole_reply", mut(replyBase(), func(m map[string]interface{}) {
+			m["reference"] = "https://example.com/" + strings.Repeat("r", 500)
+		}), false, true},
+		{"reply reference above actual bound", "omega_pigeonhole_reply", mut(replyBase(), func(m map[string]interface{}) {
+			m["reference"] = "https://example.com/" + strings.Repeat("r", 2048)
+		}), false, false},
+		{"reply body above compact bound passes actual", "omega_pigeonhole_reply", mut(replyBase(), func(m map[string]interface{}) { m["body"] = strings.Repeat("b", 1025) }), false, true},
+		{"reply body control", "omega_pigeonhole_reply", mut(replyBase(), func(m map[string]interface{}) { m["body"] = "bad\x01body" }), false, false},
+		{"reply whitespace key", "omega_pigeonhole_reply", mut(replyBase(), func(m map[string]interface{}) { m["idempotency_key"] = "   " }), false, false},
+		{"reply oversize key", "omega_pigeonhole_reply", mut(replyBase(), func(m map[string]interface{}) { m["idempotency_key"] = strings.Repeat("k", 129) }), false, false},
+		{"reply contradictory target", "omega_pigeonhole_reply", mut(replyBase(), func(m map[string]interface{}) { m["target"] = "alpha" }), false, false},
+		{"reply contradictory reason", "omega_pigeonhole_reply", mut(replyBase(), func(m map[string]interface{}) { m["reason"] = "r" }), false, false},
+		{"reply contradictory model pair", "omega_pigeonhole_reply", mut(replyBase(), func(m map[string]interface{}) {
+			m["model"] = "test/model"
+			m["variant"] = "max"
+		}), false, false},
+		{"reply non-string reply_to", "omega_pigeonhole_reply", mut(replyBase(), func(m map[string]interface{}) { m["reply_to"] = 7 }), false, false},
+		{"reply non-string subject", "omega_pigeonhole_reply", mut(replyBase(), func(m map[string]interface{}) { m["subject"] = 7 }), false, false},
+		{"reply non-string body", "omega_pigeonhole_reply", mut(replyBase(), func(m map[string]interface{}) { m["body"] = 7 }), false, false},
+		{"reply non-string reference", "omega_pigeonhole_reply", mut(replyBase(), func(m map[string]interface{}) { m["reference"] = 7 }), false, false},
+		{"reply non-string key", "omega_pigeonhole_reply", mut(replyBase(), func(m map[string]interface{}) { m["idempotency_key"] = 7 }), false, false},
+
+		// pending_activation
+		{"activation valid base", "omega_activation_request", actBase(), true, true},
+		{"activation valid model and variant", "omega_activation_request", mut(actBase(), func(m map[string]interface{}) {
+			m["model"] = "test/model"
+			m["variant"] = "max"
+		}), true, true},
+		{"activation target bad grammar", "omega_activation_request", mut(actBase(), func(m map[string]interface{}) { m["target"] = "bad target" }), false, false},
+		{"activation target reserved omega", "omega_activation_request", mut(actBase(), func(m map[string]interface{}) { m["target"] = "omega" }), false, false},
+		{"activation target reserved Omega", "omega_activation_request", mut(actBase(), func(m map[string]interface{}) { m["target"] = "Omega" }), false, false},
+		{"activation target reserved OMEGA", "omega_activation_request", mut(actBase(), func(m map[string]interface{}) { m["target"] = "OMEGA" }), false, false},
+		{"activation target leading space", "omega_activation_request", mut(actBase(), func(m map[string]interface{}) { m["target"] = " charlie" }), false, false},
+		{"activation target trailing space", "omega_activation_request", mut(actBase(), func(m map[string]interface{}) { m["target"] = "charlie " }), false, false},
+		{"activation target oversize", "omega_activation_request", mut(actBase(), func(m map[string]interface{}) { m["target"] = strings.Repeat("t", 65) }), false, false},
+		{"activation missing target", "omega_activation_request", mut(actBase(), func(m map[string]interface{}) { delete(m, "target") }), false, false},
+		{"activation missing message_id", "omega_activation_request", mut(actBase(), func(m map[string]interface{}) { delete(m, "message_id") }), false, false},
+		{"activation bad message_id", "omega_activation_request", mut(actBase(), func(m map[string]interface{}) { m["message_id"] = "msg-xyz" }), false, false},
+		{"activation missing reason", "omega_activation_request", mut(actBase(), func(m map[string]interface{}) { delete(m, "reason") }), false, false},
+		{"activation whitespace reason", "omega_activation_request", mut(actBase(), func(m map[string]interface{}) { m["reason"] = "   " }), false, false},
+		{"activation oversize reason", "omega_activation_request", mut(actBase(), func(m map[string]interface{}) { m["reason"] = strings.Repeat("r", 129) }), false, false},
+		{"activation control reason", "omega_activation_request", mut(actBase(), func(m map[string]interface{}) { m["reason"] = "bad\x01reason" }), false, false},
+		{"activation missing key", "omega_activation_request", mut(actBase(), func(m map[string]interface{}) { delete(m, "idempotency_key") }), false, false},
+		{"activation whitespace key", "omega_activation_request", mut(actBase(), func(m map[string]interface{}) { m["idempotency_key"] = "   " }), false, false},
+		{"activation oversize key", "omega_activation_request", mut(actBase(), func(m map[string]interface{}) { m["idempotency_key"] = strings.Repeat("k", 129) }), false, false},
+		{"activation model without variant", "omega_activation_request", mut(actBase(), func(m map[string]interface{}) { m["model"] = "test/model" }), false, false},
+		{"activation variant without model", "omega_activation_request", mut(actBase(), func(m map[string]interface{}) { m["variant"] = "max" }), false, false},
+		{"activation bad model", "omega_activation_request", mut(actBase(), func(m map[string]interface{}) {
+			m["model"] = "model"
+			m["variant"] = "max"
+		}), false, false},
+		{"activation model with variant suffix", "omega_activation_request", mut(actBase(), func(m map[string]interface{}) {
+			m["model"] = "test/model#max"
+			m["variant"] = "max"
+		}), false, false},
+		{"activation oversize model", "omega_activation_request", mut(actBase(), func(m map[string]interface{}) {
+			m["model"] = "test/" + strings.Repeat("m", 255)
+			m["variant"] = "max"
+		}), false, false},
+		{"activation bad variant", "omega_activation_request", mut(actBase(), func(m map[string]interface{}) {
+			m["model"] = "test/model"
+			m["variant"] = "bad variant"
+		}), false, false},
+		{"activation contradictory subject", "omega_activation_request", mut(actBase(), func(m map[string]interface{}) { m["subject"] = "s" }), false, false},
+		{"activation contradictory body", "omega_activation_request", mut(actBase(), func(m map[string]interface{}) { m["body"] = "b" }), false, false},
+		{"activation contradictory reference", "omega_activation_request", mut(actBase(), func(m map[string]interface{}) { m["reference"] = "https://example.com/ref" }), false, false},
+		{"activation contradictory reply_to", "omega_activation_request", mut(actBase(), func(m map[string]interface{}) { m["reply_to"] = "msg-0123456789abcdef" }), false, false},
+		{"activation contradictory receipt", "omega_activation_request", mut(actBase(), func(m map[string]interface{}) { m["receipt"] = "req-0123456789abcdef" }), false, false},
+		{"activation non-string target", "omega_activation_request", mut(actBase(), func(m map[string]interface{}) { m["target"] = 7 }), false, false},
+		{"activation non-string message_id", "omega_activation_request", mut(actBase(), func(m map[string]interface{}) { m["message_id"] = 7 }), false, false},
+		{"activation non-string reason", "omega_activation_request", mut(actBase(), func(m map[string]interface{}) { m["reason"] = 7 }), false, false},
+		{"activation non-string key", "omega_activation_request", mut(actBase(), func(m map[string]interface{}) { m["idempotency_key"] = 7 }), false, false},
+		{"activation non-string model", "omega_activation_request", mut(actBase(), func(m map[string]interface{}) {
+			m["model"] = 7
+			m["variant"] = "max"
+		}), false, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, perr := ValidateAndTranslate("omega_working_context_replace", map[string]interface{}{
+				"expected_revision":  float64(0),
+				"idempotency_key":    "parity-key",
+				"objective":          "parity",
+				"active_commissions": []interface{}{tc.commission},
+			}, cfg)
+			pendingOK := perr == nil
+			if pendingOK != tc.wantPending {
+				t.Errorf("working-context pending acceptance = %v (err=%v), want %v", pendingOK, perr, tc.wantPending)
+			}
+			actualArgs := pendingRecoveryActualArgs(tc.op, tc.commission)
+			_, aerr := ValidateAndTranslate(tc.op, actualArgs, cfg)
+			actualOK := aerr == nil
+			if actualOK != tc.wantActual {
+				t.Errorf("actual %s acceptance = %v (err=%v), want %v", tc.op, actualOK, aerr, tc.wantActual)
+			}
+			if pendingOK && !actualOK {
+				t.Errorf("pending envelope accepted but exact actual replay refused: %v", aerr)
+			}
+		})
+	}
+
+	// Context-only decision/evidence references remain valid outside pending
+	// send/reply recovery envelopes.
+	ctxArgs := workingContextValidArgs()
+	ctxArgs["authority_references"] = []interface{}{"mpm://decision/0123456789abcdef", "mpm://evidence/0123456789abcdef"}
+	ctxArgs["evidence_references"] = []interface{}{"mpm://evidence/0123456789abcdef", "mpm://decision/0123456789abcdef"}
+	ctxArgs["active_commissions"] = []interface{}{map[string]interface{}{
+		"status": "sent", "message_id": "msg-0123456789abcdef", "reference": "mpm://evidence/0123456789abcdef",
+	}}
+	if _, err := ValidateAndTranslate("omega_working_context_replace", ctxArgs, cfg); err != nil {
+		t.Fatalf("context-only decision/evidence references refused: %v", err)
+	}
+}
+
+func TestPendingRecoveryExactEnvelopeMapsToActualGatewayOperations(t *testing.T) {
+	cfg := workingContextPolicyConfig()
+	cfg.Correspondence.AllowedRecipients = []string{"alpha", "charlie", "bravo"}
+
+	args := workingContextValidArgs()
+	args["active_commissions"] = []interface{}{
+		map[string]interface{}{
+			"status": "pending_send", "idempotency_key": "send-key-1",
+			"target": "alpha", "subject": "GO", "body": "implement",
+			"reference": "mpm://memory/0123456789abcdef",
+		},
+		map[string]interface{}{
+			"status": "pending_reply", "idempotency_key": "reply-key-1",
+			"reply_to": "msg-1111111111111111", "subject": "Re: GO",
+			"body": "reply body", "reference": "mpm://work/0123456789abcdef",
+		},
+		map[string]interface{}{
+			"status": "pending_activation", "idempotency_key": "act-key-1",
+			"target": "charlie", "message_id": "msg-2222222222222222",
+			"reason": "independent review", "model": "test/model", "variant": "max",
+		},
+	}
+	replaceCall, err := ValidateAndTranslate("omega_working_context_replace", args, cfg)
+	if err != nil {
+		t.Fatalf("valid pending envelopes refused: %v", err)
+	}
+	commissions, ok := replaceCall.Params["active_commissions"].([]workingContextCommissionDoc)
+	if !ok || len(commissions) != 3 {
+		t.Fatalf("commissions = %#v", replaceCall.Params["active_commissions"])
+	}
+
+	sendEntry := commissions[0]
+	sendCall, err := ValidateAndTranslate("omega_pigeonhole_send", map[string]interface{}{
+		"recipient": sendEntry.Target, "subject": sendEntry.Subject, "body": sendEntry.Body,
+		"reference": sendEntry.Reference, "idempotency_key": sendEntry.IdempotencyKey,
+	}, cfg)
+	if err != nil {
+		t.Fatalf("pending_send exact envelope refused: %v", err)
+	}
+	if sendCall.Tool != "mpm_pigeonhole" || sendCall.Action != "send" ||
+		sendCall.Params["recipient"] != "alpha" || sendCall.Params["subject"] != "GO" ||
+		sendCall.Params["body"] != "implement" || sendCall.Params["reference"] != "mpm://memory/0123456789abcdef" ||
+		sendCall.Params["idempotency_key"] != "send-key-1" || sendCall.Params["sender"] != "omega" {
+		t.Fatalf("send map = %+v", sendCall)
+	}
+
+	replyEntry := commissions[1]
+	replyCall, err := ValidateAndTranslate("omega_pigeonhole_reply", map[string]interface{}{
+		"message_id": replyEntry.ReplyTo, "subject": replyEntry.Subject, "body": replyEntry.Body,
+		"reference": replyEntry.Reference, "idempotency_key": replyEntry.IdempotencyKey,
+	}, cfg)
+	if err != nil {
+		t.Fatalf("pending_reply exact envelope refused: %v", err)
+	}
+	if replyCall.Tool != "mpm_pigeonhole" || replyCall.Action != "reply" ||
+		replyCall.Params["message_id"] != "msg-1111111111111111" || replyCall.Params["subject"] != "Re: GO" ||
+		replyCall.Params["body"] != "reply body" || replyCall.Params["reference"] != "mpm://work/0123456789abcdef" ||
+		replyCall.Params["idempotency_key"] != "reply-key-1" || replyCall.Params["sender"] != "omega" {
+		t.Fatalf("reply map = %+v", replyCall)
+	}
+
+	actEntry := commissions[2]
+	actCall, err := ValidateAndTranslate("omega_activation_request", map[string]interface{}{
+		"target": actEntry.Target, "message_id": actEntry.MessageID, "reason": actEntry.Reason,
+		"idempotency_key": actEntry.IdempotencyKey, "model": actEntry.Model, "variant": actEntry.Variant,
+	}, cfg)
+	if err != nil {
+		t.Fatalf("pending_activation exact envelope refused: %v", err)
+	}
+	if actCall.Tool != "mpm_activation" || actCall.Action != "request" ||
+		actCall.Params["target"] != "charlie" || actCall.Params["message_id"] != "msg-2222222222222222" ||
+		actCall.Params["reason"] != "independent review" || actCall.Params["idempotency_key"] != "act-key-1" ||
+		actCall.Params["model"] != "test/model" || actCall.Params["variant"] != "max" {
+		t.Fatalf("activation map = %+v", actCall)
 	}
 }

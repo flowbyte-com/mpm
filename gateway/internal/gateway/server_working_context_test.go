@@ -516,3 +516,147 @@ func TestRecoveryReplayBlockedByRevokedAuthorityReachesNoBackend(t *testing.T) {
 		}
 	}
 }
+
+func TestMutatingCancellationAfterDispatchIsUnknownOutcomeAndMetadataOnly(t *testing.T) {
+	ops := []string{
+		"omega_working_context_read", "omega_working_context_replace",
+		"omega_pigeonhole_send", "omega_pigeonhole_reply", "omega_activation_request",
+		"omega_pigeonhole_check",
+	}
+	be := &workingContextFakeBackend{}
+	s, auditPath := workingContextServerWithOps(t, be, ops)
+
+	mutating := []struct {
+		name    string
+		op      string
+		args    map[string]interface{}
+		markers []string
+	}{
+		{
+			name: "working_context_replace", op: "omega_working_context_replace",
+			args: map[string]interface{}{
+				"expected_revision": float64(0),
+				"idempotency_key":   "CANCEL-SECRET-KEY-WC",
+				"objective":         "CANCEL-SECRET-OBJECTIVE-WC",
+			},
+			markers: []string{"CANCEL-SECRET-KEY-WC", "CANCEL-SECRET-OBJECTIVE-WC"},
+		},
+		{
+			name: "pigeonhole_send", op: "omega_pigeonhole_send",
+			args: map[string]interface{}{
+				"recipient": "charlie", "subject": "CANCEL-SECRET-SUBJECT-SEND",
+				"body": "CANCEL-SECRET-BODY-SEND", "reference": "https://example.com/CANCEL-SECRET-REF-SEND",
+				"idempotency_key": "CANCEL-SECRET-KEY-SEND",
+			},
+			markers: []string{"CANCEL-SECRET-SUBJECT-SEND", "CANCEL-SECRET-BODY-SEND", "CANCEL-SECRET-REF-SEND", "CANCEL-SECRET-KEY-SEND"},
+		},
+		{
+			name: "pigeonhole_reply", op: "omega_pigeonhole_reply",
+			args: map[string]interface{}{
+				"message_id": "msg-0123456789abcdef", "subject": "CANCEL-SECRET-SUBJECT-REPLY",
+				"body": "CANCEL-SECRET-BODY-REPLY", "reference": "https://example.com/CANCEL-SECRET-REF-REPLY",
+				"idempotency_key": "CANCEL-SECRET-KEY-REPLY",
+			},
+			markers: []string{"CANCEL-SECRET-SUBJECT-REPLY", "CANCEL-SECRET-BODY-REPLY", "CANCEL-SECRET-REF-REPLY", "CANCEL-SECRET-KEY-REPLY"},
+		},
+		{
+			name: "activation_request", op: "omega_activation_request",
+			args: map[string]interface{}{
+				"message_id": "msg-0123456789abcdef", "target": "charlie",
+				"reason": "CANCEL-SECRET-REASON-ACT", "idempotency_key": "CANCEL-SECRET-KEY-ACT",
+			},
+			markers: []string{"CANCEL-SECRET-REASON-ACT", "CANCEL-SECRET-KEY-ACT"},
+		},
+	}
+
+	for _, tc := range mutating {
+		t.Run(tc.name, func(t *testing.T) {
+			dispatched := false
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			be.fn = func(_ context.Context, _ policy.BackendCall) (interface{}, error) {
+				dispatched = true
+				cancel()
+				// A late success result must not override observed cancellation.
+				return mcp.NewToolResultText(`{"success":true,"message_id":"msg-0123456789abcdef","receipt":"req-0123456789abcdef"}`), nil
+			}
+			before := len(workingContextAuditEntries(t, auditPath))
+			res, err := s.handle(tc.op)(ctx, mcp.CallToolRequest{Params: mcp.CallToolParams{Name: tc.op, Arguments: tc.args}})
+			if err != nil {
+				t.Fatalf("handle %s: %v", tc.op, err)
+			}
+			if !dispatched {
+				t.Fatal("backend was not dispatched before cancellation")
+			}
+			if !res.IsError {
+				t.Fatal("post-dispatch cancellation was reported as success")
+			}
+			text := strings.ToLower(workingContextResultText(res))
+			if !strings.Contains(text, "unknown") || !strings.Contains(text, "same idempotency_key") ||
+				(!strings.Contains(text, "never a new key") && !strings.Contains(text, "do not mint a new key")) {
+				t.Errorf("post-dispatch cancellation not surfaced as unknown outcome with exact-key retry: %q", text)
+			}
+			if strings.Contains(text, "request refused") || strings.Contains(text, "backend unavailable") {
+				t.Errorf("post-dispatch cancellation mis-surfaced as confirmed refusal: %q", text)
+			}
+			entries := workingContextAuditEntries(t, auditPath)
+			if len(entries) != before+1 {
+				t.Fatalf("audit entries = %d, want %d", len(entries), before+1)
+			}
+			last := entries[len(entries)-1]
+			if last.Operation != tc.op || last.OK || last.Error != audit.CategoryBackendOutcomeUnknown || last.Outcome != "" || last.MessageID != "" {
+				t.Errorf("%s cancellation audit = %+v", tc.op, last)
+			}
+			rawAudit := string(mustRead(t, auditPath))
+			for _, marker := range tc.markers {
+				if strings.Contains(rawAudit, marker) {
+					t.Fatalf("gateway audit leaked caller content %q: %s", marker, rawAudit)
+				}
+			}
+		})
+	}
+
+	readOnly := []struct {
+		name string
+		op   string
+		args map[string]interface{}
+	}{
+		{"working_context_read", "omega_working_context_read", map[string]interface{}{}},
+		{"pigeonhole_check", "omega_pigeonhole_check", map[string]interface{}{}},
+	}
+	for _, tc := range readOnly {
+		t.Run(tc.name+" read-only contrast", func(t *testing.T) {
+			dispatched := false
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			be.fn = func(_ context.Context, _ policy.BackendCall) (interface{}, error) {
+				dispatched = true
+				cancel()
+				return mcp.NewToolResultText(`{"success":true}`), nil
+			}
+			before := len(workingContextAuditEntries(t, auditPath))
+			res, err := s.handle(tc.op)(ctx, mcp.CallToolRequest{Params: mcp.CallToolParams{Name: tc.op, Arguments: tc.args}})
+			if err != nil {
+				t.Fatalf("handle %s: %v", tc.op, err)
+			}
+			if !dispatched {
+				t.Fatal("backend was not dispatched before cancellation")
+			}
+			if !res.IsError {
+				t.Fatal("cancelled read-only operation was reported as success")
+			}
+			text := strings.ToLower(workingContextResultText(res))
+			if !strings.Contains(text, "request cancelled") || strings.Contains(text, "unknown outcome") {
+				t.Errorf("read-only cancellation = %q, want plain cancelled refusal", text)
+			}
+			entries := workingContextAuditEntries(t, auditPath)
+			if len(entries) != before+1 {
+				t.Fatalf("audit entries = %d, want %d", len(entries), before+1)
+			}
+			last := entries[len(entries)-1]
+			if last.Operation != tc.op || last.OK || last.Error != audit.CategoryRefused || last.Outcome != "" || last.MessageID != "" {
+				t.Errorf("%s cancelled read audit = %+v", tc.op, last)
+			}
+		})
+	}
+}

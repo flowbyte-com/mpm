@@ -35,6 +35,20 @@ append-only history and only the current checkpoint is served.
   - `pending_activation`: `idempotency_key`, `target`, `message_id`, `reason`;
     `model` and `variant` supplied together or both omitted; no `reply_to`/
     `receipt`/`subject`/`body`/`reference`.
+  - Pending `pending_send`/`pending_reply` `reference` must use the
+    correspondence-replayable allowlist (`memory`, `work`, `lesson`,
+    `theory`, `blob`, `assignment`, `handoff`, or `https://`);
+    `decision`/`evidence` pointers remain context-only
+    (`authority_references`, `evidence_references` and non-pending commission
+    references).
+  - `pending_activation` `target` must match the activation target grammar
+    (`[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`) and exclude reserved `omega`
+    case-insensitively; recipient/target allowlists and activation policy/
+    provenance remain action-time authority checks.
+  - Pending envelope field validation is a replay-safe subset of the actual
+    gateway send/reply/activation validation (types, byte bounds, trimming,
+    formats, optional combinations, reserved labels), including table-driven
+    parity tests and positive exact-envelope replay mapping.
   Partial, contradictory, whitespace-only, control-character or invalid UTF-8
   fields are refused consistently on both surfaces.
 - Total canonical content <=4096 bytes; oversize is refused (`oversize`) with

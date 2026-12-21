@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -235,6 +236,87 @@ func TestContinuityToolRegisteredAndFixedScope(t *testing.T) {
 	oversize["verified_baseline"] = overItems
 	if out := continuityToolCall(t, dm, "replace", continuityFixedParams(oversize)); out["success"] != false || out["reason"] != "oversize" {
 		t.Fatalf("oversize = %+v", out)
+	}
+}
+
+func TestContinuityPendingEnvelopeRejectsUnreplayableReferencesAndTargets(t *testing.T) {
+	dm := newTestDMForTools(t)
+	continuitySeedFixedProject(t, dm)
+
+	invalid := []struct {
+		name       string
+		commission map[string]interface{}
+	}{
+		{"pending_send decision reference", map[string]interface{}{
+			"status": "pending_send", "idempotency_key": "bad-send-decision", "target": "alpha",
+			"subject": "s", "reference": "mpm://decision/abc123",
+		}},
+		{"pending_send evidence reference", map[string]interface{}{
+			"status": "pending_send", "idempotency_key": "bad-send-evidence", "target": "alpha",
+			"subject": "s", "reference": "mpm://evidence/abc123",
+		}},
+		{"pending_reply decision reference", map[string]interface{}{
+			"status": "pending_reply", "idempotency_key": "bad-reply-decision",
+			"reply_to": "msg-0123456789abcdef", "reference": "mpm://decision/abc123",
+		}},
+		{"pending_reply evidence reference", map[string]interface{}{
+			"status": "pending_reply", "idempotency_key": "bad-reply-evidence",
+			"reply_to": "msg-0123456789abcdef", "reference": "mpm://evidence/abc123",
+		}},
+		{"pending_activation bad target grammar", map[string]interface{}{
+			"status": "pending_activation", "idempotency_key": "bad-act-target",
+			"target": "bad target", "message_id": "msg-0123456789abcdef", "reason": "r",
+		}},
+		{"pending_activation reserved omega", map[string]interface{}{
+			"status": "pending_activation", "idempotency_key": "bad-act-omega",
+			"target": "omega", "message_id": "msg-0123456789abcdef", "reason": "r",
+		}},
+		{"pending_activation reserved Omega", map[string]interface{}{
+			"status": "pending_activation", "idempotency_key": "bad-act-Omega",
+			"target": "Omega", "message_id": "msg-0123456789abcdef", "reason": "r",
+		}},
+	}
+	for i, tc := range invalid {
+		params := continuityFixedParams(map[string]interface{}{
+			"expected_revision":  0,
+			"idempotency_key":    "wc-reject-" + strconv.Itoa(i),
+			"objective":          "reject unreplayable pending envelope",
+			"active_commissions": []map[string]interface{}{tc.commission},
+		})
+		out := continuityToolCall(t, dm, "replace", params)
+		if out["success"] != false || out["reason"] != "invalid_input" {
+			t.Errorf("%s: outcome = %+v, want invalid_input", tc.name, out)
+		}
+	}
+	if out := continuityToolCall(t, dm, "read", continuityFixedParams(nil)); out["has_checkpoint"] != false {
+		t.Fatalf("rejected pending envelopes created a checkpoint: %+v", out)
+	}
+
+	// Valid correspondence-replayable typed references and context-only
+	// authority/evidence references remain accepted.
+	valid := map[string]interface{}{
+		"expected_revision":    0,
+		"idempotency_key":      "wc-valid-typed",
+		"objective":            "valid typed references",
+		"authority_references": []interface{}{"mpm://decision/0123456789abcdef", "mpm://evidence/0123456789abcdef"},
+		"evidence_references":  []interface{}{"mpm://evidence/0123456789abcdef", "mpm://decision/0123456789abcdef"},
+		"active_commissions": []map[string]interface{}{{
+			"status": "pending_send", "idempotency_key": "valid-send-typed", "target": "alpha",
+			"subject": "s", "reference": "mpm://memory/0123456789abcdef",
+		}},
+	}
+	out := continuityToolCall(t, dm, "replace", continuityFixedParams(valid))
+	if out["success"] != true {
+		t.Fatalf("valid typed pending/context references refused: %+v", out)
+	}
+	entry := continuityPendingEntry(t, dm, "valid-send-typed")
+	sent := pigeonToolCall(t, dm, "send", map[string]interface{}{
+		"project_id": mpminternal.OmegaWorkingContextProjectID, "sender": "omega",
+		"recipient": entry["target"], "subject": entry["subject"], "reference": entry["reference"],
+		"idempotency_key": entry["idempotency_key"],
+	})
+	if sent["success"] != true || sent["duplicate"] != false {
+		t.Fatalf("exact typed envelope replay = %+v", sent)
 	}
 }
 

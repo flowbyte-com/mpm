@@ -80,14 +80,14 @@ func workingContextCommissionsProp() map[string]interface{} {
 				"subject":         strProp("Pending-send subject (<=200 bytes; required for pending_send)."),
 				"body":            strProp("Compact message body (<=1024 bytes; a body or reference is required for pending_send and pending_reply)."),
 				"reason":          strProp("Activation reason (<=128 bytes; required for pending_activation)."),
-				"reference":       strProp("Allowlisted mpm:// pointer or https:// URL (valid for pending_send and pending_reply)."),
+				"reference":       strProp("Allowlisted mpm:// pointer or https:// URL (pending_send/pending_reply require the correspondence-replayable mpm:// kinds memory/work/lesson/theory/blob/assignment/handoff or https://)."),
 				"model":           strProp("Pending-activation approved provider/model (pair with variant)."),
 				"variant":         strProp("Pending-activation approved native variant (pair with model)."),
 			},
 			"required":             []string{"status"},
 			"additionalProperties": false,
 		},
-		"description": "Typed active commission/receipt pointers and pending recovery intents (<=8 items). Each entry needs message_id, receipt or idempotency_key; pending_send requires target+subject+body-or-reference, pending_reply requires reply_to+body-or-reference, pending_activation requires target+message_id+reason and pairs model with variant.",
+		"description": "Typed active commission/receipt pointers and pending recovery intents (<=8 items). Each entry needs message_id, receipt or idempotency_key; pending_send requires target+subject+body-or-reference (correspondence-replayable reference), pending_reply requires reply_to+body-or-reference (correspondence-replayable reference), pending_activation requires target+message_id+reason with the activation target grammar excluding reserved omega and pairs model with variant.",
 	}
 }
 
@@ -737,6 +737,9 @@ func validatedWorkingContextCommissions(args map[string]interface{}) ([]workingC
 			if strings.TrimSpace(c.Body) == "" && c.Reference == "" {
 				return nil, fmt.Errorf("%s requires a body or reference for pending_send recovery entries", prefix)
 			}
+			if c.Reference != "" && !typedRefPattern.MatchString(c.Reference) && !httpsRefPattern.MatchString(c.Reference) {
+				return nil, fmt.Errorf("%s.reference must be an allowlisted mpm:// pointer or https:// URL", prefix)
+			}
 			for _, f := range []struct{ name, value string }{
 				{"reply_to", c.ReplyTo}, {"message_id", c.MessageID}, {"receipt", c.Receipt},
 				{"reason", c.Reason}, {"model", c.Model}, {"variant", c.Variant},
@@ -752,6 +755,9 @@ func validatedWorkingContextCommissions(args map[string]interface{}) ([]workingC
 			if strings.TrimSpace(c.Body) == "" && c.Reference == "" {
 				return nil, fmt.Errorf("%s requires a body or reference for pending_reply recovery entries", prefix)
 			}
+			if c.Reference != "" && !typedRefPattern.MatchString(c.Reference) && !httpsRefPattern.MatchString(c.Reference) {
+				return nil, fmt.Errorf("%s.reference must be an allowlisted mpm:// pointer or https:// URL", prefix)
+			}
 			for _, f := range []struct{ name, value string }{
 				{"target", c.Target}, {"message_id", c.MessageID}, {"receipt", c.Receipt},
 				{"reason", c.Reason}, {"model", c.Model}, {"variant", c.Variant},
@@ -763,6 +769,12 @@ func validatedWorkingContextCommissions(args map[string]interface{}) ([]workingC
 		case "pending_activation":
 			if strings.TrimSpace(c.Target) == "" {
 				return nil, fmt.Errorf("%s.target is required for pending_activation recovery entries", prefix)
+			}
+			if !activationTargetPattern.MatchString(c.Target) || noControl(c.Target) != nil {
+				return nil, fmt.Errorf("%s.target must be a bounded registered agent label", prefix)
+			}
+			if strings.EqualFold(c.Target, "omega") {
+				return nil, fmt.Errorf("%s.target omega is reserved and cannot be activated", prefix)
 			}
 			if c.MessageID == "" {
 				return nil, fmt.Errorf("%s.message_id is required for pending_activation recovery entries", prefix)

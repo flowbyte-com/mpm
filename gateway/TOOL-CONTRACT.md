@@ -149,7 +149,11 @@ Working context is informational, never authority: it cannot authorise a
 commission, activation, merge, launch or scope change. Pending send/reply/
 activation recovery intents carry the exact stable idempotency key and a
 status-specific minimally sufficient retry envelope (validated consistently
-with the backend), so recovery after a lost response replays the same
+with the backend and in parity with the actual gateway operations: pending
+send/reply references use the correspondence reference allowlist, and
+pending activation targets use the activation target grammar excluding
+reserved `omega`; recipient/target allowlists and activation policy/provenance
+remain action-time checks), so recovery after a lost response replays the same
 operation and receives the same durable `msg-`/`req-` receipt without
 duplicates; unresolved drift against live MPM/GitHub evidence is surfaced as a
 blocker. Recovery reconciles live evidence and independently established

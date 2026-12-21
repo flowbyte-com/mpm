@@ -463,7 +463,11 @@ append-only audit history and are never returned as current. Working context
 is informational, never authority: commissions, activations, directives and
 scope checks remain authoritative. Pending send/reply/activation intents carry
 the exact stable idempotency key and a status-specific minimally sufficient
-retry envelope so recovery retries the same operation and receives the same
+retry envelope matched to the actual replay operation (pending send/reply
+references use the correspondence reference allowlist; pending activation
+targets use the activation target grammar and exclude reserved `omega`;
+recipient/target allowlists and activation policy/provenance stay action-time
+checks) so recovery retries the same operation and receives the same
 durable `msg-`/`req-` receipt (`duplicate:true`), avoiding duplicate side
 effects; unresolved drift is surfaced as a blocker. Recovery reconciles live
 evidence and independently established operator authority before any
