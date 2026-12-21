@@ -15,6 +15,7 @@ import (
 // the entire pass, even if a worker finishes while reconciliation reads.
 type ActivationWorkers struct {
 	mu   sync.Mutex
+	wg   sync.WaitGroup
 	live map[string]activationWorker
 }
 
@@ -25,10 +26,10 @@ type activationWorker struct {
 
 // Wait joins outstanding launches after the last coordinator pass on shutdown.
 func (w *ActivationWorkers) Wait() {
+	w.wg.Wait()
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	for id, job := range w.live {
-		<-job.done
+	for id := range w.live {
 		delete(w.live, id)
 	}
 }
@@ -87,7 +88,9 @@ func (w *ActivationWorkers) start(ctx context.Context, dm CoreDB, opts Activatio
 	}
 	done := make(chan struct{})
 	w.live[req.NativeSessionID] = activationWorker{req.ProjectID, req.Target, req.Address, opts.Workspaces[req.Target], done}
+	w.wg.Add(1)
 	go func() {
+		defer w.wg.Done()
 		defer close(done)
 		var result ActivationRunReport
 		if _, err := finishActivation(ctx, dm, opts, claimed, req, &result, now); err != nil {
