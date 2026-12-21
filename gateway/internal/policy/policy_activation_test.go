@@ -175,3 +175,15 @@ func TestActivationStatusPolicyAndReceiptReadback(t *testing.T) {
 		}
 	}
 }
+
+func TestDeltaRequiresCorrespondencePermission(t *testing.T) {
+	cfg := activationPolicyConfig()
+	req := map[string]interface{}{"message_id": "msg-0123456789abcdef", "target": "delta", "reason": "review", "idempotency_key": "delta-1"}
+	if _, err := ValidateAndTranslate("omega_activation_request", req, cfg); err == nil {
+		t.Fatal("unlisted delta accepted")
+	}
+	cfg.Correspondence.AllowedRecipients = append(cfg.Correspondence.AllowedRecipients, "delta")
+	if _, err := ValidateAndTranslate("omega_activation_request", req, cfg); err != nil {
+		t.Fatal(err)
+	}
+}

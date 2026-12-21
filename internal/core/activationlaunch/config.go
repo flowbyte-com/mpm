@@ -53,7 +53,7 @@ const (
 )
 
 var (
-	allowedTargets = map[string]bool{"alpha": true, "charlie": true}
+	allowedTargets = map[string]bool{"alpha": true, "bravo": true, "charlie": true, "delta": true}
 	safeAgentRE    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
 	// Native OpenCode model refs are provider/modelID (model IDs may carry
 	// further slashes, colons, tildes and tag punctuation). A variant is
@@ -211,7 +211,7 @@ func (c Config) Validate() error {
 	}
 	for target, t := range c.Targets {
 		if !allowedTargets[target] {
-			return fmt.Errorf("target %q is outside the narrow activation allowlist (alpha, charlie)", target)
+			return fmt.Errorf("target %q is outside the narrow activation allowlist (alpha, bravo, charlie, delta)", target)
 		}
 		if t.Workspace == "" {
 			return fmt.Errorf("target %q workspace is required", target)

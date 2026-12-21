@@ -39,8 +39,11 @@ fail-closed fault: the handler logs and claims nothing.
 Bounds and allowlist:
 
 - top-level unknown fields and nested unknown fields are refused;
-- target keys must be within the narrow allowlist `alpha`/`charlie`
+- target keys must be within the narrow allowlist `alpha`, `bravo`, `charlie`, `delta`
   (configured keys are also the production scheduler allowlist);
+- Each additional target needs its own orientation, project-bound workspace,
+  gateway recipient permission and an explicit operator re-arm. Existing
+  configurations gain no new recipients or launch permissions.
 - `workspace` must be a cleaned absolute path that is the exact canonical
   directory (no symlinks) and an existing directory;
 - `agent` is a bounded safe identifier (1..64 bytes), and becomes the only

@@ -596,3 +596,32 @@ func TestLauncherConfigTargetNamesAndDefaultPrompt(t *testing.T) {
 		t.Fatalf("default bootstrap prompts mismatch")
 	}
 }
+
+func TestAdditionalTargetsRequireExplicitConfiguration(t *testing.T) {
+	cfg := Config{Targets: map[string]Target{}}
+	for _, name := range []string{"alpha", "charlie", "bravo", "delta"} {
+		if _, err := cfg.ResolveSelection(name, "", ""); err == nil {
+			t.Fatalf("unconfigured %s accepted", name)
+		}
+		cfg.Targets[name] = Target{Workspace: t.TempDir(), Agent: "build", Model: "test/model", TimeoutSeconds: 5}
+		if err := cfg.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		if err := cfg.Policy().Validate(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cfg.ResolveSelection(name, "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if cfg.Targets["bravo"].Prompt("bravo") != "You are Bravo. Check MPM." || cfg.Targets["delta"].Prompt("delta") != "You are Delta. Check MPM." {
+		t.Fatal("wrong target bootstrap")
+	}
+	for _, name := range []string{"omega", "operator", "echo"} {
+		cfg.Targets[name] = cfg.Targets["alpha"]
+		if cfg.Validate() == nil || cfg.Policy().Validate() == nil {
+			t.Fatalf("accepted %s", name)
+		}
+		delete(cfg.Targets, name)
+	}
+}
