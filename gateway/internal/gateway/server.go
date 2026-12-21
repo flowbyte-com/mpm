@@ -30,6 +30,14 @@ import (
 	"github.com/flowbyte-com/mpm-gateway/internal/stdiofilter"
 )
 
+// backendCaller is the one method the request path needs from the backend.
+// *backend.Backend is the production implementation; the interface also lets
+// the server's policy/audit/refusal path be exercised with disposable test
+// doubles without weakening any production boundary.
+type backendCaller interface {
+	Call(ctx context.Context, call policy.BackendCall) (interface{}, error)
+}
+
 // strictSchema builds a locked-down input schema: exact properties,
 // required list, additionalProperties false.
 func strictSchema(props map[string]interface{}, required []string) json.RawMessage {
@@ -46,14 +54,17 @@ func strictSchema(props map[string]interface{}, required []string) json.RawMessa
 func ToolDefs() []mcp.Tool {
 	// Annotations are descriptive metadata for the client, not a security
 	// boundary and not a claim that the corpus is physically immutable.
-	ro, no, yes := true, false, true
-	ann := mcp.ToolAnnotation{
-		Title:        "Institutional knowledge retrieval (logical read scope)",
-		ReadOnlyHint: &ro, DestructiveHint: &no,
-		IdempotentHint: &yes, OpenWorldHint: &no,
-	}
 	tools := make([]mcp.Tool, 0, len(policy.Ops))
 	for _, op := range policy.Ops {
+		ro, no, yes := true, false, true
+		if op.Name == "omega_working_context_replace" {
+			ro = false
+		}
+		ann := mcp.ToolAnnotation{
+			Title:        "Institutional knowledge retrieval (logical read scope)",
+			ReadOnlyHint: &ro, DestructiveHint: &no,
+			IdempotentHint: &yes, OpenWorldHint: &no,
+		}
 		t := mcp.NewToolWithRawSchema(op.Name, op.Description, strictSchema(op.Props, op.Required))
 		t.Annotations = ann
 		tools = append(tools, t)
@@ -65,7 +76,7 @@ func ToolDefs() []mcp.Tool {
 type Server struct {
 	mcp          *server.MCPServer
 	cfg          *config.Config
-	be           *backend.Backend
+	be           backendCaller
 	audit        *audit.Logger
 	remoteBash   *remotebash.Manager
 	auditRefused bool
@@ -165,11 +176,22 @@ func (s *Server) handle(op string) server.ToolHandlerFunc {
 		res, err := s.be.Call(ctx, call)
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			// Cancellation recognised at any point wins over a late backend
-			// result: no knowledge is delivered.
+			// result: no knowledge is delivered. For a mutating operation the
+			// call may already have committed, so the outcome is unknown, not
+			// a confirmed refusal.
+			if mutatingOperation(op) {
+				return s.finish(transport, reqID, op, call.Tool, call.Action,
+					audit.CategoryBackendOutcomeUnknown, false, start, len(rawArgs), 0, "",
+					"request cancelled after dispatch: outcome unknown; retry the exact same request with the same idempotency_key; do not mint a new key", "")
+			}
 			return s.finish(transport, reqID, op, call.Tool, call.Action,
 				audit.CategoryRefused, false, start, len(rawArgs), 0, "", "request cancelled", "")
 		}
 		if err != nil {
+			if mutatingOperation(op) {
+				return s.finish(transport, reqID, op, call.Tool, call.Action, audit.CategoryBackendOutcomeUnknown,
+					false, start, len(rawArgs), 0, "", "backend result unknown: the operation may have committed; retry the exact same request with the same idempotency_key, never a new key", "")
+			}
 			return s.finish(transport, reqID, op, call.Tool, call.Action, audit.CategoryBackendUnavailable,
 				false, start, len(rawArgs), 0, "", "backend unavailable: request refused", "")
 		}
@@ -180,6 +202,10 @@ func (s *Server) handle(op string) server.ToolHandlerFunc {
 				refusal = "backend refused: activation request not accepted"
 			case "omega_activation_status":
 				refusal = "backend refused: activation status unavailable or not found"
+			case "omega_working_context_read":
+				refusal = "backend refused: working context unavailable"
+			case "omega_working_context_replace":
+				refusal = "backend refused: working context replacement not accepted"
 			}
 			return s.finish(transport, reqID, op, call.Tool, call.Action, audit.CategoryRefused,
 				false, start, len(rawArgs), 0, "", refusal, "")
@@ -281,6 +307,18 @@ func safeRemoteBashReason(reason string) string {
 
 var correspondenceMessageIDPattern = regexp.MustCompile(`^msg-[0-9a-f]{16}$`)
 
+// mutatingOperation reports whether a backend call can create a durable side
+// effect. A transport/backend error or post-dispatch cancellation on such a
+// call leaves the outcome unknown: the commit may already have happened.
+func mutatingOperation(op string) bool {
+	switch op {
+	case "omega_pigeonhole_send", "omega_pigeonhole_reply", "omega_activation_request",
+		"omega_working_context_replace":
+		return true
+	}
+	return false
+}
+
 // backendEnvelopeFailed detects a backend tool that returned a structured
 // success:false envelope. A mutation must never be reported as delivered when
 // the backend recorded no durable write. No backend text is echoed.
@@ -345,6 +383,10 @@ func outcomeFor(op string, ok bool) string {
 		return audit.OutcomeActivationRequested
 	case "omega_activation_status":
 		return audit.OutcomeActivationStatus
+	case "omega_working_context_read":
+		return audit.OutcomeWorkingContextRead
+	case "omega_working_context_replace":
+		return audit.OutcomeWorkingContextReplaced
 	case "omega_bash_run":
 		return audit.OutcomeRemoteBashRun
 	}

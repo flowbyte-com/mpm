@@ -96,8 +96,8 @@ at head `fd611b3`. Do not treat them as available.
 
 ## Bounded remote activation — issue #317 [IMPLEMENTED]
 
-Three reviewed operations extend the exact allowlist (26 operations total with
-the operations above):
+The activation operations extend the exact allowlist (with the operations above
+and the two working-context operations in the next section, 28 operations total):
 
 | Operation | Backend facility | Constraint |
 |---|---|---|
@@ -118,8 +118,8 @@ logged.
 
 ## Restricted remote Bash — issue #327 [IMPLEMENTED]
 
-One reviewed operation extends the exact allowlist (26 operations total with
-the operations above):
+The remote Bash operation extends the exact allowlist (28 operations total with
+the operations above and the two working-context operations):
 
 | Operation | Backend facility | Constraint |
 |---|---|---|
@@ -135,6 +135,51 @@ then refreshes the published connector/plugin tool schema from the gateway's
 `tools/list` output. `setup --adopt-release` preserves the existing
 `permitted_operations` list; it never silently widens it.
 
+## Durable Omega working-context continuity — issue #336 [IMPLEMENTED]
+
+Two strict operations extend the exact allowlist (28 operations total with the
+operations above):
+
+| Operation | Backend facility | Constraint |
+|---|---|---|
+| `omega_working_context_read` | `mpm_continuity` / `read` | No arguments. Fixed trusted Omega/project identity and fixed thread focus; non-consuming current-only read (named by `continuity_threads.last_checkpoint_id`), returning typed bounded content plus revision/writer/age/size. No history enumeration, no write, no project/thread creation. |
+| `omega_working_context_replace` | `mpm_continuity` / `replace` | Fixed trusted Omega/project identity; requires `expected_revision` CAS and `idempotency_key`; typed bounded `objective`, `verified_baseline`, `active_commissions`, `next_actions`, `authority_references`, `blockers`, `evidence_references`, optional `hypotheses`; 4096-byte total canonical cap with explicit oversize refusal and no truncation. Append-only checkpoint + CAS pointer update in one transaction; identical retry returns original checkpoint receipt (`duplicate:true`); stale revision / conflicting key reuse are typed conflicts carrying current revision/checkpoint/age. No identity/thread overrides, generic write, schema change, delete or datastore. |
+
+Working context is informational, never authority: it cannot authorise a
+commission, activation, merge, launch or scope change. Pending send/reply/
+activation recovery intents carry the exact stable idempotency key and a
+status-specific minimally sufficient retry envelope (validated consistently
+with the backend and in parity with the actual gateway operations: pending
+send/reply references use the correspondence reference allowlist, and
+pending activation targets use the activation target grammar excluding
+reserved `omega`; recipient/target allowlists and activation policy/provenance
+remain action-time checks), so recovery after a lost response replays the same
+operation and receives the same durable `msg-`/`req-` receipt without
+duplicates; unresolved drift against live MPM/GitHub evidence is surfaced as a
+blocker. Recovery reconciles live evidence and independently established
+operator authority before any potentially mutating replay; persisted intent is
+not authority, and stale/revoked/ambiguous/unproven authority blocks fresh
+action. Gateway audit records only metadata outcomes `working_context_read` /
+`working_context_replaced`, never content, keys, references or checkpoint ids.
+
+**Unknown mutating outcome.** A backend/transport error or post-dispatch
+cancellation on a mutating call (`omega_working_context_replace`,
+`omega_pigeonhole_send`, `omega_pigeonhole_reply`,
+`omega_activation_request`) may have committed. The gateway reports this
+distinctly as an unknown outcome (`backend_outcome_unknown` audit category)
+and instructs exact-key retry of the same request; callers must never mint a
+new idempotency key after that failure. Structured `success:false` envelopes
+remain confirmed refusals.
+
+**Deployment exposure gate:** existing explicit `permitted_operations` lists
+do not gain `omega_working_context_read` or `omega_working_context_replace`
+automatically. After an operator-approved release installation, add the two
+names, run `mpm gateway doctor`, restart the gateway, refresh the connector/
+plugin tool schema from gateway `tools/list`, and run the approved recovery
+smoke test. No live context/policy/registry mutation, install, service restart,
+provisioning or activation-limit change is part of implementation; `max_inflight`
+remains 1.
+
 ## Refusal catalogue `[ACCEPTED]`
 
 Unknown operation · backend tool names as operations (`mpm_memory`,
@@ -148,7 +193,14 @@ completion · missing or failed audit write · any activation caller override of
 identity/project/recipient/session/epoch/receipt/workspace/agent/provider/
 prompt · reserved target `omega` (case-insensitive) · model or variant without
 its approved pair · target outside the correspondence recipient allowlist ·
-invalid/unknown receipt or backend activation refusal.
+invalid/unknown receipt or backend activation refusal · working-context
+identity/thread override or unknown field · missing/fractional/negative
+`expected_revision` · oversize or malformed compact content (no truncation) ·
+stale revision / conflicting idempotency key / backend working-context refusal ·
+partial, contradictory or invalid-UTF-8 pending recovery envelope ·
+backend/transport failure or post-dispatch cancellation on a mutating call
+(reported as unknown outcome with exact-key retry instruction, never a
+confirmed refusal).
 
 ## Enforcement invariants
 

@@ -1249,6 +1249,49 @@ Use when: you need to leave an addressed message for another stable agent addres
 		}`),
 		Handler: handleMpmActivation,
 	},
+	{
+		Name:        "mpm_continuity",
+		Description: `Fixed-scope Omega durable working-context continuity (issue #336). read is non-consuming and returns only the current checkpoint of the fixed Omega thread in project cpj-f2fe1ca0fc4475d6; it never mutates state or creates a project/thread. replace atomically appends one bounded compact checkpoint and advances the thread resume pointer under a required expected_revision compare-and-swap using the existing Stage-1 continuity_threads/continuity_checkpoints schema; older checkpoints remain append-only audit history and are never returned as current. State is typed and bounded: objective (<=200 bytes), verified_baseline, active_commissions (typed status/message_id/receipt/idempotency_key/target/reply_to/subject/body/reason/reference/model/variant entries), next_actions, authority_references, blockers, evidence_references and hypotheses; total canonical content is capped at 4096 bytes with explicit oversize refusal and never silent truncation. The required idempotency_key makes lost-response retries return the original checkpoint receipt (duplicate:true); stale expected_revision or conflicting key reuse is refused with typed revision_conflict/idempotency_conflict and current metadata. pending_send/pending_activation entries carry a durable pre-action intent and exact stable retry envelope. Working context is informational only and never authority: commissions, activations, directives and scope checks remain authoritative. Identity is fixed; project_id/agent_id must name the fixed Omega project/identity and caller/thread overrides are refused. No generic writes, schema change, datastore, history enumeration or deletion.`,
+		Schema: json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"action": {"type": "string", "enum": ["read","replace"]},
+				"params": {
+					"type": "object",
+					"properties": {
+						"project_id": {"type": "string", "description": "Fixed institutional project id cpj-f2fe1ca0fc4475d6; overrides are refused."},
+						"agent_id": {"type": "string", "description": "Fixed Omega identity omega; overrides are refused."},
+						"expected_revision": {"type": "integer", "minimum": 0, "description": "replace only: required current thread revision observed before this replacement (0 initial). Stale values are refused with revision_conflict."},
+						"idempotency_key": {"type": "string", "description": "replace only: required 1..128 byte stable retry key. Identical retry returns the original receipt; conflicting reuse is refused."},
+						"objective": {"type": "string", "description": "replace only: required current objective, 1..200 bytes."},
+						"verified_baseline": {"type": "array", "items": {"type": "string"}, "description": "Verified baseline statements (<=12 items, each <=512 bytes)."},
+						"active_commissions": {"type": "array", "items": {"type": "object", "properties": {
+							"status": {"type": "string", "description": "Bounded lowercase status token, e.g. pending_send, sent, pending_activation, queued, running, complete."},
+							"message_id": {"type": "string", "description": "msg-<16 hex> commission/result or source message id."},
+							"receipt": {"type": "string", "description": "req-<16 hex> activation receipt."},
+							"idempotency_key": {"type": "string", "description": "Stable idempotency key (required for pending_* recovery entries)."},
+							"target": {"type": "string", "description": "Bounded recipient/target address."},
+							"reply_to": {"type": "string", "description": "Optional msg-<16 hex> original for a pending reply."},
+							"subject": {"type": "string", "description": "Optional pending-send subject (<=200 bytes)."},
+							"body": {"type": "string", "description": "Optional compact pending-send body (<=1024 bytes); use a reference for larger material."},
+							"reason": {"type": "string", "description": "Optional pending-activation reason (<=128 bytes)."},
+							"reference": {"type": "string", "description": "Optional allowlisted mpm:// pointer or https:// URL (pending_send/pending_reply require correspondence-replayable mpm:// kinds memory/work/lesson/theory/blob/assignment/handoff or https://)."},
+							"model": {"type": "string", "description": "Optional pending-activation approved provider/model."},
+							"variant": {"type": "string", "description": "Optional pending-activation approved variant."}
+						}, "required": ["status"], "additionalProperties": false}, "description": "Typed active commission/receipt pointers and pending recovery intents (<=8 items). Each entry needs message_id, receipt or idempotency_key."},
+						"next_actions": {"type": "array", "items": {"type": "string"}, "description": "Ordered next actions (<=12 items, each <=512 bytes)."},
+						"authority_references": {"type": "array", "items": {"type": "string"}, "description": "Allowlisted mpm:// pointers or https:// URLs to authoritative directives/decisions/commissions (<=12 items)."},
+						"blockers": {"type": "array", "items": {"type": "string"}, "description": "Current blockers (<=12 items, each <=512 bytes)."},
+						"evidence_references": {"type": "array", "items": {"type": "string"}, "description": "Allowlisted mpm:// pointers or https:// URLs to evidence (<=16 items, e.g. commit/CI/report links)."},
+						"hypotheses": {"type": "array", "items": {"type": "string"}, "description": "Unverified assumptions (<=8 items, each <=512 bytes)."}
+					},
+					"additionalProperties": false
+				}
+			},
+			"required": ["action"]
+		}`),
+		Handler: handleMpmContinuity,
+	},
 }
 
 // ByName returns the tool with the given name, or false.

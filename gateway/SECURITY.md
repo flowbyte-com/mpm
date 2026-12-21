@@ -8,7 +8,7 @@ of any model, prompt, or tool description. Retrieved memory content is
 ## Default-deny surface
 
 - Exactly the allowlisted operations exist (`mpm_search_*`, `mpm_get_*`,
-  `omega_*`, including restricted `omega_bash_run`); the MCP server registers
+  `omega_*`, including restricted `omega_bash_run` and the fixed-scope working-context read/replace operations); the MCP server registers
   nothing else, so `tools/list` cannot leak the backend inventory and
   `tools/call` of anything else fails at the MCP layer.
 - Policy translation is exact-match on `(tool, action, params)` with a
@@ -54,6 +54,21 @@ of any model, prompt, or tool description. Retrieved memory content is
   only serves the *next* caller-driven request.
 - Audit is metadata-only and write-failure is request-failure. Logs are
   0600, bounded error strings, no contents/queries/env/credentials.
+
+## Durable working-context continuity (issue #336)
+
+`omega_working_context_read` and `omega_working_context_replace` are the only
+working-context operations exposed. Both require the fixed trusted Omega/
+project identity, reject caller identity/thread overrides, bound input/output
+and cap compact content at 4096 bytes with explicit oversize refusal. Replace
+is append-only over existing Stage-1 continuity history and uses required
+`expected_revision` CAS plus retry-safe idempotency; working context is
+informational and never authority. Audit records only metadata outcomes
+(`working_context_read` / `working_context_replaced`) and never context
+content, objective, body, references, keys or checkpoint ids. A mutating
+transport/backend failure or post-dispatch cancellation is recorded as
+`backend_outcome_unknown` and surfaced as an unknown outcome requiring
+exact-key retry, distinct from a confirmed refusal.
 
 ## Restricted remote Bash (issue #327, hardened by #330)
 

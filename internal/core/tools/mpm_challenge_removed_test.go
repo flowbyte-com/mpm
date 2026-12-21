@@ -50,12 +50,14 @@ func TestRegistry_mpm_challenge_Retired(t *testing.T) {
 //   - 2 non-MPM standalones (mpm_log_to_changelog, mpm_request_review)
 //   - 1 coordination tool (mpm_assignment — Continuity 001 PR 2)
 //   - 1 orientation tool (mpm_orientation — Pigeonholes 003)
+//   - 1 activation tool (mpm_activation — issue #317)
+//   - 1 continuity tool (mpm_continuity — issue #336)
 //
 // Change this constant deliberately, with a corresponding update to
 // generator/docs that hard-code the count (e.g. specification tool listing,
 // agent_installation/INSTALL.md).
 func TestRegistry_CurrentToolCount(t *testing.T) {
-	const want = 25
+	const want = 26
 	if got := len(Registry); got != want {
 		t.Fatalf("Registry has %d tools, want %d. If you added or removed a tool, "+
 			"update this test deliberately and re-run "+

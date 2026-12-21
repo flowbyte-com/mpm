@@ -26,6 +26,7 @@ func TestOpsExactlyApprovedReadSurface(t *testing.T) {
 		"omega_pigeonhole_address", "omega_pigeonhole_check", "omega_pigeonhole_read",
 		"omega_pigeonhole_send", "omega_pigeonhole_reply",
 		"omega_activation_request", "omega_activation_status",
+		"omega_working_context_read", "omega_working_context_replace",
 		"omega_bash_run",
 	}
 	if len(Ops) != len(want) {
