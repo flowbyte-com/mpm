@@ -58,7 +58,17 @@ func ResolveOrientation(db internal.OrientationDB, p internal.OrientationResolve
 		default:
 			candidates := make([]internal.OrientationCandidate, 0, len(ids))
 			for _, projectID := range ids {
-				candidates = append(candidates, internal.OrientationCandidate{ProjectID: projectID})
+				// Populate liveness from this same snapshot. A missing or
+				// withdrawn project is not live; the snapshot cannot tell us
+				// otherwise, so never default to a stale true.
+				live, err := projectLiveTx(node, projectID)
+				if err != nil {
+					return err
+				}
+				candidates = append(candidates, internal.OrientationCandidate{
+					ProjectID:   projectID,
+					ProjectLive: live,
+				})
 			}
 			refusal := internal.NewOrientationRefusal(internal.OrientationAmbiguousBinding,
 				fmt.Sprintf("the directory matches bindings to %s; select a project explicitly", formatCandidates(ids)))
