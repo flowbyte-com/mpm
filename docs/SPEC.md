@@ -4236,6 +4236,37 @@ timeout-evidence status.
   and bounded for human/JSON views; desktop notifications exclude free-form
   subject/reference and carry only sanitized sender/recipient structured
   metadata. The monitor never marks messages read or acknowledged.
+- **Unattended questions and authorised resume (issue #338 F7).** A
+  scheduler-launched agent has no interactive operator bridge; a prompt shown
+  only in its terminal is not visible to Omega and is not a durable question.
+  When an unattended agent needs clarification or authority, it sends a
+  project-scoped pigeonhole report replying to the exact commission message id
+  (subject/body identifying `QUESTION`, `OPERATOR REQUIRED` or `BLOCKED`, with
+  the question, evidence, safe options, authority required and resume context),
+  saves its resumable state/checkpoint, and exits cleanly if it must wait. The
+  monitor observes that durable report through the existing incoming-agent-
+  report path: a new metadata row (including question/blocked subjects)
+  triggers one immediate `Agent report from <sender>` notification carrying
+  only sanitized sender/recipient metadata; free-form subject/reference/body
+  never enter the notification and the message is never marked read or
+  acknowledged. Duplicate filesystem events are suppressed by message id; a
+  missed event reconciles the full authoritative snapshot. A clean native exit
+  is reported only as `completion_scope: "native_session_outcome_only"` with
+  `commissioned_work_verified: false` (the same boundary appears on
+  `mpm_activation status` and completion notifications); it does not turn a
+  question into COMPLETE or verify commissioned work. Omega treats a durable
+  question as pending and answers with an exact durable reply or new
+  commission. The monitor has no activation or approval authority, and an
+  answer alone never resumes work: resuming requires an explicit new
+  authorised activation request bound to the exact pending (unread and
+  unacknowledged) Omega-sent message id in the fixed project and resolved
+  target address, with a fresh idempotency key (or an identical retry) under
+  the existing armed policy, target allowlist, queue/in-flight and lifetime
+  budget (§6.22). A reply alone writes no activation row; only an identical
+  retry of an already-accepted request returns its original receipt, and an
+  ambiguous/stale attempt is never replayed automatically. A question message
+  is correspondence only, not an activation attempt, and holds no activation
+  slot.
 - **Notifications.** `--notify` resolves the host `notify-send` executable
   (never via a shell) and emits bounded structured-metadata notifications for
   new agent launches, `succeeded` completions, `failed`/`stale` failures, and
