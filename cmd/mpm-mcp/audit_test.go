@@ -14,9 +14,13 @@
 package main
 
 import (
+	"context"
 	"database/sql"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -58,8 +62,114 @@ func newIsolatedTestDM(t *testing.T) *core.DatabaseManager {
 	if n != 1 {
 		t.Fatalf("tool_invocations not in schema; check schema.go BaseTables")
 	}
-	t.Cleanup(func() { _ = dm.Close() })
+	// Drain deferred writes before closing the database; see
+	// tearDownIsolatedTestDM for why the order matters (issue #258).
+	t.Cleanup(func() {
+		tearDownIsolatedTestDM(isolatedTestDMTearDownDeps{
+			flush: core.FlushDeferredWrites,
+			close: dm.Close,
+		}, t.Errorf)
+	})
 	return dm
+}
+
+// isolatedTestDMTearDownDeps is the seam the fixture teardown is tested
+// through, so the flush-before-close ordering does not depend on the
+// process-wide queue's scheduling.
+type isolatedTestDMTearDownDeps struct {
+	flush func(context.Context) error
+	close func() error
+}
+
+// tearDownIsolatedTestDM waits, under a bounded budget, for the
+// substrate's deferred durable-write queue to land every accepted
+// obligation, and only then closes the fixture's database.
+//
+// The wait runs BEFORE dm.Close(): the queue is process-wide and its
+// worker writes on another goroutine. If an accepted obligation — such
+// as the per-invocation tool_invocations audit row that mcpAdapter
+// defers (tools.go:668) — is still pending when dm.Close() runs, the
+// worker fails with "database is closed" and its failure record creates
+// watchdog.jsonl under <workspace>/src/db while t.TempDir's RemoveAll is
+// walking that directory. That races the rmdir and fails the test with
+// "TempDir RemoveAll cleanup: unlinkat .../src/db: directory not empty"
+// instead of any assertion (issue #258).
+//
+// Errors are reported through errorf rather than stopping teardown: the
+// database must still be closed and the enclosing TempDir still removed.
+func tearDownIsolatedTestDM(deps isolatedTestDMTearDownDeps, errorf func(format string, args ...interface{})) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := deps.flush(ctx); err != nil {
+		errorf("flush deferred writes before closing isolated test database: %v", err)
+	}
+	if err := deps.close(); err != nil {
+		errorf("close isolated test database: %v", err)
+	}
+}
+
+// TestIsolatedTestDMTearDown_FlushesBeforeClose pins the teardown
+// ordering that prevents the issue #258 TempDir cleanup race. Without
+// the flush, the deferred worker can still write watchdog.jsonl after
+// dm.Close() while RemoveAll is running.
+func TestIsolatedTestDMTearDown_FlushesBeforeClose(t *testing.T) {
+	var order []string
+	var reported []string
+	tearDownIsolatedTestDM(
+		isolatedTestDMTearDownDeps{
+			flush: func(ctx context.Context) error {
+				if _, ok := ctx.Deadline(); !ok {
+					t.Error("teardown flush context has no deadline; the drain must be bounded")
+				}
+				order = append(order, "flush")
+				return nil
+			},
+			close: func() error {
+				order = append(order, "close")
+				return nil
+			},
+		},
+		func(format string, args ...interface{}) {
+			reported = append(reported, fmt.Sprintf(format, args...))
+		},
+	)
+
+	if got := strings.Join(order, ","); got != "flush,close" {
+		t.Errorf("teardown order = %q, want %q", got, "flush,close")
+	}
+	if len(reported) != 0 {
+		t.Errorf("teardown reported errors on a clean drain: %v", reported)
+	}
+}
+
+// TestIsolatedTestDMTearDown_StillClosesAndReportsFailures pins that a
+// failed drain does not skip dm.Close(), and that both failures are
+// reported by the fixture teardown.
+func TestIsolatedTestDMTearDown_StillClosesAndReportsFailures(t *testing.T) {
+	var order []string
+	var reported []string
+	tearDownIsolatedTestDM(
+		isolatedTestDMTearDownDeps{
+			flush: func(context.Context) error {
+				order = append(order, "flush")
+				return errors.New("flush boom")
+			},
+			close: func() error {
+				order = append(order, "close")
+				return errors.New("close boom")
+			},
+		},
+		func(format string, args ...interface{}) {
+			reported = append(reported, fmt.Sprintf(format, args...))
+		},
+	)
+
+	if got := strings.Join(order, ","); got != "flush,close" {
+		t.Errorf("teardown order = %q, want %q — a failed flush must still close the database", got, "flush,close")
+	}
+	if len(reported) != 2 || !strings.Contains(reported[0], "flush boom") || !strings.Contains(reported[1], "close boom") {
+		t.Errorf("reported errors = %v, want both flush boom and close boom", reported)
+	}
 }
 
 func TestRecordToolInvocation_WritesMCPRow(t *testing.T) {
