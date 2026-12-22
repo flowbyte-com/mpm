@@ -28,7 +28,7 @@
 // a per-iteration open.
 //
 // Gate: fd-no-close / fd-remove-only at zero; fd-unknown and
-// fd-explicit-close ratchet to their measured baseline (pre-existing
+// fd-explicit-close compare against fixed committed budgets (pre-existing
 // reviewed sites exempt, new sites fail).
 package audit
 
@@ -373,15 +373,15 @@ func (r *FDRule) EmitMarkdown(w io.Writer, sites []Site) {
 	fmt.Fprintf(w, "\nTotal sites: %d\n", len(sites))
 }
 
-// GateChecks implements Rule. fd-no-close / fd-remove-only default to zero;
-// fd-unknown / fd-explicit-close ratchet to measured baseline.
+// GateChecks implements Rule. fd-no-close / fd-remove-only are
+// zero-tolerance; fd-unknown / fd-explicit-close carry fixed budgets
+// supplied by cmd/mpm-lint's committed baseline.
 func (r *FDRule) GateChecks(sites []Site, max map[string]int) []GateCheck {
 	counts := CountByClass(sites)
-	checks := []GateCheck{
+	return []GateCheck{
 		{FDNoClose, counts[FDNoClose], max[FDNoClose]},
 		{FDRemoveOnly, counts[FDRemoveOnly], max[FDRemoveOnly]},
 		{FDUnknown, counts[FDUnknown], max[FDUnknown]},
 		{FDExplicitClose, counts[FDExplicitClose], max[FDExplicitClose]},
 	}
-	return ResolveRatchet(checks)
 }

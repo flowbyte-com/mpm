@@ -7,10 +7,10 @@
 // Each rule inventories one class of call sites (rows.Close coverage, Scan
 // error handling, transaction rollback, context propagation, goroutine
 // lifecycle binding, mutex unlock pairing, SQL parameterization, file
-// descriptor closing) and classifies each site with a rule-specific
-// vocabulary. The --gate mode exits non-zero when a fatal class exceeds its
-// threshold; thresholds default to the -1 ratchet convention (measure the
-// current baseline) for review classes and 0 for zero-tolerance classes.
+// descriptor. The --gate mode exits non-zero when a class exceeds its
+// explicit fixed budget; thresholds never resolve to the measured count.
+// Fatal classes have zero-tolerance budgets and review classes carry
+// committed non-negative budgets.
 package audit
 
 import (
@@ -79,8 +79,9 @@ type Rule interface {
 	// EmitMarkdown renders the rule's report section.
 	EmitMarkdown(w io.Writer, sites []Site)
 	// GateChecks builds the gate's class-vs-threshold checks from the
-	// sites and the max map (keyed by class name; -1 = ratchet to the
-	// measured baseline).
+	// sites and the max map (keyed by class name; non-negative fixed
+	// budgets. A missing entry reads as 0, so an unconfigured class
+	// fails closed).
 	GateChecks(sites []Site, max map[string]int) []GateCheck
 }
 
@@ -221,24 +222,14 @@ func EmitJSON(w io.Writer, sites []Site) {
 	}{Total: len(sites), Sites: sites})
 }
 
-// ResolveRatchet applies the -1 convention: a negative threshold ratchets
-// to the measured count, grandfathering the existing baseline while failing
-// any NEW site.
-func ResolveRatchet(checks []GateCheck) []GateCheck {
-	for i := range checks {
-		if checks[i].Threshold < 0 {
-			checks[i].Threshold = checks[i].Actual
-		}
-	}
-	return checks
-}
-
-// RunGate evaluates the checks and prints the verdict to stderr (so the
-// report on stdout stays machine-parseable). Returns 0 (pass) or 1 (fail).
+// RunGate evaluates the checks against their explicit fixed budgets and
+// prints the verdict to stderr (so the report on stdout stays
+// machine-parseable). A negative threshold is invalid and fails closed.
+// Returns 0 (pass) or 1 (fail).
 func RunGate(rule string, checks []GateCheck) int {
 	var failed []GateCheck
 	for _, c := range checks {
-		if c.Actual > c.Threshold {
+		if c.Threshold < 0 || c.Actual > c.Threshold {
 			failed = append(failed, c)
 		}
 	}
@@ -246,7 +237,10 @@ func RunGate(rule string, checks []GateCheck) int {
 	fmt.Fprintf(os.Stderr, "[mpm-lint --gate] %s thresholds:\n", rule)
 	for _, c := range checks {
 		status := "ok"
-		if c.Actual > c.Threshold {
+		switch {
+		case c.Threshold < 0:
+			status = "FAIL (negative threshold)"
+		case c.Actual > c.Threshold:
 			status = "FAIL"
 		}
 		fmt.Fprintf(os.Stderr, "  %-22s actual=%d  threshold=%d  %s\n", c.Name, c.Actual, c.Threshold, status)

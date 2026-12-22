@@ -147,8 +147,9 @@ jobs:
       # Consolidated AST audit gate — mirrors `go run ./cmd/mpm-lint --gate`
       # in .git/hooks/pre-commit. Nine rules in one parse: scans, closes, tx,
       # ctx, go, mutex, sql, fd, imports. Fatal classes are zero-tolerance;
-      # review classes ratchet against measured baselines so any NEW site
-      # fails the commit. Keep in sync with scripts/pre-commit.
+      # review classes compare against fixed committed budgets in
+      # cmd/mpm-lint/baselines.json so any NEW site fails the commit. Keep in
+      # sync with scripts/pre-commit.
       #
       # Annotations: build once, then emit ::error workflow commands from the
       # structured JSON so every violation renders on its exact line in the

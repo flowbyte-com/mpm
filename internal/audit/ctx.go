@@ -24,10 +24,9 @@
 //	                    client's .Query) — demoted like audit-closes
 //	unknown             — pattern did not fit (needs review)
 //
-// Gate: fails on ctx-in-scope-missing at zero *and* on any newly-introduced
-// ctx-plain-missing (threshold defaulted to the current baseline count so
-// existing debt is exempt but regressions are not). ctx-void ratchets
-// similarly.
+// Gate: fails on ctx-in-scope-missing at zero *and* on any increase over
+// the fixed committed budget for ctx-plain-missing / ctx-void (legacy debt
+// is exempt while new sites fail).
 package audit
 
 import (
@@ -145,17 +144,17 @@ func (r *CtxRule) EmitMarkdown(w io.Writer, sites []Site) {
 	fmt.Fprintf(w, "%d sites already propagate context.\n", counts[CtxPassed])
 }
 
-// GateChecks implements Rule. ctx-in-scope-missing / unknown default to
-// zero; ctx-plain-missing and ctx-void ratchet to their measured baselines.
+// GateChecks implements Rule. ctx-in-scope-missing / unknown are
+// zero-tolerance; ctx-plain-missing and ctx-void carry fixed budgets
+// supplied by cmd/mpm-lint's committed baseline.
 func (r *CtxRule) GateChecks(sites []Site, max map[string]int) []GateCheck {
 	counts := CountByClass(sites)
-	checks := []GateCheck{
+	return []GateCheck{
 		{CtxInScopeDrop, counts[CtxInScopeDrop], max[CtxInScopeDrop]},
 		{CtxPlainMissing, counts[CtxPlainMissing], max[CtxPlainMissing]},
 		{CtxVoid, counts[CtxVoid], max[CtxVoid]},
 		{CtxUnknown, counts[CtxUnknown], max[CtxUnknown]},
 	}
-	return ResolveRatchet(checks)
 }
 
 func (r *CtxRule) patternString(call *ast.CallExpr) string {

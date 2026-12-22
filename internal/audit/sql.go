@@ -31,8 +31,8 @@
 // memory.go) is built in Prepare — the port of audit-sql's phase 1/phase 2
 // split — so per-file classification resolves it regardless of walk order.
 //
-// Gate: sql-built at zero (default), sql-unknown / sql-fmt-safe / sql-const
-// ratcheted to their measured baseline.
+// Gate: sql-built at zero; sql-unknown / sql-fmt-safe / sql-const compare
+// against fixed committed budgets.
 package audit
 
 import (
@@ -183,17 +183,17 @@ func (r *SQLRule) EmitMarkdown(w io.Writer, sites []Site) {
 	fmt.Fprintf(w, "%d sites pass static literals with ? parameters.\n", counts[SQLLiteral])
 }
 
-// GateChecks implements Rule. sql-built defaults to zero; sql-unknown /
-// sql-fmt-safe / sql-const ratchet to measured baseline.
+// GateChecks implements Rule. sql-built is zero-tolerance; sql-unknown /
+// sql-fmt-safe / sql-const carry fixed budgets supplied by cmd/mpm-lint's
+// committed baseline.
 func (r *SQLRule) GateChecks(sites []Site, max map[string]int) []GateCheck {
 	counts := CountByClass(sites)
-	checks := []GateCheck{
+	return []GateCheck{
 		{SQLBuilt, counts[SQLBuilt], max[SQLBuilt]},
 		{SQLUnknown, counts[SQLUnknown], max[SQLUnknown]},
 		{SQLFmtSafe, counts[SQLFmtSafe], max[SQLFmtSafe]},
 		{SQLConst, counts[SQLConst], max[SQLConst]},
 	}
-	return ResolveRatchet(checks)
 }
 
 func (r *SQLRule) patternString(call *ast.CallExpr) string {

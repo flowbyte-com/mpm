@@ -23,8 +23,9 @@
 // it; an explicit unlock only counts if no return sits between it and the
 // lock in the same block.
 //
-// Gate: mu-no-unlock / mu-unknown at zero; mu-explicit-unlock ratchets to
-// its measured baseline (so new non-deferred locks fail the commit).
+// Gate: mu-no-unlock / mu-unknown at zero; mu-explicit-unlock compares
+// against a fixed committed budget (so new non-deferred locks fail the
+// commit).
 package audit
 
 import (
@@ -543,14 +544,14 @@ func (r *MutexRule) EmitMarkdown(w io.Writer, sites []Site) {
 	fmt.Fprintf(w, "%d sites are covered by a deferred unlock.\n", counts[MuDeferUnlock])
 }
 
-// GateChecks implements Rule. mu-no-unlock / mu-unknown at zero;
-// mu-explicit-unlock ratchets to measured baseline.
+// GateChecks implements Rule. mu-no-unlock / mu-unknown are zero-tolerance;
+// mu-explicit-unlock carries a fixed budget supplied by cmd/mpm-lint's
+// committed baseline.
 func (r *MutexRule) GateChecks(sites []Site, max map[string]int) []GateCheck {
 	counts := CountByClass(sites)
-	checks := []GateCheck{
+	return []GateCheck{
 		{MuNoUnlock, counts[MuNoUnlock], max[MuNoUnlock]},
 		{MuUnknown, counts[MuUnknown], max[MuUnknown]},
 		{MuExplicitUnlock, counts[MuExplicitUnlock], max[MuExplicitUnlock]},
 	}
-	return ResolveRatchet(checks)
 }

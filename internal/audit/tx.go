@@ -148,16 +148,16 @@ func (r *TXRule) EmitMarkdown(w io.Writer, sites []Site) {
 	fmt.Fprintf(w, "%d sites are covered by a deferred rollback.\n", counts[TXClassDeferRollback])
 }
 
-// GateChecks implements Rule. All four gated classes default to zero.
+// GateChecks implements Rule. Thresholds are explicit fixed budgets from
+// max; none is derived from the measured count.
 func (r *TXRule) GateChecks(sites []Site, max map[string]int) []GateCheck {
 	counts := CountByClass(sites)
-	checks := []GateCheck{
+	return []GateCheck{
 		{TXClassExplicitRollback, counts[TXClassExplicitRollback], max[TXClassExplicitRollback]},
 		{TXClassCommitOnly, counts[TXClassCommitOnly], max[TXClassCommitOnly]},
 		{TXClassNoRollback, counts[TXClassNoRollback], max[TXClassNoRollback]},
 		{TXClassUnknown, counts[TXClassUnknown], max[TXClassUnknown]},
 	}
-	return ResolveRatchet(checks)
 }
 
 // isTxCall returns true if the call is a transaction-opening db method:
