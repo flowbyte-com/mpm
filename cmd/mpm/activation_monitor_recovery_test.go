@@ -336,6 +336,94 @@ func TestActivationMonitorRecoversFromWatchedDirectoryReappearance(t *testing.T)
 	}
 }
 
+// TestActivationMonitorRecoversFromReplacedWALAndSHMAfterReopen is the
+// deterministic regression for the atomic-replacement timing where the
+// read-only handle has already reopened the replacement database when the
+// old WAL/SHM sidecars disappear. The main database inode never changes, but
+// the held handle's unlinked sidecar descriptors keep serving the old
+// snapshot; the monitor must reopen on sidecar replacement.
+func TestActivationMonitorRecoversFromReplacedWALAndSHMAfterReopen(t *testing.T) {
+	if mpmBin == "" {
+		t.Skip("mpm binary not built (see TestMain)")
+	}
+	ws, dbp := monitorSeedCleanWorkspace(t, "alpha", "ses_sidecar_old")
+	fakePath := t.TempDir()
+	notifyLog := filepath.Join(t.TempDir(), "notify.log")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$MPM_TEST_NOTIFY_LOG\"\nprintf '%s\\n' '---' >> \"$MPM_TEST_NOTIFY_LOG\"\n"
+	if err := os.WriteFile(filepath.Join(fakePath, "notify-send"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	env := append(testenv.WithExtra(t, "MPM_WORKSPACE="+ws, "MPM_SCHEDULER_DISABLED=1", "MPM_LOG=error"),
+		monitorEnvExtras(fakePath+":/usr/bin:/bin:/usr/local/go/bin", "MPM_TEST_NOTIFY_LOG="+notifyLog)...)
+	p := monitorStartLive(t, env, "activation", "monitor", "--notify", "--json")
+	monitorWaitFor(t, "baseline sidecar session", 5*time.Second, func() bool {
+		return strings.Contains(p.lines.text(), "ses_sidecar_old")
+	})
+
+	// Atomic main-file replacement with old siblings removed.
+	_, replacementDB := monitorSeedCleanWorkspace(t, "charlie", "ses_sidecar_new")
+	tmp := dbp + ".replacement"
+	monitorCopyFile(t, replacementDB, tmp)
+	if err := os.Rename(tmp, dbp); err != nil {
+		t.Fatalf("atomic replace: %v", err)
+	}
+	for _, suffix := range []string{"-wal", "-shm"} {
+		_ = os.Remove(dbp + suffix)
+	}
+	monitorWaitFor(t, "reconciled sidecar replacement", 5*time.Second, func() bool {
+		line := monitorFindJSONLine(p.lines.text(), "ses_sidecar_new")
+		return line != "" && !strings.Contains(line, "ses_sidecar_old")
+	})
+	monitorWaitFor(t, "sidecar replacement launch notification", 4*time.Second, func() bool {
+		log := monitorReadFile(notifyLog)
+		return strings.Contains(log, "MPM agent launched: charlie") &&
+			strings.Contains(log, "ses_sidecar_new")
+	})
+
+	// Remove the sidecars the reopened read-only handle now holds, then drive
+	// a post-replacement update through a fresh writer-created WAL/SHM pair.
+	for _, suffix := range []string{"-wal", "-shm"} {
+		_ = os.Remove(dbp + suffix)
+	}
+	con, err := sql.Open("sqlite3", dbp+"?_busy_timeout=5000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reqID string
+	if err := con.QueryRow(`SELECT request_id FROM activation_attempts WHERE native_session_id='ses_sidecar_new'`).Scan(&reqID); err != nil {
+		con.Close()
+		t.Fatal(err)
+	}
+	if _, err := con.Exec(`UPDATE activation_attempts SET state='succeeded' WHERE native_session_id='ses_sidecar_new'`); err != nil {
+		con.Close()
+		t.Fatal(err)
+	}
+	if _, err := con.Exec(`UPDATE activation_requests SET state='succeeded' WHERE id=?`, reqID); err != nil {
+		con.Close()
+		t.Fatal(err)
+	}
+	_ = con.Close()
+	monitorWaitFor(t, "post-sidecar-replacement state change", 5*time.Second, func() bool {
+		return strings.Contains(p.lines.text(), `"terminal_outcome":"succeeded"`) &&
+			strings.Contains(p.lines.text(), "ses_sidecar_new")
+	})
+	monitorWaitFor(t, "completion notification after sidecar replacement", 4*time.Second, func() bool {
+		return strings.Contains(monitorReadFile(notifyLog), "MPM agent completed: charlie")
+	})
+	p.alive(t)
+	if err := p.stop(t, os.Interrupt); err != nil {
+		t.Fatalf("clean SIGINT after sidecar replacement: %v\nstderr=%s", err, p.stderr.String())
+	}
+	log := monitorReadFile(notifyLog)
+	if strings.Count(log, "MPM agent launched: charlie") != 1 ||
+		strings.Count(log, "MPM agent completed: charlie") != 1 {
+		t.Fatalf("unexpected sidecar replacement notification counts:\n%s", log)
+	}
+	if strings.Contains(log, "ses_sidecar_old") || strings.Contains(log, "MPM agent launched: alpha") {
+		t.Fatalf("baseline/replaced sidecar session was notified:\n%s", log)
+	}
+}
+
 func TestActivationMonitorRedactionMatrixCLI(t *testing.T) {
 	if mpmBin == "" {
 		t.Skip("mpm binary not built (see TestMain)")

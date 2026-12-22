@@ -226,11 +226,40 @@ type outputCacheEntry struct {
 	ok   bool
 }
 
+// sqliteSiblingSuffixes are the SQLite sidecar files whose replacement can
+// leave a held read-only connection serving a stale snapshot even though the
+// main database inode is unchanged.
+var sqliteSiblingSuffixes = []string{"-wal", "-shm", "-journal"}
+
+type fileIdentity struct {
+	exists bool
+	info   os.FileInfo
+}
+
+func statFileIdentity(path string) fileIdentity {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fileIdentity{}
+	}
+	return fileIdentity{exists: true, info: info}
+}
+
+func (a fileIdentity) equal(b fileIdentity) bool {
+	if a.exists != b.exists {
+		return false
+	}
+	if !a.exists {
+		return true
+	}
+	return os.SameFile(a.info, b.info)
+}
+
 // Monitor reconciles the read-only view and deduplicates event notifications.
 type Monitor struct {
 	db             core.CoreDB
 	dbPath         string
 	dbInfo         os.FileInfo
+	dbSiblings     map[string]fileIdentity
 	opts           Options
 	seen           map[string]struct{}
 	outputCache    map[string]outputCacheEntry
@@ -263,6 +292,7 @@ func New(db core.CoreDB, opts Options) (*Monitor, error) {
 		if info, err := os.Stat(m.dbPath); err == nil {
 			m.dbInfo = info
 		}
+		m.recordSiblingIdentities()
 	}
 	return m, nil
 }
@@ -276,7 +306,35 @@ func (m *Monitor) Close() error {
 	err := m.db.Close()
 	m.db = nil
 	m.dbInfo = nil
+	m.dbSiblings = nil
 	return err
+}
+
+// recordSiblingIdentities captures the current SQLite sidecar identities for
+// the open handle so a later unlink or replacement is detectable.
+func (m *Monitor) recordSiblingIdentities() {
+	if m.dbPath == "" {
+		return
+	}
+	next := make(map[string]fileIdentity, len(sqliteSiblingSuffixes))
+	for _, suffix := range sqliteSiblingSuffixes {
+		next[suffix] = statFileIdentity(m.dbPath + suffix)
+	}
+	m.dbSiblings = next
+}
+
+// siblingsChanged reports whether any SQLite sidecar observed at the last
+// successful snapshot has since been removed, created or replaced.
+func (m *Monitor) siblingsChanged() bool {
+	if m.dbSiblings == nil {
+		return false
+	}
+	for _, suffix := range sqliteSiblingSuffixes {
+		if !m.dbSiblings[suffix].equal(statFileIdentity(m.dbPath + suffix)) {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Monitor) dropDatabase() {
@@ -285,6 +343,7 @@ func (m *Monitor) dropDatabase() {
 		m.db = nil
 	}
 	m.dbInfo = nil
+	m.dbSiblings = nil
 	m.outputCache = map[string]outputCacheEntry{}
 	m.telemetryCache = map[string]telemetryCacheEntry{}
 	// Reconnect/replacement restarts observation anchors and grace timing at
@@ -323,7 +382,17 @@ func (m *Monitor) ensureDatabase() error {
 		return fmt.Errorf("%w: %s is not a regular database file", ErrDatabaseUnavailable, m.dbPath)
 	}
 	if m.db != nil && m.dbInfo != nil && os.SameFile(m.dbInfo, info) && m.db.SQLDB() != nil {
-		return nil
+		if m.dbSiblings == nil {
+			m.recordSiblingIdentities()
+			return nil
+		}
+		if !m.siblingsChanged() {
+			return nil
+		}
+		// A WAL/SHM/journal sibling was unlinked or replaced while the
+		// read-only handle stayed open. SQLite can keep serving the old
+		// snapshot through unlinked sidecar descriptors without reporting an
+		// error, so drop the handle and re-open read-only below.
 	}
 	m.dropDatabase()
 	newDB, err := m.opts.ReopenDB()
@@ -346,6 +415,7 @@ func (m *Monitor) ensureDatabase() error {
 	m.db = newDB
 	m.dbPath = newDB.DBPath()
 	m.dbInfo = openedInfo
+	m.recordSiblingIdentities()
 	return nil
 }
 
