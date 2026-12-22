@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -314,41 +315,222 @@ func TestFailedActivationAfterMigration_KeepsEverythingConsistent(t *testing.T) 
 }
 
 // --- backup under concurrent writes --------------------------------------------
+//
+// Production opens the live database in WAL mode (internal/core/db.go),
+// but testLayout's fixture starts in SQLite's default rollback-journal
+// (DELETE) mode. A read-only reader (openSQLiteRO) cannot roll back a
+// hot rollback journal, and under a continuous writer on a slow CI
+// runner it can lose the lock race with "database is locked" (issue
+// #251). Put THIS fixture in the same WAL mode the real database uses:
+// readers never block a live writer and there is no rollback journal
+// for a read-only connection to recover. Verification of the read-only
+// busy-timeout semantics itself stays in backup_busy_timeout_test.go
+// against rollback-journal fixtures.
+//
+// The writers declare a busy timeout and report their errors: a failed
+// INSERT must not be silently discarded, or the test cannot show that
+// concurrent writes actually succeeded while the snapshots were taken.
 
 func TestBackup_ToleratesConcurrentWriters(t *testing.T) {
 	root := testLayout(t, "")
 	live := NewLayout(root).LiveDB()
+
+	// Switch the live database to WAL before any writer starts.
+	setup, err := sql.Open("sqlite3", "file:"+live)
+	if err != nil {
+		t.Fatalf("could not open the fixture for WAL setup: %v", err)
+	}
+	var journalMode string
+	if err := setup.QueryRow("PRAGMA journal_mode=WAL").Scan(&journalMode); err != nil {
+		setup.Close()
+		t.Fatalf("could not set the live database to WAL: %v", err)
+	}
+	if !strings.EqualFold(journalMode, "wal") {
+		setup.Close()
+		t.Fatalf("live database journal_mode = %q, want wal", journalMode)
+	}
+	setup.Close()
+
 	stop := make(chan struct{})
 	var stopOnce sync.Once
 	closeStop := func() { stopOnce.Do(func() { close(stop) }) }
+
+	const writers = 4
+	const writerBusyTimeoutMs = 10000
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		db, _ := sql.Open("sqlite3", "file:"+live)
-		defer db.Close()
-		i := 0
+	var writes int64
+	ready := make(chan struct{}, writers)
+	repeated := make(chan struct{}, writers)
+	errCh := make(chan error, writers)
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			dsn := fmt.Sprintf("file:%s?_busy_timeout=%d", live, writerBusyTimeoutMs)
+			db, err := sql.Open("sqlite3", dsn)
+			if err != nil {
+				errCh <- fmt.Errorf("writer %d: open: %w", w, err)
+				return
+			}
+			defer db.Close()
+			db.SetMaxOpenConns(1)
+			successes := 0
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				_, err := db.Exec("INSERT INTO memories (id, content) VALUES (?, 'x')", fmt.Sprintf("w-%d-%d", w, i))
+				if err != nil {
+					// Contention is retried (the busy timeout wait);
+					// any other error means the writer did not succeed.
+					if isBusy(err) {
+						continue
+					}
+					errCh <- fmt.Errorf("writer %d: insert: %w", w, err)
+					return
+				}
+				atomic.AddInt64(&writes, 1)
+				successes++
+				if successes == 1 {
+					ready <- struct{}{}
+				}
+				if successes == 2 {
+					repeated <- struct{}{}
+				}
+				// Keep the write rate bounded under slow CI so the
+				// fixture and its backup copies stay small.
+				time.Sleep(time.Millisecond)
+			}
+		}(w)
+	}
+	defer func() { closeStop(); wg.Wait() }()
+
+	failOnWriterError := func() {
+		t.Helper()
 		for {
 			select {
-			case <-stop:
-				return
+			case err := <-errCh:
+				t.Fatalf("writer failed while backups ran: %v", err)
 			default:
-				db.Exec(fmt.Sprintf("INSERT INTO memories (id, content) VALUES ('w-%d-%d', 'x')", time.Now().UnixNano(), i))
-				i++
+				return
 			}
 		}
-	}()
-	defer func() { closeStop(); wg.Wait() }()
-	for i := 0; i < 3; i++ {
-		res, err := BackupLiveDB(root, time.Now())
+	}
+
+	// Every writer must have made a successful insert before the first
+	// snapshot, so the trial starts with live write activity rather
+	// than a race between starting a writer and starting the backup.
+	for i := 0; i < writers; i++ {
+		select {
+		case <-ready:
+		case err := <-errCh:
+			t.Fatalf("writer failed before writing: %v", err)
+		case <-time.After(30 * time.Second):
+			t.Fatalf("only %d of %d writers wrote within 30s: the trial would be vacuous", i, writers)
+		}
+	}
+	writesAtStart := atomic.LoadInt64(&writes)
+
+	checkBackupContent := func(path string, round int) {
+		t.Helper()
+		db, err := openSQLiteRO(path)
 		if err != nil {
-			t.Fatalf("backup under concurrent writes failed: %v", err)
+			t.Fatalf("round %d: could not open the backup: %v", round, err)
+		}
+		defer db.Close()
+		db.SetMaxOpenConns(1)
+		var integrity string
+		if err := db.QueryRow("PRAGMA integrity_check").Scan(&integrity); err != nil {
+			t.Fatalf("round %d: backup integrity_check: %v", round, err)
+		}
+		if integrity != "ok" {
+			t.Fatalf("round %d: backup integrity_check = %q, want ok", round, integrity)
+		}
+		var rows, seed, invalid int
+		if err := db.QueryRow("SELECT COUNT(*) FROM memories").Scan(&rows); err != nil {
+			t.Fatalf("round %d: count backup rows: %v", round, err)
+		}
+		if err := db.QueryRow("SELECT COUNT(*) FROM memories WHERE id = 'm1' AND content = 'hello'").Scan(&seed); err != nil {
+			t.Fatalf("round %d: read seed row: %v", round, err)
+		}
+		if err := db.QueryRow(`SELECT COUNT(*) FROM memories WHERE NOT ((id = 'm1' AND content = 'hello') OR (id LIKE 'w-%' AND content = 'x'))`).Scan(&invalid); err != nil {
+			t.Fatalf("round %d: check backup rows: %v", round, err)
+		}
+		if rows < 1+writers || seed != 1 || invalid != 0 {
+			t.Fatalf("round %d: backup content invalid: rows=%d seed=%d unexpected=%d", round, rows, seed, invalid)
+		}
+	}
+
+	const rounds = 3
+	negativeDir := t.TempDir()
+	for round := 0; round < rounds; round++ {
+		before := atomic.LoadInt64(&writes)
+		// Distinct timestamps: the recovery-point directory name has
+		// second resolution, so rounds must not share one directory.
+		res, err := BackupLiveDB(root, time.Now().Add(time.Duration(round)*time.Second))
+		if err != nil {
+			t.Fatalf("round %d: backup under concurrent writes failed: %v", round, err)
 		}
 		// The backup verifies against itself even while live moves.
 		if err := verifyBackup(live, res.DBPath); err != nil {
-			t.Fatalf("backup self-verification failed: %v", err)
+			t.Fatalf("round %d: backup self-verification failed: %v", round, err)
+		}
+		if err := verifyRecoveryPoint(res.DBPath, res.Fingerprint); err != nil {
+			t.Fatalf("round %d: backup recovery point failed: %v", round, err)
+		}
+		checkBackupContent(res.DBPath, round)
+		failOnWriterError()
+
+		// Bounded negative control: a backup missing its table must
+		// still be refused, so the positive verification above is not
+		// vacuous. Work on a copy; never damage the recovery point.
+		damaged := filepath.Join(negativeDir, fmt.Sprintf("missing-table-%d.db", round))
+		raw, err := os.ReadFile(res.DBPath)
+		if err != nil {
+			t.Fatalf("round %d: read backup for negative control: %v", round, err)
+		}
+		if err := os.WriteFile(damaged, raw, 0600); err != nil {
+			t.Fatalf("round %d: write damaged copy: %v", round, err)
+		}
+		ddb, err := sql.Open("sqlite3", "file:"+damaged)
+		if err != nil {
+			t.Fatalf("round %d: open damaged copy: %v", round, err)
+		}
+		if _, err := ddb.Exec("DROP TABLE memories"); err != nil {
+			ddb.Close()
+			t.Fatalf("round %d: drop table in damaged copy: %v", round, err)
+		}
+		ddb.Close()
+		if err := verifyBackup(live, damaged); err == nil {
+			t.Fatalf("round %d: a backup without the memories table passed verification", round)
+		}
+
+		after := atomic.LoadInt64(&writes)
+		t.Logf("round %d: %d writer inserts observed during backup/verification", round, after-before)
+		os.RemoveAll(res.Dir)
+	}
+
+	// Every writer must have succeeded at least twice while the backup
+	// rounds were active, and none may have failed with a real error.
+	for i := 0; i < writers; i++ {
+		select {
+		case <-repeated:
+		case err := <-errCh:
+			t.Fatalf("writer failed while backups ran: %v", err)
+		case <-time.After(30 * time.Second):
+			t.Fatalf("only %d of %d writers made a second successful insert within 30s: the trial would be vacuous", i, writers)
 		}
 	}
+	closeStop()
+	wg.Wait()
+	failOnWriterError()
+	total := atomic.LoadInt64(&writes)
+	if total < int64(2*writers) {
+		t.Fatalf("the concurrent-writer trial was vacuous: %d successful inserts total, want at least %d", total, 2*writers)
+	}
+	t.Logf("writers made %d successful inserts across %d rounds (%d before the first backup)", total, rounds, writesAtStart)
 }
 
 func TestCorruptBackupDetected(t *testing.T) {
