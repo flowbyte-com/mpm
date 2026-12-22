@@ -399,6 +399,9 @@ func TestBackup_ToleratesConcurrentWriters(t *testing.T) {
 				if successes == 2 {
 					repeated <- struct{}{}
 				}
+				// Keep the write rate bounded under slow CI so the
+				// fixture and its backup copies stay small.
+				time.Sleep(time.Millisecond)
 			}
 		}(w)
 	}
