@@ -23,8 +23,12 @@ launch permission is inherited or added implicitly.
   Existing configs that share a worktree must be split before PR #333 is
   installed (see the pre-install ordering below), because after installation
   the pre-change overlapping config is refused by local `activation status`
-  and `activation arm` and the scheduler refuses to claim, while the old
-  armed policy snapshot can still admit queued requests until it is disarmed.
+  and `activation arm` and the scheduler refuses to claim. Disarm only stops
+  scheduler claims and pre-spawn launches; it does not block request
+  admission, because the request handler resolves the retained armed policy
+  snapshot while disabled. A request submitted while disarmed is still
+  accepted and queued with a `disabled` barrier and no launch, so senders
+  must be quiesced and the queue drained before install.
 - **Identity.** The target name must resolve as a live operator-registered
   orientation in the fixed project (`project_id`, `agent_id` = target,
   `address` = target). The target's bootstrap prompt derives only from the
@@ -58,8 +62,11 @@ installing the PR #333 release (installation is a separate approval; never
 performed by PR #333). Once PR #333 is installed, an activation config with
 equal, nested or symlink-aliased `alpha`/`charlie` workspaces is refused by
 `LoadConfig`/`Config.Validate`: local `mpm activation status --json` and
-`mpm activation arm` fail closed, and the scheduler handler refuses to claim
-while the old armed policy snapshot can still admit queued requests.
+`mpm activation arm` fail closed, and the scheduler handler refuses to claim.
+Disarm does not prevent request admission: a request accepted under the
+retained armed policy snapshot is still queued with the `disabled` barrier
+and no launch. Complete the sender-quiesce, queue-drain and disarm ordering
+in step 5 before installing PR #333.
 
 1. **Confirm install state.** Confirm whether the running release contains
    the reviewed PR #333 changes. Until a separate approval installs it, this
@@ -87,16 +94,29 @@ while the old armed policy snapshot can still admit queued requests.
    so no ambiguous attempt or occupied target blocks the pilot. Never
    blind-relaunch an ambiguous attempt; resolve it through the existing
    supported recovery path first.
-5. **Disarm and drain before install.** Run `mpm activation disarm --json`
-   with the pre-#333 binary still installed (safe even if already disabled).
-   Wait for any active sessions to reach a truthful terminal state; resolve
-   ambiguous attempts through the existing supported recovery path and never
-   blind-relaunch; confirm no queued activation request remains that the old
-   armed policy could admit, any active attempt is terminal, and occupancy is
-   released. This ordering is required so that after PR #333 is installed the
-   old armed policy cannot admit requests that a fail-closed scheduler cannot
-   claim. `disarm` sets `enabled=0` only and preserves policy, limits, budget
-   baseline and ledger/occupancy history.
+5. **Quiesce senders, drain the queue and disarm before install.** First
+   quiesce all activation request senders (for example hold Omega/gateway
+   submission) and make no new `omega_activation_request` calls from this
+   point through install, provisioning and any later explicit re-arm. Drain
+   or safely reconcile all previously submitted queued requests/attempts
+   through the existing supported paths: wait for any active sessions to
+   reach a truthful terminal state, resolve ambiguous attempts through the
+   existing supported recovery path and never blind-relaunch, and verify the
+   activation queue is empty, every active attempt is terminal, and
+   occupancy is released. Do not wait for queued requests to be claimed
+   while disarmed — the disabled scheduler cannot claim them. Then run
+   `mpm activation disarm --json` with the pre-#333 binary still installed
+   (safe even if already disabled). `disarm` stops scheduler claims and
+   pre-spawn launches only: it sets `activation.enabled=0` and preserves the
+   armed policy snapshot, limits, budget baseline and ledger/occupancy history,
+   while the request handler has no enabled check and still accepts requests
+   under that retained snapshot, returning `success: true`,
+   `state: "queued"`, a `disabled` barrier and no launch. If any ambiguity
+   remains, the queue is not empty, or it cannot be safely reconciled, hold
+   and do not install PR #333. This ordering is required because after
+   PR #333 is installed the scheduler refuses to claim under a fail-closed
+   config while the retained armed policy snapshot can still admit newly
+   submitted requests.
 6. **Split shared worktrees before install.** For every configured target
    that shares a workspace with another configured target (on the current
    baseline this is `alpha`/`charlie`), create its own existing canonical
@@ -111,6 +131,12 @@ while the old armed policy snapshot can still admit queued requests.
    <split-config> --json` (omit `--config` if edited in place at the default
    path) must succeed with activation still disabled and
    `config_matches_armed_policy=false` until a later explicit re-arm.
+   Immediately after validating the split config (and before installing
+   PR #333 or making any provisioning edits), create an explicit 0600 backup
+   copy of the validated split config (for example `install -m 0600
+   <split-config> <split-config-backup>`), record its exact path, and verify
+   the copy has mode 0600 and identical content. This is the 0600 split
+   pre-provisioning config backup referenced by rollback.
 7. **Install PR #333 only under separate approval**, then verify with the new
    binary that `mpm activation status --config <split-config> --json` succeeds
    (no validation error) and shows activation disabled; if the split changed
@@ -235,12 +261,17 @@ PR #333's strict worktree validation means the pre-change overlapping
 Choose one of the two executable rollback paths below in step 3; do not
 restore an overlapping config while still running PR #333.
 
-1. **Stop new claims first:** `mpm activation disarm --json`. This sets
-   `activation.enabled=0` only; it preserves policy, limits, budget baseline
-   and ledger/occupancy history and does not kill an already-running session.
-   Wait for active work to reach a truthful terminal state; if an attempt is
-   ambiguous, keep occupancy occupied and follow the existing recovery
-   protocol — never blind-relaunch.
+1. **Quiesce senders and stop new claims first:** quiesce activation request
+   senders and submit no new activation requests during rollback. Run
+   `mpm activation disarm --json`. It stops scheduler claims and pre-spawn
+   launches only: it sets `activation.enabled=0` and preserves the armed
+   policy snapshot, limits, budget baseline and ledger/occupancy history,
+   and does not kill an already-running session. It does not block request
+   admission under the retained armed policy snapshot, so a request
+   submitted while disarmed would still be queued with a `disabled` barrier
+   and no launch. Wait for active work to reach a truthful terminal state;
+   if an attempt is ambiguous, keep occupancy occupied and follow the
+   existing recovery protocol — never blind-relaunch.
 2. **Restore gateway config** from the 0600 backup taken before provisioning
    step 4 (removing any newly added `bravo`/`delta` recipient entries and
    restoring all unchanged fields), or edit those entries back explicitly.
