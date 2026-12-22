@@ -226,11 +226,52 @@ type outputCacheEntry struct {
 	ok   bool
 }
 
+// sqliteSiblingSuffixes are the SQLite sidecar files whose replacement can
+// leave a held read-only connection serving a stale snapshot even though the
+// main database inode is unchanged.
+var sqliteSiblingSuffixes = []string{"-wal", "-shm", "-journal"}
+
+// maxDatabaseReopenAttempts bounds verification retries for one read-only
+// reopen when sidecar identities change or their stat fails mid-open.
+const maxDatabaseReopenAttempts = 3
+
+// statFile is os.Stat; tests inject deterministic sidecar stat failures.
+var statFile = os.Stat
+
+type fileIdentity struct {
+	exists bool
+	info   os.FileInfo
+}
+
+func statFileIdentity(path string) (fileIdentity, error) {
+	info, err := statFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			// Absent sidecar is a positive observation, not a stat failure.
+			return fileIdentity{}, nil
+		}
+		return fileIdentity{}, fmt.Errorf("%w: stat %s: %v", ErrDatabaseUnavailable, path, err)
+	}
+	return fileIdentity{exists: true, info: info}, nil
+}
+
+func (a fileIdentity) equal(b fileIdentity) bool {
+	if a.exists != b.exists {
+		return false
+	}
+	if !a.exists {
+		return true
+	}
+	return os.SameFile(a.info, b.info)
+}
+
 // Monitor reconciles the read-only view and deduplicates event notifications.
 type Monitor struct {
 	db             core.CoreDB
 	dbPath         string
 	dbInfo         os.FileInfo
+	dbSiblings     map[string]fileIdentity
+	dbVerified     bool
 	opts           Options
 	seen           map[string]struct{}
 	outputCache    map[string]outputCacheEntry
@@ -260,9 +301,12 @@ func New(db core.CoreDB, opts Options) (*Monitor, error) {
 		replyTracks:    map[string]*replyTrack{},
 	}
 	if m.opts.ReopenDB != nil && m.dbPath != "" {
-		if info, err := os.Stat(m.dbPath); err == nil {
-			m.dbInfo = info
-		}
+		// The caller opened the initial handle before this monitor existed, so
+		// its sidecar identities cannot be verified here. The first
+		// observation replaces it through a validated read-only reopen.
+		m.dbVerified = false
+	} else {
+		m.dbVerified = true
 	}
 	return m, nil
 }
@@ -276,7 +320,101 @@ func (m *Monitor) Close() error {
 	err := m.db.Close()
 	m.db = nil
 	m.dbInfo = nil
+	m.dbSiblings = nil
+	m.dbVerified = false
 	return err
+}
+
+func statMainDatabase(path string) (os.FileInfo, error) {
+	info, err := statFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s: %v", ErrDatabaseUnavailable, path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %s is not a regular database file", ErrDatabaseUnavailable, path)
+	}
+	return info, nil
+}
+
+func (m *Monitor) snapshotSiblingIdentities() (map[string]fileIdentity, error) {
+	next := make(map[string]fileIdentity, len(sqliteSiblingSuffixes))
+	for _, suffix := range sqliteSiblingSuffixes {
+		id, err := statFileIdentity(m.dbPath + suffix)
+		if err != nil {
+			return nil, err
+		}
+		next[suffix] = id
+	}
+	return next, nil
+}
+
+func sameSiblingIdentities(a, b map[string]fileIdentity) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for _, suffix := range sqliteSiblingSuffixes {
+		ai, aok := a[suffix]
+		bi, bok := b[suffix]
+		if !aok || !bok || !ai.equal(bi) {
+			return false
+		}
+	}
+	return true
+}
+
+// selfCreatedSiblingsOnly reports whether the only identity differences
+// between pre and post are sidecars that were absent before the read-only open
+// and exist after. SQLite may create -shm/-wal itself on a read-only open; a
+// sidecar that existed before and changed or disappeared is never self-created.
+func selfCreatedSiblingsOnly(pre, post map[string]fileIdentity) bool {
+	changed := false
+	for _, suffix := range sqliteSiblingSuffixes {
+		p, q := pre[suffix], post[suffix]
+		if p.exists {
+			if !p.equal(q) {
+				return false
+			}
+			continue
+		}
+		if q.exists {
+			changed = true
+		}
+	}
+	return changed
+}
+
+func siblingsAllAbsent(ids map[string]fileIdentity) bool {
+	for _, suffix := range sqliteSiblingSuffixes {
+		if ids[suffix].exists {
+			return false
+		}
+	}
+	return true
+}
+
+// databaseUsesWAL reads the journal mode through the candidate handle itself.
+// A WAL handle opened read-only creates its sidecars; observing them absent
+// afterward means they were unlinked during the open and the handle may still
+// hold unlinked descriptors.
+func databaseUsesWAL(db core.CoreDB) (bool, error) {
+	var mode string
+	if err := db.SQLDB().QueryRow(`PRAGMA journal_mode`).Scan(&mode); err != nil {
+		return false, fmt.Errorf("%w: read journal mode during re-open: %v", ErrDatabaseUnavailable, err)
+	}
+	return strings.EqualFold(strings.TrimSpace(mode), "wal"), nil
+}
+
+// siblingsChanged reports whether any SQLite sidecar observed at the last
+// verified snapshot has since been removed, created or replaced.
+func (m *Monitor) siblingsChanged() (bool, error) {
+	if m.dbSiblings == nil {
+		return true, nil
+	}
+	current, err := m.snapshotSiblingIdentities()
+	if err != nil {
+		return false, err
+	}
+	return !sameSiblingIdentities(m.dbSiblings, current), nil
 }
 
 func (m *Monitor) dropDatabase() {
@@ -285,6 +423,8 @@ func (m *Monitor) dropDatabase() {
 		m.db = nil
 	}
 	m.dbInfo = nil
+	m.dbSiblings = nil
+	m.dbVerified = false
 	m.outputCache = map[string]outputCacheEntry{}
 	m.telemetryCache = map[string]telemetryCacheEntry{}
 	// Reconnect/replacement restarts observation anchors and grace timing at
@@ -300,9 +440,11 @@ func (m *Monitor) dropDatabase() {
 }
 
 // ensureDatabase verifies the authoritative path still refers to the same
-// regular file as the held read-only handle. On atomic replacement or
-// disappearance it closes the stale handle (never silently reads the old
-// unlinked inode) and re-opens read-only when ReopenDB is configured.
+// regular file as the held read-only handle, and that the sidecar identities
+// recorded for that handle still match the filesystem. On atomic replacement,
+// disappearance or sidecar change it closes the stale handle (never silently
+// reads the old unlinked inode) and re-opens read-only when ReopenDB is
+// configured.
 func (m *Monitor) ensureDatabase() error {
 	if m.opts.ReopenDB == nil {
 		if m.db == nil || m.db.SQLDB() == nil {
@@ -313,40 +455,173 @@ func (m *Monitor) ensureDatabase() error {
 	if m.dbPath == "" {
 		return fmt.Errorf("%w: database path is unknown", ErrDatabaseUnavailable)
 	}
-	info, err := os.Stat(m.dbPath)
+	if !m.dbVerified || m.db == nil || m.db.SQLDB() == nil {
+		m.dropDatabase()
+		return m.reopenVerified()
+	}
+	info, err := statMainDatabase(m.dbPath)
 	if err != nil {
 		m.dropDatabase()
-		return fmt.Errorf("%w: %s: %v", ErrDatabaseUnavailable, m.dbPath, err)
+		return err
 	}
-	if !info.Mode().IsRegular() {
+	if m.dbInfo == nil || !os.SameFile(m.dbInfo, info) {
+		// Main database replaced: close the old handle before reopening.
 		m.dropDatabase()
-		return fmt.Errorf("%w: %s is not a regular database file", ErrDatabaseUnavailable, m.dbPath)
+		return m.reopenVerified()
 	}
-	if m.db != nil && m.dbInfo != nil && os.SameFile(m.dbInfo, info) && m.db.SQLDB() != nil {
+	changed, err := m.siblingsChanged()
+	if err != nil {
+		// Fail closed on non-ENOENT sidecar stat errors; never treat an
+		// unreadable sidecar as absent and serve a possibly stale snapshot.
+		return err
+	}
+	if !changed {
 		return nil
 	}
+	// A WAL/SHM/journal sibling was unlinked, created or replaced while the
+	// read-only handle stayed open. SQLite can keep serving the old snapshot
+	// through unlinked sidecar descriptors without reporting an error.
 	m.dropDatabase()
-	newDB, err := m.opts.ReopenDB()
+	return m.reopenVerified()
+}
+
+func (m *Monitor) reopenVerified() error {
+	newDB, info, sibs, err := m.openVerifiedReadOnly()
 	if err != nil {
-		return fmt.Errorf("%w: re-open read-only database: %v", ErrDatabaseUnavailable, err)
-	}
-	if newDB == nil || newDB.SQLDB() == nil {
-		if newDB != nil {
-			_ = newDB.Close()
-		}
-		return fmt.Errorf("%w: re-open returned no database handle", ErrDatabaseUnavailable)
-	}
-	openedInfo, statErr := os.Stat(m.dbPath)
-	if statErr != nil || !os.SameFile(info, openedInfo) {
-		// The path changed again while we were opening it. Fail closed for
-		// this event; the watch will report the next change and retry.
-		_ = newDB.Close()
-		return fmt.Errorf("%w: database path changed during re-open", ErrDatabaseUnavailable)
+		m.dropDatabase()
+		return err
 	}
 	m.db = newDB
-	m.dbPath = newDB.DBPath()
-	m.dbInfo = openedInfo
+	m.dbInfo = info
+	m.dbSiblings = sibs
+	m.dbVerified = true
 	return nil
+}
+
+// openVerifiedReadOnly opens a read-only handle and proves its sidecar
+// identities are stable across the open. Sidecar identities are snapshotted
+// before ReopenDB and compared after it, so a sidecar replaced between handle
+// open and identity recording can never be recorded as if the handle held it.
+// If SQLite created missing sidecars during the open, a second handle is opened
+// on the now-existing sidecars and its own pre/post snapshots must match; only
+// that confirmation handle is kept. Retries are bounded; on exhaustion the
+// observation fails closed.
+func (m *Monitor) openVerifiedReadOnly() (core.CoreDB, os.FileInfo, map[string]fileIdentity, error) {
+	var lastErr error
+	for attempt := 0; attempt < maxDatabaseReopenAttempts; attempt++ {
+		preMain, err := statMainDatabase(m.dbPath)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		preSibs, err := m.snapshotSiblingIdentities()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		candidate, err := m.opts.ReopenDB()
+		if err != nil {
+			lastErr = fmt.Errorf("%w: re-open read-only database: %v", ErrDatabaseUnavailable, err)
+			continue
+		}
+		if candidate == nil || candidate.SQLDB() == nil {
+			if candidate != nil {
+				_ = candidate.Close()
+			}
+			lastErr = fmt.Errorf("%w: re-open returned no database handle", ErrDatabaseUnavailable)
+			continue
+		}
+		postMain, err := statMainDatabase(m.dbPath)
+		if err != nil {
+			_ = candidate.Close()
+			lastErr = err
+			continue
+		}
+		if !os.SameFile(preMain, postMain) {
+			_ = candidate.Close()
+			lastErr = fmt.Errorf("%w: database path changed during re-open", ErrDatabaseUnavailable)
+			continue
+		}
+		postSibs, err := m.snapshotSiblingIdentities()
+		if err != nil {
+			_ = candidate.Close()
+			lastErr = err
+			continue
+		}
+		if sameSiblingIdentities(preSibs, postSibs) {
+			if siblingsAllAbsent(postSibs) {
+				wal, err := databaseUsesWAL(candidate)
+				if err != nil {
+					_ = candidate.Close()
+					lastErr = err
+					continue
+				}
+				if wal {
+					// A read-only WAL open should leave its -shm/-wal sidecars
+					// observable; all-absent WAL means they were unlinked during
+					// the open while the handle kept stale descriptors.
+					_ = candidate.Close()
+					lastErr = fmt.Errorf("%w: SQLite sidecars disappeared during read-only re-open", ErrDatabaseUnavailable)
+					continue
+				}
+			}
+			return candidate, postMain, postSibs, nil
+		}
+		if !selfCreatedSiblingsOnly(preSibs, postSibs) {
+			_ = candidate.Close()
+			lastErr = fmt.Errorf("%w: SQLite sidecar identities changed during read-only re-open", ErrDatabaseUnavailable)
+			continue
+		}
+		// The read-only open created missing sidecars itself. Open a second
+		// handle while the first keeps them alive and require stability across
+		// that second open; only the confirmed handle is kept.
+		confirmed, err := m.opts.ReopenDB()
+		if err != nil {
+			_ = candidate.Close()
+			lastErr = fmt.Errorf("%w: re-open read-only database: %v", ErrDatabaseUnavailable, err)
+			continue
+		}
+		if confirmed == nil || confirmed.SQLDB() == nil {
+			if confirmed != nil {
+				_ = confirmed.Close()
+			}
+			_ = candidate.Close()
+			lastErr = fmt.Errorf("%w: re-open returned no database handle", ErrDatabaseUnavailable)
+			continue
+		}
+		confirmMain, err := statMainDatabase(m.dbPath)
+		if err != nil {
+			_ = confirmed.Close()
+			_ = candidate.Close()
+			lastErr = err
+			continue
+		}
+		if !os.SameFile(postMain, confirmMain) {
+			_ = confirmed.Close()
+			_ = candidate.Close()
+			lastErr = fmt.Errorf("%w: database path changed during re-open", ErrDatabaseUnavailable)
+			continue
+		}
+		confirmSibs, err := m.snapshotSiblingIdentities()
+		if err != nil {
+			_ = confirmed.Close()
+			_ = candidate.Close()
+			lastErr = err
+			continue
+		}
+		if !sameSiblingIdentities(postSibs, confirmSibs) {
+			_ = confirmed.Close()
+			_ = candidate.Close()
+			lastErr = fmt.Errorf("%w: SQLite sidecar identities changed during read-only re-open", ErrDatabaseUnavailable)
+			continue
+		}
+		_ = candidate.Close()
+		return confirmed, confirmMain, confirmSibs, nil
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("%w: read-only re-open did not converge", ErrDatabaseUnavailable)
+	}
+	return nil, nil, nil, lastErr
 }
 
 // Snapshot builds the current read-only view without modifying dedupe state.
