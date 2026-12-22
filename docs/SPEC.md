@@ -3988,7 +3988,19 @@ sanitised policy snapshot or remote readback. `disarm` is the safe local kill
 switch: it sets `activation.enabled=0` only, preserving limits, armed policy,
 budget baseline and ledger/occupancy rows; new claims stop on the next tick
 and an in-flight session is not killed. Default remains disabled. Re-running
-`arm` after an intentional config edit is an explicit local operator action.
+`arm` after an intentional config edit is an explicit local operator action:
+when `--max-inflight`, `--min-interval-seconds` or `--max-queue` is omitted on
+re-arm the currently armed limit is preserved (explicit flags override), and
+`--max-launches` remains required and re-baselines the budget. Target keys are
+limited to the narrow allowlist `alpha`, `bravo`, `charlie`, `delta`. Adding
+`bravo` or `delta` requires an explicit config entry with its own
+operator-registered orientation identity, its own disjoint canonical worktree
+workspace, explicit gateway correspondence recipient permission, target-local
+approved model choices and an explicit re-arm; defaults remain the
+`alpha`/`charlie` pair and gain no recipient, model choice, cap or launch
+permission automatically. Every configured target must declare a distinct
+canonical worktree path: equal, nested or symlinked/aliased paths fail closed
+(strict separate worktrees).
 
 Config target fields are unchanged for workspace/agent/timeout/prompt, and
 each target now declares either legacy `"model"` (plus optional `"variant"`,
@@ -4093,7 +4105,9 @@ The gateway adds only two reviewed operations to its exact allowlist:
   on the existing correspondence recipient allowlist, must not be `omega`
   (case-insensitive), and backend provenance requires an existing pending
   Omega-sent message in the fixed project addressed to the resolved target.
-  Caller-supplied sender/address/project/owner/session/epoch/receipt/workspace/
+  Additional targets `bravo`/`delta` are never exposed implicitly: both the
+  gateway recipient allowlist and the locally armed approved launch policy
+  must include them explicitly. Caller-supplied sender/address/project/owner/
   agent/provider/prompt or unknown fields are refused before any backend call.
 - `omega_activation_status` — arguments only optional `receipt` (`req-…`).
   With no receipt it returns bounded pilot readback: enabled/disabled,

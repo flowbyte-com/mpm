@@ -180,7 +180,7 @@ var Ops = []Op{
 	// omitted receipt to read the armed pilot's approved choices/defaults.
 	{Name: "omega_activation_request", Description: "Submit one exact-message activation request for a registered target in the fixed Omega project, optionally selecting an operator-approved model+native-variant pair (omit both for the target default). Refusals write no activation row.", BackendTool: "mpm_activation", BackendAction: "request", Props: map[string]interface{}{
 		"message_id":      strProp("Durable msg-<16 hex> identifier of an existing pending Omega-sent message addressed to target."),
-		"target":          strProp("Operator-registered logical target (alpha/charlie initially; omega is reserved and refused)."),
+		"target":          strProp("Operator-registered logical target (alpha/bravo/charlie/delta when configured; omega is reserved and refused)."),
 		"reason":          strProp("Bounded request reason (1..128 bytes)."),
 		"idempotency_key": strProp("Stable retry key (1..128 bytes); conflicting reuse is refused."),
 		"model":           strProp("Optional operator-approved provider/model from status readback; must be supplied with variant."),

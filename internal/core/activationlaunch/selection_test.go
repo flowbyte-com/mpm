@@ -24,7 +24,7 @@ func selectionConfig(t *testing.T) Config {
 			},
 		},
 		"charlie": {
-			Workspace: ws, Agent: "build", Model: "legacy/model", Variant: "",
+			Workspace: t.TempDir(), Agent: "build", Model: "legacy/model", Variant: "",
 			TimeoutSeconds: 30, BootstrapPrompt: "SECRET operator prompt",
 		},
 	}}
@@ -159,6 +159,115 @@ func TestConfigSelectionValidationRefusals(t *testing.T) {
 				t.Fatalf("%s accepted invalid config", name)
 			}
 		})
+	}
+}
+
+func TestConfigRefusesOverlappingTargetWorktrees(t *testing.T) {
+	wsA := t.TempDir()
+	wsB := t.TempDir()
+	nested := filepath.Join(wsA, "nested")
+	if err := os.Mkdir(nested, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	target := func(ws string) Target {
+		return Target{Workspace: ws, Agent: "build", Model: "test/model", TimeoutSeconds: 5}
+	}
+	cases := map[string]map[string]Target{
+		"equal_alpha_bravo": {"alpha": target(wsA), "bravo": target(wsA)},
+		"equal_bravo_delta": {"bravo": target(wsA), "delta": target(wsA)},
+		"parent_child":      {"bravo": target(wsA), "delta": target(nested)},
+		"child_parent":      {"delta": target(nested), "bravo": target(wsA)},
+	}
+	for name, targets := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg := Config{Targets: targets}
+			if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "separate worktree") {
+				t.Fatalf("%s accepted or error unclear: %v", name, err)
+			}
+		})
+	}
+	distinct := Config{Targets: map[string]Target{
+		"alpha": target(wsA), "bravo": target(wsB), "charlie": target(t.TempDir()), "delta": target(t.TempDir()),
+	}}
+	if err := distinct.Validate(); err != nil {
+		t.Fatalf("distinct worktrees refused: %v", err)
+	}
+	dm, _ := armTestDB(t)
+	if _, err := ArmPilot(dm, Config{Targets: map[string]Target{"bravo": target(wsA), "delta": target(wsA)}}, ArmParams{MaxTotalLaunches: 1}); err == nil {
+		t.Fatal("arm accepted overlapping target worktrees")
+	}
+	if LoadPilotSettings(dm).Enabled {
+		t.Fatal("refused overlapping-worktree arm enabled activation")
+	}
+}
+
+func TestExtendedTargetsPreserveArmedPolicyAndLimits(t *testing.T) {
+	dm, _ := armTestDB(t)
+	cfgV1 := selectionConfig(t)
+	if err := cfgV1.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	params := ArmParams{MaxTotalLaunches: 6, MaxInflight: 2, MinIntervalSeconds: 30, MaxQueue: 3, Now: time.Unix(1_800_000_000, 0)}
+	statusV1, err := ArmPilot(dm, cfgV1, params)
+	if err != nil {
+		t.Fatalf("arm v1: %v", err)
+	}
+	oldPolicy, present, err := LoadArmedPolicy(dm)
+	if err != nil || !present {
+		t.Fatalf("load v1 policy: present=%v err=%v", present, err)
+	}
+	if err := oldPolicy.Validate(); err != nil {
+		t.Fatalf("v1 armed policy invalid: %v", err)
+	}
+	if len(cfgV1.Policy().Targets) != 2 {
+		t.Fatalf("base config implicitly gained targets: %+v", cfgV1.Policy().Targets)
+	}
+	if _, err := cfgV1.Policy().ResolveSelection("bravo", "", ""); err == nil {
+		t.Fatal("unconfigured bravo resolved")
+	}
+
+	cfgV2 := Config{Targets: map[string]Target{}}
+	for name, target := range cfgV1.Targets {
+		cfgV2.Targets[name] = target
+	}
+	cfgV2.Targets["bravo"] = Target{
+		Workspace: t.TempDir(), Agent: "build", TimeoutSeconds: 20,
+		ApprovedChoices: []ModelChoice{{Model: "bravo/model", Variant: "max", Default: true}},
+	}
+	cfgV2.Targets["delta"] = Target{
+		Workspace: t.TempDir(), Agent: "build", TimeoutSeconds: 20,
+		ApprovedChoices: []ModelChoice{{Model: "delta/model", Variant: "default", Default: true}},
+	}
+	if err := cfgV2.Validate(); err != nil {
+		t.Fatalf("extended config invalid: %v", err)
+	}
+	if _, err := cfgV2.Policy().ResolveSelection("bravo", "test/model", "max"); err == nil {
+		t.Fatal("bravo accepted alpha's approved pair")
+	}
+	if got, err := cfgV2.Policy().ResolveSelection("bravo", "", ""); err != nil || got.Model != "bravo/model" || got.Variant != "max" {
+		t.Fatalf("bravo default selection = (%+v,%v)", got, err)
+	}
+	if err := oldPolicy.Validate(); err != nil {
+		t.Fatalf("existing alpha/charlie armed policy no longer validates: %v", err)
+	}
+
+	statusV2, err := ArmPilot(dm, cfgV2, params)
+	if err != nil {
+		t.Fatalf("re-arm extended config: %v", err)
+	}
+	if statusV2.MaxInflight != params.MaxInflight || statusV2.MinIntervalSeconds != params.MinIntervalSeconds ||
+		statusV2.MaxQueue != params.MaxQueue || statusV2.MaxTotalLaunches != params.MaxTotalLaunches {
+		t.Fatalf("re-arm changed caps: v1=%+v v2=%+v", statusV1, statusV2)
+	}
+	if statusV2.ApprovedChoices == nil || len(statusV2.ApprovedChoices.Targets) != 4 {
+		t.Fatalf("extended approved policy = %+v", statusV2.ApprovedChoices)
+	}
+	for _, name := range []string{"alpha", "charlie"} {
+		before, _ := json.Marshal(statusV1.ApprovedChoices.Targets[name])
+		after, _ := json.Marshal(statusV2.ApprovedChoices.Targets[name])
+		if string(before) != string(after) {
+			t.Fatalf("existing target %s policy changed: before=%s after=%s", name, before, after)
+		}
 	}
 }
 

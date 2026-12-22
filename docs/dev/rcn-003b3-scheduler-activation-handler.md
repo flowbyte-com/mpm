@@ -31,8 +31,9 @@ occupancy or request mutation.
 - Bounded limits are read from `system_config` per tick (env fallback via
   `GetConfigInt`): `activation.max_inflight` (default 1),
   `activation.min_interval_seconds` (default 60), `activation.max_queue`
-  (default 50). Allowlist is `alpha`/`charlie` (the accepted design's
-  operator-approved targets).
+  (default 50). Production uses only configured, armed targets from
+  `alpha`, `bravo`, `charlie` and `delta`. The fallback remains Alpha and Charlie.
+  Every configured target must use a separate canonical worktree path.
 
 ## What the engine does (`internal/core/activation_scheduler.go`)
 

@@ -81,6 +81,34 @@ func TestActivationCLIArmStatusDisarm(t *testing.T) {
 		t.Fatalf("status approved choices = %+v", status["approved_choices"])
 	}
 
+	// Re-arming to edit the launch config preserves omitted limit flags while
+	// explicit flags override them. Add a fresh budget baseline as documented.
+	armOut, armErr, code = orientRun(t, ws, nil,
+		"activation", "arm", "--config", cfgPath, "--max-launches", "4", "--json")
+	if code != 0 {
+		t.Fatalf("re-arm with omitted limits: rc=%d out=%s err=%s", code, armOut, armErr)
+	}
+	rearm := orientJSON(t, armOut)
+	if rearm["max_total_launches"] != float64(4) || rearm["max_inflight"] != float64(3) ||
+		rearm["min_interval_seconds"] != float64(5) || rearm["max_queue"] != float64(7) {
+		t.Fatalf("re-arm did not preserve omitted limits: %+v", rearm)
+	}
+	overrideOut, overrideErr, code := orientRun(t, ws, nil,
+		"activation", "arm", "--config", cfgPath, "--max-launches", "4", "--max-inflight", "2", "--json")
+	if code != 0 {
+		t.Fatalf("re-arm with limit override: rc=%d out=%s err=%s", code, overrideOut, overrideErr)
+	}
+	override := orientJSON(t, overrideOut)
+	if override["max_inflight"] != float64(2) || override["min_interval_seconds"] != float64(5) || override["max_queue"] != float64(7) {
+		t.Fatalf("re-arm override changed other limits: %+v", override)
+	}
+	// Restore the original arm response expectations after the preservation probe.
+	if _, _, code := orientRun(t, ws, nil,
+		"activation", "arm", "--config", cfgPath, "--max-launches", "2",
+		"--max-inflight", "3", "--min-interval-seconds", "5", "--max-queue", "7", "--json"); code != 0 {
+		t.Fatalf("restore arm failed: rc=%d", code)
+	}
+
 	// Editing the config without re-arming is visible as a policy mismatch.
 	if err := os.WriteFile(cfgPath, []byte(strings.Replace(body, "test/model", "changed/model", 1)), 0o600); err != nil {
 		t.Fatal(err)

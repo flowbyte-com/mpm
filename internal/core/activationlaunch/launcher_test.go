@@ -286,6 +286,72 @@ func TestLauncherSuccessExactIdentityAndBootstrap(t *testing.T) {
 	}
 }
 
+func TestLauncherBravoTargetIdentityAndApprovedSelection(t *testing.T) {
+	f := newLaunchFixture(t)
+	now := time.Now().Unix()
+	if _, err := f.dm.SQLDB().Exec(
+		`INSERT INTO agent_orientations
+		 (agent_id, project_id, address, is_current, created_at, updated_at, created_by)
+		 VALUES ('bravo', ?, 'bravo', 1, ?, ?, 'operator')`,
+		f.project, now, now,
+	); err != nil {
+		t.Fatalf("insert bravo orientation: %v", err)
+	}
+	session := "ses_mpm_bravo_launch_0002"
+	occ, err := core.RegisterActivationOccupancy(f.dm, map[string]interface{}{
+		"project_id":        f.project,
+		"target":            "bravo",
+		"owner":             core.ActivationSchedulerOwner,
+		"native_session_id": session,
+		"idempotency_key":   "launch-fixture-" + session,
+	})
+	if err != nil {
+		t.Fatalf("register bravo occupancy: %v", err)
+	}
+	receipt, _ := occ["receipt"].(string)
+	epoch, _ := occ["epoch"].(int64)
+	f.cfg.Targets = map[string]Target{"bravo": {
+		Workspace: f.workspace, Agent: "build", TimeoutSeconds: 5,
+		ApprovedChoices: []ModelChoice{
+			{Model: "test/model", Variant: "default", Default: true},
+			{Model: "test/model", Variant: "max"},
+		},
+	}}
+	req := f.req
+	req.Target, req.Address = "bravo", "bravo"
+	req.NativeSessionID = session
+	req.OccupancyID, req.OccupancyEpoch = receipt, epoch
+	req.SelectedModel, req.SelectedVariant = "test/model", "max"
+	res, err := f.launcher().LaunchActivation(context.Background(), req)
+	if err != nil {
+		t.Fatalf("bravo LaunchActivation: %v", err)
+	}
+	if res.State != core.ActivationLaunchSucceeded || res.EffectiveModel != "test/model" || res.EffectiveVariant != "max" {
+		t.Fatalf("bravo result = %+v", res)
+	}
+	args := strings.Split(strings.TrimSpace(f.read("run_args")), "\n")
+	for _, pair := range [][2]string{
+		{"--session", session},
+		{"--agent", "build"},
+		{"--model", "test/model#max"},
+		{"--title", "MPM activation bravo"},
+	} {
+		found := false
+		for i := 0; i+1 < len(args); i++ {
+			if args[i] == pair[0] && args[i+1] == pair[1] {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("bravo argv lacks %s=%s: %v", pair[0], pair[1], args)
+		}
+	}
+	if len(args) == 0 || args[len(args)-1] != "You are Bravo. Check MPM." {
+		t.Fatalf("bravo bootstrap prompt = %v", args)
+	}
+}
+
 func TestLauncherConfigValidationStrictFailClosed(t *testing.T) {
 	workspace := t.TempDir()
 	symlinkDir := filepath.Join(t.TempDir(), "link")
@@ -594,5 +660,34 @@ func TestLauncherConfigTargetNamesAndDefaultPrompt(t *testing.T) {
 	if DefaultBootstrapPrompt("alpha") != "You are Alpha. Check MPM." ||
 		DefaultBootstrapPrompt("charlie") != "You are Charlie. Check MPM." {
 		t.Fatalf("default bootstrap prompts mismatch")
+	}
+}
+
+func TestAdditionalTargetsRequireExplicitConfiguration(t *testing.T) {
+	cfg := Config{Targets: map[string]Target{}}
+	for _, name := range []string{"alpha", "charlie", "bravo", "delta"} {
+		if _, err := cfg.ResolveSelection(name, "", ""); err == nil {
+			t.Fatalf("unconfigured %s accepted", name)
+		}
+		cfg.Targets[name] = Target{Workspace: t.TempDir(), Agent: "build", Model: "test/model", TimeoutSeconds: 5}
+		if err := cfg.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		if err := cfg.Policy().Validate(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cfg.ResolveSelection(name, "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if cfg.Targets["bravo"].Prompt("bravo") != "You are Bravo. Check MPM." || cfg.Targets["delta"].Prompt("delta") != "You are Delta. Check MPM." {
+		t.Fatal("wrong target bootstrap")
+	}
+	for _, name := range []string{"omega", "operator", "echo"} {
+		cfg.Targets[name] = cfg.Targets["alpha"]
+		if cfg.Validate() == nil || cfg.Policy().Validate() == nil {
+			t.Fatalf("accepted %s", name)
+		}
+		delete(cfg.Targets, name)
 	}
 }

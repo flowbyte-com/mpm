@@ -14,11 +14,17 @@ marks each request running before handing execution and settlement to
 a worker. The launch count in the pass report means dispatch, not success.
 Check terminal receipts and matching replies for actual results.
 
-Busy targets, addresses and equal or nested workspace paths serialize.
+Busy targets, addresses and equal or nested workspace paths serialize in the
+scheduler worker barrier. In addition, activation launch-config validation
+refuses equal, nested or aliased workspace paths across configured targets,
+so production cannot arm two targets on one writable checkout. The barrier
+remains defense-in-depth for direct scheduler seams and already-loaded state.
 The directory check uses canonical path names. It cannot detect bind mount
 aliases or shared files outside the worktree. Never point different agents
 at aliases of one writable checkout. Linked worktrees share Git metadata,
-so keep branch names separate and coordinate merges centrally.
+so keep branch names separate and coordinate merges centrally. The
+reversible explicit Bravo/Delta registration and two-session pilot runbook is
+[`rcn-003b3-bravo-delta-provisioning.md`](rcn-003b3-bravo-delta-provisioning.md).
 
 Each worker keeps the scheduler cancellation context. The next pass reaps
 finished workers before reconciliation. Sessions owned by this process

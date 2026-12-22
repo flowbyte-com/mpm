@@ -220,6 +220,23 @@ func handleActivationArm(args []string) int {
 		usererror.Error("database unavailable")
 		return 1
 	}
+	// Re-arming to edit the launch config (for example, to register another
+	// explicit target) preserves the currently armed limits when a limit flag
+	// is omitted. Explicit flags still override; first arm uses defaults.
+	if !f.maxInflightSet || !f.minIntervalSet || !f.maxQueueSet {
+		current := activationlaunch.LoadPilotSettings(dm)
+		if current.ArmedAt > 0 {
+			if !f.maxInflightSet {
+				f.maxInflight = current.MaxInflight
+			}
+			if !f.minIntervalSet {
+				f.minIntervalSeconds = current.MinIntervalSeconds
+			}
+			if !f.maxQueueSet {
+				f.maxQueue = current.MaxQueue
+			}
+		}
+	}
 	status, err := activationlaunch.ArmPilot(dm, cfg, activationlaunch.ArmParams{
 		MaxTotalLaunches:   f.maxLaunches,
 		MaxInflight:        f.maxInflight,
@@ -352,9 +369,12 @@ there is no remote enable/disable/config/budget-reset operation.
                                          <MPM data root>/activation-launch.json)
                --max-launches <N>        REQUIRED explicit lifetime budget
                                          (1..1000) for this armed pilot
-               [--max-inflight <N>]      default 1 (1..32)
-               [--min-interval-seconds <N>] default 60 (0..86400)
-               [--max-queue <N>]         default 50 (1..1000)
+               [--max-inflight <N>]      default 1 (1..32); preserved on
+                                         re-arm when omitted
+               [--min-interval-seconds <N>] default 60 (0..86400); preserved
+                                         on re-arm when omitted
+               [--max-queue <N>]         default 50 (1..1000); preserved on
+                                         re-arm when omitted
                [--json]
   status     read-only status of limits, budget, approved choices/defaults
                [--config <path>] [--json]
