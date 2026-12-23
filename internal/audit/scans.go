@@ -24,9 +24,9 @@
 // front-door that does reach the DB but usually via MCP tool wrappers, so
 // most scan sites live in internal/core/.
 //
-// Gate: zero-tolerance for silent-continue / fake-hard-fail / no-check.
-// logged-swallow / ErrNoRows-tolerated / tolerated / hard-fail / unknown
-// pass by design.
+// Gate: fixed committed budgets — zero-tolerance for fake-hard-fail /
+// no-check, fixed exception of 1 for silent-continue; logged-swallow /
+// ErrNoRows-tolerated / tolerated / hard-fail / unknown pass by design.
 package audit
 
 import (
@@ -162,15 +162,15 @@ func (r *ScansRule) EmitMarkdown(w io.Writer, sites []Site) {
 }
 
 // GateChecks implements Rule. silent-continue / fake-hard-fail / no-check
-// default to zero-tolerance; the max map overrides per class.
+// use explicit fixed budgets from max (zero unless configured); thresholds
+// never resolve to the measured count.
 func (r *ScansRule) GateChecks(sites []Site, max map[string]int) []GateCheck {
 	counts := CountByClass(sites)
-	checks := []GateCheck{
+	return []GateCheck{
 		{ClassSilentContinue, counts[ClassSilentContinue], max[ClassSilentContinue]},
 		{ClassFakeHardFail, counts[ClassFakeHardFail], max[ClassFakeHardFail]},
 		{ClassNoCheck, counts[ClassNoCheck], max[ClassNoCheck]},
 	}
-	return ResolveRatchet(checks)
 }
 
 func (r *ScansRule) isScanCall(call *ast.CallExpr) bool {

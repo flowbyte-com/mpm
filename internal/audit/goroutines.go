@@ -138,14 +138,14 @@ func (r *GoRule) EmitMarkdown(w io.Writer, sites []Site) {
 	}
 }
 
-// GateChecks implements Rule. go-detached / go-unknown default to zero.
+// GateChecks implements Rule. go-detached / go-unknown default to zero;
+// thresholds come explicitly from max.
 func (r *GoRule) GateChecks(sites []Site, max map[string]int) []GateCheck {
 	counts := CountByClass(sites)
-	checks := []GateCheck{
+	return []GateCheck{
 		{GoDetached, counts[GoDetached], max[GoDetached]},
 		{GoUnknown, counts[GoUnknown], max[GoUnknown]},
 	}
-	return ResolveRatchet(checks)
 }
 
 func (r *GoRule) target(g *ast.GoStmt) string {

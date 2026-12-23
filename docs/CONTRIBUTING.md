@@ -226,6 +226,53 @@ registry/dispatcher drift is caught.
   provider-reaching test behind that gate, so a new one cannot reintroduce
   the defect.
 
+### mpm-lint fixed budgets
+
+`mpm-lint --gate` runs nine AST audit rules. Fatal classes are
+zero-tolerance (`threshold=0`, enforced in `cmd/mpm-lint/main.go`);
+review classes that used to self-ratchet to the measured count now use
+fixed budgets committed in
+[`cmd/mpm-lint/baselines.json`](../cmd/mpm-lint/baselines.json). The
+self-referential `ResolveRatchet` helper has been removed: a threshold is
+never filled in from the measured count, and a negative threshold fails
+the gate.
+
+The baseline-backed review classes (migrated from the measured counts at
+base `2a2f03a9`, 2026-12-22):
+
+| Rule | Class | Fixed budget |
+|---|---|---:|
+| ctx | `ctx-plain-missing` | 863 |
+| ctx | `ctx-void` | 164 |
+| mutex | `mu-explicit-unlock` | 36 |
+| sql | `sql-unknown` | 114 |
+| sql | `sql-fmt-safe` | 136 |
+| sql | `sql-const` | 82 |
+| fd | `fd-unknown` | 0 |
+| fd | `fd-explicit-close` | 22 |
+
+`fd-unknown` is 0 (zero tolerance from this point on). The two
+pre-existing fixed exceptions (`scans/silent-continue = 1`,
+`tx/tx-unknown = 1`) and every zero-tolerance fatal class stay hard-coded
+in `cmd/mpm-lint/main.go` and are not in the baseline file, so
+`--write-baseline` cannot raise them.
+
+To change a budget deliberately:
+
+1. Make the code change (or reduction) and run the gate to observe the new
+   measured counts.
+2. Run `go run ./cmd/mpm-lint --write-baseline cmd/mpm-lint/baselines.json`.
+   The command is a standalone mode: it refuses `--gate`, `--json`,
+   `--rule`, `--include-tests`, `--roots` overrides and `--max-*` flags.
+3. Review the resulting `cmd/mpm-lint/baselines.json` diff in the same PR.
+   The output is deterministic (sorted keys, two-space indent) and reloads
+   through the same validation the gate uses.
+
+The gate passes when an actual count is at or below its fixed budget (so a
+reduction needs no immediate baseline edit) and fails on any unexpected
+increase. A PR that raises a review-class budget without the matching
+committed baseline change fails at the linter gate and in CI.
+
 ## Database / schema
 
 - Schema lives in `internal/core/schema.go` as three pieces:

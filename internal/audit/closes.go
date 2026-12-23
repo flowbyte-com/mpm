@@ -162,13 +162,12 @@ func (r *ClosesRule) EmitMarkdown(w io.Writer, sites []Site) {
 // unknown default to zero-tolerance; the max map overrides per class.
 func (r *ClosesRule) GateChecks(sites []Site, max map[string]int) []GateCheck {
 	counts := CountByClass(sites)
-	checks := []GateCheck{
+	return []GateCheck{
 		{QClassNoClose, counts[QClassNoClose], max[QClassNoClose]},
 		{QClassRowsDiscarded, counts[QClassRowsDiscarded], max[QClassRowsDiscarded]},
 		{QClassLoopDefer, counts[QClassLoopDefer], max[QClassLoopDefer]},
 		{QClassUnknown, counts[QClassUnknown], max[QClassUnknown]},
 	}
-	return ResolveRatchet(checks)
 }
 
 func (r *ClosesRule) isQueryCall(call *ast.CallExpr) bool {

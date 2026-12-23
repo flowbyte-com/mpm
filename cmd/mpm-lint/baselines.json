@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "budgets": {
+    "ctx": {
+      "ctx-plain-missing": 863,
+      "ctx-void": 164
+    },
+    "fd": {
+      "fd-explicit-close": 22,
+      "fd-unknown": 0
+    },
+    "mutex": {
+      "mu-explicit-unlock": 36
+    },
+    "sql": {
+      "sql-const": 82,
+      "sql-fmt-safe": 136,
+      "sql-unknown": 114
+    }
+  }
+}
