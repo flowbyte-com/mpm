@@ -159,7 +159,7 @@ func TestActivationMonitor349SingleObserverAndNoReplayOnReopen(t *testing.T) {
 		"MPM_LOG=error",
 		"XDG_RUNTIME_DIR="+runDir,
 	), monitorEnvExtras(fakePath+":/usr/bin:/bin:/usr/local/go/bin", "MPM_TEST_NOTIFY_LOG="+notifyLog)...)
-	startObserver := func() (*exec.Cmd, *bufio.Scanner, *strings.Builder, chan error) {
+	startObserver := func() (*exec.Cmd, *bufio.Scanner, *monitorLineCapture, chan error) {
 		cmd := exec.Command(mpmBin, "activation", "monitor", "--notify")
 		cmd.Env = env
 		stdout, err := cmd.StdoutPipe()
@@ -170,13 +170,12 @@ func TestActivationMonitor349SingleObserverAndNoReplayOnReopen(t *testing.T) {
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}
-		lines := &strings.Builder{}
+		lines := &monitorLineCapture{}
 		scan := bufio.NewScanner(stdout)
 		done := make(chan error, 1)
 		go func() {
 			for scan.Scan() {
-				lines.WriteString(scan.Text())
-				lines.WriteByte('\n')
+				lines.add(scan.Text())
 			}
 			done <- scan.Err()
 		}()
@@ -190,7 +189,7 @@ func TestActivationMonitor349SingleObserverAndNoReplayOnReopen(t *testing.T) {
 		}
 	})
 	monitorWaitFor(t, "first observer startup", 5*time.Second, func() bool {
-		return strings.Contains(firstLines.String(), "ses_349_lock_baseline")
+		return strings.Contains(firstLines.text(), "ses_349_lock_baseline")
 	})
 
 	// A second observer for the same database scope must fail closed before
@@ -206,8 +205,8 @@ func TestActivationMonitor349SingleObserverAndNoReplayOnReopen(t *testing.T) {
 	if !strings.Contains(string(secondOut), "another notification observer is already running") {
 		t.Fatalf("duplicate observer error = %v output=%s", secondErr, secondOut)
 	}
-	if strings.Contains(firstLines.String(), "second observer") {
-		t.Fatalf("unexpected output: %s", firstLines.String())
+	if strings.Contains(firstLines.text(), "second observer") {
+		t.Fatalf("unexpected output: %s", firstLines.text())
 	}
 
 	// Clean shutdown of the first observer.
@@ -220,7 +219,7 @@ func TestActivationMonitor349SingleObserverAndNoReplayOnReopen(t *testing.T) {
 	case err := <-waitCh:
 		firstStopped = true
 		if err != nil {
-			t.Fatalf("first observer exit: %v lines=%s", err, firstLines.String())
+			t.Fatalf("first observer exit: %v lines=%s", err, firstLines.text())
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatalf("first observer did not exit on SIGINT")
@@ -237,7 +236,7 @@ func TestActivationMonitor349SingleObserverAndNoReplayOnReopen(t *testing.T) {
 		}
 	})
 	monitorWaitFor(t, "reopened observer startup", 5*time.Second, func() bool {
-		return strings.Contains(reopenedLines.String(), "ses_349_lock_baseline")
+		return strings.Contains(reopenedLines.text(), "ses_349_lock_baseline")
 	})
 	if log := monitorReadFile(notifyLog); strings.Contains(log, "ses_349_lock_baseline") ||
 		strings.Contains(log, "MPM agent launched") {
@@ -252,7 +251,7 @@ func TestActivationMonitor349SingleObserverAndNoReplayOnReopen(t *testing.T) {
 	case err := <-reopenWait:
 		reopenedStopped = true
 		if err != nil {
-			t.Fatalf("reopened observer exit: %v lines=%s", err, reopenedLines.String())
+			t.Fatalf("reopened observer exit: %v lines=%s", err, reopenedLines.text())
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatalf("reopened observer did not exit on SIGINT")
