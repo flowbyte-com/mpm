@@ -1506,19 +1506,30 @@ func (dm *DatabaseManager) ReadWakeContext() (string, error) {
 	return formatWakeContext(data), nil
 }
 
+// truncateMarkedSummary bounds s to maxBytes, cutting on a UTF-8 rune
+// boundary and charging the ellipsis marker to the budget. A value that
+// already fits is returned unchanged and unmarked.
+func truncateMarkedSummary(s string, maxBytes int) string {
+	const marker = "…"
+	if len(s) <= maxBytes {
+		return s
+	}
+	room := maxBytes - len(marker)
+	if room <= 0 {
+		cut, _ := cutAtCharBoundary(s, maxBytes)
+		return cut
+	}
+	cut, _ := cutAtCharBoundary(s, room)
+	return cut + marker
+}
+
 // truncateRecentMemorySummary bounds a Recent Memories summary to the
 // render layer's intended 80-byte budget. A summary that exceeds the
 // budget is cut on a UTF-8 rune boundary and marked with an ellipsis
 // that is charged to the budget; summaries that already fit are
 // returned unchanged and unmarked.
 func truncateRecentMemorySummary(summary string) string {
-	const maxBytes = 80
-	const marker = "…"
-	if len(summary) <= maxBytes {
-		return summary
-	}
-	cut, _ := cutAtCharBoundary(summary, maxBytes-len(marker))
-	return cut + marker
+	return truncateMarkedSummary(summary, 80)
 }
 
 // formatWakeContext renders WakeContextData in the human-readable format the
@@ -1608,10 +1619,7 @@ func formatWakeContext(d WakeContextData) string {
 			if i >= 5 {
 				break
 			}
-			summary := m.Summary
-			if len(summary) > 120 {
-				summary = summary[:120] + "…"
-			}
+			summary := truncateMarkedSummary(m.Summary, 120)
 			ageSuffix := ""
 			if len(m.CreatedAt) >= 10 {
 				ageSuffix = " (" + m.CreatedAt[:10] + ")"
