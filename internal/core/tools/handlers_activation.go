@@ -250,6 +250,9 @@ func activationRequest(dm mpminternal.CoreDB, params map[string]interface{}) (in
 	if strings.EqualFold(target, "omega") {
 		return activationRefusal("invalid_input", "omega is the reserved coordinator identity and cannot be activated as a worker target")
 	}
+	if !activationlaunch.ValidTargetLabel(target) {
+		return activationRefusal("invalid_input", "target must be a bounded registered agent label")
+	}
 	reason, err := activationBoundedText(params, "reason", 128)
 	if err != nil {
 		return activationRefusal("invalid_input", err.Error())
@@ -304,7 +307,7 @@ func activationRequest(dm mpminternal.CoreDB, params map[string]interface{}) (in
 	orientation, err := mpminternal.ResolveAgentOrientation(dm, mpminternal.OrientationResolveParams{
 		AgentID: target, AgentIDSet: true, ProjectID: projectID, ProjectIDSet: true,
 	})
-	if err != nil || orientation == nil || !orientation.Success || !orientation.ProjectLive || orientation.Address == "" {
+	if err != nil || orientation == nil || !orientation.Success || !orientation.ProjectLive || orientation.Address == "" || orientation.AgentID != target {
 		return activationRefusal("unavailable", "target is not an operator-registered live address in the fixed project")
 	}
 	resolvedAddress := orientation.Address
@@ -514,7 +517,7 @@ func activationQueuedBarriers(dm mpminternal.CoreDB, projectID, target, selected
 	orientation, err := mpminternal.ResolveAgentOrientation(dm, mpminternal.OrientationResolveParams{
 		AgentID: target, AgentIDSet: true, ProjectID: projectID, ProjectIDSet: true,
 	})
-	if err != nil || orientation == nil || !orientation.Success || !orientation.ProjectLive || orientation.Address == "" {
+	if err != nil || orientation == nil || !orientation.Success || !orientation.ProjectLive || orientation.Address == "" || orientation.AgentID != target {
 		barriers = append(barriers, "not_registered")
 	} else {
 		var liveOcc int
@@ -582,7 +585,7 @@ func activationAdmissionBarriers(dm mpminternal.CoreDB, projectID, target string
 	orientation, err := mpminternal.ResolveAgentOrientation(dm, mpminternal.OrientationResolveParams{
 		AgentID: target, AgentIDSet: true, ProjectID: projectID, ProjectIDSet: true,
 	})
-	if err != nil || orientation == nil || !orientation.Success || !orientation.ProjectLive || orientation.Address == "" {
+	if err != nil || orientation == nil || !orientation.Success || !orientation.ProjectLive || orientation.Address == "" || orientation.AgentID != target {
 		barriers = append(barriers, "not_registered")
 	}
 	if settings.MaxQueue > 0 {

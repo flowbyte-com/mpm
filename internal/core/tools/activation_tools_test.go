@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -340,5 +341,114 @@ func TestActivationRetryAfterEligibilityChange(t *testing.T) {
 	bad := activationCall(t, dm, "request", conflict)
 	if bad["success"] != false || bad["reason"] != "idempotency_conflict" {
 		t.Fatalf("conflicting retry = %+v", bad)
+	}
+}
+
+func TestActivationArbitraryTargetsExplicitProvenanceAndIdentity(t *testing.T) {
+	targets := []string{"echo", "gamma", "operator"}
+	entries := make([]string, 0, len(targets))
+	for _, target := range targets {
+		ws := t.TempDir()
+		entries = append(entries, fmt.Sprintf(
+			`%q: {"workspace": %q, "agent": "build", "timeout_seconds": 30, "approved_choices": [{"model": "test/model", "variant": "default", "default": true}]}`,
+			target, ws,
+		))
+	}
+	cfgPath := filepath.Join(t.TempDir(), "activation-launch.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"targets": {`+strings.Join(entries, ",")+`}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MPM_ACTIVATION_LAUNCH_CONFIG", cfgPath)
+
+	dm := newTestDMForTools(t)
+	if _, err := dm.SQLDB().Exec(`INSERT OR IGNORE INTO projects (id) VALUES (?)`, activationToolProject); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	for _, target := range append(append([]string{}, targets...), "zeta") {
+		if _, err := dm.SQLDB().Exec(
+			`INSERT OR IGNORE INTO agent_orientations
+			 (agent_id, project_id, address, is_current, created_at, updated_at, created_by)
+			 VALUES (?, ?, ?, 1, ?, ?, 'operator')`,
+			target, activationToolProject, target, now, now,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+	messages := map[string]string{}
+	sendTo := func(target, key string) string {
+		t.Helper()
+		send := pigeonToolCall(t, dm, "send", map[string]interface{}{
+			"project_id": activationToolProject, "sender": "omega", "recipient": target,
+			"subject": "activation " + target, "body": "please review", "idempotency_key": key,
+		})
+		id, _ := send["message_id"].(string)
+		if !strings.HasPrefix(id, "msg-") {
+			t.Fatalf("message id for %s = %q", target, id)
+		}
+		return id
+	}
+	for _, target := range targets {
+		messages[target] = sendTo(target, "omega-trigger-"+target)
+	}
+	messages["zeta"] = sendTo("zeta", "omega-trigger-zeta")
+
+	// Arbitrary labels including `operator` are ordinary targets with exact
+	// message provenance, idempotency and resolved selection.
+	for _, target := range targets {
+		params := map[string]interface{}{
+			"project_id": activationToolProject, "target": target, "message_id": messages[target],
+			"reason": "provenance review", "idempotency_key": "act-" + target,
+		}
+		out := activationCall(t, dm, "request", params)
+		if out["success"] != true || out["target"] != target || out["state"] != "queued" ||
+			out["selected_model"] != "test/model" || out["selected_variant"] != "default" {
+			t.Fatalf("%s request = %+v", target, out)
+		}
+		retry := activationCall(t, dm, "request", params)
+		if retry["success"] != true || retry["duplicate"] != true || retry["receipt"] != out["receipt"] {
+			t.Fatalf("%s idempotent retry = %+v", target, retry)
+		}
+	}
+	// A message addressed to one target cannot activate another target.
+	cross := map[string]interface{}{
+		"project_id": activationToolProject, "target": "echo", "message_id": messages["gamma"],
+		"reason": "cross-target", "idempotency_key": "act-cross-target",
+	}
+	if out := activationCall(t, dm, "request", cross); out["success"] != false || out["reason"] != "message_binding_mismatch" {
+		t.Fatalf("cross-target provenance = %+v", out)
+	}
+	// Registered but unconfigured/unapproved target fails closed.
+	zeta := map[string]interface{}{
+		"project_id": activationToolProject, "target": "zeta", "message_id": messages["zeta"],
+		"reason": "unconfigured", "idempotency_key": "act-unconfigured-zeta",
+	}
+	if out := activationCall(t, dm, "request", zeta); out["success"] != false || out["reason"] != "target_not_allowed" {
+		t.Fatalf("unconfigured zeta request = %+v", out)
+	}
+	// Malformed and reserved labels are refused at the input boundary; a
+	// case-only alias does not resolve to a differently-cased exact identity.
+	for _, bad := range []string{"bad target", "-echo", "echo/1", "omega", "Omega", "OMEGA", "oMeGa", strings.Repeat("x", 65)} {
+		params := map[string]interface{}{
+			"project_id": activationToolProject, "target": bad, "message_id": messages["echo"],
+			"reason": "bad label", "idempotency_key": "act-bad-" + bad,
+		}
+		if out := activationCall(t, dm, "request", params); out["success"] != false || out["reason"] != "invalid_input" {
+			t.Fatalf("malformed/reserved target %q = %+v", bad, out)
+		}
+	}
+	alias := map[string]interface{}{
+		"project_id": activationToolProject, "target": "Echo", "message_id": messages["echo"],
+		"reason": "alias", "idempotency_key": "act-case-alias",
+	}
+	if out := activationCall(t, dm, "request", alias); out["success"] != false || out["reason"] != "unavailable" {
+		t.Fatalf("case-only alias request = %+v", out)
+	}
+	var rows int
+	if err := dm.QueryRowTracked(`SELECT COUNT(*) FROM activation_requests`).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != len(targets) {
+		t.Fatalf("accepted request rows = %d, want %d", rows, len(targets))
 	}
 }

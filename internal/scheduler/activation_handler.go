@@ -17,7 +17,7 @@
 //	activation.min_interval_seconds    default 60
 //	activation.max_queue               default 50
 //
-// The configured target keys are the narrow activation allowlist; absent or
+// The configured target keys are the activation target set; absent or
 // invalid config means no target is allowed. A fault is logged and
 // swallowed like the other scheduler tick handlers; one broken activation
 // configuration cannot stop the scheduler's other work.

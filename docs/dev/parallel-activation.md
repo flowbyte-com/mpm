@@ -23,8 +23,11 @@ The directory check uses canonical path names. It cannot detect bind mount
 aliases or shared files outside the worktree. Never point different agents
 at aliases of one writable checkout. Linked worktrees share Git metadata,
 so keep branch names separate and coordinate merges centrally. The
-reversible explicit Bravo/Delta registration and two-session pilot runbook is
+generalized reversible explicit target registration and multi-session pilot
+runbook is
 [`rcn-003b3-bravo-delta-provisioning.md`](rcn-003b3-bravo-delta-provisioning.md).
+The current armed cap remains 2; a six-agent/three-lane pilot at an explicitly
+approved cap 3 requires separate operator approval.
 
 Each worker keeps the scheduler cancellation context. The next pass reaps
 finished workers before reconciliation. Sessions owned by this process

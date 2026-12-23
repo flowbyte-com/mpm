@@ -189,13 +189,16 @@ config digest differs from the armed snapshot (or if no arm snapshot exists);
 re-run `arm` after an intentional config change. Omitted
 `--max-inflight`/`--min-interval-seconds`/`--max-queue` on re-arm preserve the
 currently armed limits; explicit flags override them, while `--max-launches`
-remains required and re-baselines the budget. Target keys are limited to
-`alpha`, `bravo`, `charlie`, `delta`; every configured target needs its own
-disjoint canonical worktree path, and adding `bravo`/`delta` also requires
-explicit recipient allowlist permission, orientation identity, target-local
-approved model choices and re-arm (no implicit expansion). `disarm` sets
-`activation.enabled=0` only and preserves policy, limits, budget baseline and
-ledger/occupancy rows.
+remains required and re-baselines the budget. Target keys may be any bounded
+valid agent label (1..64 bytes matching `[A-Za-z0-9][A-Za-z0-9_.-]*`, distinct
+case-insensitively; `omega` is reserved case-insensitively), with no fixed
+target/pair count. Every configured target needs its own disjoint canonical
+worktree path, and adding any target (for example `bravo`, `delta`, `echo`,
+`gamma` or `operator`) also requires explicit recipient allowlist permission,
+exact orientation identity, target-local approved model choices and re-arm
+(no implicit expansion or privilege from the label; defaults remain
+`alpha`/`charlie`). `disarm` sets `activation.enabled=0` only and preserves
+policy, limits, budget baseline and ledger/occupancy rows.
 
 There is no remote config/enable/disable/budget-reset operation, and
 `setup --adopt-release` never edits `permitted_operations` or activation

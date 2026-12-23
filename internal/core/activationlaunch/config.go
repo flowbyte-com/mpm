@@ -45,6 +45,7 @@ const (
 	DefaultConfigFileName = "activation-launch.json"
 
 	MaxAgentBytes           = 64
+	MaxTargetBytes          = 64
 	MaxModelBytes           = 256
 	MaxVariantBytes         = 64
 	MaxApprovedChoices      = 32
@@ -53,8 +54,7 @@ const (
 )
 
 var (
-	allowedTargets = map[string]bool{"alpha": true, "bravo": true, "charlie": true, "delta": true}
-	safeAgentRE    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
+	safeAgentRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
 	// Native OpenCode model refs are provider/modelID (model IDs may carry
 	// further slashes, colons, tildes and tag punctuation). A variant is
 	// appended only by the trusted launcher as #variant; callers/operators
@@ -78,7 +78,7 @@ type ModelChoice struct {
 	Default bool   `json:"default,omitempty"`
 }
 
-// Target is one allowlisted logical target's fixed launch definition.
+// Target is one configured logical target's fixed launch definition.
 type Target struct {
 	Workspace       string        `json:"workspace"`
 	Agent           string        `json:"agent"`
@@ -201,7 +201,44 @@ func LoadConfig(path string) (Config, error) {
 	return cfg, nil
 }
 
-// Validate applies the narrow operator allowlist and strict bounds.
+// ValidTargetLabel reports whether target is a syntactically valid bounded
+// activation target label matching the gateway activation target grammar:
+// 1..64 bytes, starting with an ASCII letter or digit and continuing with
+// ASCII letters, digits, underscore, dot or hyphen. "omega" is the reserved
+// coordinator identity in every case and is never a valid target label.
+// Valid syntax alone grants no authority: exact live orientation, explicit
+// recipient permission, the armed approved policy and target-local model
+// choices remain separate necessary gates.
+func ValidTargetLabel(target string) bool {
+	if len(target) < 1 || len(target) > MaxTargetBytes || !safeAgentRE.MatchString(target) {
+		return false
+	}
+	return !strings.EqualFold(target, "omega")
+}
+
+// validateTargetLabels rejects reserved, malformed and ambiguous case-only
+// alias target labels over the caller's sorted name list, so refusal is
+// deterministic and no fixed code-level target count or name list exists.
+func validateTargetLabels(names []string, prefix string) error {
+	seen := make(map[string]string, len(names))
+	for _, name := range names {
+		if strings.EqualFold(name, "omega") {
+			return fmt.Errorf("%starget %q is the reserved coordinator identity and cannot be activated", prefix, name)
+		}
+		if !ValidTargetLabel(name) {
+			return fmt.Errorf("%starget %q is not a valid bounded agent label (1..%d bytes matching [A-Za-z0-9][A-Za-z0-9_.-]*)", prefix, name, MaxTargetBytes)
+		}
+		key := strings.ToLower(name)
+		if prior, ok := seen[key]; ok {
+			return fmt.Errorf("%stargets %q and %q are ambiguous case-only aliases; target labels must be distinct case-insensitively", prefix, prior, name)
+		}
+		seen[key] = name
+	}
+	return nil
+}
+
+// Validate applies the bounded operator target-label grammar, disjoint
+// worktree and strict bounds.
 func (c Config) Validate() error {
 	if len(c.Targets) == 0 {
 		return errors.New("targets must not be empty")
@@ -209,10 +246,12 @@ func (c Config) Validate() error {
 	if len(c.OpenCodeBin) > 4096 || hasControl(c.OpenCodeBin) {
 		return errors.New("opencode_bin is invalid")
 	}
-	for target, t := range c.Targets {
-		if !allowedTargets[target] {
-			return fmt.Errorf("target %q is outside the narrow activation allowlist (alpha, bravo, charlie, delta)", target)
-		}
+	names := c.TargetNames()
+	if err := validateTargetLabels(names, ""); err != nil {
+		return err
+	}
+	for _, target := range names {
+		t := c.Targets[target]
 		if t.Workspace == "" {
 			return fmt.Errorf("target %q workspace is required", target)
 		}
@@ -286,7 +325,6 @@ func (c Config) Validate() error {
 	// canonical directory. Equal or ancestor/descendant paths could let two
 	// sessions share writable checkout state, so they fail closed here as
 	// well as serializing at the worker barrier.
-	names := c.TargetNames()
 	for i := 0; i < len(names); i++ {
 		for j := i + 1; j < len(names); j++ {
 			if worktreePathsOverlap(c.Targets[names[i]].Workspace, c.Targets[names[j]].Workspace) {
@@ -342,7 +380,7 @@ func hasPromptControl(s string) bool {
 	return false
 }
 
-// TargetNames returns the sorted configured allowlist.
+// TargetNames returns the sorted configured target names.
 func (c Config) TargetNames() []string {
 	out := make([]string, 0, len(c.Targets))
 	for name := range c.Targets {
@@ -400,10 +438,16 @@ func (p ApprovedPolicy) Validate() error {
 	if p.Version != 1 || len(p.Targets) == 0 {
 		return errors.New("approved policy version/targets are invalid")
 	}
-	for target, t := range p.Targets {
-		if !allowedTargets[target] {
-			return fmt.Errorf("approved policy target %q is outside the narrow allowlist", target)
-		}
+	names := make([]string, 0, len(p.Targets))
+	for target := range p.Targets {
+		names = append(names, target)
+	}
+	sort.Strings(names)
+	if err := validateTargetLabels(names, "approved policy "); err != nil {
+		return err
+	}
+	for _, target := range names {
+		t := p.Targets[target]
 		if len(t.ApprovedChoices) == 0 || len(t.ApprovedChoices) > MaxApprovedChoices {
 			return fmt.Errorf("approved policy target %q has invalid choice count", target)
 		}
@@ -486,8 +530,8 @@ func ModelArg(choice ModelChoice) string {
 
 // DefaultBootstrapPrompt is the fixed minimal bootstrap used when the
 // operator configuration does not provide a target-specific prompt. It is
-// derived only from the canonical allowlisted target, never from message
-// content or request reason.
+// derived only from the configured target label, never from message
+// content or request reason, and confers no privilege or authority.
 func DefaultBootstrapPrompt(target string) string {
 	if target == "" {
 		return "You are an MPM agent. Check MPM."

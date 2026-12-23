@@ -87,7 +87,13 @@ func TestActivationRequestRefusals(t *testing.T) {
 		{"reserved omega", map[string]interface{}{"message_id": "msg-0123456789abcdef", "target": "omega", "reason": "r", "idempotency_key": "k"}},
 		{"reserved Omega", map[string]interface{}{"message_id": "msg-0123456789abcdef", "target": "Omega", "reason": "r", "idempotency_key": "k"}},
 		{"reserved OMEGA", map[string]interface{}{"message_id": "msg-0123456789abcdef", "target": "OMEGA", "reason": "r", "idempotency_key": "k"}},
+		{"reserved oMeGa", map[string]interface{}{"message_id": "msg-0123456789abcdef", "target": "oMeGa", "reason": "r", "idempotency_key": "k"}},
+		{"malformed leading punctuation", map[string]interface{}{"message_id": "msg-0123456789abcdef", "target": "-echo", "reason": "r", "idempotency_key": "k"}},
+		{"malformed slash", map[string]interface{}{"message_id": "msg-0123456789abcdef", "target": "echo/gamma", "reason": "r", "idempotency_key": "k"}},
+		{"malformed too long", map[string]interface{}{"message_id": "msg-0123456789abcdef", "target": strings.Repeat("y", 65), "reason": "r", "idempotency_key": "k"}},
+		{"malformed non-ascii", map[string]interface{}{"message_id": "msg-0123456789abcdef", "target": "écho", "reason": "r", "idempotency_key": "k"}},
 		{"target outside recipient allowlist", map[string]interface{}{"message_id": "msg-0123456789abcdef", "target": "alpha", "reason": "r", "idempotency_key": "k"}},
+		{"case alias not on exact recipient allowlist", map[string]interface{}{"message_id": "msg-0123456789abcdef", "target": "Charlie", "reason": "r", "idempotency_key": "k"}},
 		{"empty reason", map[string]interface{}{"message_id": "msg-0123456789abcdef", "target": "charlie", "reason": " ", "idempotency_key": "k"}},
 		{"control reason", map[string]interface{}{"message_id": "msg-0123456789abcdef", "target": "charlie", "reason": "bad\nreason", "idempotency_key": "k"}},
 		{"missing key", map[string]interface{}{"message_id": "msg-0123456789abcdef", "target": "charlie", "reason": "r"}},
@@ -194,6 +200,46 @@ func TestAdditionalTargetsRequireExplicitRecipientPermission(t *testing.T) {
 		}
 		if call.Params["target"] != target || call.Params["project_id"] != cfg.Identity.ProjectID {
 			t.Fatalf("allowlisted %s translation = %+v", target, call.Params)
+		}
+	}
+}
+
+func TestActivationRequestArbitraryLabelsAndExplicitRecipientGates(t *testing.T) {
+	cfg := activationPolicyConfig()
+	cfg.Correspondence.AllowedRecipients = []string{"alpha", "charlie"}
+	for _, target := range []string{
+		"bravo", "delta", "echo", "gamma", "operator", "zeta", "Echo", "lane-3.v2",
+	} {
+		req := map[string]interface{}{
+			"message_id": "msg-0123456789abcdef", "target": target,
+			"reason": "review", "idempotency_key": target + "-1",
+		}
+		if _, err := ValidateAndTranslate("omega_activation_request", req, cfg); err == nil {
+			t.Fatalf("unlisted %s accepted", target)
+		}
+		cfg.Correspondence.AllowedRecipients = append(cfg.Correspondence.AllowedRecipients, target)
+		call, err := ValidateAndTranslate("omega_activation_request", req, cfg)
+		if err != nil {
+			t.Fatalf("explicitly allowlisted %s refused: %v", target, err)
+		}
+		if call.Params["target"] != target || call.Params["project_id"] != cfg.Identity.ProjectID {
+			t.Fatalf("%s translation = %+v", target, call.Params)
+		}
+		// `operator` is an ordinary label: the fixed trusted identity remains
+		// omega and no sender/identity override is fabricated from the target.
+		if _, present := call.Params["sender"]; present {
+			t.Fatalf("%s translation fabricated sender: %+v", target, call.Params)
+		}
+	}
+	// Adding omega to the recipient allowlist must still never permit it.
+	cfg.Correspondence.AllowedRecipients = append(cfg.Correspondence.AllowedRecipients, "omega", "Omega")
+	for _, target := range []string{"omega", "Omega", "OMEGA", "oMeGa"} {
+		req := map[string]interface{}{
+			"message_id": "msg-0123456789abcdef", "target": target,
+			"reason": "r", "idempotency_key": "omega-case-" + target,
+		}
+		if _, err := ValidateAndTranslate("omega_activation_request", req, cfg); err == nil {
+			t.Fatalf("reserved target %q accepted even when allowlisted", target)
 		}
 	}
 }
