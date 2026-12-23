@@ -74,6 +74,9 @@ func NewDashboardModel(mon *Monitor, updates <-chan Update, ctx context.Context,
 		limit = MaxHistorySessions
 	}
 	nowFn := opts.Now
+	if nowFn == nil && mon != nil && mon.opts.Now != nil {
+		nowFn = mon.opts.Now
+	}
 	if nowFn == nil {
 		nowFn = time.Now
 	}
@@ -191,7 +194,7 @@ func (m *DashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			m.historyVisible = true
-			if m.history == nil && !m.historyLoading {
+			if !m.historyLoading {
 				m.historyLoading = true
 				m.historyErr = ""
 				return m, m.loadHistory()
@@ -210,7 +213,7 @@ func (m *DashboardModel) View() string {
 		return "MPM activation dashboard — loading authoritative state…\n"
 	}
 	snap := m.latest.Snapshot
-	if len(snap.ActiveSessions) > 0 {
+	if len(snap.ActiveSessions) > 0 && m.now != nil {
 		now := m.now().UTC()
 		active := append([]SessionView(nil), snap.ActiveSessions...)
 		for i := range active {

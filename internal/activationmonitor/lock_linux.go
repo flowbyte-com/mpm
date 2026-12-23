@@ -31,6 +31,9 @@ func observerLockPath(dbPath string) string {
 	if err != nil {
 		abs = filepath.Clean(dbPath)
 	}
+	if resolved, evalErr := filepath.EvalSymlinks(abs); evalErr == nil {
+		abs = resolved
+	}
 	sum := sha256.Sum256([]byte(filepath.Clean(abs)))
 	dir := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR"))
 	if dir == "" {
