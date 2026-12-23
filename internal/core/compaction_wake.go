@@ -396,7 +396,8 @@ func CompactionWakeStatus(dm CoreDB, now time.Time, limit int) (map[string]inter
 		return nil, fmt.Errorf("compaction wake status: pressure: %w", err)
 	}
 
-	rows, err := dm.QueryTracked(`
+	ctx := context.Background()
+	rows, err := dm.SQLDB().QueryContext(ctx, `
 		SELECT id, reason, target_time, fired, fired_at, fired_by, created_by, metadata
 		FROM scheduled_wakes
 		WHERE reason = ?
