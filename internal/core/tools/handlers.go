@@ -7976,6 +7976,15 @@ func handleMpmSystem(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, payloa
 		// P5: the observable rejection/stored counters (§3.10 step 8,
 		// §6.4).
 		return handleEventCounters(dm, ac, params)
+	case "compaction_wake_status":
+		// Issue #347: fixed-Omega read-only epistemic pressure and
+		// compaction-wake inventory for the remote gateway path.
+		return handleCompactionWakeStatus(dm, ac, params)
+	case "compaction_wake_dispose":
+		// Issue #347: fixed-Omega durable, replay-safe disposition of one
+		// cron:epistemic-compaction wake (stale retire or bounded
+		// force=false drain).
+		return handleCompactionWakeDispose(dm, ac, params)
 	case "critic_findings":
 		// W-006: discover critic-emitted findings. The critic (mpm-critic)
 		// emits findings as `mpm call mpm_memory challenge` invocations;
@@ -7984,7 +7993,7 @@ func handleMpmSystem(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, payloa
 		// operator/agent can read them without grepping system_audit_log.
 		return handleCriticFindings(dm, ac, params)
 	default:
-		return nil, fmt.Errorf("unknown action %q for mpm_system. Valid actions include gc_run, compact, health_check, migrate, query_audit_log, list_clusters, snooze_cluster, unsnooze_cluster, resolve_cluster, annotate_cluster, critic_findings, event_ingest, event_counters", action)
+		return nil, fmt.Errorf("unknown action %q for mpm_system. Valid actions include gc_run, compact, health_check, migrate, query_audit_log, list_clusters, snooze_cluster, unsnooze_cluster, resolve_cluster, annotate_cluster, critic_findings, event_ingest, event_counters, compaction_wake_status, compaction_wake_dispose", action)
 	}
 }
 

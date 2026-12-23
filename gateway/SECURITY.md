@@ -70,6 +70,24 @@ transport/backend failure or post-dispatch cancellation is recorded as
 `backend_outcome_unknown` and surfaced as an unknown outcome requiring
 exact-key retry, distinct from a confirmed refusal.
 
+## Fixed-Omega epistemic-compaction wake disposition (issue #347)
+
+`omega_compaction_status` and `omega_compaction_dispose` are the only
+compaction-wake operations exposed. Both require the fixed trusted Omega/project
+identity and reject caller identity/project/force/scope overrides and unknown
+fields. Status is read-only (pressure gauge plus bounded recent
+`cron:epistemic-compaction` wake ids/ages/dispositions). Dispose is mutating and
+idempotent by exact `wake_id`, always runs `force=false` with `max_batches`
+bounded to 1..8 (default 5), retires stale (>24h) wakes with reason `obsolete`
+without compacting, and records a durable replay-safe receipt in wake metadata;
+synthesis remains PENDING lesson proposals. Audit records only metadata outcomes
+`compaction_status` / `compaction_disposed` and never wake payloads, pressure
+details, proposal ids, failure text or metadata. A transport/backend failure on
+dispose is recorded as `backend_outcome_unknown` and requires exact retry with
+the same `wake_id`, never another id. The gateway backend timeout bounds one
+synchronous drain; a timeout leaves a durable `in_progress` claim and is not
+auto-retried.
+
 ## Restricted remote Bash (issue #327, hardened by #330)
 
 - `omega_bash_run` is a fixed-identity, operator-enabled gateway-local path; it

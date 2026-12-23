@@ -46,9 +46,9 @@
       ],
       "sha256": {
         "server.js": "e70483c9d619f97dfb1c252bc27e5bc0d668ce1e361ef213017970219eac2d92",
-        "README.md": "b12acd479923b36a420857eb6347f584f3a0222172bbe013eef442a1714159ee",
+        "README.md": "cdc59d9bb229e9cc39a620f1abf0ff12d8d4133b0b97fee44205f9b8a8997189",
         "scripts/check_host_readiness.py": "bb5e4164c0a8463c92860e3201af6bb7a86b085a162ec54f71c985c5d4e78d3d",
-        "dist/index.v2.js": "54e70bdd8dc5abb8051eef445aa9469e1d5048e9d665f4354110fbd26866c9ba",
+        "dist/index.v2.js": "5ebf9e8b86450b60072191d897ce2469926fe8026004463e4ac1edab36b00b9c",
         "dist/wake-context.js": "fec740f5624c1f399f846ce9e046e59784f4b86d66bd2e95101958bd1dc1b9e4",
         "dist/event-envelope.js": "2bd139a3866cb43e8519019517b3cbb531ddd7bafeef68f28bd50b1c75ab2b83",
         "dist/event-mapper.js": "364cd0c6c3d26f14fbcc27aaaeb4e2fcb6ce3e289dae2bde101d043b1be8b7db",

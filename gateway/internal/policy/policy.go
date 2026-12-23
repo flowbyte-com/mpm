@@ -103,6 +103,7 @@ var (
 	activationModelPattern      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:/+=@~-]{0,255}$`)
 	activationVariantPattern    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
 	remoteBashLabelPattern      = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+	compactionWakeIDPattern     = regexp.MustCompile(`^wk-[0-9a-f]{32}$`)
 	workingContextRefPattern    = regexp.MustCompile(`^mpm://(memory|work|lesson|theory|blob|assignment|handoff|decision|evidence)/[A-Za-z0-9_-]{1,128}$`)
 	workingContextStatusPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
 )
@@ -124,6 +125,8 @@ const (
 	maxWorkingContextModelBytes     = 256
 	maxWorkingContextVariantBytes   = 64
 	maxWorkingContextSafeInteger    = int64(9007199254740991)
+	maxCompactionWakeBatches        = 8
+	defaultCompactionWakeBatches    = 5
 )
 
 const (
@@ -212,6 +215,16 @@ var Ops = []Op{
 		"workspace": strProp("Operator-approved workspace label (not a path)."),
 		"command":   strProp("Bounded bash command string."),
 	}, Required: []string{"workspace", "command"}},
+	// Issue #347 fixed-Omega epistemic-compaction wake disposition. The
+	// scheduler delivers the wake; this path only lets remote Omega inspect
+	// and disposition it through existing pressure/compaction/wake machinery.
+	// force is structurally fixed false; stale (>24h) wakes retire without
+	// compacting; the durable disposition receipt is replay-safe by wake_id.
+	{Name: "omega_compaction_status", Description: "Read-only fixed-Omega epistemic compaction status: canonical pressure gauge plus bounded recent cron:epistemic-compaction wakes with full ids, age/staleness and recorded disposition outcome (never compacts, retires or acknowledges a wake).", BackendTool: "mpm_system", BackendAction: "compaction_wake_status", Props: map[string]interface{}{}, Required: []string{}},
+	{Name: "omega_compaction_dispose", Description: "Disposition one exact fixed-Omega cron:epistemic-compaction wake: a stale (>24h) wake is retired with a durable reason and NOT compacted; a timely wake runs one bounded force=false drain (max_batches 1..8, default 5) recording PENDING lesson proposals and a truthful durable replay-safe receipt. Repeating the same wake_id returns the recorded receipt without another drain.", BackendTool: "mpm_system", BackendAction: "compaction_wake_dispose", Props: map[string]interface{}{
+		"wake_id":     strProp("Exact wk-<32 hex> cron:epistemic-compaction wake id."),
+		"max_batches": intProp("Optional semantic-stage budget for the bounded force=false drain (1..8, default 5).", 1, maxCompactionWakeBatches),
+	}, Required: []string{"wake_id"}},
 }
 
 var opByName = func() map[string]Op {
@@ -882,6 +895,23 @@ func rejectWorkingContextOverrides(args map[string]interface{}) error {
 	return nil
 }
 
+// rejectCompactionOverrides refuses caller-supplied identity, force and
+// scope controls for the fixed-Omega compaction-wake path before any
+// backend call. The values come only from trusted gateway config / the
+// backend's fixed policy.
+func rejectCompactionOverrides(args map[string]interface{}) error {
+	for _, k := range []string{
+		"project_id", "agent_id", "project", "agent", "address", "sender",
+		"recipient", "owner", "workspace", "provider", "prompt", "scope",
+		"source", "identity", "force", "requested_force", "state",
+	} {
+		if _, present := args[k]; present {
+			return fmt.Errorf("%s is fixed by trusted Omega/compaction policy and cannot be supplied", k)
+		}
+	}
+	return nil
+}
+
 // ValidateAndTranslate checks args against the op schema and returns the
 // single permitted backend call. Unknown operations and sibling actions are
 // refused before any backend call.
@@ -1337,6 +1367,53 @@ func ValidateAndTranslate(op string, args map[string]interface{}, cfg *config.Co
 		}
 		return BackendCall{Tool: o.BackendTool, Action: o.BackendAction, Params: map[string]interface{}{
 			"workspace": ws, "command": cmd, "project_id": projectID,
+		}}, nil
+	case "omega_compaction_status":
+		if err := rejectCompactionOverrides(args); err != nil {
+			return BackendCall{}, err
+		}
+		a := takeOnly(args)
+		if err := rejectUnknown(a); err != nil {
+			return BackendCall{}, err
+		}
+		projectID, err := fixedActivationProject(cfg)
+		if err != nil {
+			return BackendCall{}, fmt.Errorf("compaction status requires the fixed trusted Omega/project identity")
+		}
+		return BackendCall{Tool: o.BackendTool, Action: o.BackendAction, Params: map[string]interface{}{
+			"project_id": projectID, "agent_id": cfg.Identity.AgentID,
+		}}, nil
+	case "omega_compaction_dispose":
+		if err := rejectCompactionOverrides(args); err != nil {
+			return BackendCall{}, err
+		}
+		a := takeOnly(args, "wake_id", "max_batches")
+		if err := rejectUnknown(a); err != nil {
+			return BackendCall{}, err
+		}
+		projectID, err := fixedActivationProject(cfg)
+		if err != nil {
+			return BackendCall{}, fmt.Errorf("compaction disposition requires the fixed trusted Omega/project identity")
+		}
+		wakeID, _ := a["wake_id"].(string)
+		if !compactionWakeIDPattern.MatchString(wakeID) {
+			return BackendCall{}, fmt.Errorf("wake_id must be a durable wk-<32 hex> compaction wake id")
+		}
+		maxBatches := defaultCompactionWakeBatches
+		if v, present := a["max_batches"]; present && v != nil {
+			f, ok := v.(float64)
+			if !ok || f != float64(int(f)) {
+				return BackendCall{}, fmt.Errorf("max_batches must be an integer")
+			}
+			n := int(f)
+			if n < 1 || n > maxCompactionWakeBatches {
+				return BackendCall{}, fmt.Errorf("max_batches out of range (1..%d)", maxCompactionWakeBatches)
+			}
+			maxBatches = n
+		}
+		return BackendCall{Tool: o.BackendTool, Action: o.BackendAction, Params: map[string]interface{}{
+			"project_id": projectID, "agent_id": cfg.Identity.AgentID,
+			"wake_id": wakeID, "max_batches": maxBatches,
 		}}, nil
 	default:
 		return BackendCall{}, fmt.Errorf("unknown operation %q (allowed: %s)", op, allowedNames())

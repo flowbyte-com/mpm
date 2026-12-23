@@ -1202,6 +1202,15 @@ func (dm *DatabaseManager) gatherEpistemicPressure() EpistemicPressureData {
 }
 
 func (dm *DatabaseManager) gatherEpistemicPressureChecked() (EpistemicPressureData, error) {
+	return gatherEpistemicPressureFrom(dm)
+}
+
+// gatherEpistemicPressureFrom reads the canonical pressure gauge through
+// the CoreDB interface so callers that only hold a CoreDB (tool handlers,
+// the fixed-scope remote compaction surface) cannot drift from the wake
+// context's definition. It is the single implementation behind
+// gatherEpistemicPressureChecked.
+func gatherEpistemicPressureFrom(dm CoreDB) (EpistemicPressureData, error) {
 	var (
 		rawCount          int
 		lessonCount       int
