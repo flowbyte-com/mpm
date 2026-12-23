@@ -49,6 +49,35 @@ func (r *countingOutputReader) calledFor(sessionID string) int {
 	return n
 }
 
+// seedReportWhileMonitorReads retries a test-fixture INSERT while the live
+// monitor is mid-reconcile; the monitor is read-only, but the fixture shares
+// one SQLite connection and can observe a transient table lock while rows are
+// open. Production writers have their own busy handling; this keeps the test
+// deterministic without pausing or mutating the monitor.
+func (f *monitorFixture) seedReportWhileMonitorReads(sender, recipient, subject, body string, createdAt int64) string {
+	for attempt := 0; attempt < 200; attempt++ {
+		id, key := "", ""
+		n := f.next()
+		id = fmt.Sprintf("msg-%016x", n+200000)
+		key = fmt.Sprintf("report-key-%d", n)
+		_, err := f.dm.SQLDB().Exec(
+			`INSERT INTO pigeonhole_messages
+			 (id, project_id, sender, recipient, subject, body, idempotency_key, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			id, f.project, sender, recipient, subject, body, key, createdAt,
+		)
+		if err == nil {
+			return id
+		}
+		if !strings.Contains(err.Error(), "locked") {
+			f.t.Fatalf("seed report while monitor reads: %v", err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	f.t.Fatalf("seed report while monitor reads: database stayed locked")
+	return ""
+}
+
 func TestMonitor349IdleHistoricalFixtureBoundedStartupAndTransitions(t *testing.T) {
 	now := time.Unix(1_800_003_000, 0).UTC()
 	f := newMonitorFixture(t, now)
@@ -133,7 +162,7 @@ func TestMonitor349IdleHistoricalFixtureBoundedStartupAndTransitions(t *testing.
 	for i := 0; i < 8; i++ {
 		src.ch <- Change{Missed: i%2 == 0, Reason: "repeated_idle_wakeup"}
 	}
-	newReport := f.seedReport("bravo", "omega", "new real report", "new body secret", now.Unix())
+	newReport := f.seedReportWhileMonitorReads("bravo", "omega", "new real report", "new body secret", now.Unix())
 	src.ch <- Change{}
 	waitEvent(t, notifier.ch, "report")
 	waitFor(t, func() bool { return strings.Contains(out.String(), "transition: report from=bravo to=omega") })
