@@ -384,11 +384,20 @@ there is no remote enable/disable/config/budget-reset operation.
   monitor    read-only live view of active and recently completed scheduler
              sessions plus recent agent-report metadata; uses Linux inotify
              plus bounded deadline timers for event/watchdog detection, never
-             mutates ledger/correspondence state
-               [--notify]   desktop notifications via notify-send on launch,
+             mutates ledger/correspondence state. On an interactive TTY it is
+             a single bounded live dashboard (h = historical excerpts on
+             demand, q = quit); pipes/JSON append concise real transitions
+             only instead of replaying full historical snapshots
+               [--notify]   single-instance read-only background observer:
+                            desktop notifications via notify-send on launch,
                             completion, failure and incoming agent reports
-               [--once]     print one snapshot and exit
-               [--json|-j]  emit structured JSON (one object per update)
+                            (deduplicated across reopen); independent of the
+                            dashboard; refuses a duplicate observer
+               [--once]     print one bounded snapshot and exit
+               [--history]  explicit on-demand bounded historical output
+                            excerpts (also toggled with h in the dashboard)
+               [--json|-j]  emit structured JSON (one object per update;
+                            --history adds an additive history object)
                [--long-run <d>]    per-attempt long-run warning threshold
                                    (default 1h; elapsed runtime while active)
                [--inactivity <d>]  no-observable-session-activity warning

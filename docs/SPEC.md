@@ -4179,8 +4179,8 @@ mutates request/attempt state, or consumes correspondence (no `read_at` /
 `acknowledged_at` write).
 
 ```sh
-mpm activation monitor [--once] [--json|-j]
-mpm activation monitor --notify [--json|-j] \
+mpm activation monitor [--once] [--history] [--json|-j]
+mpm activation monitor --notify [--history] [--json|-j] \
     [--long-run <duration>] [--inactivity <duration>] [--reply-grace <duration>]
 ```
 
@@ -4196,22 +4196,48 @@ timeout-evidence status.
   (`succeeded`/`failed`/`stale`) started within the recent window (24 hours,
   at most 20). Each row displays logical agent/target, persisted model and
   native variant (`effective` → `selected` → `requested` fallback), native
-  session ID, current state, elapsed time since launch, and terminal outcome.
+  session ID, current state, elapsed time, and terminal outcome. Active
+  attempts report `elapsed_status: "running_since_launch"` (wall-clock time
+  since the recorded launch). Terminal attempts report
+  `elapsed_status: "completion_time_not_recorded"` and a `not recorded` elapsed
+  value: the ledger stores no completion timestamp, so terminal elapsed never
+  grows with wall clock and is never presented as a fabricated run duration.
+- **Concise default human view and live dashboard.** The default human view is
+  concise and bounded: every active session (at most 10 shown, with an honest
+  remainder note), at most the latest 5 recently-completed rows, and at most
+  the latest 5 report-metadata rows; counts always state the full total and
+  the bounded slice. On an interactive TTY, live `mpm activation monitor` is a
+  single bounded read-only live dashboard (alternate-screen redraw, no
+  full-history replay into scrollback) presenting active agents and elapsed,
+  outstanding question/blocked reports and missing reports, latest terminal
+  outcomes, and an agent correspondence metadata summary. `h` fetches bounded
+  redacted historical excerpts on demand (`q`/Esc quits). Pipes and non-TTY
+  output append only concise real transition lines (never repeated full
+  snapshots); `--json` preserves one JSON object per update and emits no
+  terminal escape sequences. Reopening/reconnecting the dashboard never
+  sends desktop notifications; notifications remain the independent
+  `--notify` observer's responsibility.
 - **Completion boundary.** Every session row carries
   `completion_scope: "native_session_outcome_only"` and
   `commissioned_work_verified: false`. A successful native session outcome is
   explicitly not proof that commissioned work completed or was verified;
   durable agent report/review evidence remains the separate proof.
-- **Recent output.** When the existing read-only OpenCode API
-  (`opencode --standalone api session.message.list`) is available, the view
-  may fetch bounded assistant-only output for active sessions (and the latest
-  cached/recent output within a small session cap). User prompts, tool
+- **Recent output and on-demand history.** When the existing read-only
+  OpenCode API (`opencode --standalone api session.message.list`) is
+  available, the default reconcile path fetches bounded assistant-only output
+  for active sessions only (at most a small session cap). Historical/terminal
+  session output is never queried, fetched, appended or replayed by default
+  (`status: "not_collected"` with an on-demand note); idle refreshes therefore
+  cannot backfill historical transcripts or churn the snapshot signature.
+  Historical excerpts are explicit/on-demand via `--history` (compatible
+  additive `history` object in `--json`, bounded human section) or the
+  dashboard `h` control; at most 3 latest recent sessions (caller-bounded to
+  10) are fetched per request, never pushed repeatedly. User prompts, tool
   inputs/outputs and diagnostics are never requested/displayed; assistant
   text and tool-name markers are sanitized, UTF-8-safe and byte-bounded before
   display. Output is never persisted. If the runtime is unavailable or the
   read fails, the view reports an honest unavailable status without exposing
-  raw runtime output. At most a small bounded number of read-only runtime
-  queries run per refresh; idle monitor state performs no runtime queries.
+  raw runtime output.
 - **Sanitization boundary (shared across human output, JSON, report
   metadata and desktop notifications).** The shared sanitizer removes complete
   terminal escape sequences (CSI, OSC including OSC 52, DCS/SOS/PM/APC, C1
@@ -4375,6 +4401,20 @@ timeout-evidence status.
     the alert includes `commissioned_work_verified=false`. Only metadata is
     read; subjects and bodies are never selected and messages are never marked
     read or acknowledged.
+- **Single-instance background observer and no reopen replay.** `--notify`
+  resolves the host `notify-send` capability and is the read-only background
+  observer; its lifecycle is independent of whether any dashboard is open.
+  Only one notification observer may run per database path: `--notify`
+  takes a non-blocking advisory `flock` on a tiny content-free lock file
+  derived from the canonical database path (under `$XDG_RUNTIME_DIR`, else
+  the OS temp directory) and exits non-zero with a clear diagnostic if
+  another observer already holds it. The lock creates no database, workspace
+  state or service and holds no database handle. Startup is always a silent
+  baseline (dedupe keys retained in memory across DB replacement/reopen;
+  reopening a fresh observer is also baseline-silent), so reopening the
+  dashboard or restarting the observer never replays historical `notify-send`
+  deliveries. No operator service is installed or policy changed by this
+  command; a reversible operator setup remains a separate documented choice.
 - **Immediate detection and recovery.** On Linux, event detection uses inotify
   on the SQLite database directory for `mpm.db`, `-wal`, `-shm` and `-journal`
   changes. The monitor blocks in `poll(2)` while idle (no polling loop).

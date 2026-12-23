@@ -9,6 +9,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	core "github.com/flowbyte-com/mpm-core"
@@ -35,6 +36,21 @@ const (
 	DefaultOutputMaxMessages = 8
 	// DefaultOutputMaxBytes bounds the sanitized session-output excerpt.
 	DefaultOutputMaxBytes = 2048
+	// DefaultHistorySessions bounds on-demand historical excerpt fetches
+	// (number of recent terminal sessions whose output is read at once).
+	DefaultHistorySessions = 3
+	// MaxHistorySessions bounds a caller-supplied on-demand history request.
+	MaxHistorySessions = 10
+
+	// ElapsedStatusRunningSinceLaunch marks an active attempt whose elapsed
+	// value is wall-clock time since its recorded launch timestamp.
+	ElapsedStatusRunningSinceLaunch = "running_since_launch"
+	// ElapsedStatusCompletionTimeNotRecorded marks a terminal attempt: the
+	// activation ledger records no completion timestamp, so no truthful run
+	// duration can be computed and the monitor never fabricates one.
+	ElapsedStatusCompletionTimeNotRecorded = "completion_time_not_recorded"
+
+	HistoryNoteDefault = "historical output excerpts fetched on demand only; bounded and never persisted"
 
 	CompletionScopeNativeOnly = "native_session_outcome_only"
 	CommissionedWorkNote      = "native session outcome only; commissioned work is verified only by durable report/review evidence"
@@ -160,6 +176,7 @@ type SessionView struct {
 	StartedAt                int64               `json:"started_at"`
 	ElapsedSeconds           int64               `json:"elapsed_seconds"`
 	Elapsed                  string              `json:"elapsed"`
+	ElapsedStatus            string              `json:"elapsed_status,omitempty"`
 	Output                   SessionOutputView   `json:"output"`
 	Watchdog                 SessionWatchdogView `json:"watchdog"`
 }
@@ -175,6 +192,17 @@ type AgentReportView struct {
 	CreatedAt      int64  `json:"created_at"`
 	ElapsedSeconds int64  `json:"elapsed_seconds"`
 	Elapsed        string `json:"elapsed"`
+	Replied        bool   `json:"replied"`
+}
+
+// HistoryView is the explicit, bounded on-demand historical excerpt result.
+// It is never part of the default snapshot or its change signature.
+type HistoryView struct {
+	Sessions  []SessionView `json:"sessions"`
+	Requested int           `json:"requested"`
+	Total     int           `json:"total_recent_sessions"`
+	Truncated bool          `json:"truncated"`
+	Note      string        `json:"note,omitempty"`
 }
 
 type Snapshot struct {
@@ -267,6 +295,7 @@ func (a fileIdentity) equal(b fileIdentity) bool {
 
 // Monitor reconciles the read-only view and deduplicates event notifications.
 type Monitor struct {
+	mu             sync.Mutex
 	db             core.CoreDB
 	dbPath         string
 	dbInfo         os.FileInfo
@@ -314,7 +343,12 @@ func New(db core.CoreDB, opts Options) (*Monitor, error) {
 // Close releases the currently held read-only database handle. It is safe to
 // call multiple times and does not touch any files.
 func (m *Monitor) Close() error {
-	if m == nil || m.db == nil {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.db == nil {
 		return nil
 	}
 	err := m.db.Close()
@@ -629,6 +663,8 @@ func (m *Monitor) Snapshot(ctx context.Context) (Snapshot, error) {
 	if m == nil {
 		return Snapshot{}, errors.New("activation monitor: monitor is not configured")
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -643,6 +679,61 @@ func (m *Monitor) Snapshot(ctx context.Context) (Snapshot, error) {
 		return Snapshot{}, reopenErr
 	}
 	return m.snapshotOnce(ctx)
+}
+
+// History fetches bounded, sanitized assistant excerpts for the latest
+// recently-completed sessions on explicit demand. It never runs as part of
+// the default reconcile path, never writes state, and never persists output.
+func (m *Monitor) History(ctx context.Context, limit int) (HistoryView, error) {
+	if m == nil {
+		return HistoryView{}, errors.New("activation monitor: monitor is not configured")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if limit <= 0 {
+		limit = DefaultHistorySessions
+	}
+	if limit > MaxHistorySessions {
+		limit = MaxHistorySessions
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	view, err := m.historyLocked(ctx, limit)
+	if err == nil || m.opts.ReopenDB == nil || errors.Is(err, ErrDatabaseUnavailable) || ctx.Err() != nil {
+		return view, err
+	}
+	m.dropDatabase()
+	if reopenErr := m.ensureDatabase(); reopenErr != nil {
+		return HistoryView{}, reopenErr
+	}
+	return m.historyLocked(ctx, limit)
+}
+
+func (m *Monitor) historyLocked(ctx context.Context, limit int) (HistoryView, error) {
+	if err := m.ensureDatabase(); err != nil {
+		return HistoryView{}, err
+	}
+	now := m.opts.Now().UTC()
+	_, recent, err := m.querySessions(ctx, now)
+	if err != nil {
+		return HistoryView{}, err
+	}
+	total := len(recent)
+	take := limit
+	if take > total {
+		take = total
+	}
+	for i := 0; i < take; i++ {
+		recent[i].Output = m.fetchOutput(ctx, now, recent[i].NativeSessionID)
+	}
+	return HistoryView{
+		Sessions:  recent[:take],
+		Requested: limit,
+		Total:     total,
+		Truncated: total > take,
+		Note:      HistoryNoteDefault,
+	}, nil
 }
 
 func (m *Monitor) snapshotOnce(ctx context.Context) (Snapshot, error) {
@@ -684,7 +775,16 @@ func (m *Monitor) snapshotOnce(ctx context.Context) (Snapshot, error) {
 // returns the changed snapshot and any new events. The first Refresh is the
 // startup baseline: it marks existing records as seen and emits no events.
 func (m *Monitor) Refresh(ctx context.Context) (Update, error) {
-	snap, err := m.Snapshot(ctx)
+	if m == nil {
+		return Update{}, errors.New("activation monitor: monitor is not configured")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.refreshLocked(ctx)
+}
+
+func (m *Monitor) refreshLocked(ctx context.Context) (Update, error) {
+	snap, err := m.snapshotOnce(ctx)
 	if err != nil {
 		return Update{}, err
 	}
@@ -712,6 +812,8 @@ func (m *Monitor) NextDeadline() time.Time {
 	if m == nil {
 		return time.Time{}
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	return m.nextDeadline
 }
 
@@ -1386,8 +1488,18 @@ func (m *Monitor) querySessions(ctx context.Context, now time.Time) ([]SessionVi
 			outcome := v.State
 			v.TerminalOutcome = &outcome
 		}
-		v.ElapsedSeconds = elapsedSeconds(now, v.StartedAt)
-		v.Elapsed = formatElapsed(v.ElapsedSeconds)
+		if v.Active {
+			v.ElapsedStatus = ElapsedStatusRunningSinceLaunch
+			v.ElapsedSeconds = elapsedSeconds(now, v.StartedAt)
+			v.Elapsed = formatElapsed(v.ElapsedSeconds)
+		} else {
+			// The activation ledger records only created_at; no completion
+			// timestamp exists. Reporting wall-clock time since launch as a
+			// terminal duration grows forever and misrepresents run time.
+			v.ElapsedStatus = ElapsedStatusCompletionTimeNotRecorded
+			v.ElapsedSeconds = 0
+			v.Elapsed = "not recorded"
+		}
 		v.Output = SessionOutputView{Status: "not_collected"}
 		if v.Active {
 			active = append(active, v)
@@ -1414,11 +1526,17 @@ func (m *Monitor) querySessions(ctx context.Context, now time.Time) ([]SessionVi
 }
 
 func (m *Monitor) queryReports(ctx context.Context, now time.Time) ([]AgentReportView, error) {
-	query := `SELECT id, project_id, sender, recipient, subject,
-	                 COALESCE(reference, ''), COALESCE(reply_to, ''), created_at
-	            FROM pigeonhole_messages
-	           WHERE created_at >= ?
-	             AND lower(sender) NOT IN ('omega', 'operator')
+	query := `SELECT m.id, m.project_id, m.sender, m.recipient, m.subject,
+	                 COALESCE(m.reference, ''), COALESCE(m.reply_to, ''), m.created_at,
+	                 CASE WHEN EXISTS (
+	                   SELECT 1 FROM pigeonhole_messages reply
+	                    WHERE reply.project_id = m.project_id
+	                      AND reply.reply_to = m.id
+	                      AND lower(reply.sender) IN ('omega', 'operator')
+	                 ) THEN 1 ELSE 0 END
+	            FROM pigeonhole_messages m
+	           WHERE m.created_at >= ?
+	             AND lower(m.sender) NOT IN ('omega', 'operator')
 	           ORDER BY created_at DESC, id DESC
 	           LIMIT ?`
 	rows, err := queryRowsRetry(ctx, m.db.SQLDB(), query,
@@ -1430,10 +1548,12 @@ func (m *Monitor) queryReports(ctx context.Context, now time.Time) ([]AgentRepor
 	out := make([]AgentReportView, 0)
 	for rows.Next() {
 		var r AgentReportView
+		var replied int
 		if err := rows.Scan(&r.ID, &r.ProjectID, &r.Sender, &r.Recipient,
-			&r.Subject, &r.Reference, &r.ReplyTo, &r.CreatedAt); err != nil {
+			&r.Subject, &r.Reference, &r.ReplyTo, &r.CreatedAt, &replied); err != nil {
 			return nil, fmt.Errorf("activation monitor: scan report: %w", err)
 		}
+		r.Replied = replied != 0
 		// Only metadata is retained. Every displayed string is sanitized and
 		// bounded; message bodies are never selected.
 		r.ID = sanitizeMetadata(r.ID, 64)
@@ -1477,37 +1597,27 @@ func (m *Monitor) enrichOutput(ctx context.Context, now time.Time, active, recen
 		}
 		active[i].Output = view
 	}
-	// Recently completed sessions show their final output only when it was
-	// observed/cached while active, or within a small remaining fetch budget
-	// starting at monitor launch/one-shot view.
+	// Historical/terminal session excerpts are never fetched by the default
+	// reconcile path. They are explicit/on-demand (HistoryView or dashboard
+	// history toggle) so idle refreshes cannot backfill transcripts or churn
+	// the snapshot signature with historical output status changes.
 	for i := range recent {
-		sid := recent[i].NativeSessionID
-		if sid != "" {
-			if entry, ok := m.outputCache[sid]; ok {
-				recent[i].Output = entry.view
-				if entry.view.Status == "available" || entry.view.Status == "empty" {
-					recent[i].Output.Note = "last observed session output (terminal session)"
-				}
-				continue
-			}
+		recent[i].Output = SessionOutputView{
+			Status: "not_collected",
+			Note:   "historical output not queried by default; fetch on demand with --history or dashboard history",
 		}
-		view := SessionOutputView{Status: "not_collected"}
-		if m.opts.OutputReader == nil {
-			view.Status = "unavailable"
-			view.Note = "read-only OpenCode runtime session output reader is unavailable"
-		} else if budget > 0 {
-			view = m.fetchOutput(ctx, now, sid)
-			budget--
-		} else {
-			view.Note = "output display cap reached for this refresh"
-		}
-		recent[i].Output = view
 	}
 }
 
 func (m *Monitor) fetchOutput(ctx context.Context, now time.Time, sessionID string) SessionOutputView {
 	if sessionID == "" {
 		return SessionOutputView{Status: "unavailable", Note: "session has no native session id"}
+	}
+	if m.opts.OutputReader == nil {
+		return SessionOutputView{
+			Status: "unavailable",
+			Note:   "read-only OpenCode runtime session output reader is unavailable",
+		}
 	}
 	if entry, ok := m.outputCache[sessionID]; ok {
 		age := now.Sub(entry.at)
