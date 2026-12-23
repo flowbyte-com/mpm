@@ -1365,12 +1365,17 @@ func (dm *DatabaseManager) gatherOverdueWakesChecked() ([]OverdueWake, error) {
 // 'theories' anchors from the topics surface) — both filters target
 // the same architectural invariant: structural artifacts get their own
 // section, not mixed into the general-purpose recent stream.
+//
+// AR-001 F10 (#279): skill projections ('skills') are also excluded.
+// They have their own structured Available Skills section, and their
+// raw memory projection must not consume a Recent Memories slot or
+// duplicate the skill catalogue there.
 func (dm *DatabaseManager) recentMemories(limit int) ([]WakeContextMemory, error) {
 	rows, err := dm.SQLDB().Query(`
 		SELECT id, content, created_at FROM memories
 		WHERE deleted_at IS NULL
 		  AND (expires_at IS NULL OR expires_at > strftime('%s','now'))
-		  AND collection NOT IN ('decisions', 'theories')
+		  AND collection NOT IN ('decisions', 'theories', 'skills')
 		ORDER BY created_at DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
@@ -1501,6 +1506,21 @@ func (dm *DatabaseManager) ReadWakeContext() (string, error) {
 	return formatWakeContext(data), nil
 }
 
+// truncateRecentMemorySummary bounds a Recent Memories summary to the
+// render layer's intended 80-byte budget. A summary that exceeds the
+// budget is cut on a UTF-8 rune boundary and marked with an ellipsis
+// that is charged to the budget; summaries that already fit are
+// returned unchanged and unmarked.
+func truncateRecentMemorySummary(summary string) string {
+	const maxBytes = 80
+	const marker = "…"
+	if len(summary) <= maxBytes {
+		return summary
+	}
+	cut, _ := cutAtCharBoundary(summary, maxBytes-len(marker))
+	return cut + marker
+}
+
 // formatWakeContext renders WakeContextData in the human-readable format the
 // Python plugin produces. Mirrors _format_wake_context in
 // .claude/mpm-mcp/server.py.
@@ -1574,10 +1594,7 @@ func formatWakeContext(d WakeContextData) string {
 			if i >= 5 {
 				break
 			}
-			summary := m.Summary
-			if len(summary) > 80 {
-				summary = summary[:80]
-			}
+			summary := truncateRecentMemorySummary(m.Summary)
 			ageSuffix := ""
 			if len(m.CreatedAt) >= 10 {
 				ageSuffix = " (" + m.CreatedAt[:10] + ")"
