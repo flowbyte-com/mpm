@@ -79,7 +79,7 @@ would reject them today). Implementation is required before use.
 | `mode` | Exactly `synthetic_pilot` or `authorised_live`; operator-approved, never implicit, never caller-selectable. |
 | `workspace_root` / `db_path` | Synthetic mode: disposable pilot root with the accepted `config.Validate` semantics. Live mode: exact root `/home/v/.mpm` and DB `/home/v/.mpm/src/db/mpm.db` (plus WAL/SHM sidecars and the locking directory); no secondary store or replica. |
 | `fixed_identity` | `agent_id=omega`, `project_id=cpj-f2fe1ca0fc4475d6`, `address=omega`; trusted launch configuration, not caller input. |
-| `permitted_operations` | Exact allowlist of gateway operations; unknown operations and backend tool names refused. `setup` writes all 28 reviewed operations (including `omega_activation_request`, `omega_activation_status`, `omega_working_context_read`, `omega_working_context_replace` and `omega_bash_run`). An existing explicit allowlist is not widened automatically by `setup --adopt-release`: after an approved release installation the operator adds the new operation names, runs `mpm gateway doctor` and restarts, then refreshes the connector/plugin tool schema from gateway `tools/list` to publish them. |
+| `permitted_operations` | Exact allowlist of gateway operations; unknown operations and backend tool names refused. `setup` writes all 30 reviewed operations (including `omega_activation_request`, `omega_activation_status`, `omega_working_context_read`, `omega_working_context_replace`, `omega_bash_run`, `omega_compaction_status` and `omega_compaction_dispose`). An existing explicit allowlist is not widened automatically by `setup --adopt-release`: after an approved release installation the operator adds the new operation names, runs `mpm gateway doctor` and restarts, then refreshes the connector/plugin tool schema from gateway `tools/list` to publish them. |
 | `audit_path` / `log_path` | Metadata-only append-only audit (0600, inside the authorised root) and bounded operational log; no credentials or contents. |
 
 Shared verb flags (target): `--config PATH` required for every operational
@@ -223,6 +223,25 @@ installation, add both names, run `mpm gateway doctor`, restart the gateway,
 refresh the connector/plugin tool schema from gateway `tools/list`, and run the
 operator-approved recovery smoke test. Keep `max_inflight=1` and all existing
 activation limits unchanged. See MPM SPEC §6.26 and `TOOL-CONTRACT.md`.
+
+## Fixed-Omega epistemic-compaction wake disposition configuration (issue #347)
+
+The two reviewed compaction-wake operations
+(`omega_compaction_status`, `omega_compaction_dispose`) require no new gateway
+config keys: fixed Omega identity/project and the sealed backend remain the
+trusted source. They add no table, column, migration or datastore; the
+disposition receipt is stored in the existing wake row metadata under
+`remote_compaction_disposition` and preserves `kind`/`task_id`/`directive_id`.
+`omega_compaction_dispose` always passes `force=false`; its optional
+`max_batches` accepts 1..8 (default 5), and stale (>24h) wakes retire without
+compaction. Existing explicit `permitted_operations` allowlists do not gain the
+two operations automatically: after an operator-approved release installation,
+back up the config, add both names, run `mpm gateway doctor`, restart the
+gateway, refresh the connector/plugin tool schema from gateway `tools/list`,
+and run the read-only `omega_compaction_status` check before the first
+disposition. The gateway's `backend_timeout_ms` bounds one synchronous drain;
+timeout reports `backend_outcome_unknown`, leaves a durable `in_progress`
+claim, and is not auto-retried. See MPM SPEC §6.27 and `TOOL-CONTRACT.md`.
 
 ## Restricted remote Bash configuration (issue #327)
 

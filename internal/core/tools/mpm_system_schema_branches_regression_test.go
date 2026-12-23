@@ -79,6 +79,9 @@ var mpmSystemActionBranches = []string{
 	// by the schema, so both belong in this list.
 	"event_ingest",
 	"event_counters",
+	// Issue #347: fixed-Omega remote compaction wake status/disposition.
+	"compaction_wake_status",
+	"compaction_wake_dispose",
 }
 
 // findMpmSystemTool returns the Registry entry for mpm_system or
@@ -254,17 +257,19 @@ func TestMpmSystem_SchemaDeclarationsCoverHandlerReads(t *testing.T) {
 	// Sourced from handlers.go handlers (see comment above). Update
 	// when adding new handler reads; this list IS the audit closure.
 	handlerParams := map[string][]string{
-		"gc_run":            {"dry_run", "aggressive", "max_age_hours", "stale_theory_days"},
-		"compact":           {"force", "max_batches"},
-		"health_check":      {}, // no params
-		"migrate":           {"confirm", "from_path", "format", "label", "dry_run", "commit", "commit_batch", "undo_batch"},
-		"query_audit_log":   {"level", "component", "artifact_id", "days", "since", "limit", "include_stack"},
-		"list_clusters":     {}, // no params
-		"snooze_cluster":    {"cluster_key", "snooze_until", "reason"},
-		"unsnooze_cluster":  {"cluster_key", "reason"},
-		"resolve_cluster":   {"cluster_key", "reason"},
-		"annotate_cluster":  {"cluster_key", "annotation", "reason"},
-		"critic_findings":   {"limit"},
+		"gc_run":                  {"dry_run", "aggressive", "max_age_hours", "stale_theory_days"},
+		"compact":                 {"force", "max_batches"},
+		"health_check":            {}, // no params
+		"migrate":                 {"confirm", "from_path", "format", "label", "dry_run", "commit", "commit_batch", "undo_batch"},
+		"query_audit_log":         {"level", "component", "artifact_id", "days", "since", "limit", "include_stack"},
+		"list_clusters":           {}, // no params
+		"snooze_cluster":          {"cluster_key", "snooze_until", "reason"},
+		"unsnooze_cluster":        {"cluster_key", "reason"},
+		"resolve_cluster":         {"cluster_key", "reason"},
+		"annotate_cluster":        {"cluster_key", "annotation", "reason"},
+		"critic_findings":         {"limit"},
+		"compaction_wake_status":  {"project_id", "agent_id"},
+		"compaction_wake_dispose": {"project_id", "agent_id", "wake_id", "max_batches"},
 	}
 
 	// Index branches by action const.

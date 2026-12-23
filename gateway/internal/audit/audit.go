@@ -47,6 +47,8 @@ const (
 	OutcomeWorkingContextRead     = "working_context_read"
 	OutcomeWorkingContextReplaced = "working_context_replaced"
 	OutcomeRemoteBashRun          = "remote_bash_run"
+	OutcomeCompactionStatus       = "compaction_status"
+	OutcomeCompactionDisposed     = "compaction_disposed"
 )
 
 var categories = map[string]struct{}{
@@ -219,6 +221,8 @@ func (l *Logger) Record(e Entry) error {
 		OutcomeWorkingContextRead:     true,
 		OutcomeWorkingContextReplaced: true,
 		OutcomeRemoteBashRun:          true,
+		OutcomeCompactionStatus:       true,
+		OutcomeCompactionDisposed:     true,
 	}[e.Outcome]; !ok {
 		e.Outcome = ""
 	}
