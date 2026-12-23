@@ -361,16 +361,20 @@ approved model+variant choices/defaults per target), writes the bounded
 limits, budget baseline and sanitised approved policy snapshot to the
 workspace `system_config` store, and enables the schedule. On re-arm omitted
 limit flags preserve currently armed limits; explicit flags override, and
-`--max-launches` remains required and re-baselines the budget. Target keys are
-limited to `alpha`, `bravo`, `charlie`, `delta`; every target requires its own
-disjoint canonical worktree path, and explicit `bravo`/`delta` registration
-also requires recipient allowlist permission, orientation identity,
-target-local model choices and re-arm. The live gateway backend can
-therefore expose approved choices/defaults from the sealed DB even though the
-launch config file is not mounted; the host scheduler still reads the live
-config each tick and fails closed if its approved policy or complete operator
-config digest (including workspace, agent, timeout, prompt or binary) differs
-from the armed snapshot.
+`--max-launches` remains required and re-baselines the budget. Target keys may
+be any bounded valid agent label (1..64 bytes matching
+`[A-Za-z0-9][A-Za-z0-9_.-]*`, distinct case-insensitively; `omega` is reserved
+case-insensitively), with no fixed target/pair count. Every target requires
+its own disjoint canonical worktree path, and adding any explicit target (for
+example `bravo`, `delta`, `echo`, `gamma` or `operator`) also requires
+recipient allowlist permission, exact orientation identity, target-local
+model choices and re-arm (no implicit expansion or privilege from the label;
+defaults remain `alpha`/`charlie`). The live gateway backend can therefore
+expose approved choices/defaults from the sealed DB even though the launch
+config file is not mounted; the host scheduler still reads the live config
+each tick and fails closed if its approved policy or complete operator config
+digest (including workspace, agent, timeout, prompt or binary) differs from
+the armed snapshot.
 `disarm` is the safe local kill switch (`activation.enabled=0` only; it does
 not kill an in-flight session or reset budgets). Default remains disabled.
 Queued status reports dispatch barriers such as `disabled`,

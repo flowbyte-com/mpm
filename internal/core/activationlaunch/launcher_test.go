@@ -363,8 +363,11 @@ func TestLauncherConfigValidationStrictFailClosed(t *testing.T) {
 	}
 	cases := map[string]func() Config{
 		"empty_targets": func() Config { return Config{} },
-		"unknown_target": func() Config {
-			return Config{Targets: map[string]Target{"dave": baseTarget()}}
+		"malformed_target": func() Config {
+			return Config{Targets: map[string]Target{"bad target": baseTarget()}}
+		},
+		"reserved_omega_target": func() Config {
+			return Config{Targets: map[string]Target{"oMeGa": baseTarget()}}
 		},
 		"relative_workspace": func() Config {
 			tcfg := baseTarget()
@@ -644,50 +647,156 @@ func TestLauncherAmbiguousAndFailureOutcomes(t *testing.T) {
 	})
 }
 
+func TestLauncherEchoAndGammaTargetIdentityAndBootstrap(t *testing.T) {
+	for _, target := range []string{"echo", "gamma"} {
+		t.Run(target, func(t *testing.T) {
+			f := newLaunchFixture(t)
+			now := time.Now().Unix()
+			if _, err := f.dm.SQLDB().Exec(
+				`INSERT INTO agent_orientations
+				 (agent_id, project_id, address, is_current, created_at, updated_at, created_by)
+				 VALUES (?, ?, ?, 1, ?, ?, 'operator')`,
+				target, f.project, target, now, now,
+			); err != nil {
+				t.Fatalf("insert %s orientation: %v", target, err)
+			}
+			session := "ses_mpm_" + target + "_launch_0003"
+			occ, err := core.RegisterActivationOccupancy(f.dm, map[string]interface{}{
+				"project_id":        f.project,
+				"target":            target,
+				"owner":             core.ActivationSchedulerOwner,
+				"native_session_id": session,
+				"idempotency_key":   "launch-fixture-" + session,
+			})
+			if err != nil {
+				t.Fatalf("register %s occupancy: %v", target, err)
+			}
+			receipt, _ := occ["receipt"].(string)
+			epoch, _ := occ["epoch"].(int64)
+			f.cfg.Targets = map[string]Target{target: {
+				Workspace: f.workspace, Agent: "build", TimeoutSeconds: 5,
+				ApprovedChoices: []ModelChoice{{Model: "test/model", Variant: "default", Default: true}},
+			}}
+			req := f.req
+			req.Target, req.Address = target, target
+			req.NativeSessionID = session
+			req.OccupancyID, req.OccupancyEpoch = receipt, epoch
+			res, err := f.launcher().LaunchActivation(context.Background(), req)
+			if err != nil {
+				t.Fatalf("%s LaunchActivation: %v", target, err)
+			}
+			if res.State != core.ActivationLaunchSucceeded {
+				t.Fatalf("%s result = %+v", target, res)
+			}
+			args := strings.Split(strings.TrimSpace(f.read("run_args")), "\n")
+			wantPrompt := map[string]string{
+				"echo": "You are Echo. Check MPM.", "gamma": "You are Gamma. Check MPM.",
+			}[target]
+			if len(args) == 0 || args[len(args)-1] != wantPrompt {
+				t.Fatalf("%s bootstrap prompt = %v, want %q", target, args, wantPrompt)
+			}
+			foundTitle := false
+			for i := 0; i+1 < len(args); i++ {
+				if args[i] == "--title" && args[i+1] == "MPM activation "+target {
+					foundTitle = true
+				}
+			}
+			if !foundTitle {
+				t.Fatalf("%s argv lacks exact title: %v", target, args)
+			}
+		})
+	}
+}
+
 func TestLauncherConfigTargetNamesAndDefaultPrompt(t *testing.T) {
 	cfg := Config{Targets: map[string]Target{
-		"charlie": {Workspace: t.TempDir(), Agent: "build", Model: "test/model", TimeoutSeconds: 5},
-		"alpha":   {Workspace: t.TempDir(), Agent: "build", Model: "test/model", TimeoutSeconds: 5},
+		"charlie":  {Workspace: t.TempDir(), Agent: "build", Model: "test/model", TimeoutSeconds: 5},
+		"alpha":    {Workspace: t.TempDir(), Agent: "build", Model: "test/model", TimeoutSeconds: 5},
+		"echo":     {Workspace: t.TempDir(), Agent: "build", Model: "test/model", TimeoutSeconds: 5},
+		"gamma":    {Workspace: t.TempDir(), Agent: "build", Model: "test/model", TimeoutSeconds: 5},
+		"operator": {Workspace: t.TempDir(), Agent: "build", Model: "test/model", TimeoutSeconds: 5},
 	}}
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)
 	}
 	got := cfg.TargetNames()
-	want := []string{"alpha", "charlie"}
+	want := []string{"alpha", "charlie", "echo", "gamma", "operator"}
 	if strings.Join(got, ",") != strings.Join(want, ",") || !sort.StringsAreSorted(got) {
 		t.Fatalf("TargetNames = %v, want %v", got, want)
 	}
-	if DefaultBootstrapPrompt("alpha") != "You are Alpha. Check MPM." ||
-		DefaultBootstrapPrompt("charlie") != "You are Charlie. Check MPM." {
-		t.Fatalf("default bootstrap prompts mismatch")
+	for target, wantPrompt := range map[string]string{
+		"alpha": "You are Alpha. Check MPM.", "charlie": "You are Charlie. Check MPM.",
+		"echo": "You are Echo. Check MPM.", "gamma": "You are Gamma. Check MPM.",
+		"operator": "You are Operator. Check MPM.",
+	} {
+		if got := DefaultBootstrapPrompt(target); got != wantPrompt {
+			t.Fatalf("default bootstrap prompt for %s = %q, want %q", target, got, wantPrompt)
+		}
 	}
 }
 
-func TestAdditionalTargetsRequireExplicitConfiguration(t *testing.T) {
+func TestArbitraryTargetsRequireExplicitConfiguration(t *testing.T) {
+	names := []string{"alpha", "bravo", "charlie", "delta", "echo", "gamma", "operator", "zeta"}
 	cfg := Config{Targets: map[string]Target{}}
-	for _, name := range []string{"alpha", "charlie", "bravo", "delta"} {
+	for _, name := range names {
 		if _, err := cfg.ResolveSelection(name, "", ""); err == nil {
 			t.Fatalf("unconfigured %s accepted", name)
 		}
 		cfg.Targets[name] = Target{Workspace: t.TempDir(), Agent: "build", Model: "test/model", TimeoutSeconds: 5}
 		if err := cfg.Validate(); err != nil {
-			t.Fatal(err)
+			t.Fatalf("valid target %s rejected: %v", name, err)
 		}
 		if err := cfg.Policy().Validate(); err != nil {
-			t.Fatal(err)
+			t.Fatalf("derived policy for %s rejected: %v", name, err)
 		}
 		if _, err := cfg.ResolveSelection(name, "", ""); err != nil {
-			t.Fatal(err)
+			t.Fatalf("configured %s unresolved: %v", name, err)
 		}
 	}
-	if cfg.Targets["bravo"].Prompt("bravo") != "You are Bravo. Check MPM." || cfg.Targets["delta"].Prompt("delta") != "You are Delta. Check MPM." {
-		t.Fatal("wrong target bootstrap")
+	if got := len(cfg.TargetNames()); got != len(names) {
+		t.Fatalf("configured target count = %d, want %d", got, len(names))
 	}
-	for _, name := range []string{"omega", "operator", "echo"} {
-		cfg.Targets[name] = cfg.Targets["alpha"]
+	if cfg.Targets["bravo"].Prompt("bravo") != "You are Bravo. Check MPM." ||
+		cfg.Targets["delta"].Prompt("delta") != "You are Delta. Check MPM." ||
+		cfg.Targets["echo"].Prompt("echo") != "You are Echo. Check MPM." ||
+		cfg.Targets["gamma"].Prompt("gamma") != "You are Gamma. Check MPM." ||
+		cfg.Targets["operator"].Prompt("operator") != "You are Operator. Check MPM." {
+		t.Fatal("wrong target bootstrap prompt")
+	}
+	// `operator` is an ordinary valid label: configuration and the armed
+	// policy treat it exactly like any other target and confer no privilege.
+	if _, err := cfg.Policy().ResolveSelection("operator", "", ""); err != nil {
+		t.Fatalf("operator label did not resolve as an ordinary target: %v", err)
+	}
+	// The coordinator identity is reserved in every case; malformed labels
+	// and case-only aliases are refused, with no fixed target count.
+	for _, name := range []string{"omega", "Omega", "OMEGA", "oMeGa"} {
+		cfg.Targets[name] = Target{Workspace: t.TempDir(), Agent: "build", Model: "test/model", TimeoutSeconds: 5}
 		if cfg.Validate() == nil || cfg.Policy().Validate() == nil {
-			t.Fatalf("accepted %s", name)
+			t.Fatalf("accepted reserved target label %q", name)
 		}
 		delete(cfg.Targets, name)
+	}
+	for _, name := range []string{"bad target", "-leading", ".leading", "a/b", strings.Repeat("x", MaxTargetBytes+1), "écho", "echo\n"} {
+		cfg.Targets[name] = Target{Workspace: t.TempDir(), Agent: "build", Model: "test/model", TimeoutSeconds: 5}
+		if cfg.Validate() == nil || cfg.Policy().Validate() == nil {
+			t.Fatalf("accepted malformed target label %q", name)
+		}
+		delete(cfg.Targets, name)
+	}
+	cfg.Targets["Echo"] = Target{Workspace: t.TempDir(), Agent: "build", Model: "test/model", TimeoutSeconds: 5}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "case-only") {
+		t.Fatalf("accepted case-only target alias: %v", err)
+	}
+	if cfg.Policy().Validate() == nil {
+		t.Fatal("approved policy accepted case-only target alias")
+	}
+	delete(cfg.Targets, "Echo")
+	// Disjoint worktree validation applies to arbitrary configured targets.
+	shared := cfg.Targets["echo"]
+	shared.Workspace = cfg.Targets["gamma"].Workspace
+	cfg.Targets["echo"] = shared
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "separate worktree") {
+		t.Fatalf("arbitrary targets accepted overlapping worktrees: %v", err)
 	}
 }

@@ -36,18 +36,25 @@ fail-closed fault: the handler logs and claims nothing.
 }
 ```
 
-Bounds and allowlist:
+Bounds and target labels:
 
 - top-level unknown fields and nested unknown fields are refused;
-- target keys must be within the narrow allowlist `alpha`, `bravo`, `charlie`, `delta`
-  (configured keys are also the production scheduler allowlist);
-- Each additional target needs its own orientation, project-bound workspace,
-  gateway recipient permission, target-local approved model choices and an
-  explicit operator re-arm. Existing configurations gain no new recipients,
-  model choices, caps or launch permissions; arm keeps existing `alpha`/
-  `charlie` choices when the full config is preserved and preserves omitted
-  limit flags on re-arm. The reversible operator runbook for explicit
-  Bravo/Delta registration and a two-session pilot is
+- target keys may be any syntactically valid bounded agent label matching the
+  gateway/activation grammar (1..64 bytes, `[A-Za-z0-9][A-Za-z0-9_.-]*`),
+  distinct case-insensitively; there is no fixed target or pair count.
+  `omega` is the sole reserved coordinator agent/activation target name and is
+  refused in every case; malformed labels and case-only duplicate aliases are
+  refused. A valid label such as `operator` confers no authority;
+  configured keys are also the production scheduler allowlist;
+- Each added target needs its own exact orientation identity, project-bound
+  disjoint canonical worktree, explicit gateway recipient permission,
+  target-local approved model choices and an explicit operator re-arm.
+  Existing configurations gain no new recipients, model choices, caps or
+  launch permissions; arm keeps existing target choices when the full config
+  is preserved and preserves omitted limit flags on re-arm. The generalized
+  reversible operator runbook for explicit target registration (including
+  Echo/Gamma and the six-agent/three-lane pilot at explicitly approved cap 3)
+  is
   [`rcn-003b3-bravo-delta-provisioning.md`](rcn-003b3-bravo-delta-provisioning.md).
 - `workspace` must be a cleaned absolute path that is the exact canonical
   directory (no symlinks) and an existing directory; every configured target

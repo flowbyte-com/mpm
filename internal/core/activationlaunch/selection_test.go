@@ -150,6 +150,18 @@ func TestConfigSelectionValidationRefusals(t *testing.T) {
 		"omega_target": func(c *Config) {
 			c.Targets = map[string]Target{"omega": c.Targets["alpha"]}
 		},
+		"omega_upper_target": func(c *Config) {
+			c.Targets = map[string]Target{"Omega": c.Targets["alpha"]}
+		},
+		"malformed_target_label": func(c *Config) {
+			c.Targets = map[string]Target{"bad target": c.Targets["alpha"]}
+		},
+		"case_alias_duplicate": func(c *Config) {
+			c.Targets["Alpha"] = Target{
+				Workspace: t.TempDir(), Agent: "build", TimeoutSeconds: 30,
+				ApprovedChoices: []ModelChoice{{Model: "p/m", Variant: "default", Default: true}},
+			}
+		},
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -159,6 +171,87 @@ func TestConfigSelectionValidationRefusals(t *testing.T) {
 				t.Fatalf("%s accepted invalid config", name)
 			}
 		})
+	}
+}
+
+func TestApprovedPolicyRejectsReservedMalformedAndAliasedLabels(t *testing.T) {
+	choice := []ModelChoice{{Model: "p/m", Variant: "default", Default: true}}
+	mk := func() ApprovedTarget {
+		return ApprovedTarget{
+			Default:         ModelChoice{Model: "p/m", Variant: "default"},
+			ApprovedChoices: choice,
+		}
+	}
+	for _, name := range []string{"omega", "Omega", "OMEGA", "oMeGa", "bad name", "-leading", "a/b", strings.Repeat("a", MaxTargetBytes+1)} {
+		p := ApprovedPolicy{Version: 1, Targets: map[string]ApprovedTarget{name: mk()}}
+		if err := p.Validate(); err == nil {
+			t.Fatalf("approved policy accepted invalid/reserved target %q", name)
+		}
+	}
+	alias := ApprovedPolicy{Version: 1, Targets: map[string]ApprovedTarget{"echo": mk(), "Echo": mk()}}
+	if err := alias.Validate(); err == nil || !strings.Contains(err.Error(), "case-only") {
+		t.Fatalf("approved policy accepted case-only alias: %v", err)
+	}
+	valid := ApprovedPolicy{Version: 1, Targets: map[string]ApprovedTarget{
+		"echo": mk(), "gamma": mk(), "operator": mk(), "lane-3.v2": mk(),
+	}}
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("approved policy rejected valid arbitrary labels: %v", err)
+	}
+}
+
+func TestArbitraryTargetLabelsBeyondSixConfiguredAndArmed(t *testing.T) {
+	targets := []string{"alpha", "bravo", "charlie", "delta", "echo", "gamma", "operator", "zeta"}
+	cfg := Config{Targets: map[string]Target{}}
+	for _, name := range targets {
+		cfg.Targets[name] = Target{
+			Workspace: t.TempDir(), Agent: "build", TimeoutSeconds: 20,
+			ApprovedChoices: []ModelChoice{{Model: name + "/model", Variant: "default", Default: true}},
+		}
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("eight valid targets rejected: %v", err)
+	}
+	if err := cfg.Policy().Validate(); err != nil {
+		t.Fatalf("derived eight-target policy rejected: %v", err)
+	}
+	if got := len(cfg.TargetNames()); got != len(targets) {
+		t.Fatalf("configured targets = %d, want %d", got, len(targets))
+	}
+	for _, name := range targets {
+		ch, err := cfg.Policy().ResolveSelection(name, "", "")
+		if err != nil || ch.Model != name+"/model" || ch.Variant != "default" {
+			t.Fatalf("%s default selection = (%+v,%v)", name, ch, err)
+		}
+	}
+	// Target-local model choices never cross targets, including arbitrary
+	// and `operator` labels.
+	if _, err := cfg.Policy().ResolveSelection("echo", "gamma/model", "default"); err == nil {
+		t.Fatal("echo accepted gamma's approved model pair")
+	}
+	if _, err := cfg.Policy().ResolveSelection("operator", "echo/model", "default"); err == nil {
+		t.Fatal("operator label accepted echo's approved model pair")
+	}
+	if _, err := cfg.Policy().ResolveSelection("omega", "", ""); err == nil {
+		t.Fatal("reserved omega resolved as a configured target")
+	}
+
+	dm, _ := armTestDB(t)
+	status, err := ArmPilot(dm, cfg, ArmParams{
+		MaxTotalLaunches: 8, MaxInflight: 2, MinIntervalSeconds: 0, MaxQueue: 4,
+	})
+	if err != nil {
+		t.Fatalf("arm eight-target config: %v", err)
+	}
+	if status.ApprovedChoices == nil || len(status.ApprovedChoices.Targets) != len(targets) {
+		t.Fatalf("armed approved policy = %+v", status.ApprovedChoices)
+	}
+	if status.MaxInflight != 2 || status.MaxQueue != 4 || status.MaxTotalLaunches != 8 {
+		t.Fatalf("armed bounds changed: %+v", status)
+	}
+	stored, present, err := LoadArmedPolicy(dm)
+	if err != nil || !present || stored.Validate() != nil || len(stored.Targets) != len(targets) {
+		t.Fatalf("stored armed policy = present=%v err=%v policy=%+v", present, err, stored)
 	}
 }
 

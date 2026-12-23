@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -330,7 +331,7 @@ func RunActivationScheduler(ctx context.Context, dm CoreDB, opts ActivationSched
 		if err := ctx.Err(); err != nil {
 			return report, nil
 		}
-		if !allowed[g.Target] {
+		if !allowed[g.Target] || strings.EqualFold(g.Target, "omega") {
 			if err := markQueuedRequestsUnavailable(dm, g.Requests, ActivationReasonNotRegistered); err != nil {
 				if errors.Is(err, errActivationClaimConflict) {
 					continue
@@ -459,7 +460,7 @@ func resolveActivationAddress(dm CoreDB, projectID, target string) (string, stri
 	if err != nil {
 		return "", "", false, fmt.Errorf("activation scheduler: resolve orientation: %w", err)
 	}
-	if orientation == nil || !orientation.Success || !orientation.ProjectLive || orientation.Address == "" {
+	if orientation == nil || !orientation.Success || !orientation.ProjectLive || orientation.Address == "" || orientation.AgentID != target {
 		reason := ActivationReasonNotRegistered
 		if orientation != nil {
 			switch orientation.Status {

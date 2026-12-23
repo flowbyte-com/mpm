@@ -437,6 +437,71 @@ func TestActivationSchedulerCapsAndInterval(t *testing.T) {
 	})
 }
 
+func TestActivationSchedulerArbitraryTargetLabelsAndBounds(t *testing.T) {
+	f := newOrientFixture(t)
+	names := []string{"echo", "gamma", "operator"}
+	orientations := map[string]string{"omega": "omega"}
+	for _, name := range names {
+		orientations[name] = name
+	}
+	seedActivationTestProject(t, f.dm, orientProjA, orientations)
+	now := time.Unix(2_000_000_000, 0)
+	reqs := map[string]activationLedgerRequest{}
+	for i, name := range names {
+		reqs[name] = seedActivationTestRequest(t, f.dm, orientProjA, name, now.Unix()-int64(len(names)-i))
+	}
+	// The reserved coordinator identity is refused even if a direct caller
+	// mistakenly includes it in the allowlist.
+	reqs["omega"] = seedActivationTestRequest(t, f.dm, orientProjA, "omega", now.Unix())
+	launcher := &recordingActivationLauncher{result: ActivationLaunchResult{State: ActivationLaunchRunning}}
+	opts := activationTestOptions(launcher, now)
+	opts.TargetAllowlist = append(append([]string{}, names...), "omega")
+	opts.MaxInflight = 2
+	report, err := RunActivationScheduler(context.Background(), f.dm, opts)
+	if err != nil {
+		t.Fatalf("RunActivationScheduler: %v", err)
+	}
+	if launcher.callCount() != 2 || report.Running != 2 || report.Deferred == 0 {
+		t.Fatalf("arbitrary-target bound pass: calls=%d report=%+v", launcher.callCount(), report)
+	}
+	for _, call := range launcher.callList() {
+		if call.Target != call.Address || !optsContains(opts.TargetAllowlist, call.Target) {
+			t.Fatalf("launch attribution = %+v", call)
+		}
+	}
+	var operatorState string
+	if err := f.dm.SQLDB().QueryRow(`SELECT state FROM activation_requests WHERE id = ?`, reqs["operator"].ID).Scan(&operatorState); err != nil {
+		t.Fatal(err)
+	}
+	var operatorAttempts int
+	if err := f.dm.SQLDB().QueryRow(`SELECT COUNT(*) FROM activation_attempts WHERE request_id = ?`, reqs["operator"].ID).Scan(&operatorAttempts); err != nil {
+		t.Fatal(err)
+	}
+	if operatorState != ActivationStateQueued || operatorAttempts != 0 {
+		t.Fatalf("deferred operator state=%s attempts=%d", operatorState, operatorAttempts)
+	}
+	var omegaState string
+	if err := f.dm.SQLDB().QueryRow(`SELECT state FROM activation_requests WHERE id = ?`, reqs["omega"].ID).Scan(&omegaState); err != nil {
+		t.Fatal(err)
+	}
+	var omegaAttempts int
+	if err := f.dm.SQLDB().QueryRow(`SELECT COUNT(*) FROM activation_attempts WHERE request_id = ?`, reqs["omega"].ID).Scan(&omegaAttempts); err != nil {
+		t.Fatal(err)
+	}
+	if omegaState != ActivationStateUnavailable || omegaAttempts != 0 {
+		t.Fatalf("reserved omega state=%s attempts=%d", omegaState, omegaAttempts)
+	}
+}
+
+func optsContains(items []string, want string) bool {
+	for _, item := range items {
+		if item == want {
+			return true
+		}
+	}
+	return false
+}
+
 func TestActivationSchedulerFailureAndHardBarriers(t *testing.T) {
 	t.Run("launcher_failed_releases_occupancy_and_does_not_retry", func(t *testing.T) {
 		f := newOrientFixture(t)
