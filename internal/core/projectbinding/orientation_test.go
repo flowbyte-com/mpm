@@ -178,7 +178,55 @@ func TestWorkspaceAwareAmbiguousBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	res := f.resolve(t, child, "")
-	if res.Status != internal.OrientationAmbiguousBinding || len(res.Candidates) != 2 || res.ProjectID != "" {
+	if res.Status != internal.OrientationAmbiguousBinding || len(res.Candidates) != 2 ||
+		res.ProjectID != "" || res.Address != "" || res.Retrieve.Tool != "" {
 		t.Fatalf("ambiguous binding = %+v", res)
+	}
+	liveness := map[string]bool{}
+	for _, c := range res.Candidates {
+		liveness[c.ProjectID] = c.ProjectLive
+	}
+	if !liveness[projA] || !liveness[projB] {
+		t.Fatalf("ambiguous binding candidate liveness = %+v, want both live", res.Candidates)
+	}
+}
+
+// TestWorkspaceAwareAmbiguousBindingLivenessSnapshot pins that candidate
+// liveness comes from the same snapshot as the refusal: a withdrawn
+// candidate reports project_live=false while a live sibling stays true,
+// and the ambiguity refusal is preserved.
+func TestWorkspaceAwareAmbiguousBindingLivenessSnapshot(t *testing.T) {
+	f := newOrientationFixture(t)
+	f.orient(t, "alpha", projA, "alpha", true)
+	f.orient(t, "alpha", projB, "alpha-two", false)
+	parent := f.root + "/parent"
+	child := parent + "/child/deep"
+	if err := mkdirAll(child); err != nil {
+		t.Fatal(err)
+	}
+	auth := assignmentAuthorityForTest()
+	store := NewStore(f.dm)
+	if _, _, err := store.Bind(auth, projA, parent, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.Bind(auth, projB, parent+"/child", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.dm.SQLDB().Exec(
+		`UPDATE projects SET deleted_at = ?, deleted_by = 'operator' WHERE id = ?`,
+		time.Now().Unix(), projB); err != nil {
+		t.Fatal(err)
+	}
+	res := f.resolve(t, child, "")
+	if res.Status != internal.OrientationAmbiguousBinding || len(res.Candidates) != 2 || res.ProjectID != "" {
+		t.Fatalf("ambiguous binding after withdrawal = %+v", res)
+	}
+	liveness := map[string]bool{}
+	for _, c := range res.Candidates {
+		liveness[c.ProjectID] = c.ProjectLive
+	}
+	if !liveness[projA] || liveness[projB] {
+		t.Fatalf("ambiguous binding candidate liveness = %+v, want %s live and %s nonlive",
+			res.Candidates, projA, projB)
 	}
 }
