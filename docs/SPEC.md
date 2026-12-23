@@ -3506,7 +3506,10 @@ last row after exhaustion returns an empty, untruncated page.
 `sent` and `history` refuse an unknown project with `pigeonhole_not_found`
 instead of reporting an empty history. A withdrawn project remains readable
 with `project_live: false`; new `send` and `reply` stay refused. `check`
-keeps its existing unknown-project behaviour.
+refuses an unknown project with `pigeonhole_not_found` and a withdrawn
+project with `pigeonhole_withdrawn`, so a stale project id is never reported
+as an empty inbox; an existing live project with no correspondence remains
+a successful empty page.
 
 Lifecycle is explicit and non-consuming: `send` commits a message to the
 recipient's inbox; `check` lists outstanding envelopes newest first

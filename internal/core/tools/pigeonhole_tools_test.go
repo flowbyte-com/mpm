@@ -142,6 +142,67 @@ func TestPigeonholeToolEmptyCheckIsTyped(t *testing.T) {
 	}
 }
 
+// TestPigeonholeToolCheckProjectValidation pins the shared MCP handler's
+// project validation: a live empty project succeeds, unknown and withdrawn
+// projects are typed refusals instead of empty inboxes, malformed ids stay
+// invalid, and address still reports a withdrawn project rather than
+// refusing it.
+func TestPigeonholeToolCheckProjectValidation(t *testing.T) {
+	dm := newTestDMForTools(t)
+	const project = "cpj-1515151515151515"
+	const empty = "cpj-1616161616161616"
+	pigeonToolsProject(t, dm, project)
+	pigeonToolsProject(t, dm, empty)
+
+	emptyCheck := pigeonToolCall(t, dm, "check", map[string]interface{}{"project_id": empty, "address": "delta"})
+	if emptyCheck["success"] != true || emptyCheck["count"] != float64(0) {
+		t.Fatalf("live empty check = %+v", emptyCheck)
+	}
+	if msgs, ok := emptyCheck["messages"].([]interface{}); !ok || len(msgs) != 0 {
+		t.Fatalf("live empty check messages = %+v", emptyCheck["messages"])
+	}
+
+	send := pigeonToolCall(t, dm, "send", map[string]interface{}{
+		"project_id": project, "sender": "alpha", "recipient": "delta",
+		"subject": "Subject", "body": "body", "idempotency_key": "check-scope-1",
+	})
+	if send["success"] != true {
+		t.Fatalf("send = %+v", send)
+	}
+	nonempty := pigeonToolCall(t, dm, "check", map[string]interface{}{"project_id": project, "address": "delta"})
+	if nonempty["success"] != true || nonempty["count"] != float64(1) {
+		t.Fatalf("live nonempty check = %+v", nonempty)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		id     string
+		reason string
+	}{
+		{"unknown", "cpj-0000000000000000", "pigeonhole_not_found"},
+		{"malformed", "not-a-project", "pigeonhole_invalid"},
+	} {
+		res := pigeonToolCall(t, dm, "check", map[string]interface{}{"project_id": tc.id, "address": "delta"})
+		if res["success"] != false || res["reason"] != tc.reason {
+			t.Fatalf("%s check = %+v, want reason %s", tc.name, res, tc.reason)
+		}
+	}
+
+	if _, err := dm.SQLDB().Exec(
+		`UPDATE projects SET deleted_at = ?, deleted_by = 'test' WHERE id = ?`,
+		int64(1796000000), project); err != nil {
+		t.Fatalf("withdraw project: %v", err)
+	}
+	withdrawn := pigeonToolCall(t, dm, "check", map[string]interface{}{"project_id": project, "address": "delta"})
+	if withdrawn["success"] != false || withdrawn["reason"] != "pigeonhole_withdrawn" {
+		t.Fatalf("withdrawn check = %+v", withdrawn)
+	}
+	status := pigeonToolCall(t, dm, "address", map[string]interface{}{"project_id": project, "address": "delta"})
+	if status["success"] != true || status["project_live"] != false || status["outstanding"] != float64(1) {
+		t.Fatalf("withdrawn address = %+v", status)
+	}
+}
+
 // TestPigeonholeToolRefusalsAreTyped pins the machine-readable refusal
 // envelope and the absence of any assignment side effect.
 func TestPigeonholeToolRefusalsAreTyped(t *testing.T) {

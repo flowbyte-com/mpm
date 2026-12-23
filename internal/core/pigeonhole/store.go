@@ -652,7 +652,10 @@ func mailboxCountsQuery(db *sql.DB, projectID, address string) (MailboxCounts, e
 // Check lists inbox envelopes newest first (created_at DESC, id DESC) with
 // a deterministic id tie-breaker. It is pure: never read, ack, delete or
 // mutate. The default state is outstanding (unacknowledged); explicit
-// states expose unread and all four read/ack combinations.
+// states expose unread and all four read/ack combinations. An unknown
+// project is pigeonhole_not_found and a withdrawn project is
+// pigeonhole_withdrawn, so a stale project id is never reported as an
+// empty inbox.
 //
 // Cursors are keyset positions naming the last returned row, not frozen
 // snapshots. Continuation returns only rows strictly older than that key,
@@ -696,6 +699,16 @@ func (s *Store) Check(p CheckParams) (*CheckPage, error) {
 	afterAt, afterID, err := decodeCursor(p.Cursor)
 	if err != nil {
 		return nil, err
+	}
+	exists, live, err := projectLiveDB(s.db.SQLDB(), p.ProjectID)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, notFound("the project does not exist")
+	}
+	if !live {
+		return nil, withdrawn("the project is withdrawn")
 	}
 
 	query := `SELECT id, sender, subject, created_at, reply_to, read_at, read_by,
