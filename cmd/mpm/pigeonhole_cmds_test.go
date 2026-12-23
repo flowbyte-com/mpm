@@ -306,6 +306,107 @@ print(con.total_changes)`
 	}
 }
 
+// TestPigeonholeCheckProjectValidation pins CLI and MCP check project
+// validation: valid live empty/nonempty projects keep their pages, unknown
+// and withdrawn projects are typed refusals instead of empty inboxes, and
+// malformed ids remain pigeonhole_invalid.
+func TestPigeonholeCheckProjectValidation(t *testing.T) {
+	const project = "cpj-7777777777777777"
+	const emptyProject = "cpj-8888888888888888"
+	ws := pigeonWorkspace(t, project)
+	if out, errOut, code := pigeonRun(t, ws, "assignment", "create-project", "--id", emptyProject, "--json"); code != 0 {
+		t.Fatalf("create empty project: rc=%d\n%s\n%s", code, out, errOut)
+	}
+
+	// Live project with no correspondence remains a successful empty page.
+	out, errOut, code := pigeonRun(t, ws, "pigeonhole", "check", "--project", emptyProject, "--address", "delta", "--json")
+	if code != 0 {
+		t.Fatalf("live empty check: rc=%d %s %s", code, out, errOut)
+	}
+	emptyDoc := pigeonJSON(t, out)
+	if emptyDoc["success"] != true || emptyDoc["count"] != float64(0) {
+		t.Fatalf("live empty check = %+v", emptyDoc)
+	}
+	if msgs, ok := emptyDoc["messages"].([]interface{}); !ok || len(msgs) != 0 {
+		t.Fatalf("live empty messages = %+v", emptyDoc["messages"])
+	}
+	mcpEmpty := pigeonMCP(t, ws, "check", map[string]interface{}{"project_id": emptyProject, "address": "delta"})
+	if mcpEmpty["success"] != true || mcpEmpty["count"] != float64(0) {
+		t.Fatalf("mcp live empty check = %+v", mcpEmpty)
+	}
+
+	pigeonSend(t, ws, project, "alpha", "delta", "Subject", "body", "check-scope-1")
+	out, errOut, code = pigeonRun(t, ws, "pigeonhole", "check", "--project", project, "--address", "delta", "--json")
+	if code != 0 {
+		t.Fatalf("live nonempty check: rc=%d %s %s", code, out, errOut)
+	}
+	nonempty := pigeonJSON(t, out)
+	if nonempty["success"] != true || nonempty["count"] != float64(1) {
+		t.Fatalf("live nonempty check = %+v", nonempty)
+	}
+
+	// Unknown and malformed project ids refuse on CLI and MCP.
+	for _, tc := range []struct {
+		name   string
+		id     string
+		reason string
+	}{
+		{"unknown", "cpj-0000000000000000", "pigeonhole_not_found"},
+		{"malformed", "not-a-project", "pigeonhole_invalid"},
+	} {
+		out, _, code := pigeonRun(t, ws, "pigeonhole", "check", "--project", tc.id, "--address", "delta", "--json")
+		if code == 0 {
+			t.Fatalf("%s CLI check succeeded: %s", tc.name, out)
+		}
+		doc := pigeonJSON(t, out)
+		if doc["success"] != false || doc["reason"] != tc.reason {
+			t.Fatalf("%s CLI check = %+v, want reason %s", tc.name, doc, tc.reason)
+		}
+		mcp := pigeonMCP(t, ws, "check", map[string]interface{}{"project_id": tc.id, "address": "delta"})
+		if mcp["success"] != false || mcp["reason"] != tc.reason {
+			t.Fatalf("%s MCP check = %+v, want reason %s", tc.name, mcp, tc.reason)
+		}
+	}
+	// Human unknown output is a refusal, never the empty-inbox sentinel.
+	out, errOut, code = pigeonRun(t, ws, "pigeonhole", "check", "--project", "cpj-0000000000000000", "--address", "delta")
+	if code == 0 || !strings.Contains(out+errOut, "pigeonhole_not_found") || strings.Contains(out, "GTFO") {
+		t.Fatalf("human unknown check: rc=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// Withdraw the project; check refuses it while address preserves the
+	// accepted withdrawn-status projection.
+	script := `import sqlite3,sys
+con=sqlite3.connect(sys.argv[1])
+con.execute("UPDATE projects SET deleted_at=1796000000, deleted_by='test' WHERE id=?", (sys.argv[2],))
+con.commit()
+print(con.total_changes)`
+	dbPath := filepath.Join(ws, "src", "db", "mpm.db")
+	cmd := exec.Command("python3", "-c", script, dbPath, project)
+	if out, err := cmd.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "1" {
+		t.Fatalf("withdraw: %v %s", err, out)
+	}
+	out, errOut, code = pigeonRun(t, ws, "pigeonhole", "check", "--project", project, "--address", "delta", "--json")
+	if code == 0 {
+		t.Fatalf("withdrawn CLI check succeeded: %s", out)
+	}
+	doc := pigeonJSON(t, out)
+	if doc["success"] != false || doc["reason"] != "pigeonhole_withdrawn" {
+		t.Fatalf("withdrawn CLI check = %+v", doc)
+	}
+	mcpWithdrawn := pigeonMCP(t, ws, "check", map[string]interface{}{"project_id": project, "address": "delta"})
+	if mcpWithdrawn["success"] != false || mcpWithdrawn["reason"] != "pigeonhole_withdrawn" {
+		t.Fatalf("withdrawn MCP check = %+v", mcpWithdrawn)
+	}
+	status, errOut, code := pigeonRun(t, ws, "pigeonhole", "address", "--project", project, "--address", "delta", "--json")
+	if code != 0 {
+		t.Fatalf("withdrawn address: rc=%d %s %s", code, status, errOut)
+	}
+	statusDoc := pigeonJSON(t, status)
+	if statusDoc["success"] != true || statusDoc["project_live"] != false || statusDoc["outstanding"] != float64(1) {
+		t.Fatalf("withdrawn address = %+v", statusDoc)
+	}
+}
+
 // TestPigeonholeEmptySurface pins GTFO for the human inbox and typed
 // empty arrays for JSON (and never GTFO there).
 func TestPigeonholeEmptySurface(t *testing.T) {

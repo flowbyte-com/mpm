@@ -493,6 +493,37 @@ func TestHistoryScopeRefusals(t *testing.T) {
 	}
 }
 
+// TestCheckProjectScope pins project validation on check: a live project
+// with no correspondence is a successful empty page, an unknown project is
+// pigeonhole_not_found, a withdrawn project is pigeonhole_withdrawn, and a
+// malformed id stays pigeonhole_invalid.
+func TestCheckProjectScope(t *testing.T) {
+	s, dm, _ := histStore(t)
+	testProject(t, dm, projHist)
+	testProject(t, dm, projOther)
+
+	empty, err := s.Check(CheckParams{ProjectID: projOther, Address: "delta"})
+	if err != nil || empty.Count != 0 || len(empty.Messages) != 0 || empty.Messages == nil {
+		t.Fatalf("live empty check = %+v, %v", empty, err)
+	}
+	req := send(t, s, projHist, "alpha", "delta", "Subject", "body", "scope-check-1")
+	nonempty, err := s.Check(CheckParams{ProjectID: projHist, Address: "delta"})
+	if err != nil || nonempty.Count != 1 || len(nonempty.Messages) != 1 ||
+		nonempty.Messages[0].ID != req.MessageID {
+		t.Fatalf("live nonempty check = %+v, %v", nonempty, err)
+	}
+	if _, err := s.Check(CheckParams{ProjectID: "cpj-0000000000000000", Address: "delta"}); !IsCode(err, CodeNotFound) {
+		t.Fatalf("unknown project check err = %v, want not_found", err)
+	}
+	if _, err := s.Check(CheckParams{ProjectID: "not-a-project", Address: "delta"}); !IsCode(err, CodeInvalid) {
+		t.Fatalf("malformed project check err = %v, want invalid", err)
+	}
+	withdraw(t, dm, projHist)
+	if _, err := s.Check(CheckParams{ProjectID: projHist, Address: "delta"}); !IsCode(err, CodeWithdrawn) {
+		t.Fatalf("withdrawn project check err = %v, want withdrawn", err)
+	}
+}
+
 // TestHistoryWithdrawnProjectStillReadable proves committed correspondence
 // outlives withdrawal while new mail does not.
 func TestHistoryWithdrawnProjectStillReadable(t *testing.T) {
