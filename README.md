@@ -106,6 +106,12 @@ learned.**
 | Unfinished work or session transition | `mpm_handoff` action `write` |
 | Routine or transient information | nothing |
 
+**Tool surface.** The MCP server's default compact surface exposes only
+`mpm_memory`, `mpm_context`, and `mpm_help` (discover with `mpm_help` action
+`list`); hosts may register additional native tools. For any tool not native
+to your host, use the supported CLI fallback `mpm call <tool> --payload
+'<json>'`; `MPM_EXPOSE_ALL_TOOLS=1` restores the full MCP surface.
+
 **Persist as soon as it becomes useful**, not only at end.
 
 **Handoff** — a title is not continuation state. `summary` for what completed;
@@ -122,8 +128,9 @@ why; do not rewrite history.
 **Agent orientation (operator opt-in).** When the operator explicitly
 identifies you as a logical agent (e.g. "You are Charlie"), resolve that name
 against the registered workspace with `mpm orientation resolve --agent <name>
---project-dir . --json` (or `mpm_orientation` action `resolve` with `agent_id`
-and `project_dir`). Normal capitalisation works: exact label wins; else one
+--project-dir . --json` (or the CLI fallback `mpm call mpm_orientation --payload
+'{"action":"resolve","params":{"agent_id":"<name>","project_dir":"."}}'`).
+Normal capitalisation works: exact label wins; else one
 unique case-insensitive registered label returns canonical `agent_id`;
 collisions (`ambiguous_agent`), unknown or unbound cases fail closed. Keep the
 resolved project and address for the session. `--project-dir .` consults only
@@ -155,10 +162,10 @@ overdue wakes, directive headlines or a read failure report, call
 orientation could not be confirmed; follow its pointers — they point into
 durable knowledge, not a complete or unquestionable account; stored state may
 be outdated or superseded. Pointers use `mpm://`; resolve via `mpm_resolve`
-with `mpm call` (`mpm_decisions` `show`, `mpm_handoff` `read`). `mpm_help` and
-`mpm_work` use `mpm call <tool>`, not native here; same path reaches others,
-and `mpm_help` action `list` then `show` discovers any operation not named
-here. References are a distinct corpus, not memories: read the underlying source rather than relying solely on a search-result summary.
+with `mpm call` (`mpm_decisions` `show`, `mpm_handoff` `read`). `mpm_help`
+action `list` then `show` discovers any operation not named here; for a tool
+not native to your host, use the CLI fallback `mpm call <tool> --payload
+'<json>'`. References are a distinct corpus, not memories: read the underlying source rather than relying solely on a search-result summary.
 Check its version and freshness.
 Full contract: `~/.mpm/agent_installation/mpm-agent-protocol.md`.
 <!-- END MPM MANAGED BLOCK -->

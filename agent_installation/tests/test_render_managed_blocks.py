@@ -535,6 +535,36 @@ class PerHostRendering(unittest.TestCase):
         # No double-prefix regression.
         self.assertNotIn("mcp__mpm__mpm_mpm_handoff", out)
 
+    def test_claude_adapter_prefixes_only_compact_native_tools(self):
+        """The default compact MCP surface exposes only mpm_memory,
+        mpm_context and mpm_help natively. Non-native destinations stay as
+        canonical names and are reached through the documented CLI fallback,
+        not through fabricated `mcp__mpm__mpm_*` tool identifiers."""
+        adapter = next(a for a in _render.ADAPTERS if a["name"] == "mpm-claude-code")
+        self.assertEqual(
+            set(adapter["native_tools"]),
+            {"mpm_memory", "mpm_context", "mpm_help"},
+        )
+        out = _render.render_adapter_block(self.block, adapter)
+        for native in ("mpm_memory", "mpm_context", "mpm_help"):
+            self.assertIn(f"`mcp__mpm__{native}`", out)
+        for non_native in (
+            "mpm_decisions", "mpm_lessons", "mpm_evidence",
+            "mpm_theories", "mpm_work", "mpm_skills",
+            "mpm_references", "mpm_handoff", "mpm_orientation",
+        ):
+            self.assertNotIn(
+                f"mcp__mpm__{non_native}", out,
+                f"{non_native} is not native on the compact MCP surface",
+            )
+        for table_tool in (
+            "mpm_decisions", "mpm_lessons", "mpm_evidence",
+            "mpm_theories", "mpm_work", "mpm_skills",
+            "mpm_references", "mpm_handoff",
+        ):
+            self.assertIn(f"`{table_tool}`", out)
+        self.assertIn("mpm call mpm_orientation --payload", out)
+
     def test_opencode_uses_bare_names(self):
         """OpenCode has an empty prefix; rendered output preserves
         bare canonical names."""
@@ -1145,8 +1175,14 @@ COMMITMENT_ANCHORS = {
 # namespace expands invocation tokens to 4953 bytes. The byte ceiling is
 # raised to 5100 so the per-host render of the same approved block stays
 # covered without compressing the instruction; word count is unchanged.
-COMPACT_BLOCK_BYTE_CEILING = 5100
-COMPACT_BLOCK_WORD_CEILING = 680
+#
+# Issue #364 Claude compact-surface alignment (2026-12-24): the block now
+# states the compact native tool surface and points non-native tools at the
+# supported `mpm call` fallback, and only compact-native tools receive the
+# Claude host prefix. Measured block is 5215 bytes / 713 words (mpm-claude-code
+# render 5305 bytes / 713 words); ceilings raised to 5800 bytes / 780 words.
+COMPACT_BLOCK_BYTE_CEILING = 5800
+COMPACT_BLOCK_WORD_CEILING = 780
 
 
 class CompactBlockSizeCeiling(unittest.TestCase):
@@ -1205,7 +1241,7 @@ class CompactBlockSizeCeiling(unittest.TestCase):
         one — so it is the byte ceiling that needs per-host coverage.
         """
         for adapter in _render.ADAPTERS:
-            rendered = _render.render_for_host(self.block, adapter["tool_prefix"])
+            rendered = _render.render_adapter_block(self.block, adapter)
             size = len(rendered.encode("utf-8"))
             self.assertLessEqual(
                 size, COMPACT_BLOCK_BYTE_CEILING,

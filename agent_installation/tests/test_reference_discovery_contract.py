@@ -133,7 +133,7 @@ def _block_contains(phrase: str) -> bool:
 
 def _rendered_block_for(adapter_name: str) -> str:
     adapter = next(a for a in _render.ADAPTERS if a["name"] == adapter_name)
-    return _render.render_for_host(_canonical_block(), adapter["tool_prefix"])
+    return _render.render_adapter_block(_canonical_block(), adapter)
 
 
 def _strip_guidance_sentence(text: str) -> tuple[str, list[str]]:
@@ -357,7 +357,7 @@ class ReferenceGuidanceReachesEveryHost(unittest.TestCase):
             with self.subTest(adapter=adapter["name"]):
                 rendered = _rendered_block_for(adapter["name"])
                 self.assertIn(
-                    "`mpm call <tool>`", rendered,
+                    "`mpm call <tool> --payload", rendered,
                     "the managed block must name the CLI fallback in its "
                     "unprefixed, runnable form",
                 )

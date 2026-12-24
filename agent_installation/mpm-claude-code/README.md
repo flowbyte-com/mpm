@@ -17,11 +17,13 @@ server, registered by the operator (see below).
    only an operator-registered workspace binding (`mpm assignment
    bind-project`); an unregistered directory is refused with
    `unbound_workspace` and never falls back to cwd or a guessed project.
-3. **Verified first-turn wake.** The hook calls `mpm call mpm_context` action
-   `read_wake_context` with `format=system-prompt`, validates that the
-   response is structured wake content (orientation line, active directive
-   headlines), and injects it through Claude Code's required
-   `hookSpecificOutput.additionalContext` JSON envelope.
+3. **Verified first-turn wake.** Only after explicit orientation resolution
+   succeeds, the hook calls `mpm call mpm_context` action `read_wake_context`
+   with `format=system-prompt`, validates that the response is structured wake
+   content (orientation line, active directive headlines), and injects it
+   through Claude Code's required `hookSpecificOutput.additionalContext` JSON
+   envelope. A refused orientation never reaches the consuming wake read, so
+   an unread handoff stays intact.
 4. **Fail-closed authority.** When orientation is refused, the workspace is
    unbound, the identity is missing/invalid, the binary/workspace is absent,
    or wake output is malformed/empty, the hook emits an explicit
@@ -30,7 +32,7 @@ server, registered by the operator (see below).
    `read_directives` calls and to state plainly that orientation could not be
    confirmed. It never fabricates identity, project or authority.
 5. **ICP-001.** The installed managed block is the current canonical block
-   (protocol 5.0.0), which carries the orientation workflow and the ICP-001
+   (protocol 6.0.0), which carries the orientation workflow and the ICP-001
    correspondence lifecycle (check the complete inbox on activation, read new
    messages, acknowledge only after appropriate disposition).
 

@@ -144,10 +144,12 @@ class ConversationalWorkflowAssertion:
         # workspace-aware route passes project_dir explicitly; no native
         # tool is required.
         self.assertIn(
-            "`mpm_orientation` action `resolve` with `agent_id` and "
-            "`project_dir`",
+            '`mpm call mpm_orientation --payload '
+            '\'{"action":"resolve","params":{"agent_id":"<name>",'
+            '"project_dir":"."}}\'`',
             flat,
-            f"{where}: the block must name the resolver action and inputs",
+            f"{where}: the block must give the mpm call fallback resolver "
+            f"action and inputs",
         )
         self.assertIn(
             "`mpm orientation resolve --agent <name> --project-dir . --json`",

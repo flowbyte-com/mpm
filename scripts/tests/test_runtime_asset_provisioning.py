@@ -750,7 +750,21 @@ class TestStagedClaudeCodeAdapterRuntime(unittest.TestCase):
 class TestProjectMCPConfig(unittest.TestCase):
     def setUp(self) -> None:
         self.cfg = json.loads((REPO_ROOT / ".mcp.json").read_text())
-        self.server = self.cfg["mcpServers"]["mpm"]
+        self.server = self.cfg["mcpServers"]["mpm-dev"]
+
+    def test_project_server_does_not_shadow_canonical_user_scope_mpm(self):
+        # Claude Code treats the user-scope and project-scope `mpm`
+        # registrations as a scope conflict and can launch the project's
+        # developer build instead of the canonical installed binary. The
+        # repo-local developer wiring must keep its own non-conflicting name.
+        self.assertNotIn(
+            "mpm", self.cfg["mcpServers"],
+            "project .mcp.json shadows the canonical user-scope mpm server",
+        )
+        self.assertEqual(
+            sorted(self.cfg["mcpServers"]), ["mpm-dev"],
+            "project .mcp.json must keep the deliberate developer server entry",
+        )
 
     def test_workspace_is_not_the_source_checkout(self):
         # Regression guard: "." makes the source tree a runtime

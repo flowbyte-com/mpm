@@ -1,4 +1,4 @@
-<!-- mpm_agent_integration_version: 5.0.0 -->
+<!-- mpm_agent_integration_version: 6.0.0 -->
 
 # MPM Agent Integration — Canonical Managed Instruction Snippets
 
@@ -111,6 +111,12 @@ learned.**
 | Unfinished work or session transition | `mpm_handoff` action `write` |
 | Routine or transient information | nothing |
 
+**Tool surface.** The MCP server's default compact surface exposes only
+`mpm_memory`, `mpm_context`, and `mpm_help` (discover with `mpm_help` action
+`list`); hosts may register additional native tools. For any tool not native
+to your host, use the supported CLI fallback `mpm call <tool> --payload
+'<json>'`; `MPM_EXPOSE_ALL_TOOLS=1` restores the full MCP surface.
+
 **Persist as soon as it becomes useful**, not only at end.
 
 **Handoff** — a title is not continuation state. `summary` for what completed;
@@ -127,8 +133,9 @@ why; do not rewrite history.
 **Agent orientation (operator opt-in).** When the operator explicitly
 identifies you as a logical agent (e.g. "You are Charlie"), resolve that name
 against the registered workspace with `mpm orientation resolve --agent <name>
---project-dir . --json` (or `mpm_orientation` action `resolve` with `agent_id`
-and `project_dir`). Normal capitalisation works: exact label wins; else one
+--project-dir . --json` (or the CLI fallback `mpm call mpm_orientation --payload
+'{"action":"resolve","params":{"agent_id":"<name>","project_dir":"."}}'`).
+Normal capitalisation works: exact label wins; else one
 unique case-insensitive registered label returns canonical `agent_id`;
 collisions (`ambiguous_agent`), unknown or unbound cases fail closed. Keep the
 resolved project and address for the session. `--project-dir .` consults only
@@ -160,10 +167,10 @@ overdue wakes, directive headlines or a read failure report, call
 orientation could not be confirmed; follow its pointers — they point into
 durable knowledge, not a complete or unquestionable account; stored state may
 be outdated or superseded. Pointers use `mpm://`; resolve via `mpm_resolve`
-with `mpm call` (`mpm_decisions` `show`, `mpm_handoff` `read`). `mpm_help` and
-`mpm_work` use `mpm call <tool>`, not native here; same path reaches others,
-and `mpm_help` action `list` then `show` discovers any operation not named
-here. References are a distinct corpus, not memories: read the underlying source rather than relying solely on a search-result summary.
+with `mpm call` (`mpm_decisions` `show`, `mpm_handoff` `read`). `mpm_help`
+action `list` then `show` discovers any operation not named here; for a tool
+not native to your host, use the CLI fallback `mpm call <tool> --payload
+'<json>'`. References are a distinct corpus, not memories: read the underlying source rather than relying solely on a search-result summary.
 Check its version and freshness.
 Full contract: `~/.mpm/agent_installation/mpm-agent-protocol.md`.
 <!-- END MPM MANAGED BLOCK -->
@@ -201,15 +208,21 @@ learned.**
 | Situation | Record |
 |---|---|
 | Reusable fact | `mcp__mpm__mpm_memory` action `save` |
-| Choice and rationale | `mcp__mpm__mpm_decisions` action `record` |
-| Insight, warning or practice | `mcp__mpm__mpm_lessons` action `propose` — operator review |
-| Supporting evidence or contradiction | `mcp__mpm__mpm_evidence` action `add` |
-| Unverified hypothesis — never a fact or lesson | `mcp__mpm__mpm_theories` action `propose` |
-| Objective spanning sessions | `mcp__mpm__mpm_work` action `create` |
-| Proven procedure | `mcp__mpm__mpm_skills` action `save` |
-| External document | `mcp__mpm__mpm_references` action `add` |
-| Unfinished work or session transition | `mcp__mpm__mpm_handoff` action `write` |
+| Choice and rationale | `mpm_decisions` action `record` |
+| Insight, warning or practice | `mpm_lessons` action `propose` — operator review |
+| Supporting evidence or contradiction | `mpm_evidence` action `add` |
+| Unverified hypothesis — never a fact or lesson | `mpm_theories` action `propose` |
+| Objective spanning sessions | `mpm_work` action `create` |
+| Proven procedure | `mpm_skills` action `save` |
+| External document | `mpm_references` action `add` |
+| Unfinished work or session transition | `mpm_handoff` action `write` |
 | Routine or transient information | nothing |
+
+**Tool surface.** The MCP server's default compact surface exposes only
+`mcp__mpm__mpm_memory`, `mcp__mpm__mpm_context`, and `mcp__mpm__mpm_help` (discover with `mcp__mpm__mpm_help` action
+`list`); hosts may register additional native tools. For any tool not native
+to your host, use the supported CLI fallback `mpm call <tool> --payload
+'<json>'`; `MPM_EXPOSE_ALL_TOOLS=1` restores the full MCP surface.
 
 **Persist as soon as it becomes useful**, not only at end.
 
@@ -227,8 +240,9 @@ why; do not rewrite history.
 **Agent orientation (operator opt-in).** When the operator explicitly
 identifies you as a logical agent (e.g. "You are Charlie"), resolve that name
 against the registered workspace with `mpm orientation resolve --agent <name>
---project-dir . --json` (or `mcp__mpm__mpm_orientation` action `resolve` with `agent_id`
-and `project_dir`). Normal capitalisation works: exact label wins; else one
+--project-dir . --json` (or the CLI fallback `mpm call mpm_orientation --payload
+'{"action":"resolve","params":{"agent_id":"<name>","project_dir":"."}}'`).
+Normal capitalisation works: exact label wins; else one
 unique case-insensitive registered label returns canonical `agent_id`;
 collisions (`ambiguous_agent`), unknown or unbound cases fail closed. Keep the
 resolved project and address for the session. `--project-dir .` consults only
@@ -260,10 +274,10 @@ overdue wakes, directive headlines or a read failure report, call
 orientation could not be confirmed; follow its pointers — they point into
 durable knowledge, not a complete or unquestionable account; stored state may
 be outdated or superseded. Pointers use `mpm://`; resolve via `mpm_resolve`
-with `mpm call` (`mpm_decisions` `show`, `mpm_handoff` `read`). `mcp__mpm__mpm_help` and
-`mcp__mpm__mpm_work` use `mpm call <tool>`, not native here; same path reaches others,
-and `mcp__mpm__mpm_help` action `list` then `show` discovers any operation not named
-here. References are a distinct corpus, not memories: read the underlying source rather than relying solely on a search-result summary.
+with `mpm call` (`mpm_decisions` `show`, `mpm_handoff` `read`). `mcp__mpm__mpm_help`
+action `list` then `show` discovers any operation not named here; for a tool
+not native to your host, use the CLI fallback `mpm call <tool> --payload
+'<json>'`. References are a distinct corpus, not memories: read the underlying source rather than relying solely on a search-result summary.
 Check its version and freshness.
 Full contract: `~/.mpm/agent_installation/mpm-agent-protocol.md`.
 <!-- END MPM MANAGED BLOCK -->
@@ -423,6 +437,12 @@ learned.**
 | Unfinished work or session transition | `mpm_handoff` action `write` |
 | Routine or transient information | nothing |
 
+**Tool surface.** The MCP server's default compact surface exposes only
+`mpm_memory`, `mpm_context`, and `mpm_help` (discover with `mpm_help` action
+`list`); hosts may register additional native tools. For any tool not native
+to your host, use the supported CLI fallback `mpm call <tool> --payload
+'<json>'`; `MPM_EXPOSE_ALL_TOOLS=1` restores the full MCP surface.
+
 **Persist as soon as it becomes useful**, not only at end.
 
 **Handoff** — a title is not continuation state. `summary` for what completed;
@@ -439,8 +459,9 @@ why; do not rewrite history.
 **Agent orientation (operator opt-in).** When the operator explicitly
 identifies you as a logical agent (e.g. "You are Charlie"), resolve that name
 against the registered workspace with `mpm orientation resolve --agent <name>
---project-dir . --json` (or `mpm_orientation` action `resolve` with `agent_id`
-and `project_dir`). Normal capitalisation works: exact label wins; else one
+--project-dir . --json` (or the CLI fallback `mpm call mpm_orientation --payload
+'{"action":"resolve","params":{"agent_id":"<name>","project_dir":"."}}'`).
+Normal capitalisation works: exact label wins; else one
 unique case-insensitive registered label returns canonical `agent_id`;
 collisions (`ambiguous_agent`), unknown or unbound cases fail closed. Keep the
 resolved project and address for the session. `--project-dir .` consults only
@@ -472,10 +493,10 @@ overdue wakes, directive headlines or a read failure report, call
 orientation could not be confirmed; follow its pointers — they point into
 durable knowledge, not a complete or unquestionable account; stored state may
 be outdated or superseded. Pointers use `mpm://`; resolve via `mpm_resolve`
-with `mpm call` (`mpm_decisions` `show`, `mpm_handoff` `read`). `mpm_help` and
-`mpm_work` use `mpm call <tool>`, not native here; same path reaches others,
-and `mpm_help` action `list` then `show` discovers any operation not named
-here. References are a distinct corpus, not memories: read the underlying source rather than relying solely on a search-result summary.
+with `mpm call` (`mpm_decisions` `show`, `mpm_handoff` `read`). `mpm_help`
+action `list` then `show` discovers any operation not named here; for a tool
+not native to your host, use the CLI fallback `mpm call <tool> --payload
+'<json>'`. References are a distinct corpus, not memories: read the underlying source rather than relying solely on a search-result summary.
 Check its version and freshness.
 Full contract: `~/.mpm/agent_installation/mpm-agent-protocol.md`.
 <!-- END MPM MANAGED BLOCK -->
@@ -696,7 +717,16 @@ matters to consumers. The marker does **not** replace byte-for-byte
 parity; the render script's `--check` mode remains the authoritative
 drift detector.
 
-### Why the current marker is `5.0.0`
+### Why the current marker is `6.0.0`
+
+It is `6.0.0` from 2026-12-24, when issue #364 aligned the managed block
+with the actual host tool surfaces. The block now names the default
+compact MCP tools and points non-native destinations at the supported
+`mpm call <tool> --payload` fallback; the Claude Code renderer prefixes
+only compact-native tools instead of publishing `mcp__mpm__mpm_*`
+identifiers for tools the host does not expose. The rendered document
+and render contract changed, so every adapter is re-verified and the
+marker moves to `6.0.0`.
 
 The contract was `3.0.0` from October 2026, when the managed block was
 replaced wholesale by an inheritance-oriented contract: ten prose
@@ -734,9 +764,9 @@ move with it: this marker versions the behavioural contract, not the
 software, and changing the text agents read is not a release of the
 binaries.
 
-It is `5.0.0` from 2026-10-30, when the **lesson trust boundary**
+It was `5.0.0` from 2026-10-30, when the **lesson trust boundary**
 changed the lesson surface's contract. Two things changed at once, and
-both are major-bump criteria:
+both were major-bump criteria:
 
 1. **An action was renamed.** `mpm_lessons` action `save` is now
    `propose`. The old action is refused at the execution point on every
@@ -757,7 +787,7 @@ Both are breaking. A host adapter verified against `4.0.0` resolves a
 different document, and an agent that sends `save` receives a refusal
 rather than a lesson. That is the major-bump criterion exactly — "action
 rename, render-contract change that would force adapter re-verification"
-— so the marker moves to `5.0.0` and every host adapter must be
+— so the marker moved to `5.0.0` and every host adapter had to be
 re-verified against the new contract. The MPM **product** version did
 not move with it, for the same reason as before: this marker versions
 the behavioural contract, not the software.

@@ -12,10 +12,12 @@
 #     working directory, git remote or host lifecycle id.
 #   * Runs `mpm orientation resolve --json` to verify the explicit orientation
 #     before the first model turn. A refusal is reported with its typed status.
-#   * Calls `mpm call mpm_context` action `read_wake_context` with
-#     format=system-prompt and verifies the response is structured wake
-#     content (orientation line + active directive headlines + handoff/read
-#     failures when present).
+#   * Only after orientation resolves successfully, calls `mpm call
+#     mpm_context` action `read_wake_context` with format=system-prompt and
+#     verifies the response is structured wake content (orientation line +
+#     active directive headlines + handoff/read failures when present).
+#     The wake read consumes an unread handoff, so a failed or unverified
+#     orientation must never reach it.
 #   * On any failure, emits an explicit fail-closed message telling the agent
 #     to recover through explicit `read_wake_context` and `read_directives`
 #     calls and to state plainly that orientation could not be confirmed. It
@@ -152,12 +154,15 @@ PY
     export MPM_AGENT_ID="$RESOLVED_AGENT"
     export MPM_AGENT_PROJECT="$RESOLVED_PROJECT"
     export MPM_AGENT_ADDRESS="$RESOLVED_ADDRESS"
-  fi
 
-  WAKE_RAW=$(cd "$WORKSPACE" && "$MPM_BIN_FOUND" call mpm_context \
-      --payload '{"action":"read_wake_context","params":{"format":"system-prompt"}}' \
-      2>/dev/null) || true
-  printf '%s' "$WAKE_RAW" > "$HOOK_TMP/wake.json"
+    # read_wake_context consumes the latest unread handoff. Only invoke it
+    # after orientation has been explicitly verified and bound above, so a
+    # refused orientation leaves the handoff intact for explicit recovery.
+    WAKE_RAW=$(cd "$WORKSPACE" && "$MPM_BIN_FOUND" call mpm_context \
+        --payload '{"action":"read_wake_context","params":{"format":"system-prompt"}}' \
+        2>/dev/null) || true
+    printf '%s' "$WAKE_RAW" > "$HOOK_TMP/wake.json"
+  fi
 fi
 
 MPM_HOOK_ORIENT_INVOKED="$ORIENT_INVOKED" MPM_HOOK_WRAPPER_STATUS="$WRAPPER_STATUS" \
@@ -221,14 +226,24 @@ wake_raw = read(sys.argv[2]) if len(sys.argv) > 2 else ""
 orient_d = find_json(orient_raw)
 wake_d = find_json(wake_raw)
 
-orient_success = isinstance(orient_d, dict) and orient_d.get("success") is True
+orient_success = (
+    isinstance(orient_d, dict)
+    and orient_d.get("success") is True
+    and bool(orient_d.get("agent_id"))
+    and bool(orient_d.get("project_id"))
+    and bool(orient_d.get("address"))
+)
 if orient_success:
     orient_status = str(orient_d.get("status") or "ok")
     orient_reason = ""
 else:
     if isinstance(orient_d, dict):
-        orient_status = str(orient_d.get("status") or "resolution_failed")
-        orient_reason = str(orient_d.get("reason") or orient_d.get("error") or "")
+        if orient_d.get("success") is True:
+            orient_status = "orientation_unavailable"
+            orient_reason = "mpm orientation resolve returned an incomplete binding"
+        else:
+            orient_status = str(orient_d.get("status") or "resolution_failed")
+            orient_reason = str(orient_d.get("reason") or orient_d.get("error") or "")
     else:
         orient_status = "orientation_unavailable"
         orient_reason = "mpm orientation resolve returned no parseable result"
@@ -293,23 +308,19 @@ if not ORIENT_INVOKED:
     emit(fallback("orientation resolve was not invoked"))
     sys.exit(0)
 
+if not orient_success:
+    # Orientation was refused: the consuming wake read was never invoked,
+    # so any unread handoff remains intact. Suppress wake content and emit
+    # the fail-closed notice.
+    reason = orient_status + (f" — {orient_reason}" if orient_reason else "")
+    emit(fallback(f"orientation not confirmed — {reason}"))
+    sys.exit(0)
+
 if not wake_success or not content.strip() or content_missing:
     details = wake_reason
     if content_missing:
         details = (details + "; " if details else "") + "missing: " + ", ".join(content_missing)
-    if not orient_success:
-        details += f"; orientation {orient_status}" + (f" — {orient_reason}" if orient_reason else "")
     emit(fallback(details))
-    sys.exit(0)
-
-if not orient_success:
-    # Orientation was refused: suppress the wake content entirely. The
-    # wake can carry a verified-looking orientation line derived from
-    # ambient launch env, so delivering it informative-only would still
-    # present unverified orientation as context. Emit the same
-    # fail-closed notice used for every other unverified path.
-    reason = orient_status + (f" — {orient_reason}" if orient_reason else "")
-    emit(fallback(f"orientation not confirmed — {reason}"))
     sys.exit(0)
 
 if not wake_orientation_confirmed:

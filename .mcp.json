@@ -23,10 +23,17 @@
     "",
     "Operator-facing runtime wiring is a separate concern: each host",
     "adapter under agent_installation/ owns its own registration and its",
-    "own managed block. Nothing here configures a host."
+    "own managed block. Nothing here configures a host.",
+    "",
+    "The developer server is deliberately named `mpm-dev`, not `mpm`.",
+    "Claude Code merges project-scope and user-scope MCP configs by server",
+    "name: a project-scope `mpm` entry conflicts with (and can shadow) the",
+    "operator's user-scope `mpm` registration that points at the canonical",
+    "installed binary. Keeping the developer build under its own name",
+    "preserves local development without hijacking normal sessions."
   ],
   "mcpServers": {
-    "mpm": {
+    "mpm-dev": {
       "command": "./.build/bin/mpm-mcp",
       "args": [],
       "env": {

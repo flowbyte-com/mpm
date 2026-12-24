@@ -17,15 +17,21 @@ learned.**
 | Situation | Record |
 |---|---|
 | Reusable fact | `mcp__mpm__mpm_memory` action `save` |
-| Choice and rationale | `mcp__mpm__mpm_decisions` action `record` |
-| Insight, warning or practice | `mcp__mpm__mpm_lessons` action `propose` — operator review |
-| Supporting evidence or contradiction | `mcp__mpm__mpm_evidence` action `add` |
-| Unverified hypothesis — never a fact or lesson | `mcp__mpm__mpm_theories` action `propose` |
-| Objective spanning sessions | `mcp__mpm__mpm_work` action `create` |
-| Proven procedure | `mcp__mpm__mpm_skills` action `save` |
-| External document | `mcp__mpm__mpm_references` action `add` |
-| Unfinished work or session transition | `mcp__mpm__mpm_handoff` action `write` |
+| Choice and rationale | `mpm_decisions` action `record` |
+| Insight, warning or practice | `mpm_lessons` action `propose` — operator review |
+| Supporting evidence or contradiction | `mpm_evidence` action `add` |
+| Unverified hypothesis — never a fact or lesson | `mpm_theories` action `propose` |
+| Objective spanning sessions | `mpm_work` action `create` |
+| Proven procedure | `mpm_skills` action `save` |
+| External document | `mpm_references` action `add` |
+| Unfinished work or session transition | `mpm_handoff` action `write` |
 | Routine or transient information | nothing |
+
+**Tool surface.** The MCP server's default compact surface exposes only
+`mcp__mpm__mpm_memory`, `mcp__mpm__mpm_context`, and `mcp__mpm__mpm_help` (discover with `mcp__mpm__mpm_help` action
+`list`); hosts may register additional native tools. For any tool not native
+to your host, use the supported CLI fallback `mpm call <tool> --payload
+'<json>'`; `MPM_EXPOSE_ALL_TOOLS=1` restores the full MCP surface.
 
 **Persist as soon as it becomes useful**, not only at end.
 
@@ -43,8 +49,9 @@ why; do not rewrite history.
 **Agent orientation (operator opt-in).** When the operator explicitly
 identifies you as a logical agent (e.g. "You are Charlie"), resolve that name
 against the registered workspace with `mpm orientation resolve --agent <name>
---project-dir . --json` (or `mcp__mpm__mpm_orientation` action `resolve` with `agent_id`
-and `project_dir`). Normal capitalisation works: exact label wins; else one
+--project-dir . --json` (or the CLI fallback `mpm call mpm_orientation --payload
+'{"action":"resolve","params":{"agent_id":"<name>","project_dir":"."}}'`).
+Normal capitalisation works: exact label wins; else one
 unique case-insensitive registered label returns canonical `agent_id`;
 collisions (`ambiguous_agent`), unknown or unbound cases fail closed. Keep the
 resolved project and address for the session. `--project-dir .` consults only
@@ -76,15 +83,29 @@ overdue wakes, directive headlines or a read failure report, call
 orientation could not be confirmed; follow its pointers — they point into
 durable knowledge, not a complete or unquestionable account; stored state may
 be outdated or superseded. Pointers use `mpm://`; resolve via `mpm_resolve`
-with `mpm call` (`mpm_decisions` `show`, `mpm_handoff` `read`). `mcp__mpm__mpm_help` and
-`mcp__mpm__mpm_work` use `mpm call <tool>`, not native here; same path reaches others,
-and `mcp__mpm__mpm_help` action `list` then `show` discovers any operation not named
-here. References are a distinct corpus, not memories: read the underlying source rather than relying solely on a search-result summary.
+with `mpm call` (`mpm_decisions` `show`, `mpm_handoff` `read`). `mcp__mpm__mpm_help`
+action `list` then `show` discovers any operation not named here; for a tool
+not native to your host, use the CLI fallback `mpm call <tool> --payload
+'<json>'`. References are a distinct corpus, not memories: read the underlying source rather than relying solely on a search-result summary.
 Check its version and freshness.
 Full contract: `~/.mpm/agent_installation/mpm-agent-protocol.md`.
 <!-- END MPM MANAGED BLOCK -->
 
 ## Claude Code integration notes
+
+### Compact MCP tool surface
+
+By default the `mpm` MCP server exposes only three native tools:
+`mcp__mpm__mpm_memory`, `mcp__mpm__mpm_context`, and
+`mcp__mpm__mpm_help`. Other MPM tool names in the managed block
+above are canonical destinations, not native Claude Code tools;
+reach them through the supported CLI fallback
+`mpm call <tool> --payload '{"action":"<action>","params":{...}}'`.
+`mcp__mpm__mpm_help` action `list` then `show` lists every tool
+and its CLI route. Set `MPM_EXPOSE_ALL_TOOLS=1` in the MCP
+server environment to expose the full MCP surface.
+
+### Hook and correspondence
 
 The `mpm-claude-code` SessionStart hook
 (`~/.claude/hooks/mpm-session-start`) verifies first-turn wake
