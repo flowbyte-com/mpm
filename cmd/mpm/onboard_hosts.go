@@ -478,21 +478,34 @@ func installOneAdapter(adapterRoot, host, installPath string) hostInstallResult 
 	return res
 }
 
-// findAdapterBackups lists the `.bak.*` files an adapter leaves beside
-// the file it rewrote.
+// findAdapterBackups lists the `.bak` and `.bak.*` files an adapter
+// leaves beside the file it rewrote. Both shapes are real: the Claude
+// Code installer names its first backup `CLAUDE.md.bak` and later ones
+// `.bak.1`, `.bak.2`, ….
 func findAdapterBackups(path string) []string {
 	if path == "" {
 		return []string{}
 	}
-	matches, err := filepath.Glob(filepath.Join(filepath.Dir(path), "*.bak.*"))
-	if err != nil {
+	dir := filepath.Dir(path)
+	var matches []string
+	for _, pattern := range []string{"*.bak", "*.bak.*"} {
+		found, err := filepath.Glob(filepath.Join(dir, pattern))
+		if err != nil {
+			continue
+		}
+		matches = append(matches, found...)
+	}
+	if len(matches) == 0 {
 		return []string{}
 	}
 	sort.Strings(matches)
-	if matches == nil {
-		return []string{}
+	deduped := matches[:0]
+	for _, m := range matches {
+		if len(deduped) == 0 || deduped[len(deduped)-1] != m {
+			deduped = append(deduped, m)
+		}
 	}
-	return matches
+	return deduped
 }
 
 // hostRollbackNotice is the per-adapter truth, stated once and repeated

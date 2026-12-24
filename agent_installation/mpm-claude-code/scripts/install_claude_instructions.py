@@ -270,6 +270,31 @@ def _read_settings(settings_path: Path) -> dict:
     return cfg
 
 
+def preflight_hook(scope: str, home: str | None, target: Path) -> str | None:
+    """Validate hook prerequisites and settings before ANY managed write.
+
+    The managed-block installer and the hook installer touch different
+    files. Without this preflight, a malformed settings.json failed after
+    CLAUDE.md had already been written, leaving a partial install. Return
+    an error string on failure, or None when installation may proceed.
+    """
+    try:
+        root = _claude_root(scope, home, target)
+    except ValueError as exc:
+        return str(exc)
+    settings_path = root / "settings.json"
+    abs_hook = os.path.abspath(root / "hooks" / "mpm-session-start")
+    source = _hook_source()
+    if not source.is_file():
+        return f"hook source missing: {source}"
+    try:
+        cfg = _read_settings(settings_path)
+        _merge_hook_entry(cfg, abs_hook)
+    except ValueError as exc:
+        return f"{exc}; refusing to modify settings"
+    return None
+
+
 def install_hook(scope: str, home: str | None, target: Path) -> int:
     try:
         root = _claude_root(scope, home, target)
@@ -521,6 +546,12 @@ def main() -> int:
         ap.error("--snippet is required unless --uninstall is used")
     if args.install_hook and args.scope == "user" and not args.home:
         ap.error("--home is required with --install-hook for --scope user")
+
+    if args.install_hook:
+        error = preflight_hook(args.scope, args.home, Path(args.target))
+        if error is not None:
+            print(f"[install_claude_instructions] ERROR: {error}", file=sys.stderr)
+            return 2
 
     rc = install_block(args.scope, args.home, args.target, args.snippet)
     if rc != 0:

@@ -20,11 +20,11 @@ are the supported hosts in this release** — `mpm-opencode/` and
 
 **→ [`MPM_AGENT_INTEGRATION_SNIPPETS.md`](./MPM_AGENT_INTEGRATION_SNIPPETS.md)**
 
-The top of that file carries the copy/paste block for the supported
-host (OpenCode) — with the exact wording to paste into the host's
-persistent instruction file (`~/.config/opencode/AGENTS.md`). The same
-content is what the host's installer writes; the installer is a
-convenience, not a requirement.
+The top of that file carries the copy/paste blocks for the supported
+hosts (OpenCode and Claude Code) — with the exact wording to paste into the
+host's persistent instruction file (`~/.config/opencode/AGENTS.md` or
+`~/.claude/CLAUDE.md`). The same content is what each host's installer
+writes; the installer is a convenience, not a requirement.
 
 For installation, the rest of this README explains the architecture;
 the actual procedural manual is [INSTALL.md](./INSTALL.md).
@@ -36,7 +36,7 @@ A bundle of per-agent installation assets:
 | Kind | Examples | Purpose |
 |---|---|---|
 | **Plugins / extensions** | `mpm-opencode/` | Native host extension code (TypeScript) |
-| **Behavioral-instruction installers** | `mpm-opencode/` | Snippet + Python installer that writes the MPM behavioral protocol into the host's persistent instruction file (`AGENTS.md`) |
+| **Behavioral-instruction installers** | `mpm-opencode/`, `mpm-claude-code/` | Snippet + installer that writes the MPM behavioral protocol into the host's persistent instruction file (`AGENTS.md`, `CLAUDE.md`) and (for Claude Code) the verified SessionStart hook |
 | **Host-independent libraries** | `lib/` | Code that belongs to no single host (the telemetry adapter) — retiring a host must not take it with it |
 | **Canonical protocol doc** | `mpm-agent-protocol.md` | Host-independent behavioral contract — the single source of truth that host adapters reference |
 
@@ -211,6 +211,7 @@ One-line entry points (full procedure in INSTALL.md):
 | Host | Install |
 |---|---|
 | **OpenCode** (supported) | `cd mpm-opencode && ./install.sh` — builds the payload, registers the plugin in `~/.config/opencode/opencode.jsonc`, and refreshes the AGENTS.md managed block |
+| **Claude Code** (supported) | `cd mpm-claude-code && ./install.sh` — installs the CLAUDE.md managed block, SessionStart hook, and settings.json hook entry |
 
 To remove the OpenCode MPM integration cleanly (without touching the
 MPM substrate):

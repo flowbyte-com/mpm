@@ -107,7 +107,8 @@ Notes:
   * --purge and --shred are mutually exclusive. Choose one.
   * --shred is best-effort only. SSD, CoW, snapshot, journaled and
     virtualised storage are NOT guaranteed to be physically erased.
-  * Host integrations (OpenCode) are NOT removed by this script. Use the
+  * Host integrations (OpenCode, Claude Code) are NOT removed by this
+    script. Use the
     corresponding adapter's uninstaller under agent_installation/mpm-*/ if
     you need to remove a host integration.
 USAGE

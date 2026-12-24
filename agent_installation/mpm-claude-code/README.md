@@ -8,10 +8,10 @@ server, registered by the operator (see below).
 ## What this adapter enforces
 
 1. **Explicit agent identity.** The hook reads `MPM_AGENT_ID` from the launch
-   environment (and optional `MPM_AGENT_PROJECT` / `MPM_AGENT_ADDRESS`). It
-   never infers an identity from the prompt, `CLAUDE_MODEL`, provider,
-   credentials, `CLAUDE_SESSION_ID`, working directory, git remote or host
-   lifecycle id.
+   environment (and optional `MPM_AGENT_PROJECT` / `MPM_AGENT_ADDRESS`
+   assertions, which must match the registered binding). It never infers an
+   identity from the prompt, `CLAUDE_MODEL`, provider, credentials,
+   `CLAUDE_SESSION_ID`, working directory, git remote or host lifecycle id.
 2. **Project binding.** In a Claude Code session, `CLAUDE_PROJECT_DIR` is
    passed to `mpm orientation resolve --project-dir <dir>`. That path uses
    only an operator-registered workspace binding (`mpm assignment
@@ -46,8 +46,11 @@ server, registered by the operator (see below).
   ```
 
 - An operator-registered workspace binding for each project directory where
-  Claude Code will run (see `mpm assignment bind-project --help`), or an
-  explicit `MPM_AGENT_PROJECT` when running outside a bound workspace.
+  Claude Code will run (see `mpm assignment bind-project --help`). The hook
+  always passes `CLAUDE_PROJECT_DIR` to `--project-dir` when set; an
+  unregistered directory refuses `unbound_workspace`. `MPM_AGENT_PROJECT` is
+  an optional assertion that must match the registered binding, not a
+  substitute for one (a mismatch refuses `conflicting_binding`).
 - The `mpm` MCP server registered for Claude Code. This adapter does not
   rewrite `~/.claude.json`; use the existing emitter:
 
@@ -111,10 +114,11 @@ MPM_AGENT_ID=bravo mpm orientation resolve --project-dir "$PWD" --json
 ```
 
 The first-turn wake is verified only when the injected block includes the
-orientation line (`ok` or typed refusal), active directive headlines and any
-read-failure report. If the block is absent or reports REFUSED/FAILED, the
-agent must call `read_wake_context` (and `read_directives` at bootstrap)
-explicitly and say orientation could not be confirmed.
+orientation line, active directive headlines and any read-failure report. If
+orientation is refused or the block is absent or unverified, the hook injects
+the fail-closed notice without wake content; the agent must call
+`read_wake_context` (and `read_directives` at bootstrap) explicitly and say
+orientation could not be confirmed.
 
 ## Uninstall
 

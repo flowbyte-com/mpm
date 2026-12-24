@@ -599,7 +599,7 @@ why pre-compute `next_run_at`) documented in [Specification: Agentic Cron](SPEC.
 > What an unsupported host lacks is the managed behavioural block and
 > host-native wake-context delivery.
 
-### 3a. OpenCode (the supported host)
+### 3a. OpenCode (supported host)
 
 See `agent_installation/INSTALL.md` § OpenCode for the authoritative
 walkthrough. The short form:

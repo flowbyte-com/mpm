@@ -348,8 +348,9 @@ contract, MCP registration, verification and uninstall procedure.
   `scripts/render_managed_blocks.py` with the `mcp__mpm__` tool namespace.
 - `~/.claude/hooks/mpm-session-start`: the SessionStart hook. It uses only
   explicit launch context (`MPM_AGENT_ID`, optional `MPM_AGENT_PROJECT` /
-  `MPM_AGENT_ADDRESS`) and the operator-registered workspace binding for
-  `CLAUDE_PROJECT_DIR`. It verifies explicit orientation and first-turn wake
+  `MPM_AGENT_ADDRESS` assertions that must match the registered binding) and
+  the operator-registered workspace binding for `CLAUDE_PROJECT_DIR`. It
+  verifies explicit orientation and first-turn wake
   delivery, and emits an explicit fail-closed notice (never empty context) if
   verification fails.
 - A `SessionStart` hook entry merged into `~/.claude/settings.json` while
@@ -372,10 +373,9 @@ test -x ~/.claude/hooks/mpm-session-start
 MPM_AGENT_ID=bravo mpm orientation resolve --project-dir "$PWD" --json
 ```
 
-If the SessionStart hook reports `MPM WAKE UNVERIFIED` or
-`MPM ORIENTATION NOT CONFIRMED`, recover through explicit
-`mpm call mpm_context --payload '{"action":"read_wake_context"}'` and
-`read_directives` calls and state plainly that orientation could not be
+If the SessionStart hook reports `MPM WAKE UNVERIFIED`, recover through
+explicit `mpm call mpm_context --payload '{"action":"read_wake_context"}'`
+and `read_directives` calls and state plainly that orientation could not be
 confirmed.
 
 ### Uninstall

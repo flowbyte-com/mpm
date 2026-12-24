@@ -235,6 +235,8 @@ class InstallerHookTests(unittest.TestCase):
         self.assertEqual(self.settings.read_text(encoding="utf-8"), broken)
         self.assertFalse(self.installed_hook.exists(),
                          "malformed settings must fail before the hook script is written")
+        self.assertFalse(self.target.exists(),
+                         "malformed settings must fail before CLAUDE.md is written")
 
     def test_hook_uninstall_removes_only_our_hook_and_preserves_other_hooks(self):
         self.settings.parent.mkdir(parents=True)
@@ -415,11 +417,14 @@ class HookTests(unittest.TestCase):
             },
             omit_env=("MPM_AGENT_ID", "MPM_AGENT_PROJECT", "MPM_AGENT_ADDRESS"),
         )
-        # Wake content is delivered with an explicit refusal warning, not as verified.
-        self.assertIn("MPM ORIENTATION NOT CONFIRMED", ctx)
-        self.assertIn("REFUSED missing_agent_context", ctx)
+        # Orientation refusal suppresses wake content and emits the
+        # fail-closed recovery notice instead.
+        self.assertIn("MPM WAKE UNVERIFIED", ctx)
+        self.assertIn("missing_agent_context", ctx)
         self.assertIn("read_wake_context", ctx)
         self.assertIn("read_directives", ctx)
+        self.assertNotIn("Continue the work.", ctx)
+        self.assertNotIn("**Orientation:**", ctx)
         orient, wake = entries
         self.assertNotIn("--agent", orient["argv"])
         for e in entries:
@@ -436,9 +441,11 @@ class HookTests(unittest.TestCase):
             wake=GOOD_WAKE,
             extra_env={"MPM_AGENT_ID": "bravo", "CLAUDE_PROJECT_DIR": str(self.project)},
         )
-        self.assertIn("MPM ORIENTATION NOT CONFIRMED", ctx)
+        self.assertIn("MPM WAKE UNVERIFIED", ctx)
         self.assertIn("unbound_workspace", ctx)
-        self.assertIn("NOT verified", ctx)
+        self.assertIn("fail closed", ctx)
+        self.assertNotIn("Continue the work.", ctx)
+        self.assertNotIn("**Orientation:**", ctx)
         orient, wake = entries
         self.assertIn("--project-dir", orient["argv"])
         # The wake call was not given the unverified binding.
@@ -487,6 +494,8 @@ class HookTests(unittest.TestCase):
             extra_env={"MPM_AGENT_ID": "", "CLAUDE_PROJECT_DIR": str(self.project)},
         )
         self.assertIn("invalid_agent_context", ctx)
+        self.assertIn("MPM WAKE UNVERIFIED", ctx)
+        self.assertNotIn("Continue the work.", ctx)
         orient, _ = entries
         self.assertIn("--agent", orient["argv"])
         self.assertEqual(orient["argv"][orient["argv"].index("--agent") + 1], "")

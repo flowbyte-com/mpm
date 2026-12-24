@@ -970,3 +970,35 @@ func adapterBootstrapped(adapterDir string) bool {
 	}
 	return false
 }
+
+// TestFindAdapterBackupsIncludesInitialBak pins both backup naming
+// shapes: Claude Code's first backup is `CLAUDE.md.bak` (no dot suffix),
+// later ones and OpenCode's are `.bak.<n>`.
+func TestFindAdapterBackupsIncludesInitialBak(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "CLAUDE.md")
+	for _, name := range []string{
+		"CLAUDE.md.bak",
+		"CLAUDE.md.bak.1",
+		"CLAUDE.md.bak.2",
+		"unrelated.txt",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := findAdapterBackups(target)
+	want := []string{
+		filepath.Join(dir, "CLAUDE.md.bak"),
+		filepath.Join(dir, "CLAUDE.md.bak.1"),
+		filepath.Join(dir, "CLAUDE.md.bak.2"),
+	}
+	if len(got) != len(want) {
+		t.Fatalf("backups = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("backups[%d] = %q, want %q (all: %v)", i, got[i], want[i], got)
+		}
+	}
+}

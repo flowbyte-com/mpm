@@ -89,12 +89,14 @@ Full contract: `~/.mpm/agent_installation/mpm-agent-protocol.md`.
 The `mpm-claude-code` SessionStart hook
 (`~/.claude/hooks/mpm-session-start`) verifies first-turn wake
 delivery before the model's first turn. It uses only explicit
-launch context: `MPM_AGENT_ID` (plus optional
-`MPM_AGENT_PROJECT` / `MPM_AGENT_ADDRESS`) and the
-operator-registered workspace binding for Claude Code's
-`CLAUDE_PROJECT_DIR`. It never infers a logical agent or project
-from the prompt, model, provider, session id, working directory,
-git remote or host lifecycle id.
+launch context: `MPM_AGENT_ID` (plus optional `MPM_AGENT_PROJECT`
+/ `MPM_AGENT_ADDRESS` assertions that must match the registered
+binding) and the operator-registered workspace binding for Claude
+Code's `CLAUDE_PROJECT_DIR` (passed as `--project-dir` when set;
+an unbound workspace or conflicting assertion is refused). It
+never infers a logical agent or project from the prompt, model,
+provider, session id, working directory, git remote or host
+lifecycle id.
 
 If orientation is refused or wake delivery cannot be verified,
 the hook injects an explicit fail-closed notice. Recover with
