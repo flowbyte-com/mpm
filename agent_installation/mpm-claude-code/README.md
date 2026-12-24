@@ -19,14 +19,18 @@ server, registered by the operator (see below).
    `unbound_workspace` and never falls back to cwd or a guessed project.
 3. **Verified first-turn wake.** Only after explicit orientation resolution
    succeeds, the hook calls `mpm call mpm_context` action `read_wake_context`
-   with `format=system-prompt`, validates that the response is structured wake
-   content (orientation line, active directive headlines), and injects it
-   through Claude Code's required `hookSpecificOutput.additionalContext` JSON
-   envelope. A refused orientation never reaches the consuming wake read, so
-   an unread handoff stays intact.
+   with `format=system-prompt` and `read_only=true` to preview structured wake
+   content without consuming the handoff. It validates that the wake
+   orientation line names exactly the resolved agent, project and address,
+   that active directive headlines are present, and that handoff content and
+   metadata agree. Only after those checks pass does it acknowledge the exact
+   returned `handoff_id` through `mpm call mpm_handoff` action `read` with
+   `mark_read=true`, then injects the content through Claude Code's required
+   `hookSpecificOutput.additionalContext` JSON envelope. A refused, mismatched,
+   incomplete or otherwise unverified wake never consumes an unread handoff.
 4. **Fail-closed authority.** When orientation is refused, the workspace is
    unbound, the identity is missing/invalid, the binary/workspace is absent,
-   or wake output is malformed/empty, the hook emits an explicit
+   or wake output is malformed/empty/inconsistent, the hook emits an explicit
    **MPM WAKE UNVERIFIED — fail closed** notice (never an empty context). The
    notice tells the agent to recover through explicit `read_wake_context` and
    `read_directives` calls and to state plainly that orientation could not be
@@ -115,12 +119,14 @@ PY
 MPM_AGENT_ID=bravo mpm orientation resolve --project-dir "$PWD" --json
 ```
 
-The first-turn wake is verified only when the injected block includes the
-orientation line, active directive headlines and any read-failure report. If
-orientation is refused or the block is absent or unverified, the hook injects
-the fail-closed notice without wake content; the agent must call
-`read_wake_context` (and `read_directives` at bootstrap) explicitly and say
-orientation could not be confirmed.
+The first-turn wake is verified only when the injected block includes an
+orientation line matching the resolved agent/project/address, active directive
+headlines and any read-failure report, with consistent handoff metadata. If
+orientation is refused, mismatched or otherwise unverified, the hook injects
+the fail-closed notice without wake content and leaves the unread handoff
+intact for explicit recovery; the agent must call `read_wake_context` (and
+`read_directives` at bootstrap) explicitly and say orientation could not be
+confirmed.
 
 ## Uninstall
 
@@ -138,7 +144,7 @@ the MCP registration separately with Claude Code's own CLI
 
 | File | Purpose |
 |---|---|
-| `templates/CLAUDE.md.snippet` | Generated managed-block template (rendered from `MPM_AGENT_INTEGRATION_SNIPPETS.md` with the `mcp__mpm__` namespace) |
+| `templates/CLAUDE.md.snippet` | Generated managed-block template (rendered from `MPM_AGENT_INTEGRATION_SNIPPETS.md` with the `mcp__mpm__` namespace on compact-native tools) |
 | `scripts/install_claude_instructions.py` | Idempotent managed-block + hook/settings installer |
 | `scripts/mpm-session-start` | SessionStart hook (explicit identity/binding verification, fail-closed fallback) |
 | `install.sh` | Operator entry point |

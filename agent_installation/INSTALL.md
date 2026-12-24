@@ -310,8 +310,10 @@ the **same** managed block as the copy/paste example at the top of
 Both paths converge on:
 
   - The exact text of the universal canonical managed block, with the
-    host's transport-namespace prefix applied (bare for OpenCode; `mcp__mpm__`
-    for Claude Code).
+    host's transport-namespace prefix applied to compact-native tools
+    (bare for OpenCode; `mcp__mpm__` for `mpm_memory`, `mpm_context` and
+    `mpm_help` on Claude Code; non-native destinations stay bare for the
+    `mpm call <tool> --payload ...` fallback).
   - The host-specific wrapper markers (`opencode-instructions` for OpenCode,
     `claude-code-instructions` for Claude Code).
 
@@ -345,14 +347,17 @@ contract, MCP registration, verification and uninstall procedure.
 
 - `~/.claude/CLAUDE.md` (or `<project>/CLAUDE.md` with `--scope project`):
   the managed behavioural block rendered by
-  `scripts/render_managed_blocks.py` with the `mcp__mpm__` tool namespace.
+  `scripts/render_managed_blocks.py` with the `mcp__mpm__` namespace on the
+  compact-native tools (`mpm_memory`, `mpm_context`, `mpm_help`; other tools
+  use bare canonical names with the `mpm call <tool> --payload ...` fallback).
 - `~/.claude/hooks/mpm-session-start`: the SessionStart hook. It uses only
   explicit launch context (`MPM_AGENT_ID`, optional `MPM_AGENT_PROJECT` /
   `MPM_AGENT_ADDRESS` assertions that must match the registered binding) and
   the operator-registered workspace binding for `CLAUDE_PROJECT_DIR`. It
-  verifies explicit orientation and first-turn wake
-  delivery, and emits an explicit fail-closed notice (never empty context) if
-  verification fails.
+  verifies explicit orientation, previews first-turn wake content read-only,
+  validates the wake orientation against the resolved binding, acknowledges
+  the exact validated handoff only after validation, and emits an explicit
+  fail-closed notice (never empty context) if verification fails.
 - A `SessionStart` hook entry merged into `~/.claude/settings.json` while
   preserving all unrelated settings and hooks.
 

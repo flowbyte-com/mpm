@@ -2799,6 +2799,15 @@ func handleReadReference(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, p 
 // delegated to internal.ReadWakeContext (single source of truth shared with
 // the Go MCP server).
 func handleReadWakeContext(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, params map[string]interface{}) (interface{}, error) {
+	readOnly := false
+	if rawReadOnly, present := params["read_only"]; present && rawReadOnly != nil {
+		b, ok := rawReadOnly.(bool)
+		if !ok {
+			return nil, mpminternal.NewPayloadShapeError(mpminternal.PayloadShapeType, "read_only",
+				fmt.Sprintf("read_only must be a boolean, got %T", rawReadOnly))
+		}
+		readOnly = b
+	}
 
 	// Alpha-4 W-001: compact projection. Returns a small id+summary
 	// struct so an agent that only needs to know "who am I, what was
@@ -2839,7 +2848,7 @@ func handleReadWakeContext(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, 
 			// Empty string is treated as omitted (matches the `format`
 			// validation pattern below; explicit empty ≠ invalid value).
 		case "compact":
-			return handleReadWakeContextCompact(dm)
+			return handleReadWakeContextCompact(dm, readOnly)
 		case "full":
 			// 2026-09-12 acceptance pass: callers that pre-date the
 			// W-001 compact-projection split still pass projection="full"
@@ -2874,6 +2883,21 @@ func handleReadWakeContext(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, 
 		case "":
 			// Explicit empty matches omission → fall through to JSON.
 		case "system-prompt":
+			if readOnly {
+				data, err := dm.GatherWakeContextReadOnly()
+				if err != nil {
+					return nil, fmt.Errorf("read wake context (system-prompt, read-only): %w", err)
+				}
+				envelope := map[string]interface{}{
+					"success": true,
+					"format":  "system-prompt",
+					"content": mpminternal.FormatWakeContext(data),
+				}
+				if data.LastHandoff != nil {
+					envelope["handoff_id"] = data.LastHandoff.ID
+				}
+				return envelope, nil
+			}
 			text, err := dm.ReadWakeContext()
 			if err != nil {
 				return nil, fmt.Errorf("read wake context (system-prompt): %w", err)
@@ -2885,9 +2909,15 @@ func handleReadWakeContext(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, 
 		}
 	}
 
-	data, err := dm.GatherWakeContext()
-	if err != nil {
-		return nil, fmt.Errorf("gather wake context: %w", err)
+	var data mpminternal.WakeContextData
+	var gatherErr error
+	if readOnly {
+		data, gatherErr = dm.GatherWakeContextReadOnly()
+	} else {
+		data, gatherErr = dm.GatherWakeContext()
+	}
+	if gatherErr != nil {
+		return nil, fmt.Errorf("gather wake context: %w", gatherErr)
 	}
 	// P2 fix: gatherWakeContext consumes the latest unread handoff (marks read).
 	// Subsequent calls would then return LastHandoff=nil, diverging from
@@ -3183,8 +3213,14 @@ type CompactWakeContext struct {
 // heavy part is serialization, not collection), then projects to the
 // compact shape. Errors propagate so the caller can fall back to the
 // full path if the substrate is degraded.
-func handleReadWakeContextCompact(dm mpminternal.CoreDB) (interface{}, error) {
-	data, err := dm.GatherWakeContext()
+func handleReadWakeContextCompact(dm mpminternal.CoreDB, readOnly bool) (interface{}, error) {
+	var data mpminternal.WakeContextData
+	var err error
+	if readOnly {
+		data, err = dm.GatherWakeContextReadOnly()
+	} else {
+		data, err = dm.GatherWakeContext()
+	}
 	if err != nil {
 		return nil, fmt.Errorf("gather wake context (compact): %w", err)
 	}

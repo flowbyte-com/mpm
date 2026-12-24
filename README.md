@@ -75,7 +75,10 @@ is what tells the agent how to behave with MPM across the session.
 The approved managed block is shown below. It is host-neutral — bare canonical
 tool names, no host-specific prefix. OpenCode and Claude Code are the supported
 hosts in this release; OpenCode renders this block unmodified, while Claude
-Code renders the same canonical block with its `mcp__mpm__` tool namespace from
+Code applies its `mcp__mpm__` namespace only to the compact-surface native
+tools (`mpm_memory`, `mpm_context`, `mpm_help`). Non-native destinations stay
+bare canonical names for the `mpm call <tool> --payload ...` fallback. The
+canonical source and renderer live in
 `agent_installation/MPM_AGENT_INTEGRATION_SNIPPETS.md`.
 
 <!-- BEGIN MPM-MANAGED README:managed-block -->

@@ -8067,7 +8067,7 @@ The CTE-updating-read pattern is atomic — concurrent callers see disjoint wake
 
 ### Wake open_works ordering
 
-`read_wake_context` surfaces at most five open work items ordered by `updated_at DESC` (created_at DESC as tiebreak): freshly created work and old-but-recently-touched work rank ahead of stale history, so a fresh agent sees current work instead of the five oldest items. Closed and cancelled work never appears, and neither does archived work (see §Work, "Status and visibility are separate filters"). Both JSON and system-prompt projections consume identical underlying data; the handoff block renders once (consuming read) unless you gather read-only.
+`read_wake_context` surfaces at most five open work items ordered by `updated_at DESC` (created_at DESC as tiebreak): freshly created work and old-but-recently-touched work rank ahead of stale history, so a fresh agent sees current work instead of the five oldest items. Closed and cancelled work never appears, and neither does archived work (see §Work, "Status and visibility are separate filters"). Both JSON and system-prompt projections consume identical underlying data; the handoff block renders once (consuming read) unless you gather read-only. `read_wake_context` accepts `params.read_only=true` for a non-consuming preview of that same snapshot; with `format="system-prompt"` the envelope also carries `handoff_id` for the exact handoff rendered, so a host hook can validate the wake content and then acknowledge that exact handoff.
 
 ### mpm_work response envelopes
 
