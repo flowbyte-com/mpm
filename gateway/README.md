@@ -448,8 +448,13 @@ never claimed from skipped checks.
 **Operator exposure step:** existing `permitted_operations` allowlists do not
 gain `omega_bash_run` automatically; after an approved installation the
 operator adds it, configures `remote_bash`, runs `mpm gateway doctor` and
-restarts the gateway. No live enablement, account, config or service change is
-performed by this source change.
+restarts the gateway. The privileged helper is installed as an enabled root
+systemd service whose `RuntimeDirectory`/`StateDirectory` recreate the
+root-owned `/run` helper directory (`0755`) after reboot and preserve durable
+history (`0700`); if it is not ready, gateway preflight fails closed with an
+actionable diagnostic, and `CONFIGURATION.md` carries the helper unit runbook.
+No live enablement, account, config or service change is performed by this
+source change.
 
 ## Durable Omega working-context continuity — issue #336 `[IMPLEMENTED]`
 

@@ -105,7 +105,13 @@ auto-retried.
   read it, and `history_dir` must not overlap `worker_helper`.
 - Execution requires an operator-provisioned privileged host-identity helper
   (`mpm-gateway _remote-bash-helper`) serving `remote_bash.worker_helper/helper.sock`.
-  `SO_PEERCRED` authenticates only the gateway-service transport; the helper
+  The operator runs it as an enabled root systemd service; the rendered unit's
+  `RuntimeDirectory`/`StateDirectory` recreate the root-owned volatile helper
+  directory (`0755`, cleared from tmpfs `/run` on reboot) and durable history
+  directory (`0700`) at boot. If the helper directory or socket is missing,
+  gateway preflight fails closed with an actionable diagnostic; nothing is
+  recreated or authorized automatically, and volatile state remains default
+  off after reboot. `SO_PEERCRED` authenticates only the gateway-service transport; the helper
   itself independently enforces root-owned operator enablement and mandatory
   private redacted history even for a same-UID peer outside normal gateway
   flow. It validates root ownership and safe modes/parents of its config,
