@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	mpminternal "github.com/flowbyte-com/mpm-core"
 )
 
 // ---------------------------------------------------------------------------
@@ -145,7 +147,7 @@ var ftsShadow = regexp.MustCompile(`_(fts|fts_config|fts_content|fts_data|fts_do
 // any table changes the digest.
 func digestDB(t *testing.T, dbPath string) string {
 	t.Helper()
-	dsn := fmt.Sprintf("file:%s?mode=ro", dbPath)
+	dsn := mpminternal.SqliteReadOnlyDSN(dbPath)
 	db, err := sql.Open("sqlite3", dsn)
 	if err != nil {
 		t.Fatalf("open db: %v", err)

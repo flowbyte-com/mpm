@@ -160,6 +160,26 @@ func SqliteWriteDSN(path string) string {
 // "one helper, one DSN strategy" invariant.
 func sqliteWriteDSN(path string) string { return SqliteWriteDSN(path) }
 
+// SqliteReadOnlyDSN builds an escaped SQLite URI filename that opens path
+// read-only.
+//
+// The file: prefix is load-bearing: mattn/go-sqlite3 strips query parameters
+// from a non-URI DSN and opens the database READWRITE|CREATE, silently
+// discarding mode=ro. Percent-escaping %, ? and # keeps those characters in
+// the path from terminating the URI path or starting a query/fragment.
+//
+// SQLite may still open or create WAL/SHM sidecars for a read-only URI; the
+// main database itself is opened read-only and rejects writes.
+func SqliteReadOnlyDSN(path string) string {
+	return "file:" + sqliteReadOnlyPathEscaper.Replace(path) + "?mode=ro"
+}
+
+var sqliteReadOnlyPathEscaper = strings.NewReplacer(
+	"%", "%25",
+	"?", "%3F",
+	"#", "%23",
+)
+
 // IsInMemoryDSN reports whether s is a SQLite in-memory DSN rather than a
 // filesystem path.
 //
@@ -368,7 +388,7 @@ type DatabaseManager struct {
 	// LogAudit on failure), and HealthCheckReadOnly refuses to run
 	// on a writable handle (it cannot guarantee the
 	// "this code path cannot write" property if the underlying
-	// connection is not ?mode=ro).
+	// connection is not opened with `file:...?mode=ro`).
 	//
 	// The default false is correct for every existing call site;
 	// the flag is only set by the new read-only constructor.
@@ -781,7 +801,8 @@ type ReadOnlyHealthCheck struct {
 // Refuses (with ErrHealthCheckNotReadOnly) when invoked on a
 // writable DatabaseManager. The contract is: the safety property
 // "this code path cannot write" depends on the underlying
-// connection being ?mode=ro. A writable handle cannot satisfy
+// connection being opened through `file:...?mode=ro`. A writable
+// handle cannot satisfy
 // that property because HealthCheckReadOnly has no way to prevent
 // the future caller from issuing writes through the same
 // connection.
@@ -1823,7 +1844,7 @@ func NewDatabaseManager(projectRoot string) (*DatabaseManager, error) {
 // the writable HealthCheck issues PRAGMA wal_checkpoint(TRUNCATE) and
 // LogAudit, and the read-only HealthCheckReadOnly can only guarantee
 // observational behaviour if the underlying connection is genuinely
-// ?mode=ro.
+// opened through a read-only `file:...?mode=ro` URI.
 //
 // Callers that hold a read-only handle must invoke HealthCheckReadOnly.
 // Callers that hold a writable handle must invoke HealthCheck. Cross-
@@ -1862,11 +1883,10 @@ var ErrReadOnlyDatabaseNotFound = fmt.Errorf(
 //
 //   - Refuses to call os.MkdirAll. A non-existent parent directory
 //     is an immediate ErrReadOnlyDatabaseNotFound.
-//   - Opens the SQLite handle with the URI `?mode=ro` ONLY — no
-//     journal-mode parameter is passed. The driver opens the
-//     database in read-only mode without issuing any mode-change
-//     PRAGMA. This is the contract verified by the F8 WAL/
-//     concurrency gate.
+//   - Opens the SQLite handle with an escaped `file:...?mode=ro` URI
+//     — no journal-mode parameter is passed. The main database is
+//     opened read-only without issuing any mode-change PRAGMA. This
+//     is the contract verified by the F8 WAL/concurrency gate.
 //   - Acquires the existing maintenance lock via
 //     AcquireSharedMaintenanceLockExistingOnly, NOT
 //     AcquireSharedMaintenanceLockAt. The doctor does not create
@@ -1990,12 +2010,11 @@ func NewDatabaseManagerReadOnly(projectRoot string) (*DatabaseManager, error) {
 		}
 	}
 
-	// Open the SQLite handle in read-only mode. The URI is
-	// `?mode=ro` only — no journal-mode parameter is passed. The
-	// driver opens the database in read-only mode without issuing
-	// any mode-change PRAGMA. This is the contract verified by the
-	// F8 WAL/concurrency gate.
-	dsn := dbPath + "?mode=ro"
+	// Open the SQLite handle read-only with an escaped file: URI carrying
+	// mode=ro. The file: prefix is required for SQLite to honor mode=ro;
+	// without it the driver discards the query and opens READWRITE|CREATE.
+	// No journal-mode parameter is passed, so no mode-change PRAGMA runs.
+	dsn := SqliteReadOnlyDSN(dbPath)
 	db, err := sql.Open("sqlite3", dsn)
 	if err != nil {
 		_ = ReleaseSharedMaintenanceLock(lockFD)
@@ -2017,9 +2036,9 @@ func NewDatabaseManagerReadOnly(projectRoot string) (*DatabaseManager, error) {
 	// are populated so the existing log-rotation hooks (which are
 	// no-ops on a read-only handle) see consistent paths.
 
-	// Read-only connections do not need a busy_timeout or any of
-	// the WAL/busy/foreign-key/synchronous PRAGMAs that the writable
-	// constructor issues. mattn/go-sqlite3's ?mode=ro honours
+	// Read-only connections do not need a busy_timeout or the
+	// WAL/busy/foreign-key/synchronous PRAGMAs that the writable
+	// constructor issues. SQLite's file:...?mode=ro URI honors
 	// read transactions natively; the kernel-level mmap + WAL
 	// reader path does not require busy_timeout. We leave the
 	// connection at driver defaults.
