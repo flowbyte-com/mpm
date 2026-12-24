@@ -1,0 +1,36 @@
+{
+  "host_label": "claude_code",
+  "description": "Claude Code CLAUDE.md managed-block and SessionStart hook installer",
+  "installer": "scripts/install_claude_instructions.py",
+  "installer_type": "python",
+  "args": [
+    "--scope", "user",
+    "--home", "~/",
+    "--target", "~/.claude/CLAUDE.md",
+    "--snippet", "@/templates/CLAUDE.md.snippet",
+    "--install-hook"
+  ],
+  "opt_in": false,
+  "reconcile_if": {
+    "any_of": [
+      {
+        "comment": "Existing managed block: CLAUDE.md already names MPM.",
+        "path": "~/.claude/CLAUDE.md",
+        "kind": "file",
+        "contains": ["MPM", "mpm-claude-code"]
+      },
+      {
+        "comment": "Existing SessionStart hook registration for the MPM hook.",
+        "path": "~/.claude/settings.json",
+        "kind": "file",
+        "contains": "mpm-session-start"
+      },
+      {
+        "comment": "Existing user-scope MCP server registration for MPM.",
+        "path": "~/.claude.json",
+        "kind": "file",
+        "json_key": "mcpServers.mpm"
+      }
+    ]
+  }
+}

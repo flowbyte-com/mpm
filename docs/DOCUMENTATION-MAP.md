@@ -21,7 +21,7 @@ delete any duplicate — two descriptions of one contract is how drift begins.
 | What MPM is, who it is for, how to start | [`README.md`](../README.md) | The managed block inside it is generated; never hand-edit |
 | Product behaviour, semantics, commands, architecture | [`docs/SPEC.md`](./SPEC.md) | The canonical contract. If a library entry disagrees about *current* behaviour, the spec wins |
 | Repository-working rules, invariants, build flags | [`AGENTS.md`](../AGENTS.md) | Loaded into every coding session |
-| Contributor safety boundaries | [`CLAUDE.md`](../CLAUDE.md) | Loaded by Claude Code. Distinct from the retired MPM Claude Code adapter |
+| Contributor safety boundaries | [`CLAUDE.md`](../CLAUDE.md) | Loaded by Claude Code. Distinct from the host adapter under `agent_installation/mpm-claude-code/` |
 | CLI conventions (output, help, exit codes, caps) | [`CLI_AGENT_RULES.md`](../CLI_AGENT_RULES.md) | Normative for any CLI change |
 | Tool semantics that are project-wide rather than per-tool | [`docs/library/tool-behavioral-contract.md`](library/tool-behavioral-contract.md) | Rules current; per-action tables historical |
 | How to install, verify, upgrade, uninstall | [`agent_installation/INSTALL.md`](../agent_installation/INSTALL.md) | Operator procedure |

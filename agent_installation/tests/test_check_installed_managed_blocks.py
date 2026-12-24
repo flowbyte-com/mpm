@@ -19,10 +19,9 @@ file present without a managed block: the managed behavioural block is
 a required part of a functional host integration, so a host that
 exposes MPM tools without the block is drifting, not healthy.
 
-OpenCode is the only supported host since the 2026-10-27 adapter
-removal, so this file exercises the whole verdict vocabulary against
-that one host — and pins that the retired hosts are no longer reported
-at all.
+OpenCode and Claude Code are the supported hosts, so this file
+exercises the whole verdict vocabulary against them — and pins that the
+retired hosts are no longer reported at all.
 """
 
 from __future__ import annotations
@@ -55,12 +54,20 @@ HOST_INSTALL_TARGETS: list[dict] = [
         "outer_begin": "<!-- BEGIN MPM-MANAGED SECTION:opencode-instructions -->",
         "outer_end": "<!-- END MPM-MANAGED SECTION:opencode-instructions -->",
     },
+    {
+        "host": "claude_code",
+        "adapter": "mpm-claude-code",
+        "filename": "CLAUDE.md",
+        "relative_to_home": ".claude/CLAUDE.md",
+        "outer_begin": "<!-- BEGIN MPM-MANAGED SECTION:claude-code-instructions -->",
+        "outer_end": "<!-- END MPM-MANAGED SECTION:claude-code-instructions -->",
+    },
 ]
 
 # The hosts this repository used to support and no longer does. The
 # diagnostic must not report them: a retired host is not "absent", it
 # is not MPM's business any more.
-RETIRED_HOSTS = ("claude_code", "pi", "hermes", "openclaw")
+RETIRED_HOSTS = ("pi", "hermes", "openclaw")
 
 
 def _load_render_module():
@@ -241,6 +248,21 @@ class Verdicts(_DiagnosticFixture):
         # there) and the diagnostic flags the structural problem.
         self.assertEqual(results["opencode"]["presence"], "present")
 
+    def test_claude_code_pass_when_block_byte_matches_canonical(self):
+        # A Claude Code integration with an MCP-transport tool prefix must
+        # have the MPM MCP server configured on the host; otherwise the
+        # diagnostic correctly reports the prefix as unreachable.
+        (self.tmpdir / ".claude.json").write_text(
+            json.dumps({"mcpServers": {"mpm": {"command": "mpm-mcp"}}}),
+            encoding="utf-8",
+        )
+        results = self._run_and_get({"claude_code": self._blocks["claude_code"]})
+        self.assertEqual(results["claude_code"]["verdict"], "PASS")
+
+    def test_claude_code_absent_on_fresh_home(self):
+        results = self._run_and_get({})
+        self.assertEqual(results["claude_code"]["verdict"], "ABSENT")
+
     # ---- Pass / Warn exit codes --------------------------------------
 
     def test_exit_code_zero_when_all_pass(self):
@@ -264,22 +286,25 @@ class Verdicts(_DiagnosticFixture):
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
-class OnlyOpenCodeIsReported(_DiagnosticFixture):
-    """The retired hosts must not appear in the diagnostic at all.
+class SupportedHostsAreReported(_DiagnosticFixture):
+    """Every supported host is reported; retired hosts must not appear.
 
     A retired host is not "absent" — it is not MPM's business any
     more. Reporting it would tell the operator to repair an
     integration MPM no longer supports.
     """
 
-    def test_only_opencode_is_reported(self):
-        self._run_and_get({"opencode": self._blocks["opencode"]})
+    def test_supported_hosts_are_reported(self):
+        self._run_and_get({
+            "opencode": self._blocks["opencode"],
+            "claude_code": self._blocks["claude_code"],
+        })
         proc = _run_script(self.tmpdir)
         results = json.loads(proc.stdout)
         hosts = sorted(r["host"] for r in results)
         self.assertEqual(
-            hosts, ["opencode"],
-            "the diagnostic must report exactly the shipped hosts",
+            hosts, ["claude_code", "opencode"],
+            "the diagnostic must report exactly the supported hosts",
         )
         for retired in RETIRED_HOSTS:
             self.assertNotIn(retired, hosts)

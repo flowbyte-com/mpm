@@ -397,11 +397,10 @@ class DocumentationAgreesWithSource(unittest.TestCase):
         # The OpenCode-scoped view of the canonical install document.
         cls.install_doc_opencode = _section(cls.install_doc, "OpenCode")
 
-    def test_only_opencode_is_marked_supported(self) -> None:
-        # The release supports one host. The bundle README's "Supported
-        # hosts" table is the place that claim is made, so it is the place
-        # that must be unambiguous: exactly one row may claim support, and
-        # it must be OpenCode.
+    def test_supported_hosts_are_marked_supported(self) -> None:
+        # The bundle README's "Supported hosts" table is the place the
+        # supported-host claim is made, so it is the place that must be
+        # unambiguous: exactly OpenCode and Claude Code may claim support.
         section = _section(self.bundle_readme, "Supported hosts")
         rows = [line for line in section.splitlines() if line.startswith("|")]
         # skip the header and the separator row
@@ -419,8 +418,8 @@ class DocumentationAgreesWithSource(unittest.TestCase):
                 supported.append(host)
         self.assertEqual(
             supported,
-            ["OpenCode"],
-            f"exactly one host may be marked supported; found {supported}",
+            ["OpenCode", "Claude Code"],
+            f"the supported hosts must be OpenCode and Claude Code; found {supported}",
         )
 
     def test_bundle_readme_entry_point_is_the_installer(self) -> None:

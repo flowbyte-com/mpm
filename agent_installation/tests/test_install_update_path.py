@@ -3,7 +3,7 @@ test_install_update_path.py — End-to-end regression for the
 git-pull-then-update-path contract.
 
 Demonstrates:
-    stale installed managed block (OpenCode — the only supported host)
+    stale installed managed blocks (OpenCode and Claude Code — supported hosts)
         ↓
     ./install.sh --reconcile  (the documented update entry point)
         ↓
@@ -20,6 +20,7 @@ target a sandbox under tmp_path.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -47,12 +48,21 @@ import block_provenance  # noqa: E402
 # installer to detect the existing block and replace it in-place.
 HOST_TARGETS = {
     "opencode":    ".config/opencode/AGENTS.md",
+    "claude_code": ".claude/CLAUDE.md",
 }
 HOST_MARKERS = {
     "opencode":    (
         "<!-- BEGIN MPM-MANAGED SECTION:opencode-instructions -->",
         "<!-- END MPM-MANAGED SECTION:opencode-instructions -->",
     ),
+    "claude_code": (
+        "<!-- BEGIN MPM-MANAGED SECTION:claude-code-instructions -->",
+        "<!-- END MPM-MANAGED SECTION:claude-code-instructions -->",
+    ),
+}
+HOST_ADAPTERS = {
+    "opencode": "mpm-opencode",
+    "claude_code": "mpm-claude-code",
 }
 
 # The install targets of the hosts that were retired on 2026-10-27.
@@ -61,7 +71,6 @@ HOST_MARKERS = {
 # remove, rewrite or disable an integration that is already installed
 # on the machine.
 RETIRED_HOST_TARGETS = (
-    ".claude/CLAUDE.md",
     ".pi/agent/AGENTS.md",
     ".openclaw/workspace/SOUL.md",
 )
@@ -162,10 +171,18 @@ class UpdatePathRegression(unittest.TestCase):
         self.env = os.environ.copy()
         self.env["HOME"] = str(self.home)
 
-        # Seed a stale installed file for the one host with a
-        # persistent managed block.
-        for host in ("opencode",):
+        # Seed a stale installed file for each supported host.
+        for host in HOST_TARGETS:
             _make_stale_target(host, self.home)
+
+        # Claude Code's managed block uses the MCP tool namespace
+        # (`mcp__mpm__`); model a supported integration whose MPM MCP
+        # server is already registered so the diagnostic can verify the
+        # block rather than flagging an unreachable namespace.
+        (self.home / ".claude.json").write_text(
+            json.dumps({"mcpServers": {"mpm": {"command": "mpm-mcp"}}}),
+            encoding="utf-8",
+        )
 
         # Seed a pre-existing file for each RETIRED host. It must
         # survive the reconcile pass byte-for-byte.
@@ -211,7 +228,7 @@ class UpdatePathRegression(unittest.TestCase):
                 installed,
                 f"{host}: no managed section in installed file",
             )
-            canonical = _canonical_block_for("mpm-opencode")
+            canonical = _canonical_block_for(HOST_ADAPTERS[host])
             # The installed block carries the build provenance of the
             # run that installed it — a per-install fact about the
             # build, not part of the behavioural contract. The canonical
@@ -375,7 +392,7 @@ class UpdatePathRegression(unittest.TestCase):
         payload = _json.loads(proc.stdout)
         by_host = {row["host"]: row for row in payload}
 
-        for host in ("opencode",):
+        for host in ("opencode", "claude_code"):
             self.assertEqual(
                 by_host[host]["verdict"], "PASS",
                 f"{host}: diagnostic verdict after reconcile is "
@@ -386,7 +403,7 @@ class UpdatePathRegression(unittest.TestCase):
 
         # A retired host is not MPM's business any more: the diagnostic
         # must not report it at all (neither ABSENT nor WARN).
-        for retired in ("claude_code", "pi", "openclaw"):
+        for retired in ("pi", "openclaw"):
             self.assertNotIn(
                 retired, by_host,
                 f"the diagnostic still reports the retired host {retired!r}",

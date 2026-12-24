@@ -1,13 +1,13 @@
 # MPM Agent Protocol — Host-Independent Canonical Reference
 
 > **Status:** canonical. This document is the **single source of truth** for
-> the MPM behavioral contract. The OpenCode adapter (the `AGENTS.md` managed
-> block, rendered from
+> the MPM behavioral contract. The OpenCode and Claude Code adapters (the
+> `AGENTS.md` / `CLAUDE.md` managed blocks, rendered from
 > [`MPM_AGENT_INTEGRATION_SNIPPETS.md`](./MPM_AGENT_INTEGRATION_SNIPPETS.md))
-> is **derived** from this file and MUST NOT diverge from it on the
+> are **derived** from this file and MUST NOT diverge from it on the
 > principles below.
 >
-> **OpenCode is the only supported host in this release.** The Claude Code,
+> **OpenCode and Claude Code are the supported hosts in this release.** The
 > Pi, Hermes and OpenClaw adapters were retired on 2026-10-27 and their
 > directories are gone. The principles in this file are host-independent and
 > remain the correct contract for any host that speaks MPM's machine

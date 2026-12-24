@@ -7,12 +7,11 @@ snippet. The drift class this guards against: any single layer drifts
 out of sync with the others, so a host plugin ends up teaching agents a
 stale or incomplete subset of the MPM surface.
 
-OpenCode is the only supported host since the 2026-10-27 adapter
-removal, so the "every adapter honours the same managed-block contract"
-shape this file used to carry over four adapters is now a
-single-adapter assertion. The host-independent halves — the canonical
-protocol contract, the tool-reference stability contract, and the
-no-duplicate-managed-section contract — are unchanged.
+OpenCode and Claude Code are the supported hosts, so the "every adapter
+honours the same managed-block contract" shape now covers both shipped
+adapters. The host-independent halves — the canonical protocol contract,
+the tool-reference stability contract, and the no-duplicate-managed-
+section contract — are unchanged.
 
 Layer model (post-2026-09-04 canonical-snippets refactor):
 
@@ -78,10 +77,9 @@ Installer contract pinned:
     the templates were updated, because the installer refused to refresh).
 
 Retired adapters:
-  - The Claude Code, Pi, Hermes and OpenClaw adapters were retired on
-    2026-10-27. Their absence from the `render_managed_blocks.py`
-    ADAPTERS list is covered in
-    `test_render_managed_blocks.py::AdapterExclusion`.
+  - The Pi, Hermes and OpenClaw adapters were retired on 2026-10-27.
+    Their absence from the `render_managed_blocks.py` ADAPTERS list is
+    covered in `test_render_managed_blocks.py::AdapterExclusion`.
 
 See MPM cross-adapter integrity audit, 2026-09-04.
 """
@@ -143,6 +141,7 @@ _PERSIST_FAMILIES = ("memory", "decisions", "lessons", "topics", "references")
 # `install_claude_instructions.py` vs `install_agents_instructions.py`).
 _INSTALLERS = {
     "mpm-opencode":         AGENT_INSTALLATION / "mpm-opencode/scripts/install_agents_instructions.py",
+    "mpm-claude-code":      AGENT_INSTALLATION / "mpm-claude-code/scripts/install_claude_instructions.py",
 }
 
 # Per-host extra CLI args for the installer. Each adapter's installer
@@ -150,6 +149,7 @@ _INSTALLERS = {
 # test-only concern (the render script does not invoke installers).
 _EXTRA_INSTALL_ARGS = {
     "mpm-opencode":        ["--scope", "user"],
+    "mpm-claude-code":     ["--scope", "user"],
 }
 
 # Outer markers the installer actually emits in the target file. These
@@ -163,6 +163,10 @@ _INSTALL_OUTER_MARKERS = {
     "mpm-opencode": (
         "<!-- BEGIN MPM-MANAGED SECTION:opencode-instructions -->",
         "<!-- END MPM-MANAGED SECTION:opencode-instructions -->",
+    ),
+    "mpm-claude-code": (
+        "<!-- BEGIN MPM-MANAGED SECTION:claude-code-instructions -->",
+        "<!-- END MPM-MANAGED SECTION:claude-code-instructions -->",
     ),
 }
 
@@ -566,6 +570,9 @@ class InstallerContentAwareRefresh(unittest.TestCase):
     def test_opencode_installer_is_content_aware(self):
         self._assert_content_aware(ADAPTERS["mpm-opencode"]["installer"])
 
+    def test_claude_code_installer_is_content_aware(self):
+        self._assert_content_aware(ADAPTERS["mpm-claude-code"]["installer"])
+
 
 # --- adapter test case classes (built dynamically) -------------------------
 
@@ -574,6 +581,12 @@ class Test_OpenCode(AdapterContractMixin, unittest.TestCase):
     snippet_path = ADAPTERS["mpm-opencode"]["snippet"]
     tool_prefix = ADAPTERS["mpm-opencode"]["tool_prefix"]
     persist_families = ADAPTERS["mpm-opencode"]["persist_families"]
+
+
+class Test_ClaudeCode(AdapterContractMixin, unittest.TestCase):
+    snippet_path = ADAPTERS["mpm-claude-code"]["snippet"]
+    tool_prefix = ADAPTERS["mpm-claude-code"]["tool_prefix"]
+    persist_families = ADAPTERS["mpm-claude-code"]["persist_families"]
 
 
 class ToolReferenceStabilityContract(unittest.TestCase):

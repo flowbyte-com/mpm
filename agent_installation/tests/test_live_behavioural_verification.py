@@ -187,9 +187,10 @@ AGENT_INSTALLATION = Path(__file__).resolve().parent.parent
 OPENCODE_SNIPPET = AGENT_INSTALLATION / "mpm-opencode" / "templates" / "AGENTS.md.snippet"
 
 
-# OpenCode is the only supported host since the 2026-10-27 adapter
-# removal, so these are the only surfaces under audit. A retired
-# host's installed file is not MPM's business any more.
+# OpenCode and Claude Code are the supported hosts; their rendered
+# snippets (and an existing OpenCode installed file) are the surfaces
+# under audit. A retired host's installed file is not MPM's business
+# any more.
 SURFACES = [
     ("opencode-installed", OPENCODE_INSTALLED),
     ("opencode-snippet", OPENCODE_SNIPPET),

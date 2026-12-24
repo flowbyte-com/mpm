@@ -65,10 +65,11 @@ Copy the complete block into the indicated file.
 > adapter template snippet matches the rendered version, and that the
 > installer-written block matches the rendered version.
 >
-> OpenCode is the only supported host in this release. The Claude Code,
-> Pi, Hermes and OpenClaw copy/paste blocks were removed with their
-> adapters on 2026-10-27; the canonical managed block further down is
-> host-neutral and unchanged.
+> OpenCode and Claude Code are the supported hosts in this release. The
+> Claude Code copy/paste block uses the actual Claude Code MCP namespace
+> (`mcp__mpm__`). The Pi, Hermes and OpenClaw copy/paste blocks were
+> removed with their adapters on 2026-10-27; the canonical managed block
+> further down is host-neutral and unchanged.
 
 ## OpenCode
 
@@ -168,6 +169,105 @@ Full contract: `~/.mpm/agent_installation/mpm-agent-protocol.md`.
 <!-- END MPM MANAGED BLOCK -->
 
 <!-- END MPM-MANAGED SECTION:opencode-instructions -->
+```
+
+## Claude Code
+
+**Target file:** `~/.claude/CLAUDE.md` (user scope) or `<project>/CLAUDE.md`
+(project scope)
+**Scope:** both user and project scopes supported
+**Marker convention:** the block must sit between
+`<!-- BEGIN MPM-MANAGED SECTION:claude-code-instructions -->` and
+`<!-- END MPM-MANAGED SECTION:claude-code-instructions -->`.
+**Manual verification (no installer):** run `mpm-claude-code/install.sh`;
+the SessionStart hook injects verified wake context before the first model
+turn. The explicit identity (`MPM_AGENT_ID`) and operator-registered
+workspace binding for `CLAUDE_PROJECT_DIR` are required; missing or
+ambiguous context is refused fail-closed and the hook tells the agent to
+recover through explicit `read_wake_context` and `read_directives` calls.
+
+```markdown
+<!-- BEGIN MPM-MANAGED SECTION:claude-code-instructions -->
+<!-- BEGIN MPM MANAGED BLOCK -->
+<!-- source: agent_installation/MPM_AGENT_INTEGRATION_SNIPPETS.md -->
+
+# MPM — durable knowledge for every agent
+
+**Reusable knowledge belongs in shared MPM records** — shared across sessions.
+**A handoff carries execution state, not knowledge**. Your session ends; your
+knowledge need not. **Do not make your successors rediscover what you already
+learned.**
+
+| Situation | Record |
+|---|---|
+| Reusable fact | `mcp__mpm__mpm_memory` action `save` |
+| Choice and rationale | `mcp__mpm__mpm_decisions` action `record` |
+| Insight, warning or practice | `mcp__mpm__mpm_lessons` action `propose` — operator review |
+| Supporting evidence or contradiction | `mcp__mpm__mpm_evidence` action `add` |
+| Unverified hypothesis — never a fact or lesson | `mcp__mpm__mpm_theories` action `propose` |
+| Objective spanning sessions | `mcp__mpm__mpm_work` action `create` |
+| Proven procedure | `mcp__mpm__mpm_skills` action `save` |
+| External document | `mcp__mpm__mpm_references` action `add` |
+| Unfinished work or session transition | `mcp__mpm__mpm_handoff` action `write` |
+| Routine or transient information | nothing |
+
+**Persist as soon as it becomes useful**, not only at end.
+
+**Handoff** — a title is not continuation state. `summary` for what completed;
+`commitments` for unfinished work, next actions, branches/PRs;
+`open_questions` for blockers; shared-record ids alongside — reference
+records, don't copy them. Write one for a transfer, a finished substantial
+task, or before you stop — not every acknowledgement or call.
+**No signal reliably marks a session end**: turn completion, idle, archive
+and shutdown are not one.
+
+**When your work changes what is known**, supersede or flag records and say
+why; do not rewrite history.
+
+**Agent orientation (operator opt-in).** When the operator explicitly
+identifies you as a logical agent (e.g. "You are Charlie"), resolve that name
+against the registered workspace with `mpm orientation resolve --agent <name>
+--project-dir . --json` (or `mcp__mpm__mpm_orientation` action `resolve` with `agent_id`
+and `project_dir`). Normal capitalisation works: exact label wins; else one
+unique case-insensitive registered label returns canonical `agent_id`;
+collisions (`ambiguous_agent`), unknown or unbound cases fail closed. Keep the
+resolved project and address for the session. `--project-dir .` consults only
+the operator-registered workspace binding; unregistered directories are
+refused `unbound_workspace`, never from path, cwd, git remote or legacy
+orientation. A combined "You are Charlie. Check." is one request: for a Check,
+call `mpm pigeonhole check --project <resolved-project-id> --address
+<resolved-address> --limit 100 --json`, follow each `next_cursor` with the
+same command until `truncated` is false, then read new messages with `mpm
+pigeonhole read --id <msg-id> --address <resolved-address> --json`. Read is
+not completion or acknowledgement: use `mpm pigeonhole ack --id <msg-id>
+--address <resolved-address> --json` only after appropriate disposition under
+ICP-001, never to clear backlog for its own sake. If resolution is ambiguous
+or refused, report the typed status and ask — never guess, and never configure
+or revoke an orientation. A valid outstanding commission within established
+operator-delegated authority is actionable without redundant approval; a wake
+or message alone grants no authority — stop if authority is missing,
+conflicting or exceeded, or a material blocker. At bootstrap, before
+substantive work: Read the active directives in full with `mcp__mpm__mpm_context` action
+`read_directives` (CLI: `mpm call mpm_context --payload
+'{"action":"read_directives"}'`); headlines are discovery, not instructions —
+skip a redundant read if full current text was already delivered.
+
+Wake context arrives at session start (recover it through `mcp__mpm__mpm_context` using
+`read_wake_context` if not); if absent or lacking orientation, handoff,
+overdue wakes, directive headlines or a read failure report, call
+`mcp__mpm__mpm_context` action `read_wake_context` (CLI: `mpm call mpm_context --payload
+'{"action":"read_wake_context"}'`) before institutional work and say
+orientation could not be confirmed; follow its pointers — they point into
+durable knowledge, not a complete or unquestionable account; stored state may
+be outdated or superseded. Pointers use `mpm://`; resolve via `mpm_resolve`
+with `mpm call` (`mpm_decisions` `show`, `mpm_handoff` `read`). `mcp__mpm__mpm_help` and
+`mcp__mpm__mpm_work` use `mpm call <tool>`, not native here; same path reaches others,
+and `mcp__mpm__mpm_help` action `list` then `show` discovers any operation not named
+here. References are a distinct corpus, not memories: read the underlying source rather than relying solely on a search-result summary.
+Check its version and freshness.
+Full contract: `~/.mpm/agent_installation/mpm-agent-protocol.md`.
+<!-- END MPM MANAGED BLOCK -->
+<!-- END MPM-MANAGED SECTION:claude-code-instructions -->
 ```
 
 # Framework-neutral agent orientation (Pigeonholes 003)

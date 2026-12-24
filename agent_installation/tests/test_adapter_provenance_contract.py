@@ -25,11 +25,10 @@ Canonical framework identifiers (mirrored from
 internal/core/activity_classifier.go::knownAgentFrameworks):
   claude-code, openclaw, opencode, pi, hermes
 
-OpenCode is the only supported host since the 2026-10-27 adapter
-removal, so the adapter table below has one entry. The substrate's
-known framework set is NOT narrowed with it: those identifiers are
-historical provenance in the audit trail, and an operator's existing
-rows keep their values.
+OpenCode and Claude Code are the supported hosts, so the adapter table
+below has one entry per host. The substrate's known framework set is NOT
+narrowed with it: those identifiers are historical provenance in the
+audit trail, and an operator's existing rows keep their values.
 
 Per-adapter contract: the canonical identifier must appear at least
 once in the rendered instruction surface for that host, AND the
@@ -81,6 +80,19 @@ ADAPTERS = [
         "source_must_declare": [
             r"MPM_PROVENANCE_FRAMEWORK.{0,40}\bopencode\b",
             r"MPM_FRAMEWORK.{0,40}\bopencode\b",
+        ],
+    },
+    {
+        "host_dir": "mpm-claude-code",
+        "canonical": "claude-code",
+        "rendered_pattern": r"mpm-claude-code",
+        "expected_in_rendered": [
+            r"MPM_PROVENANCE_FRAMEWORK[^\n]*\bclaude-code\b",
+            r"MPM_FRAMEWORK[^\n]*\bclaude-code\b",
+        ],
+        "source_must_declare": [
+            r"MPM_PROVENANCE_FRAMEWORK.{0,40}\bclaude-code\b",
+            r"MPM_FRAMEWORK.{0,40}\bclaude-code\b",
         ],
     },
 ]
@@ -323,6 +335,7 @@ class AdapterProvenanceContract(unittest.TestCase):
         # mistakes would be caught.
         propagated = {
             "mpm-opencode": True,
+            "mpm-claude-code": True,
         }
         workspaces = self._adapter_workspace()
         offenders: list[str] = []

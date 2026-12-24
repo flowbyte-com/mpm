@@ -674,6 +674,75 @@ class TestSharedAdapterModulesAreStaged(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# Staged adapter runtime: hook script + install.sh must survive provisioning
+# ---------------------------------------------------------------------------
+
+
+class TestStagedClaudeCodeAdapterRuntime(unittest.TestCase):
+    """A provisioned runtime must be able to install and reconcile the
+    Claude Code adapter, not just render its managed block.
+
+    Regression for PR #362 review finding 1: discovery staged only
+    reconcile.json, templates/*.snippet and scripts/*.py, omitting the
+    SessionStart hook script and install.sh. The staged installer then
+    failed with `hook source missing` and `./install.sh` did not exist.
+    """
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.mkdtemp(prefix="mpm-staged-claude-")
+        self.addCleanup(shutil.rmtree, self._tmp, True)
+        self.base = Path(self._tmp)
+        self.runtime = self.base / "bundle"
+        self.home = self.base / "home"
+        self.home.mkdir()
+        r = run_reconciler(REPO_ROOT, self.runtime, "--groups", "host-assets")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def _adapter(self) -> Path:
+        return self.runtime / "agent_installation" / "mpm-claude-code"
+
+    def test_hook_script_and_install_entry_point_are_staged(self):
+        hook = self._adapter() / "scripts" / "mpm-session-start"
+        installer = self._adapter() / "install.sh"
+        self.assertTrue(hook.is_file(), "SessionStart hook was not staged")
+        self.assertTrue(installer.is_file(), "adapter install.sh was not staged")
+        self.assertTrue(os.access(installer, os.X_OK), "staged install.sh is not executable")
+        self.assertTrue(os.access(hook, os.X_OK), "staged hook is not executable")
+
+    def test_staged_install_sh_installs_block_and_hook(self):
+        installer = self._adapter() / "install.sh"
+        env = {**os.environ, "HOME": str(self.home)}
+        proc = subprocess.run(
+            [str(installer)], capture_output=True, text=True, env=env, timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        claude_dir = self.home / ".claude"
+        self.assertTrue((claude_dir / "CLAUDE.md").is_file())
+        self.assertTrue((claude_dir / "hooks" / "mpm-session-start").is_file())
+        self.assertTrue((claude_dir / "settings.json").is_file())
+
+    def test_staged_reconcile_of_existing_integration_succeeds(self):
+        env = {**os.environ, "HOME": str(self.home)}
+        install = subprocess.run(
+            [str(self._adapter() / "install.sh")],
+            capture_output=True, text=True, env=env, timeout=60,
+        )
+        self.assertEqual(install.returncode, 0, install.stderr)
+
+        reconcile_script = (
+            self.runtime / "agent_installation" / "scripts" / "reconcile_managed_blocks.py"
+        )
+        proc = subprocess.run(
+            [sys.executable, str(reconcile_script), "--home", str(self.home)],
+            capture_output=True, text=True, env=env, timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("claude_code: invoking", proc.stdout)
+        self.assertNotIn("FAIL", proc.stdout)
+        self.assertNotIn("hook source missing", proc.stderr)
+
+
+# ---------------------------------------------------------------------------
 # Project .mcp.json wiring
 # ---------------------------------------------------------------------------
 

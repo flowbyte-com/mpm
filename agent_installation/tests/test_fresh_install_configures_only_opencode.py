@@ -70,8 +70,10 @@ import block_provenance  # noqa: E402
 OPENCODE_ADAPTER = "mpm-opencode"
 OPENCODE_TARGET = Path(".config") / "opencode" / "AGENTS.md"
 
-# The install targets of the hosts that were retired on 2026-10-27.
-# None of them may be created by a fresh install.
+# Install targets that must NOT be created by a fresh install:
+#   * the retired hosts (Pi, Hermes, OpenClaw) are never configured again;
+#   * Claude Code is supported but its adapter is gated by `reconcile_if`
+#     on an existing MPM integration, so a fresh home never opts it in.
 RETIRED_HOST_TARGETS = (
     Path(".claude") / "CLAUDE.md",
     Path(".pi") / "agent" / "AGENTS.md",
@@ -79,7 +81,7 @@ RETIRED_HOST_TARGETS = (
     Path(".hermes.md"),
 )
 
-# The directories a retired host would have needed. Their ABSENCE is a
+# The directories those hosts would have needed. Their ABSENCE is a
 # stronger statement than the absence of the target file: an installer
 # that created the directory and then failed would have left the
 # directory behind.

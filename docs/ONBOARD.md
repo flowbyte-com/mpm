@@ -440,8 +440,8 @@ The example shows the drifted case, because it is the one that produces
 a row in both sections. The other two states render as a single host
 row: a host whose managed section is present and current is `✓`, and a
 host MPM has not been wired into is `○` with a `skipped:` line naming
-it. The report renders one row per host — OpenCode is the only supported
-host in this release.
+it. The report renders one row per host — OpenCode and Claude Code are the
+supported hosts in this release.
 
 `--json` mirrors this with `success`, `models`, `hosts`, `attention`,
 `skipped` keys, reusing doctor's `{"success": true, ...}` convention and

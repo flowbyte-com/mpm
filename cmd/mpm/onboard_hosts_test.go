@@ -10,14 +10,14 @@ package main
 //
 // HOST SCOPE
 //
-// OpenCode is the only supported host since the 2026-10-27 OpenCode-only
-// adapter removal. Two consequences run through this file:
+// OpenCode and Claude Code are the supported hosts. Two consequences run
+// through this file:
 //
-//   - Where a test names a REAL host, it names "opencode". The retired
-//     hosts (claude_code, pi, hermes, openclaw) are not hosts any more:
-//     `mpm onboard --hosts install pi` is now an unknown-target refusal,
-//     and the refusal must say so rather than invite the operator to
-//     try one.
+//   - Where a test names a REAL host, it names a supported host
+//     ("opencode" or "claude_code"). The retired hosts (pi, hermes,
+//     openclaw) are not hosts any more: `mpm onboard --hosts install pi`
+//     is now an unknown-target refusal, and the refusal must say so
+//     rather than invite the operator to try one.
 //
 //   - Where a test needs SEVERAL hosts to exercise a rule, it uses
 //     NEUTRAL SYNTHETIC LABELS ("host-current", "host-absent",
@@ -85,7 +85,7 @@ func TestOnboardParserRefusesUnknownTarget(t *testing.T) {
 	// A retired host is not a target. The refusal lists the KNOWN targets
 	// and nothing else: a retired name in that list would send the
 	// operator back to a host MPM no longer supports.
-	for _, retired := range []string{"claude_code", "pi", "hermes", "openclaw"} {
+	for _, retired := range []string{"pi", "hermes", "openclaw"} {
 		if strings.Contains(err.Error(), retired) {
 			t.Errorf("refusal still lists the retired host %q: %q", retired, err)
 		}
@@ -969,4 +969,36 @@ func adapterBootstrapped(adapterDir string) bool {
 		}
 	}
 	return false
+}
+
+// TestFindAdapterBackupsIncludesInitialBak pins both backup naming
+// shapes: Claude Code's first backup is `CLAUDE.md.bak` (no dot suffix),
+// later ones and OpenCode's are `.bak.<n>`.
+func TestFindAdapterBackupsIncludesInitialBak(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "CLAUDE.md")
+	for _, name := range []string{
+		"CLAUDE.md.bak",
+		"CLAUDE.md.bak.1",
+		"CLAUDE.md.bak.2",
+		"unrelated.txt",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := findAdapterBackups(target)
+	want := []string{
+		filepath.Join(dir, "CLAUDE.md.bak"),
+		filepath.Join(dir, "CLAUDE.md.bak.1"),
+		filepath.Join(dir, "CLAUDE.md.bak.2"),
+	}
+	if len(got) != len(want) {
+		t.Fatalf("backups = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("backups[%d] = %q, want %q (all: %v)", i, got[i], want[i], got)
+		}
+	}
 }

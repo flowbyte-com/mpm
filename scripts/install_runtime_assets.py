@@ -211,6 +211,13 @@ AGENT_PROTOCOL_DOCS = [
 # existence checks, and then fails while rendering — reported as
 # "inspector failed: exit status 2" rather than as a missing asset, which
 # is a materially worse diagnostic than a clean absence.
+#
+# Per-adapter install.sh entry points and every regular file under
+# scripts/ are likewise discovered by scan. They are runtime files, not
+# tests: reconcile invokes the installer with --install-hook, which reads
+# the hook script from the adapter's scripts/ directory, and operators /
+# `mpm onboard --hosts install` invoke the adapter's install.sh directly.
+# Staging only scripts/*.py left both missing in a provisioned runtime.
 
 # Runtime directories are created 0755 and definition files 0644: owned
 # by the installing user and freely editable, because the operator is
@@ -219,8 +226,24 @@ AGENT_PROTOCOL_DOCS = [
 # internal/core/config/umask.go:50 — mode/ and persona/ are operator
 # config, and config/fileperms.go:22-25 explicitly excludes them from
 # the 0700/0600 sensitive-state tightening).
+#
+# Executable source assets (adapter install.sh entry points, the Claude
+# Code SessionStart hook) keep 0755 when provisioned: losing the bit
+# makes the documented `cd .../mpm-claude-code && ./install.sh` fail in a
+# provisioned runtime.
 DIR_MODE = 0o755
 FILE_MODE = 0o644
+EXEC_MODE = 0o755
+
+
+def asset_mode(src: Path) -> int:
+    """Destination mode for a provisioned asset: preserve owner-exec."""
+    try:
+        if src.stat().st_mode & 0o111:
+            return EXEC_MODE
+    except OSError:
+        pass
+    return FILE_MODE
 
 # Runtime root is private; it holds the database and backups.
 RUNTIME_ROOT_MODE = 0o700
@@ -450,19 +473,23 @@ def discover_source_assets(source_root: Path) -> list[str]:
             manifest = entry / "reconcile.json"
             if manifest.is_file():
                 found.append(f"agent_installation/{entry.name}/reconcile.json")
+            installer = entry / "install.sh"
+            if installer.is_file():
+                found.append(installer.relative_to(source_root).as_posix())
             for tmpl in sorted(entry.glob("templates/*.snippet")):
                 if tmpl.is_file():
                     # `entry` is absolute, so glob returns absolute paths;
                     # every other entry here is source-root relative.
                     found.append(tmpl.relative_to(source_root).as_posix())
-            # Per-adapter installer modules. SECTION_BUILDERS
-            # (check_installed_managed_blocks.py:149) maps an adapter to a
-            # module it imports by file path to build the expected block,
-            # and those modules import their own siblings (jsonc_config,
-            # claude_mcp_config). Staging the whole scripts/ directory per
-            # adapter rather than the one mapped module avoids a partial
-            # import graph that fails only for some adapters.
-            for mod in sorted(entry.glob("scripts/*.py")):
+            # Per-adapter installer modules and runtime helper scripts.
+            # SECTION_BUILDERS (check_installed_managed_blocks.py:149) maps
+            # an adapter to a module it imports by file path to build the
+            # expected block, and those modules import their own siblings
+            # (jsonc_config, claude_mcp_config). Staging every regular file
+            # under scripts/ per adapter (not just *.py) avoids both a
+            # partial import graph and a missing non-Python runtime script
+            # such as mpm-claude-code's SessionStart hook.
+            for mod in sorted(entry.glob("scripts/*")):
                 if mod.is_file():
                     found.append(mod.relative_to(source_root).as_posix())
 
@@ -569,7 +596,7 @@ def reconcile(source_root: Path, runtime_root: Path, dry_run: bool = False,
                     os.chmod(dst.parent, DIR_MODE)
                 except OSError:
                     pass
-                atomic_write_bytes(dst, src.read_bytes(), mode=FILE_MODE)
+                atomic_write_bytes(dst, src.read_bytes(), mode=asset_mode(src))
             records[rel] = {"sha256": src_hash}
             result.add("provisioned", rel, src_hash[:12])
             continue
@@ -625,7 +652,7 @@ def reconcile(source_root: Path, runtime_root: Path, dry_run: bool = False,
         # Upstream changed and our copy is untouched: safe refresh.
         previous = rec["sha256"]
         if not dry_run:
-            atomic_write_bytes(dst, src.read_bytes(), mode=FILE_MODE)
+            atomic_write_bytes(dst, src.read_bytes(), mode=asset_mode(src))
         rec["sha256"] = src_hash
         result.add(
             "refreshed",

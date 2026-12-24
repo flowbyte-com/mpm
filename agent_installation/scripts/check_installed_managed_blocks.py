@@ -118,6 +118,15 @@ HOST_INSTALL_TARGETS: list[dict] = [
         "outer_begin": "<!-- BEGIN MPM-MANAGED SECTION:opencode-instructions -->",
         "outer_end": "<!-- END MPM-MANAGED SECTION:opencode-instructions -->",
     },
+    {
+        "host": "claude_code",
+        "adapter": "mpm-claude-code",
+        "filename": "CLAUDE.md",
+        "relative_to_home": ".claude/CLAUDE.md",
+        "outer_begin": "<!-- BEGIN MPM-MANAGED SECTION:claude-code-instructions -->",
+        "outer_end": "<!-- END MPM-MANAGED SECTION:claude-code-instructions -->",
+        "integration_probe": "mpm-claude-code",
+    },
 ]
 
 
@@ -133,8 +142,7 @@ VERDICT_ERROR = "ERROR"
 # name -> installer module name under `<adapter>/scripts/`. Adapters
 # absent from this map use the plain outer-marker shape.
 #
-# Empty in the OpenCode-only release: the only shipped adapter
-# (mpm-opencode) emits bare outer markers.
+# Empty: all shipped adapters emit bare outer markers.
 SECTION_BUILDERS: dict[str, str] = {}
 
 # Timestamp placeholder used when asking a bannered installer to build
@@ -372,7 +380,7 @@ def _host_has_mpm_mcp_server(entry: dict, home: Path) -> bool:
         # level). ~/.claude/.mcp.json is NOT a discovery path in any scope;
         # probing it made this check report "no MPM server" on every host
         # where the adapter had correctly registered MPM.
-        "claude_code": [".claude.json", ".hermes/config.yaml"],
+        "claude_code": [".claude.json"],
         "hermes": [".hermes/config.yaml"],
         # OpenClaw: MCP servers under `mcp.servers` in openclaw.json.
         "openclaw": [".openclaw/openclaw.json"],

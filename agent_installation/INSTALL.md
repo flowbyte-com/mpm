@@ -21,10 +21,10 @@ This document covers:
 
 ## Installing MPM from an agent
 
-> **OpenCode is the officially supported agent host for this release.** If you
-> are an agent reading this inside OpenCode, the procedure is the OpenCode
-> section below plus the discipline in this section. If you are running
-> inside another host, **fail closed** — see
+> **OpenCode and Claude Code are the officially supported agent hosts for
+> this release.** If you are an agent reading this inside either host, use
+> that host's section below plus the discipline in this section. If you are
+> running inside another host, **fail closed** — see
 > [If no adapter exists for your host](#if-no-adapter-exists-for-your-host).
 
 ### The procedure
@@ -297,10 +297,10 @@ Every host adapter inherits the same six invariants from
 6. **Recovery / fallback** to `mpm call <tool> --payload ...` when the
    preferred integration breaks
 
-OpenCode is the only supported host in this release, and its installer
-materializes the protocol into the host's persistent-instruction surface
-(`~/.config/opencode/AGENTS.md`). The host-specific section below covers
-this.
+OpenCode and Claude Code are the supported hosts in this release; their
+installers materialize the protocol into the host's persistent-instruction
+surface (`~/.config/opencode/AGENTS.md` and `~/.claude/CLAUDE.md`). The
+host-specific sections below cover each integration.
 
 ### Installer vs copy/paste — same content
 
@@ -310,10 +310,10 @@ the **same** managed block as the copy/paste example at the top of
 Both paths converge on:
 
   - The exact text of the universal canonical managed block, with the
-    host's transport-namespace prefix applied (bare for OpenCode — the
-    OpenCode adapter registers the canonical tool names directly).
-  - The host-specific wrapper markers (`<!-- BEGIN/END MPM-MANAGED
-    SECTION:opencode-instructions -->` for OpenCode).
+    host's transport-namespace prefix applied (bare for OpenCode; `mcp__mpm__`
+    for Claude Code).
+  - The host-specific wrapper markers (`opencode-instructions` for OpenCode,
+    `claude-code-instructions` for Claude Code).
 
 If you cannot or do not want to run the installer, copy the example
 for your host from the top of the snippets file and paste it into the
@@ -332,6 +332,59 @@ mpm call mpm_skills --payload '{"action":"workshop","params":{...}}'
 
 The workshop's three outcomes (`published` / `candidate` / `rejected`)
 and the `save_payload` hand-off pattern are host-agnostic.
+
+---
+
+## Claude Code
+
+The Claude Code adapter is [`mpm-claude-code/`](./mpm-claude-code/). See its
+[README](./mpm-claude-code/README.md) for the complete identity/project-binding
+contract, MCP registration, verification and uninstall procedure.
+
+### What gets installed
+
+- `~/.claude/CLAUDE.md` (or `<project>/CLAUDE.md` with `--scope project`):
+  the managed behavioural block rendered by
+  `scripts/render_managed_blocks.py` with the `mcp__mpm__` tool namespace.
+- `~/.claude/hooks/mpm-session-start`: the SessionStart hook. It uses only
+  explicit launch context (`MPM_AGENT_ID`, optional `MPM_AGENT_PROJECT` /
+  `MPM_AGENT_ADDRESS` assertions that must match the registered binding) and
+  the operator-registered workspace binding for `CLAUDE_PROJECT_DIR`. It
+  verifies explicit orientation and first-turn wake
+  delivery, and emits an explicit fail-closed notice (never empty context) if
+  verification fails.
+- A `SessionStart` hook entry merged into `~/.claude/settings.json` while
+  preserving all unrelated settings and hooks.
+
+The MCP server is registered separately with the existing emitter
+(`mpm integration export-mcp --framework claude-code`) through Claude Code's
+own config mechanism. The adapter does not rewrite `~/.claude.json`.
+
+### Install and verify
+
+```bash
+# Explicit identity is operator-supplied, never inferred:
+#   put MPM_AGENT_ID in the per-project environment or launch with it.
+# Register the workspace binding (operator action) for the project directory.
+cd ~/.mpm/agent_installation/mpm-claude-code && ./install.sh
+# Restart Claude Code, then verify:
+grep -c 'BEGIN MPM-MANAGED SECTION:claude-code-instructions' ~/.claude/CLAUDE.md
+test -x ~/.claude/hooks/mpm-session-start
+MPM_AGENT_ID=bravo mpm orientation resolve --project-dir "$PWD" --json
+```
+
+If the SessionStart hook reports `MPM WAKE UNVERIFIED`, recover through
+explicit `mpm call mpm_context --payload '{"action":"read_wake_context"}'`
+and `read_directives` calls and state plainly that orientation could not be
+confirmed.
+
+### Uninstall
+
+```bash
+cd ~/.mpm/agent_installation/mpm-claude-code && ./install.sh --uninstall
+```
+
+Remove the MCP registration separately with Claude Code's own CLI.
 
 ---
 
