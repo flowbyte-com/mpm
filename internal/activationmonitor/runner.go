@@ -15,6 +15,9 @@ type RunOptions struct {
 	JSON     bool
 	Notify   bool
 	Notifier Notifier
+	// InitialHistory is explicit on-demand historical excerpts to include
+	// in the startup baseline output only (never re-pushed on later updates).
+	InitialHistory *HistoryView
 	// After is an optional timer hook for deterministic deadline tests. Nil
 	// uses time.NewTimer (one bounded wake per pending watchdog deadline; no
 	// polling loop).
@@ -79,11 +82,46 @@ func (m *Monitor) waitForChange(ctx context.Context, source EventSource, next ti
 	}
 }
 
-// Run renders the startup snapshot, then waits for event-source changes and
-// reconciles authoritative state after every wake-up. It returns nil on
-// context cancellation (clean SIGINT/SIGTERM exit). Each new event is
-// delivered to the notifier at most once.
+// Run renders the concise startup snapshot, then waits for event-source
+// changes and reconciles authoritative state after every wake-up. JSON mode
+// still emits one JSON object per update; non-TTY human output appends only
+// concise real transitions (never repeats the full historical snapshot).
+// It returns nil on context cancellation (clean SIGINT/SIGTERM exit). Each
+// new event is delivered to the notifier at most once.
 func (m *Monitor) Run(ctx context.Context, source EventSource, opts RunOptions) error {
+	out := opts.Out
+	if out == nil {
+		out = io.Discard
+	}
+	first := true
+	return m.RunLoop(ctx, source, opts, func(update Update) error {
+		if opts.JSON {
+			var history *HistoryView
+			if first {
+				history = opts.InitialHistory
+			}
+			if err := RenderJSONWithOptions(out, update, RenderOptions{History: history}); err != nil {
+				return fmt.Errorf("activation monitor: render: %w", err)
+			}
+		} else if first {
+			if err := RenderHumanWithOptions(out, update, RenderOptions{History: opts.InitialHistory}); err != nil {
+				return fmt.Errorf("activation monitor: render: %w", err)
+			}
+		} else if len(update.Events) > 0 {
+			if err := RenderTransitions(out, update); err != nil {
+				return fmt.Errorf("activation monitor: render: %w", err)
+			}
+		}
+		first = false
+		return nil
+	})
+}
+
+// RunLoop is the shared event-driven reconcile loop. onUpdate is called for
+// the startup baseline and then only when the snapshot changed or new events
+// exist. It owns source.Close and delivers new events to opts.Notifier at
+// most once. Dashboard and stream front-ends share this loop.
+func (m *Monitor) RunLoop(ctx context.Context, source EventSource, opts RunOptions, onUpdate func(Update) error) error {
 	if m == nil {
 		return errors.New("activation monitor: monitor is not configured")
 	}
@@ -108,8 +146,10 @@ func (m *Monitor) Run(ctx context.Context, source EventSource, opts RunOptions) 
 		}
 		return fmt.Errorf("activation monitor: initial reconcile: %w", err)
 	}
-	if err := writeUpdate(opts.Out, update, opts.JSON); err != nil {
-		return fmt.Errorf("activation monitor: render: %w", err)
+	if onUpdate != nil {
+		if err := onUpdate(update); err != nil {
+			return err
+		}
 	}
 	unavailableWarned := false
 	deadlineSuspended := false
@@ -157,16 +197,11 @@ func (m *Monitor) Run(ctx context.Context, source EventSource, opts RunOptions) 
 			}
 		}
 		if update.Changed || len(update.Events) > 0 {
-			if err := writeUpdate(opts.Out, update, opts.JSON); err != nil {
-				return fmt.Errorf("activation monitor: render: %w", err)
+			if onUpdate != nil {
+				if err := onUpdate(update); err != nil {
+					return err
+				}
 			}
 		}
 	}
-}
-
-func writeUpdate(w io.Writer, update Update, jsonOut bool) error {
-	if jsonOut {
-		return RenderJSON(w, update)
-	}
-	return RenderHuman(w, update)
 }

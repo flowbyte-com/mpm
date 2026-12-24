@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	tea "github.com/charmbracelet/bubbletea"
 	core "github.com/flowbyte-com/mpm-core"
 	"github.com/flowbyte-com/mpm-core/config"
 	oc "github.com/flowbyte-com/mpm-core/opencode"
@@ -22,6 +23,7 @@ type activationMonitorFlags struct {
 	notify     bool
 	once       bool
 	json       bool
+	history    bool
 	longRun    time.Duration
 	inactivity time.Duration
 	replyGrace time.Duration
@@ -54,7 +56,7 @@ func parseActivationMonitorFlags(args []string) (*activationMonitorFlags, error)
 			return d, nil
 		}
 		switch name {
-		case "--notify", "--once", "--json", "-j":
+		case "--notify", "--once", "--json", "-j", "--history":
 			if hasInline {
 				return nil, fmt.Errorf("%s does not take a value", name)
 			}
@@ -65,6 +67,8 @@ func parseActivationMonitorFlags(args []string) (*activationMonitorFlags, error)
 				f.once = true
 			case "--json", "-j":
 				f.json = true
+			case "--history":
+				f.history = true
 			}
 		case "--long-run":
 			v, err := take()
@@ -140,12 +144,21 @@ func handleActivationMonitor(args []string) int {
 			usererror.Error("mpm activation monitor: %v", err)
 			return 1
 		}
+		renderOpts := activationmonitor.RenderOptions{}
+		if f.history {
+			history, herr := mon.History(context.Background(), activationmonitor.DefaultHistorySessions)
+			if herr != nil {
+				usererror.Error("mpm activation monitor: history: %v", herr)
+				return 1
+			}
+			renderOpts.History = &history
+		}
 		if f.json {
-			if err := activationmonitor.RenderJSON(os.Stdout, update); err != nil {
+			if err := activationmonitor.RenderJSONWithOptions(os.Stdout, update, renderOpts); err != nil {
 				usererror.Error("mpm activation monitor: %v", err)
 				return 1
 			}
-		} else if err := activationmonitor.RenderHuman(os.Stdout, update); err != nil {
+		} else if err := activationmonitor.RenderHumanWithOptions(os.Stdout, update, renderOpts); err != nil {
 			usererror.Error("mpm activation monitor: %v", err)
 			return 1
 		}
@@ -165,6 +178,20 @@ func handleActivationMonitor(args []string) int {
 		return 1
 	}
 	defer mon.Close()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	// A notification observer is a single-instance scope per database path;
+	// duplicate observers would duplicate desktop notifications. The live
+	// dashboard without --notify never acquires this lock and never sends
+	// notifications, so dashboard reopen cannot replay or duplicate them.
+	if f.notify {
+		lock, lockErr := activationmonitor.AcquireObserverLock(ro.DBPath())
+		if lockErr != nil {
+			usererror.Error("mpm activation monitor: %v", lockErr)
+			return 1
+		}
+		defer func() { _ = lock.Release() }()
+	}
 	var notifier activationmonitor.Notifier
 	if f.notify {
 		n, err := activationmonitor.NewNotifySend()
@@ -179,17 +206,71 @@ func handleActivationMonitor(args []string) int {
 		usererror.Error("mpm activation monitor: %v", err)
 		return 1
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	var initialHistory *activationmonitor.HistoryView
+	if f.history {
+		history, herr := mon.History(ctx, activationmonitor.DefaultHistorySessions)
+		if herr != nil {
+			usererror.Error("mpm activation monitor: history: %v", herr)
+			return 1
+		}
+		initialHistory = &history
+	}
+	// --notify is always the independent background observer, even on a TTY;
+	// only the notification-free dashboard path may enter the live dashboard.
+	if !f.json && !f.notify && isatty(os.Stdout) && isatty(os.Stdin) {
+		return runActivationDashboard(ctx, mon, watcher, initialHistory)
+	}
 	err = mon.Run(ctx, watcher, activationmonitor.RunOptions{
-		Out:      os.Stdout,
-		ErrOut:   os.Stderr,
-		JSON:     f.json,
-		Notify:   f.notify,
-		Notifier: notifier,
+		Out:            os.Stdout,
+		ErrOut:         os.Stderr,
+		JSON:           f.json,
+		Notify:         f.notify,
+		Notifier:       notifier,
+		InitialHistory: initialHistory,
 	})
 	if err != nil {
 		usererror.Error("mpm activation monitor: %v", err)
+		return 1
+	}
+	return 0
+}
+
+// runActivationDashboard runs the single live read-only TTY dashboard over
+// the shared Monitor loop. It never notifies; --notify is excluded from this
+// path and remains the independent background observer.
+func runActivationDashboard(parent context.Context, mon *activationmonitor.Monitor, watcher activationmonitor.EventSource, initialHistory *activationmonitor.HistoryView) int {
+	runCtx, cancel := context.WithCancel(parent)
+	defer cancel()
+	updates := make(chan activationmonitor.Update, 1)
+	loopDone := make(chan error, 1)
+	go func() {
+		loopErr := mon.RunLoop(runCtx, watcher, activationmonitor.RunOptions{
+			ErrOut: os.Stderr,
+		}, func(update activationmonitor.Update) error {
+			select {
+			case updates <- update:
+			case <-runCtx.Done():
+			}
+			return nil
+		})
+		if loopErr != nil {
+			close(updates)
+		}
+		loopDone <- loopErr
+	}()
+	model := activationmonitor.NewDashboardModel(mon, updates, runCtx, activationmonitor.DashboardOptions{
+		InitialHistory: initialHistory,
+	})
+	prog := tea.NewProgram(model, tea.WithAltScreen(), tea.WithContext(runCtx))
+	_, runErr := prog.Run()
+	cancel()
+	loopErr := <-loopDone
+	if loopErr != nil {
+		usererror.Error("mpm activation monitor: %v", loopErr)
+		return 1
+	}
+	if runErr != nil && !errors.Is(runErr, tea.ErrProgramKilled) && !errors.Is(runErr, context.Canceled) {
+		usererror.Error("mpm activation monitor: %v", runErr)
 		return 1
 	}
 	return 0
