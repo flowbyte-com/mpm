@@ -3053,11 +3053,16 @@ func handleReadWakeContext(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, 
 		// Orientation block.
 		"recent_topics":           data.RecentTopics,
 		"recent_topics_truncated": data.RecentTopicsTruncated,
-		"recent_memories":         memRefs,
-		"recent_milestones":       milestoneRefs,
-		"recent_theories":         recentTheories,
-		"recent_lessons":          recentLessons,
-		"recent_decisions":        recentDecisions,
+		// Issue #283: expose the Struct's recent_activity field and its
+		// budget-shedding indicator through the public handler map, so a
+		// cap-induced drop is visible to the caller rather than silent.
+		"recent_activity":           data.RecentActivity,
+		"recent_activity_truncated": data.RecentActivityTruncated,
+		"recent_memories":           memRefs,
+		"recent_milestones":         milestoneRefs,
+		"recent_theories":           recentTheories,
+		"recent_lessons":            recentLessons,
+		"recent_decisions":          recentDecisions,
 		// Attention & pending work.
 		"overdue_wakes": overdueRefs,
 		"open_works":    data.OpenWorks,
