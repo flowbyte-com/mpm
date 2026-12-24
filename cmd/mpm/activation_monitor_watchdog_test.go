@@ -101,7 +101,7 @@ func TestActivationMonitorWatchdogIdleDeadlinesWithoutWritesAndCleanShutdown(t *
 	before := monitorDBDigest(t, ws)
 	p := monitorStartLive(t, env, "activation", "monitor", "--notify", "--json",
 		"--long-run", "1s", "--inactivity", "1s", "--reply-grace", "1s")
-	monitorWaitFor(t, "watchdog baseline snapshot", 5*time.Second, func() bool {
+	p.waitFor(t, "watchdog baseline snapshot", 5*time.Second, func() bool {
 		return monitorFindJSONLine(p.lines.text(), `"baseline":true`) != ""
 	})
 	if got := monitorReadFile(notifyLog); strings.Contains(got, "MPM agent") {
@@ -109,19 +109,19 @@ func TestActivationMonitorWatchdogIdleDeadlinesWithoutWritesAndCleanShutdown(t *
 	}
 	// No database writes occur from here; inotify is silent and the deadline
 	// timers must fire the long-run and observed-inactivity alerts.
-	monitorWaitFor(t, "idle deadline long-run notification", 6*time.Second, func() bool {
+	p.waitFor(t, "idle deadline long-run notification", 6*time.Second, func() bool {
 		log := monitorReadFile(notifyLog)
 		return strings.Contains(log, "MPM agent long run: alpha") &&
 			strings.Contains(log, "elapsed=") && strings.Contains(log, "threshold=1s")
 	})
-	monitorWaitFor(t, "idle deadline inactivity notification", 6*time.Second, func() bool {
+	p.waitFor(t, "idle deadline inactivity notification", 6*time.Second, func() bool {
 		log := monitorReadFile(notifyLog)
 		return strings.Contains(log, "MPM agent inactivity: alpha") &&
 			strings.Contains(log, "telemetry=available") &&
 			strings.Contains(log, "observed_inactivity=true") &&
 			strings.Contains(log, "confirmed_hang=false")
 	})
-	monitorWaitFor(t, "idle deadline JSON events", 4*time.Second, func() bool {
+	p.waitFor(t, "idle deadline JSON events", 4*time.Second, func() bool {
 		view := p.lines.text()
 		return strings.Contains(view, `"kind":"long_run"`) && strings.Contains(view, `"kind":"inactivity"`)
 	})
@@ -154,16 +154,16 @@ func TestActivationMonitorWatchdogUnknownTelemetryCLI(t *testing.T) {
 		"MPM_TEST_NOTIFY_LOG="+notifyLog)
 	p := monitorStartLive(t, env, "activation", "monitor", "--notify", "--json",
 		"--long-run", "1h", "--inactivity", "300ms", "--reply-grace", "1h")
-	monitorWaitFor(t, "unknown telemetry baseline", 5*time.Second, func() bool {
+	p.waitFor(t, "unknown telemetry baseline", 5*time.Second, func() bool {
 		return monitorFindJSONLine(p.lines.text(), `"activity_status":"telemetry_unavailable"`) != ""
 	})
-	monitorWaitFor(t, "unknown telemetry deadline notification", 5*time.Second, func() bool {
+	p.waitFor(t, "unknown telemetry deadline notification", 5*time.Second, func() bool {
 		log := monitorReadFile(notifyLog)
 		return strings.Contains(log, "MPM agent activity unknown: alpha") &&
 			strings.Contains(log, "telemetry=unavailable") &&
 			strings.Contains(log, "observed_inactivity=false")
 	})
-	monitorWaitFor(t, "unknown telemetry JSON event", 4*time.Second, func() bool {
+	p.waitFor(t, "unknown telemetry JSON event", 4*time.Second, func() bool {
 		return strings.Contains(p.lines.text(), `"kind":"activity_unknown"`)
 	})
 	if err := p.stop(t, syscall.SIGTERM); err != nil {
@@ -192,7 +192,7 @@ func TestActivationMonitorWatchdogMissingReplyCLI(t *testing.T) {
 		"MPM_TEST_NOTIFY_LOG="+notifyLog)
 	p := monitorStartLive(t, env, "activation", "monitor", "--notify", "--json",
 		"--long-run", "1h", "--inactivity", "1h", "--reply-grace", "300ms")
-	monitorWaitFor(t, "reply watchdog baseline", 5*time.Second, func() bool {
+	p.waitFor(t, "reply watchdog baseline", 5*time.Second, func() bool {
 		return monitorFindJSONLine(p.lines.text(), `"baseline":true`) != ""
 	})
 	if got := monitorReadFile(notifyLog); strings.Contains(got, "MPM agent") {
@@ -204,10 +204,10 @@ func TestActivationMonitorWatchdogMissingReplyCLI(t *testing.T) {
 	if _, err := db.Exec(`UPDATE activation_requests SET state='succeeded' WHERE id=?`, reqID); err != nil {
 		t.Fatal(err)
 	}
-	monitorWaitFor(t, "completion notification", 4*time.Second, func() bool {
+	p.waitFor(t, "completion notification", 4*time.Second, func() bool {
 		return strings.Contains(monitorReadFile(notifyLog), "MPM agent completed: charlie")
 	})
-	monitorWaitFor(t, "missing reply notification after grace", 4*time.Second, func() bool {
+	p.waitFor(t, "missing reply notification after grace", 4*time.Second, func() bool {
 		log := monitorReadFile(notifyLog)
 		return strings.Contains(log, "MPM agent reply missing: charlie") &&
 			strings.Contains(log, "commission="+commission) &&
@@ -228,7 +228,7 @@ func TestActivationMonitorWatchdogMissingReplyCLI(t *testing.T) {
 	// Late matching reply resolves the status without a duplicate alert and
 	// without claiming commissioned work verified.
 	watchdogCLISeedReply(t, db, monitorTestProject, "charlie", "omega", commission, time.Now().Unix())
-	monitorWaitFor(t, "late reply resolved JSON", 4*time.Second, func() bool {
+	p.waitFor(t, "late reply resolved JSON", 4*time.Second, func() bool {
 		return strings.Contains(p.lines.text(), `"reply_status":"reply_received"`)
 	})
 	if err := p.stop(t, syscall.SIGTERM); err != nil {
@@ -260,7 +260,7 @@ func TestActivationMonitorWatchdogMissingEvidenceCLI(t *testing.T) {
 		"MPM_TEST_NOTIFY_LOG="+notifyLog)
 	p := monitorStartLive(t, env, "activation", "monitor", "--notify", "--json",
 		"--long-run", "1h", "--inactivity", "1h", "--reply-grace", "200ms")
-	monitorWaitFor(t, "missing evidence baseline", 5*time.Second, func() bool {
+	p.waitFor(t, "missing evidence baseline", 5*time.Second, func() bool {
 		return monitorFindJSONLine(p.lines.text(), `"baseline":true`) != ""
 	})
 	if _, err := db.Exec(`UPDATE activation_attempts SET state='succeeded' WHERE id=?`, attID); err != nil {
@@ -269,7 +269,7 @@ func TestActivationMonitorWatchdogMissingEvidenceCLI(t *testing.T) {
 	if _, err := db.Exec(`UPDATE activation_requests SET state='succeeded' WHERE id=?`, reqID); err != nil {
 		t.Fatal(err)
 	}
-	monitorWaitFor(t, "missing evidence JSON status", 4*time.Second, func() bool {
+	p.waitFor(t, "missing evidence JSON status", 4*time.Second, func() bool {
 		return strings.Contains(p.lines.text(), `"reply_status":"evidence_unavailable"`) &&
 			strings.Contains(p.lines.text(), `"reply_evidence":"commission_message_unavailable"`)
 	})
@@ -279,7 +279,7 @@ func TestActivationMonitorWatchdogMissingEvidenceCLI(t *testing.T) {
 		t.Fatalf("missing evidence still claimed missing reply:\n%s", log)
 	}
 	commission := watchdogCLISeedCommission(t, db, reqID, time.Now().Unix())
-	monitorWaitFor(t, "missing reply after evidence restored", 4*time.Second, func() bool {
+	p.waitFor(t, "missing reply after evidence restored", 4*time.Second, func() bool {
 		log := monitorReadFile(notifyLog)
 		return strings.Contains(log, "MPM agent reply missing: alpha") &&
 			strings.Contains(log, "commission="+commission)
@@ -302,7 +302,7 @@ func TestActivationMonitorWatchdogTerminalFailureClassificationCLI(t *testing.T)
 		"MPM_TEST_NOTIFY_LOG="+notifyLog)
 	p := monitorStartLive(t, env, "activation", "monitor", "--notify", "--json",
 		"--long-run", "1h", "--inactivity", "1h", "--reply-grace", "1h")
-	monitorWaitFor(t, "failure classification baseline", 5*time.Second, func() bool {
+	p.waitFor(t, "failure classification baseline", 5*time.Second, func() bool {
 		return monitorFindJSONLine(p.lines.text(), `"baseline":true`) != ""
 	})
 	if _, err := db.Exec(`UPDATE activation_attempts SET state='failed' WHERE id=?`, attID); err != nil {
@@ -311,14 +311,14 @@ func TestActivationMonitorWatchdogTerminalFailureClassificationCLI(t *testing.T)
 	if _, err := db.Exec(`UPDATE activation_requests SET state='failed' WHERE id=?`, reqID); err != nil {
 		t.Fatal(err)
 	}
-	monitorWaitFor(t, "classified failure notification", 4*time.Second, func() bool {
+	p.waitFor(t, "classified failure notification", 4*time.Second, func() bool {
 		log := monitorReadFile(notifyLog)
 		return strings.Contains(log, "MPM agent failed: alpha") &&
 			strings.Contains(log, "terminal_class=generic_failure") &&
 			strings.Contains(log, "timeout_status=unavailable") &&
 			strings.Contains(log, "timeout_evidence=producer_does_not_record_timeout_evidence")
 	})
-	monitorWaitFor(t, "classified failure JSON", 4*time.Second, func() bool {
+	p.waitFor(t, "classified failure JSON", 4*time.Second, func() bool {
 		line := monitorFindJSONLine(p.lines.text(), `"terminal_class":"generic_failure"`)
 		return line != "" && strings.Contains(line, `"timeout_status":"unavailable"`) &&
 			strings.Contains(line, `"timeout_evidence":"producer_does_not_record_timeout_evidence"`)

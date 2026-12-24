@@ -454,7 +454,7 @@ func fetchTopDirectives(workspace string, limit int) string {
 		return ""
 	}
 
-	db, err := sql.Open("sqlite3", dbPath+"?mode=ro&_journal_mode=WAL")
+	db, err := sql.Open("sqlite3", mpminternal.SqliteReadOnlyDSN(dbPath))
 	if err != nil {
 		return ""
 	}

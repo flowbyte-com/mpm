@@ -195,7 +195,7 @@ func TestActivationMonitorRecoversFromAtomicDatabaseReplacement(t *testing.T) {
 	env := append(testenv.WithExtra(t, "MPM_WORKSPACE="+ws, "MPM_SCHEDULER_DISABLED=1", "MPM_LOG=error"),
 		monitorEnvExtras(fakePath+":/usr/bin:/bin:/usr/local/go/bin", "MPM_TEST_NOTIFY_LOG="+notifyLog)...)
 	p := monitorStartLive(t, env, "activation", "monitor", "--notify", "--json")
-	monitorWaitFor(t, "baseline old session", 5*time.Second, func() bool {
+	p.waitFor(t, "baseline old session", 5*time.Second, func() bool {
 		return strings.Contains(p.lines.text(), "ses_old_db")
 	})
 	if got := monitorReadFile(notifyLog); strings.Contains(got, "ses_old_db") || strings.Contains(got, "MPM agent launched") {
@@ -213,11 +213,11 @@ func TestActivationMonitorRecoversFromAtomicDatabaseReplacement(t *testing.T) {
 	for _, suffix := range []string{"-wal", "-shm"} {
 		_ = os.Remove(dbp + suffix)
 	}
-	monitorWaitFor(t, "reconciled new database identity", 5*time.Second, func() bool {
+	p.waitFor(t, "reconciled new database identity", 5*time.Second, func() bool {
 		line := monitorFindJSONLine(p.lines.text(), "ses_new_db")
 		return line != "" && !strings.Contains(line, "ses_old_db")
 	})
-	monitorWaitFor(t, "new database launch notification", 4*time.Second, func() bool {
+	p.waitFor(t, "new database launch notification", 4*time.Second, func() bool {
 		log := monitorReadFile(notifyLog)
 		return strings.Contains(log, "MPM agent launched: charlie") && strings.Contains(log, "ses_new_db")
 	})
@@ -243,11 +243,11 @@ func TestActivationMonitorRecoversFromAtomicDatabaseReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = con.Close()
-	monitorWaitFor(t, "post-replacement state change", 5*time.Second, func() bool {
+	p.waitFor(t, "post-replacement state change", 5*time.Second, func() bool {
 		return strings.Contains(p.lines.text(), `"terminal_outcome":"succeeded"`) &&
 			strings.Contains(p.lines.text(), "ses_new_db")
 	})
-	monitorWaitFor(t, "completion notification after replacement", 4*time.Second, func() bool {
+	p.waitFor(t, "completion notification after replacement", 4*time.Second, func() bool {
 		return strings.Contains(monitorReadFile(notifyLog), "MPM agent completed: charlie")
 	})
 	p.alive(t)
@@ -279,7 +279,7 @@ func TestActivationMonitorRecoversFromWatchedDirectoryReappearance(t *testing.T)
 	env := append(testenv.WithExtra(t, "MPM_WORKSPACE="+ws, "MPM_SCHEDULER_DISABLED=1", "MPM_LOG=error"),
 		monitorEnvExtras(fakePath+":/usr/bin:/bin:/usr/local/go/bin", "MPM_TEST_NOTIFY_LOG="+notifyLog)...)
 	p := monitorStartLive(t, env, "activation", "monitor", "--notify", "--json")
-	monitorWaitFor(t, "baseline directory session", 5*time.Second, func() bool {
+	p.waitFor(t, "baseline directory session", 5*time.Second, func() bool {
 		return strings.Contains(p.lines.text(), "ses_dir_old")
 	})
 
@@ -288,7 +288,7 @@ func TestActivationMonitorRecoversFromWatchedDirectoryReappearance(t *testing.T)
 	if err := os.Rename(dbDir, moved); err != nil {
 		t.Fatalf("move watched dir: %v", err)
 	}
-	monitorWaitFor(t, "database unavailable diagnostic", 4*time.Second, func() bool {
+	p.waitFor(t, "database unavailable diagnostic", 4*time.Second, func() bool {
 		return strings.Contains(p.stderr.String(), "authoritative database unavailable")
 	})
 	p.alive(t)
@@ -316,11 +316,11 @@ func TestActivationMonitorRecoversFromWatchedDirectoryReappearance(t *testing.T)
 	if err := os.Rename(repDir, dbDir); err != nil {
 		t.Fatalf("recreate watched dir: %v", err)
 	}
-	monitorWaitFor(t, "reconciled recreated directory database", 5*time.Second, func() bool {
+	p.waitFor(t, "reconciled recreated directory database", 5*time.Second, func() bool {
 		line := monitorFindJSONLine(p.lines.text(), "ses_dir_new")
 		return line != "" && !strings.Contains(line, "ses_dir_old")
 	})
-	monitorWaitFor(t, "recreated database launch notification", 4*time.Second, func() bool {
+	p.waitFor(t, "recreated database launch notification", 4*time.Second, func() bool {
 		log := monitorReadFile(notifyLog)
 		return strings.Contains(log, "MPM agent launched: charlie") && strings.Contains(log, "ses_dir_new")
 	})
@@ -356,7 +356,7 @@ func TestActivationMonitorRecoversFromReplacedWALAndSHMAfterReopen(t *testing.T)
 	env := append(testenv.WithExtra(t, "MPM_WORKSPACE="+ws, "MPM_SCHEDULER_DISABLED=1", "MPM_LOG=error"),
 		monitorEnvExtras(fakePath+":/usr/bin:/bin:/usr/local/go/bin", "MPM_TEST_NOTIFY_LOG="+notifyLog)...)
 	p := monitorStartLive(t, env, "activation", "monitor", "--notify", "--json")
-	monitorWaitFor(t, "baseline sidecar session", 5*time.Second, func() bool {
+	p.waitFor(t, "baseline sidecar session", 5*time.Second, func() bool {
 		return strings.Contains(p.lines.text(), "ses_sidecar_old")
 	})
 
@@ -370,11 +370,11 @@ func TestActivationMonitorRecoversFromReplacedWALAndSHMAfterReopen(t *testing.T)
 	for _, suffix := range []string{"-wal", "-shm"} {
 		_ = os.Remove(dbp + suffix)
 	}
-	monitorWaitFor(t, "reconciled sidecar replacement", 5*time.Second, func() bool {
+	p.waitFor(t, "reconciled sidecar replacement", 5*time.Second, func() bool {
 		line := monitorFindJSONLine(p.lines.text(), "ses_sidecar_new")
 		return line != "" && !strings.Contains(line, "ses_sidecar_old")
 	})
-	monitorWaitFor(t, "sidecar replacement launch notification", 4*time.Second, func() bool {
+	p.waitFor(t, "sidecar replacement launch notification", 4*time.Second, func() bool {
 		log := monitorReadFile(notifyLog)
 		return strings.Contains(log, "MPM agent launched: charlie") &&
 			strings.Contains(log, "ses_sidecar_new")
@@ -403,11 +403,11 @@ func TestActivationMonitorRecoversFromReplacedWALAndSHMAfterReopen(t *testing.T)
 		t.Fatal(err)
 	}
 	_ = con.Close()
-	monitorWaitFor(t, "post-sidecar-replacement state change", 5*time.Second, func() bool {
+	p.waitFor(t, "post-sidecar-replacement state change", 5*time.Second, func() bool {
 		return strings.Contains(p.lines.text(), `"terminal_outcome":"succeeded"`) &&
 			strings.Contains(p.lines.text(), "ses_sidecar_new")
 	})
-	monitorWaitFor(t, "completion notification after sidecar replacement", 4*time.Second, func() bool {
+	p.waitFor(t, "completion notification after sidecar replacement", 4*time.Second, func() bool {
 		return strings.Contains(monitorReadFile(notifyLog), "MPM agent completed: charlie")
 	})
 	p.alive(t)
@@ -497,7 +497,7 @@ func TestActivationMonitorNotificationRedactionMatrix(t *testing.T) {
 	env := append(testenv.WithExtra(t, "MPM_WORKSPACE="+ws, "MPM_SCHEDULER_DISABLED=1", "MPM_LOG=error"),
 		monitorEnvExtras(fakePath+":/usr/bin:/bin:/usr/local/go/bin", "MPM_TEST_NOTIFY_LOG="+notifyLog)...)
 	p := monitorStartLive(t, env, "activation", "monitor", "--notify", "--json")
-	monitorWaitFor(t, "empty monitor startup", 5*time.Second, func() bool {
+	p.waitFor(t, "empty monitor startup", 5*time.Second, func() bool {
 		return monitorFindJSONLine(p.lines.text(), `"baseline":true`) != ""
 	})
 
@@ -511,7 +511,7 @@ func TestActivationMonitorNotificationRedactionMatrix(t *testing.T) {
 		`FREE_FORM_REF_MARKER https://e.test/x?signature=refsigsecret&X-Amz-Signature=refamzsecret&token=reftokensecret`, reportID); err != nil {
 		t.Fatal(err)
 	}
-	monitorWaitFor(t, "redacted report notification", 4*time.Second, func() bool {
+	p.waitFor(t, "redacted report notification", 4*time.Second, func() bool {
 		return strings.Contains(monitorReadFile(notifyLog), "Agent report from charlie")
 	})
 	log := monitorReadFile(notifyLog)
@@ -538,7 +538,7 @@ func TestActivationMonitorNotificationRedactionMatrix(t *testing.T) {
 		ordinaryRef, ordinaryID); err != nil {
 		t.Fatal(err)
 	}
-	monitorWaitFor(t, "ordinary report notification", 4*time.Second, func() bool {
+	p.waitFor(t, "ordinary report notification", 4*time.Second, func() bool {
 		return strings.Contains(monitorReadFile(notifyLog), "Agent report from bravo")
 	})
 	log = monitorReadFile(notifyLog)
@@ -549,7 +549,7 @@ func TestActivationMonitorNotificationRedactionMatrix(t *testing.T) {
 		strings.Contains(log, "ordinary body") {
 		t.Errorf("free-form report fields reached notification:\n%s", log)
 	}
-	monitorWaitFor(t, "ordinary metadata visible in JSON view", 4*time.Second, func() bool {
+	p.waitFor(t, "ordinary metadata visible in JSON view", 4*time.Second, func() bool {
 		view := p.lines.text()
 		return strings.Contains(view, ordinarySubject) && strings.Contains(view, ordinaryRef)
 	})

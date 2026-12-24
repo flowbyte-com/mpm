@@ -27,6 +27,7 @@ import (
 	"sync"
 	"testing"
 
+	mpminternal "github.com/flowbyte-com/mpm-core"
 	"github.com/flowbyte-com/mpm/internal/testenv"
 	_ "github.com/mattn/go-sqlite3"
 )
@@ -749,7 +750,7 @@ func TestOrientationScenarioDFrameworkIndependence(t *testing.T) {
 func orientDBRows(t *testing.T, ws, query string, args ...interface{}) [][]interface{} {
 	t.Helper()
 	path := filepath.Join(ws, "src", "db", "mpm.db")
-	db, err := sql.Open("sqlite3", "file:"+path+"?mode=ro")
+	db, err := sql.Open("sqlite3", mpminternal.SqliteReadOnlyDSN(path))
 	if err != nil {
 		t.Fatalf("open workspace db: %v", err)
 	}

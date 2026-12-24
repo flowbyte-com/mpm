@@ -260,7 +260,7 @@ func (c *monitorLineCapture) text() string {
 	return strings.Join(c.lines, "\n")
 }
 
-func monitorWaitFor(t *testing.T, label string, timeout time.Duration, cond func() bool) {
+func monitorWaitFor(t *testing.T, label string, timeout time.Duration, cond func() bool, diagnostics ...func() string) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
@@ -269,7 +269,20 @@ func monitorWaitFor(t *testing.T, label string, timeout time.Duration, cond func
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatalf("timed out waiting for %s", label)
+	msg := fmt.Sprintf("timed out waiting for %s", label)
+	for _, diagnostic := range diagnostics {
+		if diagnostic != nil {
+			msg += "\n" + diagnostic()
+		}
+	}
+	t.Fatal(msg)
+}
+
+func (p *monitorProc) waitFor(t *testing.T, label string, timeout time.Duration, cond func() bool) {
+	t.Helper()
+	monitorWaitFor(t, label, timeout, cond, func() string {
+		return fmt.Sprintf("monitor stdout:\n%s\nmonitor stderr:\n%s", p.lines.text(), p.stderr.String())
+	})
 }
 
 func monitorReadFile(path string) string {

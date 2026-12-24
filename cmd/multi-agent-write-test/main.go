@@ -44,6 +44,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	mpmcore "github.com/flowbyte-com/mpm-core"
 	_ "github.com/mattn/go-sqlite3"
 )
 
@@ -407,7 +408,7 @@ func runMCPWriter(ctx context.Context, id int, cfg Config, c *Counters) {
 // per-query latency; flags any > spikeMs as a spike.
 func runDirectReader(ctx context.Context, id int, cfg Config, c *Counters) {
 	db, err := sql.Open("sqlite3",
-		cfg.DBPath+"?_busy_timeout=5000&_journal_mode=WAL&_synchronous=NORMAL&mode=ro")
+		mpmcore.SqliteReadOnlyDSN(cfg.DBPath)+"&_busy_timeout=5000")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[reader-%d] open failed: %v\n", id, err)
 		return
@@ -568,7 +569,7 @@ func main() {
 	// The readers open their own connections; this one is just for the
 	// initial/final memory count snapshots.
 	verifyDB, err := sql.Open("sqlite3",
-		cfg.DBPath+"?_busy_timeout=5000&_journal_mode=WAL&_synchronous=NORMAL&mode=ro")
+		mpmcore.SqliteReadOnlyDSN(cfg.DBPath)+"&_busy_timeout=5000")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "open verify db: %v\n", err)
 		os.Exit(2)

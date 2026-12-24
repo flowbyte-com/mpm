@@ -4442,8 +4442,9 @@ timeout-evidence status.
   (`--once`) or one JSON object per update. `SIGINT`/`SIGTERM` cancels the
   wait and exits cleanly, closing the inotify/eventfd descriptors.
 
-The monitor uses existing read-only database handles (`?mode=ro`) and does not
-create a missing database, workspace state or output file. The `--notify`
+The monitor uses existing read-only database handles
+(`file:...?mode=ro` URI DSNs) and does not create a missing database, workspace
+state or output file. The `--notify`
 observer additionally creates only the tiny content-free advisory lock file
 described above (under `$XDG_RUNTIME_DIR` or the OS temp directory); it never
 creates a database and holds no database handle. A
@@ -7142,7 +7143,7 @@ appears in the review queue. The exclusion is a difference of
 
 `mpm doctor` and `mpm ops doctor` are **observational by default**: the
 standard report path opens the database through a read-only handle
-(`?mode=ro` DSN) coordinated by a shared maintenance lease
+(escaped `file:...?mode=ro` URI DSN) coordinated by a shared maintenance lease
 (`LOCK_SH` on `<root>/src/db/mpm.db.lock`). The standard report must not
 write to the database, the schema, the audit log, the probe cache, or
 the filesystem. Specifically:
