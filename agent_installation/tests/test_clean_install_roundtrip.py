@@ -2,8 +2,7 @@
 test_clean_install_roundtrip.py — Verify clean install/uninstall
 round-trips for each host adapter using the regenerated snippets.
 
-For each of the file-based adapters (mpm-opencode is the only one left after
-the 2026-10-27 OpenCode-only adapter removal), this test:
+For each of the file-based adapters (OpenCode and Claude Code), this test:
 
   1. Creates a fresh empty target file (or a target with pre-existing
      user content).
@@ -55,17 +54,20 @@ _render = _load_render_module()
 # Per-adapter installer invocation. Each entry maps the adapter name to
 # the installer CLI args and the expected managed-section regex.
 #
-# OpenCode is the only supported host since the 2026-10-27 adapter
-# removal, so this map has one entry. It stays a MAP rather than a
-# single constant because the property under test is "every shipped
-# host round-trips cleanly" — a shape that must keep working when a
-# host is added.
+# The supported file-based adapters.
 INSTALLERS = {
     "mpm-opencode": {
         "installer": AGENT_INSTALLATION / "mpm-opencode/scripts/install_agents_instructions.py",
         "snippet": AGENT_INSTALLATION / "mpm-opencode/templates/AGENTS.md.snippet",
         "managed_begin": "<!-- BEGIN MPM-MANAGED SECTION:opencode-instructions -->",
         "managed_end": "<!-- END MPM-MANAGED SECTION:opencode-instructions -->",
+        "extra_args": ["--scope", "user"],
+    },
+    "mpm-claude-code": {
+        "installer": AGENT_INSTALLATION / "mpm-claude-code/scripts/install_claude_instructions.py",
+        "snippet": AGENT_INSTALLATION / "mpm-claude-code/templates/CLAUDE.md.snippet",
+        "managed_begin": "<!-- BEGIN MPM-MANAGED SECTION:claude-code-instructions -->",
+        "managed_end": "<!-- END MPM-MANAGED SECTION:claude-code-instructions -->",
         "extra_args": ["--scope", "user"],
     },
 }

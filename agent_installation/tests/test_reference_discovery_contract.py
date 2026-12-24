@@ -416,6 +416,7 @@ class ReferenceGuidanceReachesEveryHost(unittest.TestCase):
 def _snippet_name_for(adapter_name: str) -> str:
     return {
         "mpm-opencode": "AGENTS.md.snippet",
+        "mpm-claude-code": "CLAUDE.md.snippet",
     }[adapter_name]
 
 
@@ -533,10 +534,9 @@ class ReferenceGuidanceSurvivesInstallation(unittest.TestCase):
     right text and shipping the wrong text are different failures, and
     only the second one bites an operator.
 
-    OpenCode is the only supported host since the 2026-10-27 adapter
-    removal, so this class exercises the real installation path for the
-    one host that remains. The retired hosts took their own cases with
-    them.
+    OpenCode and Claude Code are the supported hosts, so this class
+    exercises the real installation path for both. The retired hosts took
+    their own cases with them.
     """
 
     def setUp(self):

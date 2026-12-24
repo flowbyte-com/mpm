@@ -512,12 +512,10 @@ class PerHostRendering(unittest.TestCase):
     """render_for_host() must apply each host's tool-namespace prefix
     correctly.
 
-    OpenCode is the only supported host since the 2026-10-27 adapter
-    removal, and its prefix is empty. The prefixed cases stay in the
-    suite: `render_for_host` is a SHARED renderer, and a future host
-    with a transport prefix must still be rendered correctly — so the
-    property is pinned on the renderer, not on the shipped adapter
-    set."""
+    OpenCode has an empty prefix; Claude Code uses its current
+    `mcp__mpm__` MCP namespace. The prefixed cases stay in the suite:
+    `render_for_host` is a SHARED renderer, so the property is pinned on
+    the renderer across the shipped adapter set."""
 
     def setUp(self):
         self.block = _render.extract_canonical_block(
@@ -527,21 +525,15 @@ class PerHostRendering(unittest.TestCase):
     def _render_host(self, prefix: str) -> str:
         return _render.render_for_host(self.block, prefix)
 
-    def test_claude_code_uses_mpm_double_namespace(self):
-        """Claude renders `mpm_context` as `mpm__mpm_context` when it
-        appears in an invocation context (the "Inherit before you
-        begin" responsibility of the canonical block: `mpm_context`
-        action `read_wake_context`). The responsibility is named, not
-        numbered: a test that reached for "rule 1" would stop pointing
-        at the right sentence the moment the contract was renumbered.
-        The block names only `mpm_context` and `mpm_call` directly;
-        other tools live in mpm_help / tool descriptions, so the
-        assertion below checks the one tool the canonical block
-        actually invokes."""
-        out = self._render_host("mpm__")
-        self.assertIn("mpm__mpm_context", out)
-        # No triple-prefix regression.
-        self.assertNotIn("mpm__mpm_mpm_handoff", out)
+    def test_claude_code_uses_mcp_namespace(self):
+        """Claude Code's MCP server named `mpm` exposes tools as
+        `mcp__mpm__<tool>` (verified from live Claude Code sessions),
+        so `mpm_context action read_wake_context` renders as
+        `mcp__mpm__mpm_context` in the managed block."""
+        out = self._render_host("mcp__mpm__")
+        self.assertIn("mcp__mpm__mpm_context", out)
+        # No double-prefix regression.
+        self.assertNotIn("mcp__mpm__mpm_mpm_handoff", out)
 
     def test_opencode_uses_bare_names(self):
         """OpenCode has an empty prefix; rendered output preserves
@@ -551,7 +543,7 @@ class PerHostRendering(unittest.TestCase):
         self.assertNotIn("mcp__mpm__mpm_", out)
 
     def test_hermes_uses_mcp_namespace(self):
-        """Hermes renders `mpm_context` as `mcp__mpm__mpm_context`."""
+        """Hermes likewise renders `mpm_context` as `mcp__mpm__mpm_context`."""
         out = self._render_host("mcp__mpm__")
         self.assertIn("mcp__mpm__mpm_context", out)
         # No double-prefix on the transport.
@@ -627,7 +619,6 @@ class AdapterExclusion(unittest.TestCase):
     """
 
     RETIRED = (
-        "mpm-claude-code",
         "mpm-hermes",
         "mpm-pi",
         "mpm-memory-openclaw",
@@ -643,13 +634,13 @@ class AdapterExclusion(unittest.TestCase):
                 "the renderer\'s adapter list",
             )
 
-    def test_opencode_is_in_the_adapter_list(self):
+    def test_supported_hosts_are_in_the_adapter_list(self):
         names = {a["name"] for a in _render.ADAPTERS}
-        self.assertIn(
-            "mpm-opencode", names,
-            "mpm-opencode is the only supported host and must be in "
-            "ADAPTERS",
-        )
+        for supported in ("mpm-opencode", "mpm-claude-code"):
+            self.assertIn(
+                supported, names,
+                f"{supported} is a supported host and must be in ADAPTERS",
+            )
 
 
 class RenderScriptInvariants(unittest.TestCase):
@@ -1149,10 +1140,12 @@ COMMITMENT_ANCHORS = {
 # measured block is 4592 bytes / 647 words; the ceiling is 4800 bytes / 680
 # words.
 #
-# The ceiling remains a backstop against runaway growth. If a future
-# genuinely essential instruction would exceed it, raise the ceiling
-# rather than mutilating the instruction.
-COMPACT_BLOCK_BYTE_CEILING = 4800
+# Claude Code adapter restoration (2026-12-24): the host-neutral block is
+# 4793 bytes; rendering it with Claude Code's current `mcp__mpm__` tool
+# namespace expands invocation tokens to 4953 bytes. The byte ceiling is
+# raised to 5100 so the per-host render of the same approved block stays
+# covered without compressing the instruction; word count is unchanged.
+COMPACT_BLOCK_BYTE_CEILING = 5100
 COMPACT_BLOCK_WORD_CEILING = 680
 
 

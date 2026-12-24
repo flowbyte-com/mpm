@@ -2,10 +2,12 @@
 
 Headless SQLite substrate for long-lived autonomous systems. Single-process, single-database, no socket IPC, no HTTP server in `mpm` proper.
 
-**Supported agent host: OpenCode only.** The Claude Code, Pi, Hermes and
+**Supported agent hosts: OpenCode and Claude Code.** The Pi, Hermes and
 OpenClaw adapters were retired on 2026-10-27; their directories are gone. Do
-not re-introduce them, and do not follow a document that assumes they exist
-(see §6).
+not re-introduce those retired adapters, and do not follow a document that
+assumes they exist (see §6). The Claude Code adapter was restored on
+2026-12-24 with explicit identity/project binding, a verified SessionStart
+wake hook and fail-closed orientation handling.
 
 **Read before changing a public surface:**
 

@@ -1,0 +1,593 @@
+#!/usr/bin/env python3
+"""Regression tests for the mpm-claude-code adapter.
+
+Covers the installer (managed block, provenance, legacy replacement,
+malformed-input fail-closed, hook/settings merge and uninstall), the
+SessionStart hook (explicit identity/project binding, verified wake,
+refusal/broken-output fail-closed fallback, provenance), and renderer parity.
+No test touches the operator's real ~/.claude or ~/.mpm; everything runs
+inside temporary directories.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ADAPTER = Path(__file__).resolve().parent.parent
+AGENT_INSTALLATION = ADAPTER.parent
+REPO_ROOT = AGENT_INSTALLATION.parent
+SCRIPTS = AGENT_INSTALLATION / "scripts"
+INSTALLER = ADAPTER / "scripts" / "install_claude_instructions.py"
+HOOK = ADAPTER / "scripts" / "mpm-session-start"
+SNIPPET = ADAPTER / "templates" / "CLAUDE.md.snippet"
+CANONICAL = AGENT_INSTALLATION / "MPM_AGENT_INTEGRATION_SNIPPETS.md"
+
+sys.path.insert(0, str(SCRIPTS))
+import block_provenance  # noqa: E402
+
+
+def load_renderer():
+    spec = importlib.util.spec_from_file_location(
+        "render_managed_blocks_claude_test", SCRIPTS / "render_managed_blocks.py"
+    )
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+RENDER = load_renderer()
+OUTER_BEGIN = "<!-- BEGIN MPM-MANAGED SECTION:claude-code-instructions -->"
+OUTER_END = "<!-- END MPM-MANAGED SECTION:claude-code-instructions -->"
+
+
+def install(scope, home, target, snippet=SNIPPET, install_hook=False, uninstall=False,
+            extra_env=None, settings=None):
+    argv = [sys.executable, str(INSTALLER), "--scope", scope, "--home", str(home),
+            "--target", str(target)]
+    if uninstall:
+        argv.append("--uninstall")
+        if install_hook:
+            argv.append("--install-hook")
+    else:
+        argv += ["--snippet", str(snippet)]
+        if install_hook:
+            argv.append("--install-hook")
+    env = os.environ.copy()
+    env.update({
+        "MPM_BUILD_VERSION": "9.9.9-test",
+        "MPM_BUILD_COMMIT": "abcdef1234567890abcdef1234567890abcdef12",
+    })
+    if extra_env:
+        env.update(extra_env)
+    return subprocess.run(argv, capture_output=True, text=True, env=env, timeout=30)
+
+
+def managed_section(text: str) -> str:
+    b = text.find(OUTER_BEGIN)
+    e = text.find(OUTER_END, b + len(OUTER_BEGIN))
+    if b == -1 or e == -1:
+        raise AssertionError("managed section markers missing")
+    end = text.find("\n", e)
+    end = len(text) if end == -1 else end + 1
+    return text[b:end]
+
+
+def expected_managed_block() -> str:
+    canonical = CANONICAL.read_text(encoding="utf-8")
+    block = RENDER.extract_canonical_block(canonical)
+    adapter = next(a for a in RENDER.ADAPTERS if a["name"] == "mpm-claude-code")
+    rendered = RENDER.render_for_host(block, adapter["tool_prefix"])
+    snippet = RENDER.compose_snippet(rendered, adapter["header"], adapter["footer"])
+    return f'{OUTER_BEGIN}\n{snippet}{OUTER_END}\n'
+
+
+class InstallerBlockTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="mpm-claude-installer-"))
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        self.target = self.home / ".claude" / "CLAUDE.md"
+
+    def test_fresh_install_matches_canonical_render_and_stamps_provenance(self):
+        proc = install("user", self.home, self.target)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        text = self.target.read_text(encoding="utf-8")
+        section = managed_section(text)
+        self.assertEqual(
+            block_provenance.strip_provenance(section).rstrip("\n"),
+            block_provenance.strip_provenance(expected_managed_block()).rstrip("\n"),
+            "installed managed section must match the canonical Claude Code render",
+        )
+        fields = block_provenance.parse_provenance(text)
+        self.assertIsNotNone(fields)
+        self.assertEqual(fields["version"], "9.9.9-test")
+        self.assertEqual(fields["commit"], "abcdef1234567890abcdef1234567890abcdef12")
+        self.assertEqual(fields["protocol"], block_provenance.read_protocol_version())
+        self.assertIn("mcp__mpm__mpm_context", section)
+        self.assertNotIn("mpm__mpm_context", section.replace("mcp__mpm__mpm_context", ""))
+
+    def test_existing_user_content_preserved_and_second_run_is_byte_stable(self):
+        self.target.parent.mkdir(parents=True)
+        self.target.write_text("# My notes\n\nKeep this.\n", encoding="utf-8")
+        first = install("user", self.home, self.target)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        content_after_first = self.target.read_text(encoding="utf-8")
+        self.assertIn("# My notes", content_after_first)
+        self.assertIn("Keep this.", content_after_first)
+        backups_before = sorted(p.name for p in self.target.parent.glob("CLAUDE.md.bak*"))
+
+        second = install("user", self.home, self.target)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(self.target.read_text(encoding="utf-8"), content_after_first,
+                         "a repeated install must be a byte-stable no-op")
+        backups_after = sorted(p.name for p in self.target.parent.glob("CLAUDE.md.bak*"))
+        self.assertEqual(backups_before, backups_after)
+
+    def test_stale_claude_block_is_refreshed_without_duplication(self):
+        self.target.parent.mkdir(parents=True)
+        stale = (
+            "# user preamble\n\n"
+            f"{OUTER_BEGIN}\n<!-- BEGIN MPM MANAGED BLOCK -->\nOLD CONTRACT\n"
+            f"<!-- END MPM MANAGED BLOCK -->\n{OUTER_END}\n\n# user suffix\n"
+        )
+        self.target.write_text(stale, encoding="utf-8")
+        proc = install("user", self.home, self.target)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        text = self.target.read_text(encoding="utf-8")
+        self.assertEqual(text.count(OUTER_BEGIN), 1)
+        self.assertEqual(text.count(OUTER_END), 1)
+        self.assertIn("# user preamble", text)
+        self.assertIn("# user suffix", text)
+        self.assertNotIn("OLD CONTRACT", text)
+        self.assertIn(block_provenance.PROVENANCE_PREFIX, text)
+
+    def test_malformed_begin_without_end_fails_closed(self):
+        self.target.parent.mkdir(parents=True)
+        broken = f"# user\n\n{OUTER_BEGIN}\npartial block\n"
+        self.target.write_text(broken, encoding="utf-8")
+        proc = install("user", self.home, self.target)
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(self.target.read_text(encoding="utf-8"), broken)
+
+    def test_uninstall_removes_block_and_keeps_user_content(self):
+        self.target.parent.mkdir(parents=True)
+        self.target.write_text("# My notes\n\nKeep this.\n", encoding="utf-8")
+        self.assertEqual(install("user", self.home, self.target).returncode, 0)
+        proc = install("user", self.home, self.target, uninstall=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        text = self.target.read_text(encoding="utf-8")
+        self.assertIn("# My notes", text)
+        self.assertNotIn(OUTER_BEGIN, text)
+        self.assertNotIn(OUTER_END, text)
+
+
+class InstallerHookTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="mpm-claude-hook-install-"))
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        self.target = self.home / ".claude" / "CLAUDE.md"
+        self.settings = self.home / ".claude" / "settings.json"
+        self.installed_hook = self.home / ".claude" / "hooks" / "mpm-session-start"
+
+    def test_install_hook_materializes_script_and_merges_settings_preserving_others(self):
+        self.settings.parent.mkdir(parents=True)
+        seed = {
+            "env": {"EXISTING": "1"},
+            "hooks": {
+                "SessionStart": [
+                    {"matcher": "startup", "hooks": [
+                        {"type": "command", "command": "/usr/bin/other", "timeout": 5}
+                    ]}
+                ],
+                "UserPromptSubmit": [
+                    {"hooks": [{"type": "command", "command": "/usr/bin/prompt-hook"}]}
+                ],
+            },
+            "theme": "dark",
+        }
+        self.settings.write_text(json.dumps(seed, indent=2) + "\n", encoding="utf-8")
+        proc = install("user", self.home, self.target, install_hook=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        self.assertTrue(self.installed_hook.is_file())
+        self.assertEqual(self.installed_hook.read_bytes(), HOOK.read_bytes())
+        self.assertTrue(os.access(self.installed_hook, os.X_OK))
+
+        cfg = json.loads(self.settings.read_text(encoding="utf-8"))
+        self.assertEqual(cfg["env"], {"EXISTING": "1"})
+        self.assertEqual(cfg["theme"], "dark")
+        self.assertEqual(cfg["hooks"]["UserPromptSubmit"], seed["hooks"]["UserPromptSubmit"])
+        commands = [h["command"] for e in cfg["hooks"]["SessionStart"] for h in e["hooks"]]
+        self.assertIn("/usr/bin/other", commands)
+        self.assertEqual(commands.count(os.path.abspath(self.installed_hook)), 1)
+        our_entry = next(e for e in cfg["hooks"]["SessionStart"]
+                         if any(h.get("command") == os.path.abspath(self.installed_hook) for h in e["hooks"]))
+        self.assertEqual(our_entry["matcher"], "startup")
+        self.assertEqual(our_entry["hooks"][-1]["timeout"], 10)
+
+        before = self.settings.read_bytes()
+        second = install("user", self.home, self.target, install_hook=True)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(self.settings.read_bytes(), before, "hook registration must be idempotent")
+        backups = sorted(p.name for p in self.settings.parent.glob("settings.json.bak*"))
+        self.assertEqual(len(backups), 1)
+
+    def test_malformed_settings_fails_closed_without_overwriting(self):
+        self.settings.parent.mkdir(parents=True)
+        broken = "{ this is not json\n"
+        self.settings.write_text(broken, encoding="utf-8")
+        proc = install("user", self.home, self.target, install_hook=True)
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(self.settings.read_text(encoding="utf-8"), broken)
+        self.assertFalse(self.installed_hook.exists(),
+                         "malformed settings must fail before the hook script is written")
+
+    def test_hook_uninstall_removes_only_our_hook_and_preserves_other_hooks(self):
+        self.settings.parent.mkdir(parents=True)
+        seed = {"hooks": {"SessionStart": [
+            {"matcher": "startup", "hooks": [
+                {"type": "command", "command": "/usr/bin/other", "timeout": 5}
+            ]}
+        ]}}
+        self.settings.write_text(json.dumps(seed, indent=2) + "\n", encoding="utf-8")
+        self.assertEqual(install("user", self.home, self.target, install_hook=True).returncode, 0)
+        proc = install("user", self.home, self.target, install_hook=True, uninstall=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        cfg = json.loads(self.settings.read_text(encoding="utf-8"))
+        commands = [h["command"] for e in cfg["hooks"]["SessionStart"] for h in e["hooks"]]
+        self.assertEqual(commands, ["/usr/bin/other"])
+        self.assertFalse(self.installed_hook.exists())
+
+    def test_install_sh_wrapper_writes_user_scope_block_and_hook(self):
+        env = os.environ.copy()
+        env["HOME"] = str(self.home)
+        proc = subprocess.run(
+            ["bash", str(ADAPTER / "install.sh")],
+            capture_output=True, text=True, env=env, timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(self.target.is_file())
+        self.assertTrue(self.installed_hook.is_file())
+        self.assertTrue(self.settings.is_file())
+
+
+FAKE_MPM = r'''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+argv = sys.argv[1:]
+keys = [
+    "MPM_AGENT_ID", "MPM_AGENT_PROJECT", "MPM_AGENT_ADDRESS",
+    "MPM_PROVENANCE_FRAMEWORK", "MPM_FRAMEWORK", "MPM_PROVENANCE_MODEL",
+    "MPM_PROVENANCE_INVOCATION_ID", "MPM_PROVENANCE_FRAMEWORK_SESSION_ID",
+    "MPM_PROVENANCE_PARENT_INVOCATION_ID",
+]
+entry = {"argv": argv, "cwd": os.getcwd(), "env": {k: os.environ.get(k) for k in keys}}
+log = os.environ.get("FAKE_MPM_LOG")
+if log:
+    with open(log, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry) + "\n")
+if len(argv) >= 2 and argv[0] == "orientation" and argv[1] == "resolve":
+    sys.stdout.write(os.environ.get("FAKE_ORIENT_JSON", ""))
+    sys.exit(int(os.environ.get("FAKE_ORIENT_EXIT", "0")))
+if argv and argv[0] == "call":
+    sys.stdout.write(os.environ.get("FAKE_WAKE_RAW", ""))
+    sys.exit(int(os.environ.get("FAKE_WAKE_EXIT", "0")))
+sys.stdout.write("unexpected fake invocation: " + repr(argv))
+sys.exit(1)
+'''
+
+
+def ok_orientation():
+    return {
+        "success": True, "status": "ok", "agent_id": "bravo",
+        "project_id": "cpj-f2fe1ca0fc4475d6", "address": "bravo",
+        "project_live": True, "project_source": "explicit_project",
+        "unacknowledged": 2, "candidates": [], "candidates_truncated": False,
+        "retrieve": {}, "reason": "",
+    }
+
+
+def refusal(status, reason):
+    return {
+        "success": False, "status": status, "reason": reason,
+        "candidates": [], "candidates_truncated": False,
+    }
+
+
+GOOD_WAKE_TEXT = (
+    "**Modes:** default [fallback]\n"
+    "**Persona:** default [fallback]\n"
+    "**Orientation:** bravo → project cpj-f2fe1ca0fc4475d6, address bravo (2 outstanding)\n"
+    "**Active Directives (1):** headlines are discovery, not full instruction text\n"
+    "  - ICP-001: ICP-001 — Gateway-Aware Institutional Correspondence Protocol\n"
+    "**Previous Session Handoff** (mpm-1, clean)\n"
+    "Continue the work.\n"
+)
+GOOD_WAKE = {"success": True, "format": "system-prompt", "content": GOOD_WAKE_TEXT}
+
+
+class HookTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="mpm-claude-hook-test-"))
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        self.workspace = self.tmp / "workspace"
+        self.workspace.mkdir()
+        self.project = self.tmp / "project"
+        self.project.mkdir()
+        self.cwd = self.tmp / "unrelated-cwd"
+        self.cwd.mkdir()
+        self.fake_mpm = self.tmp / "fake-mpm"
+        self.fake_mpm.write_text(FAKE_MPM, encoding="utf-8")
+        self.fake_mpm.chmod(0o755)
+        self.log = self.tmp / "fake.log"
+
+    def run_hook(self, *, orient=ok_orientation(), wake=GOOD_WAKE, orient_raw=None,
+                 wake_raw=None, orient_exit=0, wake_exit=0, extra_env=None,
+                 omit_env=()):
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(self.home),
+            "MPM_WORKSPACE": str(self.workspace),
+            "MPM_BIN": str(self.fake_mpm),
+            "FAKE_MPM_LOG": str(self.log),
+            "FAKE_ORIENT_JSON": orient_raw if orient_raw is not None else json.dumps(orient),
+            "FAKE_WAKE_RAW": wake_raw if wake_raw is not None else json.dumps(wake),
+            "FAKE_ORIENT_EXIT": str(orient_exit),
+            "FAKE_WAKE_EXIT": str(wake_exit),
+        }
+        if extra_env:
+            env.update(extra_env)
+        for key in omit_env:
+            env.pop(key, None)
+        proc = subprocess.run(
+            ["bash", str(HOOK)], capture_output=True, text=True, env=env,
+            cwd=str(self.cwd), timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, f"hook must exit 0: stderr={proc.stderr}")
+        payload = json.loads(proc.stdout)
+        ctx = payload["hookSpecificOutput"]["additionalContext"]
+        entries = []
+        if self.log.exists():
+            entries = [json.loads(line) for line in self.log.read_text().splitlines() if line]
+        return ctx, entries
+
+    def test_verified_first_turn_wake_uses_explicit_identity_binding_and_provenance(self):
+        ctx, entries = self.run_hook(extra_env={
+            "MPM_AGENT_ID": "bravo",
+            "CLAUDE_PROJECT_DIR": str(self.project),
+            "CLAUDE_MODEL": "claude-test-model",
+            "CLAUDE_SESSION_ID": "claude-session-1",
+            "CLAUDE_INVOCATION_ID": "inv-9",
+        })
+        self.assertEqual(ctx, GOOD_WAKE_TEXT)
+        self.assertNotIn("UNVERIFIED", ctx)
+        self.assertEqual(len(entries), 2)
+        orient, wake = entries
+        self.assertEqual(orient["argv"][:2], ["orientation", "resolve"])
+        self.assertIn("--agent", orient["argv"])
+        self.assertEqual(orient["argv"][orient["argv"].index("--agent") + 1], "bravo")
+        self.assertIn("--project-dir", orient["argv"])
+        self.assertEqual(orient["argv"][orient["argv"].index("--project-dir") + 1], str(self.project))
+        self.assertEqual(orient["cwd"], str(self.workspace))
+        # The wake call receives the canonical resolved binding, not a guess.
+        self.assertEqual(wake["env"]["MPM_AGENT_ID"], "bravo")
+        self.assertEqual(wake["env"]["MPM_AGENT_PROJECT"], "cpj-f2fe1ca0fc4475d6")
+        self.assertEqual(wake["env"]["MPM_AGENT_ADDRESS"], "bravo")
+        self.assertEqual(wake["env"]["MPM_PROVENANCE_FRAMEWORK"], "claude-code")
+        self.assertEqual(wake["env"]["MPM_FRAMEWORK"], "claude-code")
+        self.assertEqual(wake["env"]["MPM_PROVENANCE_MODEL"], "claude-test-model")
+        self.assertEqual(wake["env"]["MPM_PROVENANCE_FRAMEWORK_SESSION_ID"], "claude-session-1")
+        self.assertEqual(wake["env"]["MPM_PROVENANCE_INVOCATION_ID"], "inv-9")
+        self.assertIsNone(wake["env"]["MPM_PROVENANCE_PARENT_INVOCATION_ID"])
+        self.assertIn("read_wake_context", " ".join(wake["argv"]))
+        self.assertNotEqual(orient["cwd"], str(self.cwd),
+                            "cwd must not be used as workspace or identity")
+
+    def test_missing_identity_is_never_inferred_and_is_reported_fail_closed(self):
+        refused_wake = dict(GOOD_WAKE, content=GOOD_WAKE_TEXT.replace(
+            "**Orientation:** bravo → project cpj-f2fe1ca0fc4475d6, address bravo (2 outstanding)",
+            "**Orientation:** REFUSED missing_agent_context — no agent label was supplied",
+        ))
+        ctx, entries = self.run_hook(
+            orient=refusal("missing_agent_context",
+                           "no agent label was supplied; set MPM_AGENT_ID or pass the agent explicitly"),
+            wake=refused_wake,
+            extra_env={
+                "CLAUDE_PROJECT_DIR": str(self.project),
+                "CLAUDE_MODEL": "claude-test-model",
+                "CLAUDE_SESSION_ID": "claude-session-1",
+            },
+            omit_env=("MPM_AGENT_ID", "MPM_AGENT_PROJECT", "MPM_AGENT_ADDRESS"),
+        )
+        # Wake content is delivered with an explicit refusal warning, not as verified.
+        self.assertIn("MPM ORIENTATION NOT CONFIRMED", ctx)
+        self.assertIn("REFUSED missing_agent_context", ctx)
+        self.assertIn("read_wake_context", ctx)
+        self.assertIn("read_directives", ctx)
+        orient, wake = entries
+        self.assertNotIn("--agent", orient["argv"])
+        for e in entries:
+            self.assertNotIn("Claude", str(e["env"].get("MPM_AGENT_ID") or ""))
+            self.assertNotIn("claude-test-model", str(e["env"].get("MPM_AGENT_ID") or ""))
+        # The wake call does not receive a fabricated project binding.
+        self.assertIsNone(wake["env"]["MPM_AGENT_PROJECT"])
+        self.assertIsNone(wake["env"]["MPM_AGENT_ADDRESS"])
+
+    def test_unbound_workspace_refusal_wins_even_if_wake_line_looks_ok(self):
+        ctx, entries = self.run_hook(
+            orient=refusal("unbound_workspace",
+                           "no operator-registered binding matches this project directory; register it with `mpm assignment bind-project`"),
+            wake=GOOD_WAKE,
+            extra_env={"MPM_AGENT_ID": "bravo", "CLAUDE_PROJECT_DIR": str(self.project)},
+        )
+        self.assertIn("MPM ORIENTATION NOT CONFIRMED", ctx)
+        self.assertIn("unbound_workspace", ctx)
+        self.assertIn("NOT verified", ctx)
+        orient, wake = entries
+        self.assertIn("--project-dir", orient["argv"])
+        # The wake call was not given the unverified binding.
+        self.assertIsNone(wake["env"].get("MPM_AGENT_PROJECT"))
+        self.assertIsNone(wake["env"].get("MPM_AGENT_ADDRESS"))
+
+    def test_wake_failure_or_malformed_output_emits_explicit_fallback(self):
+        for label, kwargs in (
+            ("malformed", {"wake_raw": "this is not json"}),
+            ("failure", {"wake": {"success": False, "error": "db locked"}}),
+            ("empty", {"wake": {"success": True, "format": "system-prompt", "content": ""}}),
+            ("missing-markers", {"wake": {"success": True, "format": "system-prompt", "content": "hello"}}),
+        ):
+            with self.subTest(case=label):
+                if self.log.exists():
+                    self.log.unlink()
+                ctx, _ = self.run_hook(
+                    extra_env={"MPM_AGENT_ID": "bravo", "CLAUDE_PROJECT_DIR": str(self.project)},
+                    **kwargs,
+                )
+                self.assertIn("MPM WAKE UNVERIFIED", ctx)
+                self.assertIn("fail closed", ctx)
+                self.assertIn("read_wake_context", ctx)
+                self.assertIn("read_directives", ctx)
+                self.assertIn(
+                    "No agent identity, project, assignment or authority is established",
+                    ctx,
+                )
+
+    def test_missing_binary_emits_explicit_fallback_not_empty_context(self):
+        ctx, _ = self.run_hook(
+            extra_env={"MPM_AGENT_ID": "bravo", "MPM_BIN": str(self.tmp / "missing-mpm")},
+        )
+        self.assertIn("MPM WAKE UNVERIFIED", ctx)
+        self.assertIn("mpm_binary_unavailable", ctx)
+        self.assertIn("read_wake_context", ctx)
+
+    def test_explicitly_empty_identity_is_passed_as_invalid_not_absent(self):
+        refused_wake = dict(GOOD_WAKE, content=GOOD_WAKE_TEXT.replace(
+            "**Orientation:** bravo → project cpj-f2fe1ca0fc4475d6, address bravo (2 outstanding)",
+            "**Orientation:** REFUSED invalid_agent_context — the agent label must be 1..64 bytes",
+        ))
+        ctx, entries = self.run_hook(
+            orient=refusal("invalid_agent_context", "the agent label must be 1..64 bytes"),
+            wake=refused_wake,
+            extra_env={"MPM_AGENT_ID": "", "CLAUDE_PROJECT_DIR": str(self.project)},
+        )
+        self.assertIn("invalid_agent_context", ctx)
+        orient, _ = entries
+        self.assertIn("--agent", orient["argv"])
+        self.assertEqual(orient["argv"][orient["argv"].index("--agent") + 1], "")
+
+
+class RendererParityTests(unittest.TestCase):
+    def test_checked_in_snippet_matches_renderer(self):
+        canonical = CANONICAL.read_text(encoding="utf-8")
+        block = RENDER.extract_canonical_block(canonical)
+        adapter = next(a for a in RENDER.ADAPTERS if a["name"] == "mpm-claude-code")
+        rendered = RENDER.render_all(CANONICAL, AGENT_INSTALLATION)[adapter["name"]]
+        self.assertEqual(SNIPPET.read_text(encoding="utf-8"), rendered)
+        self.assertEqual(adapter["tool_prefix"], "mcp__mpm__")
+
+    def test_copy_paste_example_matches_rendered_block(self):
+        canonical = CANONICAL.read_text(encoding="utf-8")
+        block = RENDER.extract_canonical_block(canonical)
+        adapter = next(a for a in RENDER.ADAPTERS if a["name"] == "mpm-claude-code")
+        actual = RENDER.extract_copy_paste_block(
+            canonical, adapter["copy_paste_outer_begin"],
+            adapter["copy_paste_outer_end"], adapter["name"],
+        )
+        expected = RENDER.render_for_host(block, adapter["tool_prefix"])
+        self.assertEqual(actual, expected)
+
+    def test_claude_block_carries_current_orientation_and_icp_contract(self):
+        text = SNIPPET.read_text(encoding="utf-8")
+        for needle in (
+            "mpm orientation resolve",
+            "--project-dir",
+            "ICP-001",
+            "mpm pigeonhole check",
+            "fail closed",
+            "MPM_AGENT_ID",
+            "mcp__mpm__mpm_context",
+            "mcp__mpm__mpm_memory",
+        ):
+            self.assertIn(needle, text)
+
+
+class ReconcileIntegrationTests(unittest.TestCase):
+    """The reconcile manifest must never opt a fresh host in, and must
+    refresh an existing MPM Claude Code integration."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="mpm-claude-reconcile-"))
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        self.reconcile = AGENT_INSTALLATION / "scripts" / "reconcile_managed_blocks.py"
+
+    def _run(self):
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(self.home),
+            "MPM_WORKSPACE": str(self.tmp / "workspace"),
+        }
+        return subprocess.run(
+            [sys.executable, str(self.reconcile), "--home", str(self.home),
+             "--only", "mpm-claude-code"],
+            capture_output=True, text=True, env=env, timeout=60,
+        )
+
+    def test_fresh_home_is_not_opted_in(self):
+        proc = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse((self.home / ".claude").exists(),
+                         "a fresh home must not be opted into Claude Code")
+
+    def test_claude_dir_without_mpm_integration_is_left_untouched(self):
+        target = self.home / ".claude" / "CLAUDE.md"
+        target.parent.mkdir(parents=True)
+        original = "# user notes only\n"
+        target.write_text(original, encoding="utf-8")
+        proc = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(target.read_text(encoding="utf-8"), original)
+        self.assertFalse((self.home / ".claude" / "hooks" / "mpm-session-start").exists())
+
+    def test_existing_integration_is_reconciled_and_hook_installed(self):
+        target = self.home / ".claude" / "CLAUDE.md"
+        target.parent.mkdir(parents=True)
+        target.write_text(
+            "# keep above\n\n"
+            f"{OUTER_BEGIN}\n"
+            "<!-- BEGIN MPM MANAGED BLOCK -->\nSTALE\n<!-- END MPM MANAGED BLOCK -->\n"
+            f"{OUTER_END}\n\n# keep below\n",
+            encoding="utf-8",
+        )
+        proc = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        text = target.read_text(encoding="utf-8")
+        self.assertIn("# keep above", text)
+        self.assertIn("# keep below", text)
+        self.assertNotIn("STALE", text)
+        self.assertIn("mcp__mpm__mpm_context", text)
+        self.assertTrue((self.home / ".claude" / "hooks" / "mpm-session-start").is_file())
+        cfg = json.loads((self.home / ".claude" / "settings.json").read_text(encoding="utf-8"))
+        commands = [h["command"] for e in cfg["hooks"]["SessionStart"] for h in e["hooks"]]
+        self.assertTrue(any(c.endswith("/mpm-session-start") for c in commands))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

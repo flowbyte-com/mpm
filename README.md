@@ -57,12 +57,15 @@ The instructions that make MPM usable are split deliberately:
 | Tool descriptions, schemas, discovery surfaces | **How** to use MPM | MPM's own tool registry |
 | [Agent protocol](agent_installation/mpm-agent-protocol.md) | Detailed semantics | Repository documentation |
 
-For **OpenCode** — the officially supported agent host for this release —
-the integration is layered:
+For the supported agent hosts — **OpenCode** and **Claude Code** — the
+integration is layered:
 
 ```text
-AGENTS.md managed block         -> persistent behavioural bootstrap
-mpm-opencode plugin             -> dynamic wake / context injection
+OpenCode:  AGENTS.md managed block -> persistent behavioural bootstrap
+           mpm-opencode plugin     -> dynamic wake / context injection
+
+Claude Code: CLAUDE.md managed block -> persistent behavioural bootstrap
+             SessionStart hook       -> verified first-turn wake injection
 ```
 
 Dynamic injection **supplements** the persistent managed block. It does not
@@ -70,8 +73,9 @@ replace it: wake context supplies current durable state, and the managed block
 is what tells the agent how to behave with MPM across the session.
 
 The approved managed block is shown below. It is host-neutral — bare canonical
-tool names, no host-specific prefix. OpenCode is the only supported host in
-this release, and it renders this block unmodified from the canonical source in
+tool names, no host-specific prefix. OpenCode and Claude Code are the supported
+hosts in this release; OpenCode renders this block unmodified, while Claude
+Code renders the same canonical block with its `mcp__mpm__` tool namespace from
 `agent_installation/MPM_AGENT_INTEGRATION_SNIPPETS.md`.
 
 <!-- BEGIN MPM-MANAGED README:managed-block -->

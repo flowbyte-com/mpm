@@ -544,7 +544,6 @@ def check_library(root: Path, report: Report) -> None:
 #     the current product — a dated report describing 2026-09 is a record, not
 #     a claim about today.
 _RETIRED_ADAPTER_PATHS: tuple[str, ...] = (
-    "agent_installation/mpm-claude-code",
     "agent_installation/mpm-hermes",
     "agent_installation/mpm-pi",
     "agent_installation/mpm-memory-openclaw",
@@ -606,7 +605,7 @@ def check_retired_host_mentions(root: Path, report: Report) -> None:
                     message=(
                         f"mentions '{hit}' in a current document. If it is still "
                         "presented as a supported integration, it is wrong: "
-                        "OpenCode is the only supported host."
+                        "OpenCode and Claude Code are the supported hosts."
                     ),
                     path=relpath,
                     line=line_no,

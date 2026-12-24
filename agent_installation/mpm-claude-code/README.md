@@ -1,0 +1,139 @@
+# mpm-claude-code
+
+Claude Code ↔ MPM integration: the persistent behavioural managed block in
+`~/.claude/CLAUDE.md` plus a SessionStart hook that verifies and injects
+first-turn wake context. MCP transport is the canonical `mpm-mcp` stdio
+server, registered by the operator (see below).
+
+## What this adapter enforces
+
+1. **Explicit agent identity.** The hook reads `MPM_AGENT_ID` from the launch
+   environment (and optional `MPM_AGENT_PROJECT` / `MPM_AGENT_ADDRESS`). It
+   never infers an identity from the prompt, `CLAUDE_MODEL`, provider,
+   credentials, `CLAUDE_SESSION_ID`, working directory, git remote or host
+   lifecycle id.
+2. **Project binding.** In a Claude Code session, `CLAUDE_PROJECT_DIR` is
+   passed to `mpm orientation resolve --project-dir <dir>`. That path uses
+   only an operator-registered workspace binding (`mpm assignment
+   bind-project`); an unregistered directory is refused with
+   `unbound_workspace` and never falls back to cwd or a guessed project.
+3. **Verified first-turn wake.** The hook calls `mpm call mpm_context` action
+   `read_wake_context` with `format=system-prompt`, validates that the
+   response is structured wake content (orientation line, active directive
+   headlines), and injects it through Claude Code's required
+   `hookSpecificOutput.additionalContext` JSON envelope.
+4. **Fail-closed authority.** When orientation is refused, the workspace is
+   unbound, the identity is missing/invalid, the binary/workspace is absent,
+   or wake output is malformed/empty, the hook emits an explicit
+   **MPM WAKE UNVERIFIED — fail closed** notice (never an empty context). The
+   notice tells the agent to recover through explicit `read_wake_context` and
+   `read_directives` calls and to state plainly that orientation could not be
+   confirmed. It never fabricates identity, project or authority.
+5. **ICP-001.** The installed managed block is the current canonical block
+   (protocol 5.0.0), which carries the orientation workflow and the ICP-001
+   correspondence lifecycle (check the complete inbox on activation, read new
+   messages, acknowledge only after appropriate disposition).
+
+## Prerequisites
+
+- MPM installed (`~/.mpm/bin/mpm`, `~/.mpm/bin/mpm-mcp`) and the workspace
+  database reachable.
+- An operator-configured logical-agent orientation for the identity you will
+  use, for example:
+
+  ```bash
+  mpm orientation configure --agent bravo --project cpj-… --address bravo --current
+  ```
+
+- An operator-registered workspace binding for each project directory where
+  Claude Code will run (see `mpm assignment bind-project --help`), or an
+  explicit `MPM_AGENT_PROJECT` when running outside a bound workspace.
+- The `mpm` MCP server registered for Claude Code. This adapter does not
+  rewrite `~/.claude.json`; use the existing emitter:
+
+  ```bash
+  mpm integration export-mcp --framework claude-code
+  ```
+
+  and install the emitted `mcpServers.mpm` entry through Claude Code's own
+  CLI (`claude mcp add mpm --scope user …`).
+
+## Install
+
+Explicit launch identity is supplied by the operator, not the adapter. Put
+`MPM_AGENT_ID` (and optional project/address) in the per-project environment
+or launch Claude Code with it, for example:
+
+```bash
+MPM_AGENT_ID=bravo claude
+```
+
+Then install the behavioural block and hook:
+
+```bash
+cd ~/.mpm/agent_installation/mpm-claude-code
+./install.sh                 # user scope: ~/.claude/CLAUDE.md + hook + settings entry
+# or project scope:
+./install.sh --scope project --target ./CLAUDE.md
+```
+
+The installer is idempotent, backs up files before modifying them, preserves
+everything outside its managed markers and all unrelated settings/hooks,
+refreshes legacy `claude-code-instructions` blocks, and fails closed on
+malformed markers or unreadable/malformed `settings.json` (exit 2, no write).
+
+Restart Claude Code after installing or changing the hook or MCP
+registration. On the next SessionStart, the hook resolves the explicit
+orientation and injects the verified wake context before the first turn.
+If it cannot verify the wake, the fail-closed notice names the exact
+recovery commands.
+
+## Verify
+
+```bash
+# Managed block is current and carries the Claude Code namespace prefix:
+grep -c 'BEGIN MPM-MANAGED SECTION:claude-code-instructions' ~/.claude/CLAUDE.md
+grep -c 'mcp__mpm__mpm_context' ~/.claude/CLAUDE.md
+
+# Hook is executable and registered:
+test -x ~/.claude/hooks/mpm-session-start
+python3 - <<'PY'
+import json, os
+cfg = json.load(open(os.path.expanduser("~/.claude/settings.json")))
+for e in cfg.get("hooks", {}).get("SessionStart", []):
+    for h in e.get("hooks", []):
+        if h.get("command", "").endswith("/mpm-session-start"):
+            print("hook registered:", h)
+PY
+
+# Explicit orientation resolves (operator-supplied identity only):
+MPM_AGENT_ID=bravo mpm orientation resolve --project-dir "$PWD" --json
+```
+
+The first-turn wake is verified only when the injected block includes the
+orientation line (`ok` or typed refusal), active directive headlines and any
+read-failure report. If the block is absent or reports REFUSED/FAILED, the
+agent must call `read_wake_context` (and `read_directives` at bootstrap)
+explicitly and say orientation could not be confirmed.
+
+## Uninstall
+
+```bash
+cd ~/.mpm/agent_installation/mpm-claude-code
+./install.sh --uninstall
+```
+
+This removes the managed section, the hook entry in `settings.json` (leaving
+other hooks/settings intact) and the hook script, preserving backups. Remove
+the MCP registration separately with Claude Code's own CLI
+(`claude mcp remove mpm --scope user`).
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `templates/CLAUDE.md.snippet` | Generated managed-block template (rendered from `MPM_AGENT_INTEGRATION_SNIPPETS.md` with the `mcp__mpm__` namespace) |
+| `scripts/install_claude_instructions.py` | Idempotent managed-block + hook/settings installer |
+| `scripts/mpm-session-start` | SessionStart hook (explicit identity/binding verification, fail-closed fallback) |
+| `install.sh` | Operator entry point |
+| `reconcile.json` | Reconciler manifest gated on an existing MPM Claude Code integration |

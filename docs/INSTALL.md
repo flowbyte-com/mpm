@@ -580,12 +580,19 @@ why pre-compute `next_run_at`) documented in [Specification: Agentic Cron](SPEC.
 > integration authority and carries the full OpenCode walkthrough —
 > prerequisites, verification, updates, recovery and uninstall.
 >
-> **The other adapters.** The Claude Code, Pi, Hermes and OpenClaw
-> adapters were retired on 2026-10-27; their directories are gone from
-> the tree. Retiring an adapter stops MPM from CONFIGURING that host — it
-> never removes, rewrites or disables an integration an operator already
-> has installed. No `sudo` is required at any point — every command runs
-> in the user's context.
+> **Claude Code.** The restored Claude Code adapter installs the managed
+> `~/.claude/CLAUDE.md` block and a SessionStart hook that verifies explicit
+> identity (`MPM_AGENT_ID`) and an operator-registered workspace binding for
+> `CLAUDE_PROJECT_DIR` before injecting first-turn wake context. It never
+> infers identity and fails closed to an explicit recovery notice. See
+> `agent_installation/mpm-claude-code/README.md` and
+> `agent_installation/INSTALL.md`.
+>
+> **The other adapters.** The Pi, Hermes and OpenClaw adapters were retired
+> on 2026-10-27; their directories are gone from the tree. Retiring an adapter
+> stops MPM from CONFIGURING that host — it never removes, rewrites or
+> disables an integration an operator already has installed. No `sudo` is
+> required at any point — every command runs in the user's context.
 >
 > **The substrate is host-independent.** The MPM CLI, `mpm call <tool>
 > --payload '<json>'`, and the `mpm-mcp` stdio server work from any host.
@@ -617,20 +624,39 @@ If a tool the managed block names is absent from the host's surface, the
 block's CLI fallback is the supported path; the orientation workflow does
 not require the native tool.
 
-### 3b. Other adapters (retired)
+### 3b. Claude Code (supported host)
 
-The Claude Code, Pi, Hermes and OpenClaw adapters were retired on
-2026-10-27. Their directories are gone from `agent_installation/`, and
-this release configures OpenCode and nothing else.
+See `agent_installation/mpm-claude-code/README.md` for the authoritative
+walkthrough. The short form:
+
+```bash
+# Explicit identity is operator-supplied (for example MPM_AGENT_ID=bravo);
+# register the project workspace binding first (operator action).
+cd ~/.mpm/agent_installation/mpm-claude-code
+./install.sh
+# Restart Claude Code, then verify:
+grep -c 'BEGIN MPM-MANAGED SECTION:claude-code-instructions' ~/.claude/CLAUDE.md
+test -x ~/.claude/hooks/mpm-session-start
+MPM_AGENT_ID=bravo mpm orientation resolve --project-dir "$PWD" --json
+```
+
+The managed block carries ICP-001 and the orientation workflow; the hook
+delivers a verified first-turn wake or an explicit fail-closed recovery
+notice.
+
+### 3c. Other adapters (retired)
+
+The Pi, Hermes and OpenClaw adapters were retired on 2026-10-27. Their
+directories are gone from `agent_installation/`, and this release configures
+OpenCode and Claude Code only.
 
 **What that means for an existing installation.** Retiring an adapter
 stops MPM from CONFIGURING that host. It never removes, rewrites or
 disables an integration an operator already has: an existing
-`~/.claude/CLAUDE.md`, `~/.pi/agent/AGENTS.md`,
-`~/.openclaw/workspace/SOUL.md` or `.hermes.md` is left exactly as it
-is, and the diagnostic no longer reports it (a retired host is not MPM's
-business any more — reporting it would tell the operator to repair an
-integration MPM no longer supports).
+`~/.pi/agent/AGENTS.md`, `~/.openclaw/workspace/SOUL.md` or `.hermes.md`
+is left exactly as it is, and the diagnostic no longer reports it (a
+retired host is not MPM's business any more — reporting it would tell the
+operator to repair an integration MPM no longer supports).
 
 **What to do with a retired integration.** Remove it with the host's own
 mechanism, at your own pace — MPM will not do it for you. What MPM

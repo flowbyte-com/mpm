@@ -25,9 +25,9 @@ acceptance state; that encoded the superseded assumption that an
 installed OpenClaw with no managed block was healthy, and it made
 the suite fail on any machine whose real state legitimately changed.
 
-OpenCode is the only supported host since the 2026-10-27 adapter
-removal, so the scenarios below are driven against OpenCode's install
-target.
+OpenCode and Claude Code are the supported hosts, so the scenarios
+below are driven against the supported install targets; retired hosts
+are still not reported.
 """
 
 from __future__ import annotations
@@ -221,12 +221,12 @@ class RetiredHostsAreNotReported(unittest.TestCase):
 
     def test_a_retired_host_with_a_stale_block_is_not_reported(self):
         home = self.tmpdir / "home_retired"
-        stale = home / ".claude" / "CLAUDE.md"
+        stale = home / ".pi" / "agent" / "AGENTS.md"
         stale.parent.mkdir(parents=True, exist_ok=True)
         stale.write_text(
-            "<!-- BEGIN MPM-MANAGED SECTION:claude-code-instructions -->\n"
+            "<!-- BEGIN MPM-MANAGED SECTION:pi-instructions -->\n"
             "## stale body\n"
-            "<!-- END MPM-MANAGED SECTION:claude-code-instructions -->\n",
+            "<!-- END MPM-MANAGED SECTION:pi-instructions -->\n",
             encoding="utf-8",
         )
 
@@ -234,8 +234,8 @@ class RetiredHostsAreNotReported(unittest.TestCase):
         payload = json.loads(proc.stdout)
         hosts = sorted(row["host"] for row in payload)
         self.assertEqual(
-            hosts, ["opencode"],
-            "the diagnostic must report exactly the shipped hosts",
+            hosts, ["claude_code", "opencode"],
+            "the diagnostic must report exactly the supported hosts",
         )
         self.assertEqual(
             proc.returncode, 0,

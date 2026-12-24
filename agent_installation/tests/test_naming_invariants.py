@@ -24,9 +24,9 @@ This test pins the canonical invariant:
        snapshots (VALIDATION-*.md, FEATURE_DRIVEN_AUDIT_*.md,
        changelog.md). Those intentionally document the old state.
 
-After the 2026-10-27 OpenCode-only adapter removal, OpenCode is the
-only supported host, so mpm-opencode is the only canonical adapter
-directory. The adapter RETIREMENT is not the same as the NAMESPACE
+OpenCode and Claude Code are the supported hosts, so mpm-opencode and
+mpm-claude-code are the canonical adapter directories. The adapter
+RETIREMENT of Pi/Hermes/OpenClaw is not the same as the NAMESPACE
 migration: the obsolete-name invariant below still holds, and the
 historical allowlist still names the retired adapters' own documents
 where they survive.
@@ -52,17 +52,16 @@ AGENT_INSTALLATION = Path(__file__).resolve().parent.parent
 REPO_ROOT = AGENT_INSTALLATION.parent
 
 # Canonical adapter directory names (the post-2026-09-17 convention).
-# OpenCode is the only supported host since the 2026-10-27 adapter
-# removal, so mpm-opencode is the only adapter directory that remains.
+# OpenCode and Claude Code are the supported hosts.
 CANONICAL_ADAPTERS = {
     "mpm-opencode",
+    "mpm-claude-code",
 }
 
 # Adapter directories retired on 2026-10-27 (Session A's adjudication on
 # PR #126). They are recorded here so the retirement is pinned rather
 # than merely implied by their absence.
 RETIRED_ADAPTERS = {
-    "mpm-claude-code",
     "mpm-hermes",
     "mpm-pi",
     "mpm-memory-openclaw",
@@ -305,11 +304,10 @@ class TestNamingInvariants(unittest.TestCase):
     def test_retired_adapter_directories_are_absent(self) -> None:
         """The adapters retired on 2026-10-27 must not come back.
 
-        Claude Code, Pi, Hermes and the two OpenClaw integrations are
-        no longer supported hosts. Their directories are gone from the
-        repository; this pins that, so a stray copy (or a re-added
-        package) cannot quietly become a second source of truth for
-        the shared registries.
+        Pi, Hermes and the two OpenClaw integrations are no longer
+        supported hosts. Their directories are gone from the repository;
+        this pins that, so a stray copy (or a re-added package) cannot
+        quietly become a second source of truth for the shared registries.
         """
         for name in sorted(RETIRED_ADAPTERS):
             d = AGENT_INSTALLATION / name

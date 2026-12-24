@@ -45,7 +45,8 @@ import (
 // TestOnboardHostAdaptersMatchPython parses that file and fails on drift,
 // so this cannot quietly become a second source of truth.
 var onboardHostAdapters = map[string]string{
-	"opencode": "mpm-opencode",
+	"claude_code": "mpm-claude-code",
+	"opencode":    "mpm-opencode",
 }
 
 // Host verdicts, as reported by the inspector. Re-declared as constants

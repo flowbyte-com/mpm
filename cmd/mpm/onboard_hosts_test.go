@@ -10,14 +10,14 @@ package main
 //
 // HOST SCOPE
 //
-// OpenCode is the only supported host since the 2026-10-27 OpenCode-only
-// adapter removal. Two consequences run through this file:
+// OpenCode and Claude Code are the supported hosts. Two consequences run
+// through this file:
 //
-//   - Where a test names a REAL host, it names "opencode". The retired
-//     hosts (claude_code, pi, hermes, openclaw) are not hosts any more:
-//     `mpm onboard --hosts install pi` is now an unknown-target refusal,
-//     and the refusal must say so rather than invite the operator to
-//     try one.
+//   - Where a test names a REAL host, it names a supported host
+//     ("opencode" or "claude_code"). The retired hosts (pi, hermes,
+//     openclaw) are not hosts any more: `mpm onboard --hosts install pi`
+//     is now an unknown-target refusal, and the refusal must say so
+//     rather than invite the operator to try one.
 //
 //   - Where a test needs SEVERAL hosts to exercise a rule, it uses
 //     NEUTRAL SYNTHETIC LABELS ("host-current", "host-absent",
@@ -85,7 +85,7 @@ func TestOnboardParserRefusesUnknownTarget(t *testing.T) {
 	// A retired host is not a target. The refusal lists the KNOWN targets
 	// and nothing else: a retired name in that list would send the
 	// operator back to a host MPM no longer supports.
-	for _, retired := range []string{"claude_code", "pi", "hermes", "openclaw"} {
+	for _, retired := range []string{"pi", "hermes", "openclaw"} {
 		if strings.Contains(err.Error(), retired) {
 			t.Errorf("refusal still lists the retired host %q: %q", retired, err)
 		}

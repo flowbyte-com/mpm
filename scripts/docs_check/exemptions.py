@@ -173,8 +173,6 @@ RETIRED_HOST_BRANDS: tuple[str, ...] = (
     "hermes",
     "pi-mpm",
     "pi adapter",
-    "claude-code adapter",
-    "mpm-claude-code",
 )
 
 # A retired-host mention is accepted when the surrounding text says one of

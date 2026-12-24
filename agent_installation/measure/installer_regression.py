@@ -60,7 +60,6 @@ OUTER_END = "<!-- END MPM-MANAGED SECTION:opencode-instructions -->"
 # The install targets of the hosts retired on 2026-10-27. The reconcile
 # pass must neither create them nor touch the ones an operator has.
 RETIRED_HOST_TARGETS = (
-    ".claude/CLAUDE.md",
     ".pi/agent/AGENTS.md",
     ".openclaw/workspace/SOUL.md",
 )

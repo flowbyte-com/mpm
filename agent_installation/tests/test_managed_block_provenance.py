@@ -67,11 +67,9 @@ def _adapter_argv(adapter: str, script: Path, target: Path, snippet: Path, home:
 
 # The persistent-file hosts, and the snippet each one installs.
 #
-# OpenCode is the only supported host since the 2026-10-27 adapter
-# removal, so this list has exactly one member. The list stays a LIST
-# (rather than a single constant) because the property under test is
-# "every shipped host stamps its block the same way" — a shape that
-# must keep working when a host is added.
+# The supported persistent-file hosts. The list stays a LIST (rather than
+# a single constant) because the property under test is "every shipped
+# host stamps its block the same way".
 ADAPTERS = [
     ("mpm-opencode", "install_agents_instructions", "AGENTS.md.snippet"),
 ]

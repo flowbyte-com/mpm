@@ -232,7 +232,7 @@ AGENT_ADAPTER_TEST_MIN_TS_TESTS := 15
 # Adapters whose Python suites are reachable via `unittest discover`.
 # Every directory with a tests/ package is listed explicitly; a new
 # adapter must be added here or it is silently skipped.
-AGENT_ADAPTERS := mpm-opencode
+AGENT_ADAPTERS := mpm-opencode mpm-claude-code
 # Adapters that additionally ship a `node --test` suite.
 #
 # DECISION (Session A's adjudication on PR #126, 2026-10-27): the
@@ -250,7 +250,7 @@ AGENT_ADAPTERS := mpm-opencode
 # AND set AGENT_ADAPTER_TEST_MIN_JS_TESTS to a measured pass-count
 # floor (count the suite, then set the floor just below it).
 AGENT_ADAPTERS_JS :=
-AGENT_ADAPTERS_JS_EMPTY_REASON := retired with the Claude Code / Pi / Hermes / OpenClaw adapter removal (2026-10-27)
+AGENT_ADAPTERS_JS_EMPTY_REASON := retired with the Pi / Hermes / OpenClaw adapter removal (2026-10-27)
 # Pass-count floor for the JavaScript adapter family. INTENTIONALLY
 # EMPTY while AGENT_ADAPTERS_JS is empty: there is no measured
 # population to floor, and the recipe treats "JavaScript list

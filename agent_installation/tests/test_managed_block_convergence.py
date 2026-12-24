@@ -17,15 +17,14 @@ No test touches a real installed file. Every one builds its own fixture.
 HOST SCOPE
 ----------
 
-OpenCode is the only supported host since the 2026-10-27 adapter
-removal, so the *subject* of these tests is OpenCode's marker form and
-OpenCode's installer.
+OpenCode and Claude Code are the supported hosts, so the *subject* of
+these tests is their marker forms/installers.
 
-The RETIRED host marker forms (claude-code, pi, hermes, openclaw) stay
-in the fixtures, and must: a machine that ran an older MPM still
-carries those blocks on disk, and the convergence engine has to
-recognise every marker form MPM has ever written — otherwise it cannot
-converge them. Those ids are historical provenance, not live hosts.
+The RETIRED host marker forms (pi, hermes, openclaw) stay in the
+fixtures, and must: a machine that ran an older MPM still carries those
+blocks on disk, and the convergence engine has to recognise every marker
+form MPM has ever written — otherwise it cannot converge them. Those ids
+are historical provenance, not live hosts.
 """
 
 from __future__ import annotations
