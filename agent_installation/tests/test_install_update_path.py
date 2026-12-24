@@ -20,6 +20,7 @@ target a sandbox under tmp_path.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -173,6 +174,15 @@ class UpdatePathRegression(unittest.TestCase):
         # Seed a stale installed file for each supported host.
         for host in HOST_TARGETS:
             _make_stale_target(host, self.home)
+
+        # Claude Code's managed block uses the MCP tool namespace
+        # (`mcp__mpm__`); model a supported integration whose MPM MCP
+        # server is already registered so the diagnostic can verify the
+        # block rather than flagging an unreachable namespace.
+        (self.home / ".claude.json").write_text(
+            json.dumps({"mcpServers": {"mpm": {"command": "mpm-mcp"}}}),
+            encoding="utf-8",
+        )
 
         # Seed a pre-existing file for each RETIRED host. It must
         # survive the reconcile pass byte-for-byte.
