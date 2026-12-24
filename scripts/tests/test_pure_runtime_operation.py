@@ -418,7 +418,7 @@ class TestSourcePollutionGuard(PureRuntimeFixture):
         # env block is applied verbatim after ${HOME} expansion. This is
         # the guard that would fail if .mcp.json regressed to ".".
         cfg = json.loads((REPO_ROOT / ".mcp.json").read_text())
-        raw = cfg["mcpServers"]["mpm"]["env"]["MPM_WORKSPACE"]
+        raw = cfg["mcpServers"]["mpm-dev"]["env"]["MPM_WORKSPACE"]
         self.assertNotEqual(raw, ".", "project .mcp.json points MPM_WORKSPACE at the checkout")
         resolved = raw.replace("${HOME}", str(self.home))
         self.assertEqual(resolved, str(self.rt), "project .mcp.json does not resolve to the runtime root")

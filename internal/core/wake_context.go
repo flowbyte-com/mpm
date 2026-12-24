@@ -1541,6 +1541,14 @@ func truncateRecentMemorySummary(summary string) string {
 	return truncateMarkedSummary(summary, 80)
 }
 
+// FormatWakeContext renders WakeContextData in the human-readable format the
+// Python plugin produces. Exported for callers that gather via
+// GatherWakeContextReadOnly and must render the exact same snapshot without
+// consuming the handoff.
+func FormatWakeContext(d WakeContextData) string {
+	return formatWakeContext(d)
+}
+
 // formatWakeContext renders WakeContextData in the human-readable format the
 // Python plugin produces. Mirrors _format_wake_context in
 // .claude/mpm-mcp/server.py.

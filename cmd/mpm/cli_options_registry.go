@@ -104,7 +104,7 @@ func init() {
 		"engineering": {"dry-run", "fixture", "json", "j", "repo", "branch"},
 		"why":         {"kind"},
 		"lint":        {"dir", "show-clean", "strict"},
-		"integration": {},
+		"integration": {"framework", "json"},
 
 		// ── Knowledge ──────────────────────────────────────────────────
 		//

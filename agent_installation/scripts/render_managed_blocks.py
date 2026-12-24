@@ -111,6 +111,11 @@ ADAPTERS: list[dict] = [
     {
         "name": "mpm-claude-code",
         "tool_prefix": "mcp__mpm__",
+        # The default compact MCP surface exposes only these tools
+        # natively. Everything else is a canonical destination reached
+        # through the CLI fallback `mpm call <tool> --payload ...`; it
+        # must not be rendered as a fabricated `mcp__mpm__mpm_*` tool.
+        "native_tools": ("mpm_memory", "mpm_context", "mpm_help"),
         "snippet_path": "templates/CLAUDE.md.snippet",
         "copy_paste_outer_begin": "<!-- BEGIN MPM-MANAGED SECTION:claude-code-instructions -->",
         "copy_paste_outer_end": "<!-- END MPM-MANAGED SECTION:claude-code-instructions -->",
@@ -125,6 +130,20 @@ ADAPTERS: list[dict] = [
         "footer": (
             "\n"
             "## Claude Code integration notes\n"
+            "\n"
+            "### Compact MCP tool surface\n"
+            "\n"
+            "By default the `mpm` MCP server exposes only three native tools:\n"
+            "`mcp__mpm__mpm_memory`, `mcp__mpm__mpm_context`, and\n"
+            "`mcp__mpm__mpm_help`. Other MPM tool names in the managed block\n"
+            "above are canonical destinations, not native Claude Code tools;\n"
+            "reach them through the supported CLI fallback\n"
+            "`mpm call <tool> --payload '{\"action\":\"<action>\",\"params\":{...}}'`.\n"
+            "`mcp__mpm__mpm_help` action `list` then `show` lists every tool\n"
+            "and its CLI route. Set `MPM_EXPOSE_ALL_TOOLS=1` in the MCP\n"
+            "server environment to expose the full MCP surface.\n"
+            "\n"
+            "### Hook and correspondence\n"
             "\n"
             "The `mpm-claude-code` SessionStart hook\n"
             "(`~/.claude/hooks/mpm-session-start`) verifies first-turn wake\n"
@@ -260,7 +279,11 @@ def _names_action(span: str) -> bool:
     return False
 
 
-def render_for_host(block: str, prefix: str) -> str:
+def render_for_host(
+    block: str,
+    prefix: str,
+    native_tools: Iterable[str] | None = None,
+) -> str:
     """Return the canonical block rendered for one host.
 
     The renderer applies the host's transport-namespace prefix only to
@@ -277,26 +300,42 @@ def render_for_host(block: str, prefix: str) -> str:
     does not accidentally transform names that happen to appear in
     explanatory prose.
 
+    When ``native_tools`` is supplied, only those canonical tool names
+    are prefixed; invocation references to other tools stay as bare
+    canonical destinations (reached via the documented CLI fallback)
+    instead of becoming tool identifiers the host does not expose.
+
     With an empty prefix (OpenCode, Pi), the result is byte-identical
     to the input block.
     """
     if not prefix:
         return block
+    native = set(native_tools) if native_tools is not None else None
     out: list[str] = []
     cursor = 0
     for m in _MPM_TOKEN_RE.finditer(block):
         sentence_end_m = _SENTENCE_END_RE.search(block, m.end())
         sentence_end = sentence_end_m.start() if sentence_end_m else len(block)
         span = block[m.end():sentence_end]
+        token = m.group(1)
+        if native is not None and token not in native:
+            continue
         if _ACTION_RE.search(block, m.end(), sentence_end) or _names_action(span):
             out.append(block[cursor:m.start()])
-            out.append(f"`{prefix}{m.group(1)}`")
+            out.append(f"`{prefix}{token}`")
             cursor = m.end()
         # else: prose mention — leave the original `` `mpm_X` `` in place
         # by NOT advancing the cursor past it. The trailing
         # out.append(block[cursor:]) below carries it through verbatim.
     out.append(block[cursor:])
     return "".join(out)
+
+
+def render_adapter_block(block: str, adapter: dict) -> str:
+    """Render the canonical block for one adapter specification."""
+    return render_for_host(
+        block, adapter["tool_prefix"], adapter.get("native_tools"),
+    )
 
 
 def extract_canonical_block(text: str) -> str:
@@ -352,7 +391,7 @@ def render_all(canonical_path: Path, adapter_root: Path) -> dict[str, str]:
     block = extract_canonical_block(text)
     return {
         a["name"]: compose_snippet(
-            render_for_host(block, a["tool_prefix"]), a["header"], a["footer"],
+            render_adapter_block(block, a), a["header"], a["footer"],
         )
         for a in ADAPTERS
     }
@@ -366,8 +405,7 @@ def copy_paste_rendered(canonical_path: Path) -> dict[str, str]:
     block = extract_canonical_block(text)
     out = {}
     for a in ADAPTERS:
-        rendered = render_for_host(block, a["tool_prefix"])
-        out[a["name"]] = rendered
+        out[a["name"]] = render_adapter_block(block, a)
     return out
 
 

@@ -30,6 +30,7 @@ INSTALLER = ADAPTER / "scripts" / "install_claude_instructions.py"
 HOOK = ADAPTER / "scripts" / "mpm-session-start"
 SNIPPET = ADAPTER / "templates" / "CLAUDE.md.snippet"
 CANONICAL = AGENT_INSTALLATION / "MPM_AGENT_INTEGRATION_SNIPPETS.md"
+MPM_BIN = REPO_ROOT / ".build" / "bin" / "mpm"
 
 sys.path.insert(0, str(SCRIPTS))
 import block_provenance  # noqa: E402
@@ -87,7 +88,7 @@ def expected_managed_block() -> str:
     canonical = CANONICAL.read_text(encoding="utf-8")
     block = RENDER.extract_canonical_block(canonical)
     adapter = next(a for a in RENDER.ADAPTERS if a["name"] == "mpm-claude-code")
-    rendered = RENDER.render_for_host(block, adapter["tool_prefix"])
+    rendered = RENDER.render_adapter_block(block, adapter)
     snippet = RENDER.compose_snippet(rendered, adapter["header"], adapter["footer"])
     return f'{OUTER_BEGIN}\n{snippet}{OUTER_END}\n'
 
@@ -285,9 +286,18 @@ if log:
 if len(argv) >= 2 and argv[0] == "orientation" and argv[1] == "resolve":
     sys.stdout.write(os.environ.get("FAKE_ORIENT_JSON", ""))
     sys.exit(int(os.environ.get("FAKE_ORIENT_EXIT", "0")))
-if argv and argv[0] == "call":
-    sys.stdout.write(os.environ.get("FAKE_WAKE_RAW", ""))
-    sys.exit(int(os.environ.get("FAKE_WAKE_EXIT", "0")))
+if len(argv) >= 2 and argv[0] == "call":
+    payload = {}
+    if "--payload" in argv:
+        payload = json.loads(argv[argv.index("--payload") + 1])
+    if argv[1] == "mpm_context":
+        sys.stdout.write(os.environ.get("FAKE_WAKE_RAW", ""))
+        sys.exit(int(os.environ.get("FAKE_WAKE_EXIT", "0")))
+    if argv[1] == "mpm_handoff":
+        params = payload.get("params") or {}
+        default_ack = {"success": True, "handoff": {"id": params.get("handoff_id")}}
+        sys.stdout.write(os.environ.get("FAKE_ACK_RAW", json.dumps(default_ack)))
+        sys.exit(int(os.environ.get("FAKE_ACK_EXIT", "0")))
 sys.stdout.write("unexpected fake invocation: " + repr(argv))
 sys.exit(1)
 '''
@@ -310,6 +320,7 @@ def refusal(status, reason):
     }
 
 
+GOOD_WAKE_HANDOFF_ID = "handoff-1"
 GOOD_WAKE_TEXT = (
     "**Modes:** default [fallback]\n"
     "**Persona:** default [fallback]\n"
@@ -319,7 +330,10 @@ GOOD_WAKE_TEXT = (
     "**Previous Session Handoff** (mpm-1, clean)\n"
     "Continue the work.\n"
 )
-GOOD_WAKE = {"success": True, "format": "system-prompt", "content": GOOD_WAKE_TEXT}
+GOOD_WAKE = {
+    "success": True, "format": "system-prompt",
+    "content": GOOD_WAKE_TEXT, "handoff_id": GOOD_WAKE_HANDOFF_ID,
+}
 
 
 class HookTests(unittest.TestCase):
@@ -379,15 +393,20 @@ class HookTests(unittest.TestCase):
         })
         self.assertEqual(ctx, GOOD_WAKE_TEXT)
         self.assertNotIn("UNVERIFIED", ctx)
-        self.assertEqual(len(entries), 2)
-        orient, wake = entries
+        self.assertEqual(len(entries), 3, f"unexpected calls: {entries}")
+        orient, wake, ack = entries
         self.assertEqual(orient["argv"][:2], ["orientation", "resolve"])
         self.assertIn("--agent", orient["argv"])
         self.assertEqual(orient["argv"][orient["argv"].index("--agent") + 1], "bravo")
         self.assertIn("--project-dir", orient["argv"])
         self.assertEqual(orient["argv"][orient["argv"].index("--project-dir") + 1], str(self.project))
         self.assertEqual(orient["cwd"], str(self.workspace))
-        # The wake call receives the canonical resolved binding, not a guess.
+        # The wake preview receives the canonical resolved binding, not a guess,
+        # and is read-only so validation failure cannot consume the handoff.
+        self.assertEqual(wake["argv"][:2], ["call", "mpm_context"])
+        wake_payload = json.loads(wake["argv"][wake["argv"].index("--payload") + 1])
+        self.assertEqual(wake_payload["action"], "read_wake_context")
+        self.assertIs(wake_payload["params"].get("read_only"), True)
         self.assertEqual(wake["env"]["MPM_AGENT_ID"], "bravo")
         self.assertEqual(wake["env"]["MPM_AGENT_PROJECT"], "cpj-f2fe1ca0fc4475d6")
         self.assertEqual(wake["env"]["MPM_AGENT_ADDRESS"], "bravo")
@@ -397,7 +416,12 @@ class HookTests(unittest.TestCase):
         self.assertEqual(wake["env"]["MPM_PROVENANCE_FRAMEWORK_SESSION_ID"], "claude-session-1")
         self.assertEqual(wake["env"]["MPM_PROVENANCE_INVOCATION_ID"], "inv-9")
         self.assertIsNone(wake["env"]["MPM_PROVENANCE_PARENT_INVOCATION_ID"])
-        self.assertIn("read_wake_context", " ".join(wake["argv"]))
+        # After validation, the hook acknowledges the exact delivered handoff.
+        self.assertEqual(ack["argv"][:2], ["call", "mpm_handoff"])
+        ack_payload = json.loads(ack["argv"][ack["argv"].index("--payload") + 1])
+        self.assertEqual(ack_payload["action"], "read")
+        self.assertEqual(ack_payload["params"].get("handoff_id"), GOOD_WAKE_HANDOFF_ID)
+        self.assertIs(ack_payload["params"].get("mark_read"), True)
         self.assertNotEqual(orient["cwd"], str(self.cwd),
                             "cwd must not be used as workspace or identity")
 
@@ -425,14 +449,15 @@ class HookTests(unittest.TestCase):
         self.assertIn("read_directives", ctx)
         self.assertNotIn("Continue the work.", ctx)
         self.assertNotIn("**Orientation:**", ctx)
-        orient, wake = entries
+        # A refused orientation must not reach the consuming wake read:
+        # that call is what marks an unread handoff as read.
+        self.assertEqual(len(entries), 1, f"unexpected calls: {entries}")
+        orient = entries[0]
+        self.assertEqual(orient["argv"][:2], ["orientation", "resolve"])
         self.assertNotIn("--agent", orient["argv"])
         for e in entries:
             self.assertNotIn("Claude", str(e["env"].get("MPM_AGENT_ID") or ""))
             self.assertNotIn("claude-test-model", str(e["env"].get("MPM_AGENT_ID") or ""))
-        # The wake call does not receive a fabricated project binding.
-        self.assertIsNone(wake["env"]["MPM_AGENT_PROJECT"])
-        self.assertIsNone(wake["env"]["MPM_AGENT_ADDRESS"])
 
     def test_unbound_workspace_refusal_wins_even_if_wake_line_looks_ok(self):
         ctx, entries = self.run_hook(
@@ -446,11 +471,108 @@ class HookTests(unittest.TestCase):
         self.assertIn("fail closed", ctx)
         self.assertNotIn("Continue the work.", ctx)
         self.assertNotIn("**Orientation:**", ctx)
-        orient, wake = entries
+        self.assertEqual(len(entries), 1, f"unexpected calls: {entries}")
+        orient = entries[0]
+        self.assertEqual(orient["argv"][:2], ["orientation", "resolve"])
         self.assertIn("--project-dir", orient["argv"])
-        # The wake call was not given the unverified binding.
-        self.assertIsNone(wake["env"].get("MPM_AGENT_PROJECT"))
-        self.assertIsNone(wake["env"].get("MPM_AGENT_ADDRESS"))
+
+    def test_orientation_refusal_never_invokes_consuming_wake_read(self):
+        ctx, entries = self.run_hook(
+            orient=refusal("missing_agent_context",
+                           "no agent label was supplied; set MPM_AGENT_ID or pass the agent explicitly"),
+            wake=GOOD_WAKE,
+            extra_env={"CLAUDE_PROJECT_DIR": str(self.project)},
+            omit_env=("MPM_AGENT_ID", "MPM_AGENT_PROJECT", "MPM_AGENT_ADDRESS"),
+        )
+        self.assertIn("MPM WAKE UNVERIFIED", ctx)
+        self.assertEqual(len(entries), 1, f"unexpected calls: {entries}")
+        self.assertEqual(entries[0]["argv"][:2], ["orientation", "resolve"])
+        self.assertFalse(
+            any(e["argv"] and e["argv"][0] == "call" for e in entries),
+            "failed orientation must not invoke read_wake_context",
+        )
+
+    def test_incomplete_binding_never_invokes_wake_or_ack(self):
+        incomplete = ok_orientation()
+        incomplete["address"] = ""
+        ctx, entries = self.run_hook(
+            orient=incomplete,
+            wake=GOOD_WAKE,
+            extra_env={"MPM_AGENT_ID": "bravo", "CLAUDE_PROJECT_DIR": str(self.project)},
+        )
+        self.assertIn("MPM WAKE UNVERIFIED", ctx)
+        self.assertIn("incomplete binding", ctx)
+        self.assertEqual(len(entries), 1, f"unexpected calls: {entries}")
+        self.assertEqual(entries[0]["argv"][:2], ["orientation", "resolve"])
+
+    def test_wake_orientation_mismatch_fails_closed_without_ack(self):
+        mismatch = dict(GOOD_WAKE, content=GOOD_WAKE_TEXT.replace(
+            "**Orientation:** bravo → project cpj-f2fe1ca0fc4475d6, address bravo (2 outstanding)",
+            "**Orientation:** charlie → project cpj-9999999999999999, address charlie (0 outstanding)",
+        ))
+        ctx, entries = self.run_hook(
+            wake=mismatch,
+            extra_env={"MPM_AGENT_ID": "bravo", "CLAUDE_PROJECT_DIR": str(self.project)},
+        )
+        self.assertIn("MPM WAKE UNVERIFIED", ctx)
+        self.assertNotIn("Continue the work.", ctx)
+        self.assertEqual(len(entries), 2, f"unexpected calls: {entries}")
+        self.assertFalse(any(e["argv"][:2] == ["call", "mpm_handoff"] for e in entries),
+                         "mismatched wake orientation must not acknowledge a handoff")
+
+    def test_wake_refusal_after_explicit_resolve_fails_closed_without_ack(self):
+        refused = dict(GOOD_WAKE, content=GOOD_WAKE_TEXT.replace(
+            "**Orientation:** bravo → project cpj-f2fe1ca0fc4475d6, address bravo (2 outstanding)",
+            "**Orientation:** REFUSED missing_agent_context — synthetic",
+        ))
+        ctx, entries = self.run_hook(
+            wake=refused,
+            extra_env={"MPM_AGENT_ID": "bravo", "CLAUDE_PROJECT_DIR": str(self.project)},
+        )
+        self.assertIn("MPM WAKE UNVERIFIED", ctx)
+        self.assertNotIn("Continue the work.", ctx)
+        self.assertEqual(len(entries), 2, f"unexpected calls: {entries}")
+        self.assertFalse(any(e["argv"][:2] == ["call", "mpm_handoff"] for e in entries),
+                         "refused wake content must not acknowledge a handoff")
+
+    def test_handoff_block_without_exact_id_fails_closed_without_ack(self):
+        wake = {"success": True, "format": "system-prompt", "content": GOOD_WAKE_TEXT}
+        ctx, entries = self.run_hook(
+            wake=wake,
+            extra_env={"MPM_AGENT_ID": "bravo", "CLAUDE_PROJECT_DIR": str(self.project)},
+        )
+        self.assertIn("MPM WAKE UNVERIFIED", ctx)
+        self.assertNotIn("Continue the work.", ctx)
+        self.assertEqual(len(entries), 2, f"unexpected calls: {entries}")
+        self.assertFalse(any(e["argv"][:2] == ["call", "mpm_handoff"] for e in entries))
+
+    def test_handoff_id_without_handoff_content_fails_closed_without_ack(self):
+        content = GOOD_WAKE_TEXT.replace(
+            "**Previous Session Handoff** (mpm-1, clean)\nContinue the work.\n",
+            "",
+        )
+        wake = dict(GOOD_WAKE, content=content)
+        ctx, entries = self.run_hook(
+            wake=wake,
+            extra_env={"MPM_AGENT_ID": "bravo", "CLAUDE_PROJECT_DIR": str(self.project)},
+        )
+        self.assertIn("MPM WAKE UNVERIFIED", ctx)
+        self.assertNotIn("Continue the work.", ctx)
+        self.assertEqual(len(entries), 2, f"unexpected calls: {entries}")
+        self.assertFalse(any(e["argv"][:2] == ["call", "mpm_handoff"] for e in entries))
+
+    def test_ack_failure_fails_closed(self):
+        ctx, entries = self.run_hook(
+            extra_env={
+                "MPM_AGENT_ID": "bravo",
+                "CLAUDE_PROJECT_DIR": str(self.project),
+                "FAKE_ACK_RAW": json.dumps({"success": False, "error": "db locked"}),
+            },
+        )
+        self.assertIn("MPM WAKE UNVERIFIED", ctx)
+        self.assertNotIn("Continue the work.", ctx)
+        self.assertEqual(len(entries), 3, f"unexpected calls: {entries}")
+        self.assertEqual(entries[-1]["argv"][:2], ["call", "mpm_handoff"])
 
     def test_wake_failure_or_malformed_output_emits_explicit_fallback(self):
         for label, kwargs in (
@@ -496,9 +618,208 @@ class HookTests(unittest.TestCase):
         self.assertIn("invalid_agent_context", ctx)
         self.assertIn("MPM WAKE UNVERIFIED", ctx)
         self.assertNotIn("Continue the work.", ctx)
-        orient, _ = entries
+        self.assertEqual(len(entries), 1, f"unexpected calls: {entries}")
+        orient = entries[0]
+        self.assertEqual(orient["argv"][:2], ["orientation", "resolve"])
         self.assertIn("--agent", orient["argv"])
         self.assertEqual(orient["argv"][orient["argv"].index("--agent") + 1], "")
+
+
+MUTATING_MPM_WRAPPER = r'''#!/usr/bin/env python3
+import json, os, re, subprocess, sys
+
+real = os.environ["MPM_REAL_BIN"]
+argv = sys.argv[1:]
+if len(argv) >= 2 and argv[0] == "call" and argv[1] == "mpm_context":
+    proc = subprocess.run([real, *argv], capture_output=True, text=True)
+    stdout = proc.stdout
+    line = os.environ.get("MPM_TEST_WAKE_ORIENTATION_LINE")
+    if line is not None:
+        start = stdout.find("{")
+        if start != -1:
+            try:
+                data = json.loads(stdout[start:])
+                content = data.get("content")
+                if isinstance(content, str):
+                    data["content"] = re.sub(
+                        r"(?m)^\*\*Orientation:\*\*.*$", lambda _m: line, content, count=1
+                    )
+                    stdout = json.dumps(data)
+            except json.JSONDecodeError:
+                pass
+    inject = os.environ.get("MPM_TEST_INJECT_HANDOFF_SUMMARY")
+    if inject:
+        payload = json.dumps({"action": "write", "params": {"summary": inject}})
+        subprocess.run(
+            [real, "call", "mpm_handoff", "--payload", payload],
+            capture_output=True, text=True, check=False,
+        )
+    sys.stdout.write(stdout)
+    sys.stderr.write(proc.stderr)
+    sys.exit(proc.returncode)
+os.execvpe(real, [real, *argv], os.environ)
+'''
+
+
+class RealHandoffWakeTests(unittest.TestCase):
+    """SessionStart hook against the real mpm binary and a disposable DB.
+
+    A failed orientation must not reach the consuming wake read, so the
+    unread handoff survives; a verified orientation delivers the handoff's
+    summary, commitments and open questions and consumes it exactly once.
+    """
+
+    def setUp(self):
+        if not (MPM_BIN.is_file() and os.access(MPM_BIN, os.X_OK)):
+            self.skipTest(f"{MPM_BIN} not built; run `make build` first")
+        self.tmp = Path(tempfile.mkdtemp(prefix="mpm-claude-handoff-"))
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        self.workspace = self.tmp / "workspace"
+        self.workspace.mkdir()
+        self.project_dir = self.tmp / "project"
+        self.project_dir.mkdir()
+        self.project_id = "cpj-0102030405060708"
+        self.base_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(self.home),
+            "MPM_WORKSPACE": str(self.workspace),
+            "MPM_SCHEDULER_DISABLED": "1",
+        }
+        self.mpm("assignment", "create-project", "--id", self.project_id, "--json")
+        self.mpm(
+            "assignment", "bind-project",
+            "--project-id", self.project_id, "--dir", str(self.project_dir), "--json",
+        )
+        self.mpm(
+            "orientation", "configure", "--agent", "bravo",
+            "--project", self.project_id, "--address", "bravo", "--current", "--json",
+        )
+        self.mpm("call", "mpm_handoff", "--payload", json.dumps({
+            "action": "write",
+            "params": {
+                "summary": "HANDOFF-MARKER summary",
+                "commitments": ["HANDOFF-MARKER commitment"],
+                "open_questions": ["HANDOFF-MARKER open question"],
+            },
+        }))
+        self.wrapper = self.tmp / "mpm-wrapper"
+        self.wrapper.write_text(MUTATING_MPM_WRAPPER, encoding="utf-8")
+        self.wrapper.chmod(0o755)
+
+    def mpm(self, *args):
+        proc = subprocess.run(
+            [str(MPM_BIN), *args], capture_output=True, text=True,
+            env=self.base_env, timeout=60,
+        )
+        self.assertEqual(
+            proc.returncode, 0,
+            f"mpm {' '.join(args)} failed: rc={proc.returncode}\n"
+            f"stdout={proc.stdout}\nstderr={proc.stderr}",
+        )
+        out = proc.stdout.strip()
+        start = out.find("{")
+        self.assertNotEqual(start, -1, f"no JSON object in output: {out!r}")
+        return json.loads(out[start:])
+
+    def unread_handoffs(self):
+        res = self.mpm("call", "mpm_handoff", "--payload", json.dumps({
+            "action": "list", "params": {"limit": 10, "unread": True},
+        }))
+        return res.get("results") or []
+
+    def run_hook(self, extra_env):
+        env = dict(self.base_env)
+        env["MPM_BIN"] = str(MPM_BIN)
+        env["CLAUDE_PROJECT_DIR"] = str(self.project_dir)
+        env.update(extra_env)
+        proc = subprocess.run(
+            ["bash", str(HOOK)], capture_output=True, text=True,
+            env=env, cwd=str(self.tmp), timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, f"hook must exit 0: {proc.stderr}")
+        return json.loads(proc.stdout)["hookSpecificOutput"]["additionalContext"]
+
+    def test_failed_orientation_preserves_unread_handoff(self):
+        self.assertEqual(len(self.unread_handoffs()), 1)
+        for extra in (
+            {},  # missing MPM_AGENT_ID -> missing_agent_context
+            {"MPM_AGENT_ID": "ghost"},  # unknown_agent
+        ):
+            with self.subTest(extra=extra):
+                ctx = self.run_hook(extra)
+                self.assertIn("MPM WAKE UNVERIFIED", ctx)
+                unread = self.unread_handoffs()
+                self.assertEqual(
+                    len(unread), 1,
+                    "failed orientation consumed the unread handoff",
+                )
+                self.assertEqual(unread[0]["summary"], "HANDOFF-MARKER summary")
+                self.assertIsNone(unread[0].get("read_at"))
+
+    def test_orientation_mismatch_preserves_unread_handoff(self):
+        ctx = self.run_hook({
+            "MPM_AGENT_ID": "bravo",
+            "MPM_BIN": str(self.wrapper),
+            "MPM_REAL_BIN": str(MPM_BIN),
+            "MPM_TEST_WAKE_ORIENTATION_LINE":
+                "**Orientation:** charlie → project cpj-9999999999999999, address charlie (0 outstanding)",
+        })
+        self.assertIn("MPM WAKE UNVERIFIED", ctx)
+        self.assertNotIn("HANDOFF-MARKER summary", ctx)
+        unread = self.unread_handoffs()
+        self.assertEqual(len(unread), 1, "mismatched wake orientation consumed the handoff")
+        self.assertEqual(unread[0]["summary"], "HANDOFF-MARKER summary")
+        self.assertIsNone(unread[0].get("read_at"))
+
+    def test_wake_refusal_after_explicit_resolve_preserves_unread_handoff(self):
+        ctx = self.run_hook({
+            "MPM_AGENT_ID": "bravo",
+            "MPM_BIN": str(self.wrapper),
+            "MPM_REAL_BIN": str(MPM_BIN),
+            "MPM_TEST_WAKE_ORIENTATION_LINE":
+                "**Orientation:** REFUSED missing_agent_context — synthetic",
+        })
+        self.assertIn("MPM WAKE UNVERIFIED", ctx)
+        self.assertNotIn("HANDOFF-MARKER summary", ctx)
+        unread = self.unread_handoffs()
+        self.assertEqual(len(unread), 1, "refused wake content consumed the handoff")
+        self.assertEqual(unread[0]["summary"], "HANDOFF-MARKER summary")
+        self.assertIsNone(unread[0].get("read_at"))
+
+    def test_verified_orientation_delivers_and_consumes_handoff(self):
+        ctx = self.run_hook({"MPM_AGENT_ID": "bravo"})
+        self.assertNotIn("MPM WAKE UNVERIFIED", ctx)
+        self.assertIn(
+            f"**Orientation:** bravo → project {self.project_id}, address bravo",
+            ctx,
+        )
+        self.assertIn("**Previous Session Handoff**", ctx)
+        self.assertIn("HANDOFF-MARKER summary", ctx)
+        self.assertIn("HANDOFF-MARKER commitment", ctx)
+        self.assertIn("HANDOFF-MARKER open question", ctx)
+        self.assertEqual(
+            self.unread_handoffs(), [],
+            "verified orientation must consume the delivered handoff",
+        )
+
+    def test_acknowledgement_is_exact_when_new_handoff_arrives_after_preview(self):
+        ctx = self.run_hook({
+            "MPM_AGENT_ID": "bravo",
+            "MPM_BIN": str(self.wrapper),
+            "MPM_REAL_BIN": str(MPM_BIN),
+            "MPM_TEST_INJECT_HANDOFF_SUMMARY": "HANDOFF-MARKER racing summary",
+        })
+        self.assertNotIn("MPM WAKE UNVERIFIED", ctx)
+        self.assertIn("HANDOFF-MARKER summary", ctx)
+        self.assertNotIn("HANDOFF-MARKER racing summary", ctx)
+        unread = self.unread_handoffs()
+        self.assertEqual(
+            [h["summary"] for h in unread],
+            ["HANDOFF-MARKER racing summary"],
+            "hook must acknowledge the exact validated handoff, not a newer unread handoff",
+        )
 
 
 class RendererParityTests(unittest.TestCase):
@@ -518,7 +839,7 @@ class RendererParityTests(unittest.TestCase):
             canonical, adapter["copy_paste_outer_begin"],
             adapter["copy_paste_outer_end"], adapter["name"],
         )
-        expected = RENDER.render_for_host(block, adapter["tool_prefix"])
+        expected = RENDER.render_adapter_block(block, adapter)
         self.assertEqual(actual, expected)
 
     def test_claude_block_carries_current_orientation_and_icp_contract(self):
@@ -532,8 +853,37 @@ class RendererParityTests(unittest.TestCase):
             "MPM_AGENT_ID",
             "mcp__mpm__mpm_context",
             "mcp__mpm__mpm_memory",
+            "mcp__mpm__mpm_help",
         ):
             self.assertIn(needle, text)
+
+    def test_claude_block_matches_compact_mcp_surface_and_cli_fallback(self):
+        text = SNIPPET.read_text(encoding="utf-8")
+        for native in (
+            "mcp__mpm__mpm_memory",
+            "mcp__mpm__mpm_context",
+            "mcp__mpm__mpm_help",
+        ):
+            self.assertIn(native, text, f"missing native compact tool {native}")
+        for non_native in (
+            "mcp__mpm__mpm_decisions",
+            "mcp__mpm__mpm_lessons",
+            "mcp__mpm__mpm_evidence",
+            "mcp__mpm__mpm_theories",
+            "mcp__mpm__mpm_work",
+            "mcp__mpm__mpm_skills",
+            "mcp__mpm__mpm_references",
+            "mcp__mpm__mpm_handoff",
+            "mcp__mpm__mpm_orientation",
+        ):
+            self.assertNotIn(
+                non_native, text,
+                f"non-native tool {non_native} must not be taught as a native Claude Code tool",
+            )
+        self.assertIn("mpm call <tool> --payload", text)
+        self.assertIn("mpm call mpm_orientation --payload", text)
+        self.assertIn("MPM_EXPOSE_ALL_TOOLS=1", text)
+        self.assertIn("compact", text.lower())
 
 
 class ReconcileIntegrationTests(unittest.TestCase):

@@ -12,10 +12,15 @@
 #     working directory, git remote or host lifecycle id.
 #   * Runs `mpm orientation resolve --json` to verify the explicit orientation
 #     before the first model turn. A refusal is reported with its typed status.
-#   * Calls `mpm call mpm_context` action `read_wake_context` with
-#     format=system-prompt and verifies the response is structured wake
-#     content (orientation line + active directive headlines + handoff/read
-#     failures when present).
+#   * Only after orientation resolves successfully, calls `mpm call
+#     mpm_context` action `read_wake_context` with format=system-prompt and
+#     read_only=true to preview wake content WITHOUT consuming the handoff.
+#     It verifies the orientation line names exactly the resolved
+#     agent/project/address, requires structured wake content (orientation
+#     line + active directive headlines + consistent handoff metadata), and
+#     only then acknowledges the exact handoff_id via `mpm call mpm_handoff`
+#     action `read` with mark_read=true. A failed, mismatched, refused or
+#     incomplete wake can therefore never consume an unread handoff.
 #   * On any failure, emits an explicit fail-closed message telling the agent
 #     to recover through explicit `read_wake_context` and `read_directives`
 #     calls and to state plainly that orientation could not be confirmed. It
@@ -152,18 +157,25 @@ PY
     export MPM_AGENT_ID="$RESOLVED_AGENT"
     export MPM_AGENT_PROJECT="$RESOLVED_PROJECT"
     export MPM_AGENT_ADDRESS="$RESOLVED_ADDRESS"
-  fi
 
-  WAKE_RAW=$(cd "$WORKSPACE" && "$MPM_BIN_FOUND" call mpm_context \
-      --payload '{"action":"read_wake_context","params":{"format":"system-prompt"}}' \
-      2>/dev/null) || true
-  printf '%s' "$WAKE_RAW" > "$HOOK_TMP/wake.json"
+    # Preview wake content without consuming the unread handoff. Only after
+    # orientation has been explicitly verified and bound above, and only
+    # after the response passes identity/content validation in Python, does
+    # the hook acknowledge the exact validated handoff.
+    WAKE_RAW=$(cd "$WORKSPACE" && "$MPM_BIN_FOUND" call mpm_context \
+        --payload '{"action":"read_wake_context","params":{"format":"system-prompt","read_only":true}}' \
+        2>/dev/null) || true
+    printf '%s' "$WAKE_RAW" > "$HOOK_TMP/wake.json"
+  fi
 fi
 
 MPM_HOOK_ORIENT_INVOKED="$ORIENT_INVOKED" MPM_HOOK_WRAPPER_STATUS="$WRAPPER_STATUS" \
+MPM_HOOK_MPM_BIN="$MPM_BIN_FOUND" MPM_HOOK_WORKSPACE="$WORKSPACE" \
 python3 - "$HOOK_TMP/orient.json" "$HOOK_TMP/wake.json" <<'PY' || emit_static_fallback
 import json
 import os
+import re
+import subprocess
 import sys
 
 
@@ -221,14 +233,30 @@ wake_raw = read(sys.argv[2]) if len(sys.argv) > 2 else ""
 orient_d = find_json(orient_raw)
 wake_d = find_json(wake_raw)
 
-orient_success = isinstance(orient_d, dict) and orient_d.get("success") is True
+orient_success = (
+    isinstance(orient_d, dict)
+    and orient_d.get("success") is True
+    and bool(orient_d.get("agent_id"))
+    and bool(orient_d.get("project_id"))
+    and bool(orient_d.get("address"))
+)
 if orient_success:
     orient_status = str(orient_d.get("status") or "ok")
     orient_reason = ""
+    resolved_agent = str(orient_d.get("agent_id") or "")
+    resolved_project = str(orient_d.get("project_id") or "")
+    resolved_address = str(orient_d.get("address") or "")
 else:
+    resolved_agent = ""
+    resolved_project = ""
+    resolved_address = ""
     if isinstance(orient_d, dict):
-        orient_status = str(orient_d.get("status") or "resolution_failed")
-        orient_reason = str(orient_d.get("reason") or orient_d.get("error") or "")
+        if orient_d.get("success") is True:
+            orient_status = "orientation_unavailable"
+            orient_reason = "mpm orientation resolve returned an incomplete binding"
+        else:
+            orient_status = str(orient_d.get("status") or "resolution_failed")
+            orient_reason = str(orient_d.get("reason") or orient_d.get("error") or "")
     else:
         orient_status = "orientation_unavailable"
         orient_reason = "mpm orientation resolve returned no parseable result"
@@ -257,13 +285,57 @@ if content:
         if line.startswith("**Orientation:**"):
             orientation_line = line
             break
+orientation_match = None
+if orientation_line:
+    orientation_match = re.fullmatch(
+        r"\*\*Orientation:\*\* (.+) → project (.+), address (.+) \((\d+) outstanding\)",
+        orientation_line,
+    )
 wake_orientation_confirmed = bool(
-    orientation_line
-    and "→ project" in orientation_line
-    and "REFUSED" not in orientation_line
-    and "FAILED" not in orientation_line
-    and "<shed>" not in orientation_line
+    orient_success
+    and orientation_match is not None
+    and orientation_match.group(1) == resolved_agent
+    and orientation_match.group(2) == resolved_project
+    and orientation_match.group(3) == resolved_address
 )
+
+raw_handoff_id = wake_d.get("handoff_id") if wake_success else None
+handoff_id_malformed = raw_handoff_id not in (None, "") and not isinstance(raw_handoff_id, str)
+handoff_id = raw_handoff_id.strip() if isinstance(raw_handoff_id, str) else ""
+has_handoff_block = "**Previous Session Handoff**" in content
+handoff_inconsistent = bool(
+    not handoff_id_malformed
+    and (
+        (has_handoff_block and not handoff_id)
+        or (handoff_id and not has_handoff_block)
+    )
+)
+
+
+def acknowledge_handoff(target_id):
+    mpm_bin = os.environ.get("MPM_HOOK_MPM_BIN", "")
+    workspace = os.environ.get("MPM_HOOK_WORKSPACE", "")
+    if not mpm_bin:
+        return False, "mpm binary unavailable for handoff acknowledgement"
+    payload = json.dumps({
+        "action": "read",
+        "params": {"handoff_id": target_id, "mark_read": True},
+    })
+    try:
+        proc = subprocess.run(
+            [mpm_bin, "call", "mpm_handoff", "--payload", payload],
+            cwd=workspace or None,
+            capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"handoff acknowledgement invocation failed: {exc}"
+    ack_d = find_json(proc.stdout)
+    if proc.returncode != 0 or not isinstance(ack_d, dict) or ack_d.get("success") is not True:
+        return False, "mpm handoff acknowledgement returned failure"
+    handoff = ack_d.get("handoff")
+    if not isinstance(handoff, dict) or handoff.get("id") != target_id:
+        return False, "mpm handoff acknowledgement did not confirm the exact handoff id"
+    return True, ""
 
 def fallback(reason):
     return (
@@ -293,35 +365,53 @@ if not ORIENT_INVOKED:
     emit(fallback("orientation resolve was not invoked"))
     sys.exit(0)
 
-if not wake_success or not content.strip() or content_missing:
-    details = wake_reason
-    if content_missing:
-        details = (details + "; " if details else "") + "missing: " + ", ".join(content_missing)
-    if not orient_success:
-        details += f"; orientation {orient_status}" + (f" — {orient_reason}" if orient_reason else "")
-    emit(fallback(details))
-    sys.exit(0)
-
 if not orient_success:
-    # Orientation was refused: suppress the wake content entirely. The
-    # wake can carry a verified-looking orientation line derived from
-    # ambient launch env, so delivering it informative-only would still
-    # present unverified orientation as context. Emit the same
-    # fail-closed notice used for every other unverified path.
+    # Orientation was refused: the consuming wake read was never invoked,
+    # so any unread handoff remains intact. Suppress wake content and emit
+    # the fail-closed notice.
     reason = orient_status + (f" — {orient_reason}" if orient_reason else "")
     emit(fallback(f"orientation not confirmed — {reason}"))
     sys.exit(0)
 
+if not wake_success or not content.strip() or content_missing:
+    details = wake_reason
+    if content_missing:
+        details = (details + "; " if details else "") + "missing: " + ", ".join(content_missing)
+    emit(fallback(details))
+    sys.exit(0)
+
 if not wake_orientation_confirmed:
     emit(fallback(
-        f"wake content did not confirm orientation status (explicit resolve said ok; "
+        "wake content did not confirm the resolved orientation "
+        f"({resolved_agent} / {resolved_project} / {resolved_address}; "
         f"orientation line: {orientation_line or 'missing'})"
     ))
     sys.exit(0)
 
+if handoff_id_malformed:
+    emit(fallback("wake metadata carried a malformed handoff_id; unread handoff left intact"))
+    sys.exit(0)
+
+if handoff_inconsistent:
+    emit(fallback(
+        "wake content and handoff metadata did not agree on the delivered handoff; "
+        "unread handoff left intact"
+    ))
+    sys.exit(0)
+
+if handoff_id:
+    ack_ok, ack_reason = acknowledge_handoff(handoff_id)
+    if not ack_ok:
+        emit(fallback(
+            f"validated wake handoff could not be acknowledged ({ack_reason}); "
+            "unread handoff left intact"
+        ))
+        sys.exit(0)
+
 # Verified first-turn wake: canonical behavior block carries orientation,
 # handoff, overdue wakes, active directive headlines and read failures when
-# present; the explicit resolver confirmed the same orientation.
+# present; the explicit resolver confirmed the exact same orientation and
+# the exact handoff delivered here was acknowledged only after validation.
 emit(content)
 PY
 exit 0

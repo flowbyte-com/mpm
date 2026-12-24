@@ -318,9 +318,7 @@ class ReadmeManagedBlockParity(unittest.TestCase):
         for adapter in _render.ADAPTERS:
             if not adapter["tool_prefix"]:
                 continue
-            prefixed = _render.render_for_host(
-                canonical, adapter["tool_prefix"],
-            )
+            prefixed = _render.render_adapter_block(canonical, adapter)
             self.assertNotIn(
                 prefixed.rstrip("\n"), owned,
                 f"README must not embed the {adapter['name']} render",

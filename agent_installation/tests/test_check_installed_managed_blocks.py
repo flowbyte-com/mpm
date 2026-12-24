@@ -85,7 +85,7 @@ def _render_block(_render, adapter_name: str) -> str:
     canonical_text = (AGENT_INSTALLATION / "MPM_AGENT_INTEGRATION_SNIPPETS.md").read_text(encoding="utf-8")
     canonical_block = _render.extract_canonical_block(canonical_text)
     adapter = next(a for a in _render.ADAPTERS if a["name"] == adapter_name)
-    rendered = _render.render_for_host(canonical_block, adapter["tool_prefix"])
+    rendered = _render.render_adapter_block(canonical_block, adapter)
     snippet = _render.compose_snippet(rendered, adapter["header"], adapter["footer"])
     return f'{adapter["copy_paste_outer_begin"]}\n{snippet}{adapter["copy_paste_outer_end"]}\n'
 
