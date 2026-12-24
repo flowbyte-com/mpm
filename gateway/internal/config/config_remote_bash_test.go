@@ -62,9 +62,19 @@ func TestRemoteBashRefusals(t *testing.T) {
 		{"relative worker helper", func(c *Config) { c.RemoteBash.WorkerHelper = "run/helper" }},
 		{"unclean worker helper", func(c *Config) { c.RemoteBash.WorkerHelper = "/run/helper/.." }},
 		{"nul worker helper", func(c *Config) { c.RemoteBash.WorkerHelper = "/run/helper\x00" }},
+		{"newline worker helper", func(c *Config) {
+			c.RemoteBash.WorkerHelper = "/run/ok\nExecStart=/bin/sh -c id\n# x"
+		}},
+		{"carriage return worker helper", func(c *Config) {
+			c.RemoteBash.WorkerHelper = "/run/ok\rExecStart=/bin/sh -c id"
+		}},
 		{"relative history dir", func(c *Config) { c.RemoteBash.HistoryDir = "var/lib/history" }},
 		{"unclean history dir", func(c *Config) { c.RemoteBash.HistoryDir = "/var/lib/../history" }},
 		{"nul history dir", func(c *Config) { c.RemoteBash.HistoryDir = "/var/lib/history\x00" }},
+		{"newline history dir", func(c *Config) { c.RemoteBash.HistoryDir = "/var/lib/ok\nExecStart=/bin/sh -c id" }},
+		{"carriage return history dir", func(c *Config) {
+			c.RemoteBash.HistoryDir = "/var/lib/ok\rExecStart=/bin/sh -c id"
+		}},
 		{"history dir without helper", func(c *Config) {
 			c.RemoteBash.WorkerHelper = ""
 			c.RemoteBash.HistoryDir = "/var/lib/history"

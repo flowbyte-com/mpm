@@ -521,6 +521,17 @@ func pathOverlaps(a, b string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
+// hasASCIIControl reports whether s contains an ASCII control character
+// (0x00-0x1f or 0x7f), including NUL, newline, carriage return and tab.
+func hasASCIIControl(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 // validateRemoteBash fails closed on malformed operator remote-bash policy.
 // An absent or empty policy is valid but leaves every remote Bash call refused
 // until an operator provisions identity, workspaces and limits.
@@ -532,8 +543,8 @@ func validateRemoteBash(rb *RemoteBash, maxResponseBytes int) error {
 		if !filepath.IsAbs(rb.WorkerHelper) || filepath.Clean(rb.WorkerHelper) != rb.WorkerHelper {
 			return fmt.Errorf("config: remote_bash.worker_helper must be an absolute clean directory path")
 		}
-		if strings.ContainsRune(rb.WorkerHelper, '\x00') {
-			return fmt.Errorf("config: remote_bash.worker_helper must not contain NUL")
+		if hasASCIIControl(rb.WorkerHelper) {
+			return fmt.Errorf("config: remote_bash.worker_helper must not contain ASCII control characters")
 		}
 	}
 	if rb.HistoryDir != "" {
@@ -543,8 +554,8 @@ func validateRemoteBash(rb *RemoteBash, maxResponseBytes int) error {
 		if !filepath.IsAbs(rb.HistoryDir) || filepath.Clean(rb.HistoryDir) != rb.HistoryDir {
 			return fmt.Errorf("config: remote_bash.history_dir must be an absolute clean directory path")
 		}
-		if strings.ContainsRune(rb.HistoryDir, '\x00') {
-			return fmt.Errorf("config: remote_bash.history_dir must not contain NUL")
+		if hasASCIIControl(rb.HistoryDir) {
+			return fmt.Errorf("config: remote_bash.history_dir must not contain ASCII control characters")
 		}
 	}
 	if rb.WorkerHelper != "" {

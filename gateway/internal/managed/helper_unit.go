@@ -17,6 +17,17 @@ const (
 	remoteBashHelperConfigPath = "/etc/mpm-gateway/remote-bash-helper.json"
 )
 
+// hasASCIIControl reports whether s contains an ASCII control character
+// (0x00-0x1f or 0x7f) that could inject unit directives through comments.
+func hasASCIIControl(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 // systemdManagedDirectoryName returns the relative directory name for a
 // systemd RuntimeDirectory=/StateDirectory= entry when dir is directly below
 // base. Paths outside the systemd-managed roots return "" so the rendered unit
@@ -63,8 +74,11 @@ func RemoteBashHelperUnitText(cfg *config.Config, allowedUID, allowedGID int) (s
 	if strings.TrimSpace(rb.WorkerHelper) == "" {
 		return "", fmt.Errorf("remote_bash.worker_helper is not configured")
 	}
-	if !filepath.IsAbs(rb.WorkerHelper) || filepath.Clean(rb.WorkerHelper) != rb.WorkerHelper || strings.ContainsRune(rb.WorkerHelper, '\x00') {
+	if !filepath.IsAbs(rb.WorkerHelper) || filepath.Clean(rb.WorkerHelper) != rb.WorkerHelper {
 		return "", fmt.Errorf("remote_bash.worker_helper must be an absolute clean directory path")
+	}
+	if hasASCIIControl(rb.WorkerHelper) {
+		return "", fmt.Errorf("remote_bash.worker_helper must not contain ASCII control characters")
 	}
 	if allowedUID <= 0 || allowedGID <= 0 {
 		return "", fmt.Errorf("helper systemd unit requires positive gateway-service uid and gid")
@@ -73,8 +87,11 @@ func RemoteBashHelperUnitText(cfg *config.Config, allowedUID, allowedGID int) (s
 	if historyDir == "" {
 		historyDir = config.RemoteBashDefaultHistoryDir
 	}
-	if !filepath.IsAbs(historyDir) || filepath.Clean(historyDir) != historyDir || strings.ContainsRune(historyDir, '\x00') {
+	if !filepath.IsAbs(historyDir) || filepath.Clean(historyDir) != historyDir {
 		return "", fmt.Errorf("remote_bash.history_dir must be an absolute clean directory path")
+	}
+	if hasASCIIControl(historyDir) {
+		return "", fmt.Errorf("remote_bash.history_dir must not contain ASCII control characters")
 	}
 
 	var b strings.Builder
@@ -95,6 +112,9 @@ func RemoteBashHelperUnitText(cfg *config.Config, allowedUID, allowedGID int) (s
 	b.WriteString("RestartSec=2\n")
 	if name := systemdManagedDirectoryName(rb.WorkerHelper, "/run"); name != "" {
 		fmt.Fprintf(&b, "RuntimeDirectory=%s\nRuntimeDirectoryMode=0755\n", name)
+		// Keep volatile authorization state across helper restarts and crash
+		// restarts; a clean stop or reboot still clears /run and resets to off.
+		b.WriteString("RuntimeDirectoryPreserve=restart\n")
 	} else {
 		fmt.Fprintf(&b, "# worker_helper %s is outside /run; provision it root-owned mode 0755 before starting this service.\n", rb.WorkerHelper)
 	}
