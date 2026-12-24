@@ -97,7 +97,7 @@ at head `fd611b3`. Do not treat them as available.
 ## Bounded remote activation — issue #317 [IMPLEMENTED]
 
 The activation operations extend the exact allowlist (with the operations above
-and the two working-context operations in the next section, 28 operations total):
+and the two working-context operations in the next section, 30 operations total):
 
 | Operation | Backend facility | Constraint |
 |---|---|---|
@@ -118,7 +118,7 @@ logged.
 
 ## Restricted remote Bash — issue #327 [IMPLEMENTED]
 
-The remote Bash operation extends the exact allowlist (28 operations total with
+The remote Bash operation extends the exact allowlist (30 operations total with
 the operations above and the two working-context operations):
 
 | Operation | Backend facility | Constraint |
@@ -137,7 +137,7 @@ then refreshes the published connector/plugin tool schema from the gateway's
 
 ## Durable Omega working-context continuity — issue #336 [IMPLEMENTED]
 
-Two strict operations extend the exact allowlist (28 operations total with the
+Two strict operations extend the exact allowlist (30 operations total with the
 operations above):
 
 | Operation | Backend facility | Constraint |
@@ -180,6 +180,34 @@ smoke test. No live context/policy/registry mutation, install, service restart,
 provisioning or activation-limit change is part of implementation; `max_inflight`
 remains 1.
 
+## Fixed-Omega remote epistemic-compaction wake disposition — issue #347 `[IMPLEMENTED]`
+
+Two strict operations extend the exact allowlist to **30 operations**, reusing
+existing pressure/compaction/wake machinery with fixed trusted Omega identity
+(`omega` / `cpj-f2fe1ca0fc4475d6`):
+
+| Operation | Backend facility | Constraint |
+|---|---|---|
+| `omega_compaction_status` | `mpm_system` / `compaction_wake_status` | No arguments. Fixed trusted project/agent. Read-only canonical pressure gauge plus the newest 10 `cron:epistemic-compaction` wakes with full `wk-<32 hex>` ids, age/staleness (>24h), fired state and durable disposition summary. Never folds/acknowledges/retires/compacts. |
+| `omega_compaction_dispose` | `mpm_system` / `compaction_wake_dispose` | Fixed trusted project/agent; exact required `wake_id` (`wk-<32 hex>`); optional `max_batches` 1..8 (default 5). `force` is structurally absent/fixed false; caller identity/force/scope/unknown fields refused before the backend call. Stale (>24h) wake → retired reason `obsolete`, never compacted. Timely wake → one bounded `force=false` `CompactEpistemologyDrain`; synthesis remains PENDING lesson proposals; truthful stop reason/remaining backlog reported under `drain`; durable receipt in wake metadata; repeat same `wake_id` returns `duplicate:true` without another drain; in-progress claim reports `in_progress` without retry. |
+
+Gateway audit outcomes `compaction_status` / `compaction_disposed` are
+metadata-only. `omega_compaction_dispose` is mutating: backend/transport error
+or post-dispatch cancellation reports `backend_outcome_unknown` with exact
+`wake_id` retry instruction (never another id). No generic Bash, force=true,
+generic compact, scheduler takeover, requeue/promotion, arbitrary wake
+list/resolve, or project/identity expansion.
+
+**Deployment exposure gate:** existing explicit `permitted_operations` lists do
+not gain `omega_compaction_status` or `omega_compaction_dispose` automatically;
+`setup` writes all 30 reviewed operations, while `setup --adopt-release`
+preserves an existing list. After an operator-approved release installation,
+back up the config, add the two names, run `mpm gateway doctor`, restart the
+gateway, refresh the connector/plugin tool schema from gateway `tools/list`,
+and run the read-only status check before the first disposition. The gateway
+backend timeout bounds one synchronous drain; a timeout leaves a durable
+`in_progress` claim and is not auto-retried.
+
 ## Refusal catalogue `[ACCEPTED]`
 
 Unknown operation · backend tool names as operations (`mpm_memory`,
@@ -200,7 +228,10 @@ stale revision / conflicting idempotency key / backend working-context refusal �
 partial, contradictory or invalid-UTF-8 pending recovery envelope ·
 backend/transport failure or post-dispatch cancellation on a mutating call
 (reported as unknown outcome with exact-key retry instruction, never a
-confirmed refusal).
+confirmed refusal) · compaction-wake `wake_id` missing/malformed · non-compaction
+wake, unknown wake, future (not-due) wake or corrupt wake metadata/disposition
+for `omega_compaction_dispose` · caller identity/project/force/scope/unknown
+field or `max_batches` outside 1..8 for either compaction-wake operation.
 
 ## Enforcement invariants
 

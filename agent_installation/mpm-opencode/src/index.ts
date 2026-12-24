@@ -660,7 +660,9 @@ To record a URL for later WITHOUT fetching it, use mpm_evidence action=add with 
   unsnooze_cluster — Undo a cluster snooze. Required params.cluster_key. Optional: params.reason.
   critic_findings — The critic's recorded findings. Optional: params.limit (default 50).
   event_ingest — Ingest one host event. Required params.event (an object), params.schema_version.
-  event_counters — The observable rejection/stored counters. No params.`,
+  event_counters — The observable rejection/stored counters. No params.
+  compaction_wake_status — Fixed-Omega read-only epistemic pressure gauge plus recent cron:epistemic-compaction wake inventory (full ids, age/staleness, durable disposition summary). No compaction, retirement or acknowledgement.
+  compaction_wake_dispose — Fixed-Omega disposition of one exact cron:epistemic-compaction wake: stale (>24h) wakes retire without compacting; timely wakes run one bounded force=false drain (max_batches 1..8, default 5) with a durable replay-safe receipt. Required params.wake_id (wk-<32 hex>); optional params.max_batches.`,
 	});
 
 	// ---------- 3 Standalone Tools ----------------------------------------

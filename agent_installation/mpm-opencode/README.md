@@ -81,7 +81,7 @@ free-form `params`:
 | `mpm_confidence` | show, recompute, explain, history, changes, trend, quality |
 | `mpm_context` | read_wake_context, read_directives, proactive_recall_hint, query_global_rules, record_global_rule, promote_to_global, route |
 | `mpm_skills` | save, read, list, delete, promote_to_global |
-| `mpm_system` | gc_run, compact, health_check, migrate, query_audit_log, list_clusters, snooze_cluster, resolve_cluster, annotate_cluster |
+| `mpm_system` | gc_run, compact, health_check, migrate, query_audit_log, list_clusters, snooze_cluster, resolve_cluster, annotate_cluster, compaction_wake_status, compaction_wake_dispose |
 
 All 14 share the same `args` shape:
 

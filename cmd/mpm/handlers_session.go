@@ -324,14 +324,15 @@ func handleWake(args []string) int {
 	// theories) are excluded here because the wake-context render
 	// surfaces them in their own sections. Including them in the
 	// general recent_memories stream would duplicate the same row
-	// across two sections. See internal/core/wake_context.go
-	// recentMemories for the matching filter.
+	// across two sections. AR-001 F10 (#279, #352): skill projections
+	// are excluded too — they render in Available Skills and must not
+	// consume a recent-context slot.
 	var memories []map[string]interface{}
 	rows, err := dm.SQLDB().Query(`
 		SELECT id, collection, content, tags, metadata, created_at
 		FROM memories
 		WHERE deleted_at IS NULL
-		  AND collection NOT IN ('decisions', 'theories')
+		  AND collection NOT IN ('decisions', 'theories', 'skills')
 		ORDER BY created_at DESC
 		LIMIT 10
 	`)

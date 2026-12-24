@@ -57,7 +57,8 @@ func ToolDefs() []mcp.Tool {
 	tools := make([]mcp.Tool, 0, len(policy.Ops))
 	for _, op := range policy.Ops {
 		ro, no, yes := true, false, true
-		if op.Name == "omega_working_context_replace" {
+		switch op.Name {
+		case "omega_working_context_replace", "omega_compaction_dispose":
 			ro = false
 		}
 		ann := mcp.ToolAnnotation{
@@ -182,7 +183,7 @@ func (s *Server) handle(op string) server.ToolHandlerFunc {
 			if mutatingOperation(op) {
 				return s.finish(transport, reqID, op, call.Tool, call.Action,
 					audit.CategoryBackendOutcomeUnknown, false, start, len(rawArgs), 0, "",
-					"request cancelled after dispatch: outcome unknown; retry the exact same request with the same idempotency_key; do not mint a new key", "")
+					unknownOutcomeText(op, "request cancelled after dispatch: outcome unknown; "), "")
 			}
 			return s.finish(transport, reqID, op, call.Tool, call.Action,
 				audit.CategoryRefused, false, start, len(rawArgs), 0, "", "request cancelled", "")
@@ -190,7 +191,7 @@ func (s *Server) handle(op string) server.ToolHandlerFunc {
 		if err != nil {
 			if mutatingOperation(op) {
 				return s.finish(transport, reqID, op, call.Tool, call.Action, audit.CategoryBackendOutcomeUnknown,
-					false, start, len(rawArgs), 0, "", "backend result unknown: the operation may have committed; retry the exact same request with the same idempotency_key, never a new key", "")
+					false, start, len(rawArgs), 0, "", unknownOutcomeText(op, "backend result unknown: the operation may have committed; "), "")
 			}
 			return s.finish(transport, reqID, op, call.Tool, call.Action, audit.CategoryBackendUnavailable,
 				false, start, len(rawArgs), 0, "", "backend unavailable: request refused", "")
@@ -206,6 +207,10 @@ func (s *Server) handle(op string) server.ToolHandlerFunc {
 				refusal = "backend refused: working context unavailable"
 			case "omega_working_context_replace":
 				refusal = "backend refused: working context replacement not accepted"
+			case "omega_compaction_status":
+				refusal = "backend refused: compaction status unavailable"
+			case "omega_compaction_dispose":
+				refusal = "backend refused: compaction wake disposition not accepted"
 			}
 			return s.finish(transport, reqID, op, call.Tool, call.Action, audit.CategoryRefused,
 				false, start, len(rawArgs), 0, "", refusal, "")
@@ -230,6 +235,19 @@ func (s *Server) handle(op string) server.ToolHandlerFunc {
 		return s.finish(transport, reqID, op, call.Tool, call.Action, "",
 			true, start, len(rawArgs), len(out), string(out), "", messageID)
 	}
+}
+
+// unknownOutcomeText names the identity a replay must preserve. Most
+// mutating operations key retry safety on idempotency_key; the
+// fixed-scope compaction-wake disposition is idempotent by wake_id.
+func unknownOutcomeText(op, prefix string) string {
+	if op == "omega_compaction_dispose" {
+		return prefix + "retry the exact same request with the same wake_id, never a different wake_id"
+	}
+	if strings.HasPrefix(prefix, "request cancelled") {
+		return prefix + "retry the exact same request with the same idempotency_key; do not mint a new key"
+	}
+	return prefix + "retry the exact same request with the same idempotency_key, never a new key"
 }
 
 // handleRemoteBash executes the gateway-local restricted remote-bash path.
@@ -313,7 +331,7 @@ var correspondenceMessageIDPattern = regexp.MustCompile(`^msg-[0-9a-f]{16}$`)
 func mutatingOperation(op string) bool {
 	switch op {
 	case "omega_pigeonhole_send", "omega_pigeonhole_reply", "omega_activation_request",
-		"omega_working_context_replace":
+		"omega_working_context_replace", "omega_compaction_dispose":
 		return true
 	}
 	return false
@@ -389,6 +407,10 @@ func outcomeFor(op string, ok bool) string {
 		return audit.OutcomeWorkingContextReplaced
 	case "omega_bash_run":
 		return audit.OutcomeRemoteBashRun
+	case "omega_compaction_status":
+		return audit.OutcomeCompactionStatus
+	case "omega_compaction_dispose":
+		return audit.OutcomeCompactionDisposed
 	}
 	return ""
 }

@@ -80,6 +80,7 @@ Every section is self-contained enough to read in isolation. This document is th
    - 6.24 [Local-only mpm bash runner and bounded history (issue #325)](#624-local-only-mpm-bash-runner-and-bounded-history-issue-325)
    - 6.25 [Restricted remote Bash for fixed Omega/project through gateway (issue #327)](#625-restricted-remote-bash-for-fixed-omegaproject-through-gateway-issue-327)
    - 6.26 [Omega durable working-context continuity (issue #336)](#626-omega-durable-working-context-continuity-issue-336)
+   - 6.27 [Fixed-Omega remote epistemic-compaction wake disposition (issue #347)](#627-fixed-omega-remote-epistemic-compaction-wake-disposition-issue-347)
 7. [Core Stability](#7-core-stability)
 8. [CLI Reference](#8-cli-reference)
 9. [Runtime Services](#9-runtime-services)
@@ -3880,9 +3881,10 @@ recovery path if rollback is incomplete). The versioned bundle path, updater
 GoBuilder and tagged release workflow all use the same staging helper. The
 manifest is release provenance checked by packaging validators, not an
 independent approval authority; the gateway keeps its sealed launcher,
-sandbox boundary, fixed Omega identity, 28-operation allowlist (§6.22 adds the two
+sandbox boundary, fixed Omega identity, 30-operation allowlist (§6.22 adds the two
 reviewed activation operations, §6.25 adds the one restricted remote Bash
-operation and §6.26 adds the two fixed-scope working-context operations), credential
+operation, §6.26 adds the two fixed-scope working-context operations and §6.27
+adds the two fixed-scope compaction-wake operations), credential
 reference isolation, metadata-only audit and compiled executable pins.
 
 `mpm gateway` delegation resolves the executable in this order: a sibling
@@ -3927,8 +3929,9 @@ refusal). Existing live gateway/backend pins remain until a later explicit
 operator-approved installation; the #315 consolidation itself added no
 gateway #9 remote activation operations (issue #317 adds only the two
 reviewed operations in §6.22, issue #327 adds the one restricted remote
-Bash operation in §6.25 and issue #336 adds the two fixed-scope working-context
-operations in §6.26). A pre-consolidation pinned gateway backend is
+Bash operation in §6.25, issue #336 adds the two fixed-scope working-context
+operations in §6.26 and issue #347 adds the two fixed-scope compaction-wake
+operations in §6.27). A pre-consolidation pinned gateway backend is
 unchanged and
 continues the old ascending `check` and unversioned cursor behavior until it
 is explicitly upgraded; the §6.18 cursor upgrade contract (versioned
@@ -4725,7 +4728,7 @@ or files.
 
 **Exposure gate.** Existing gateway configs with explicit
 `permitted_operations` lists do not gain `omega_bash_run` automatically;
-`setup` writes all 28 operations, while `setup --adopt-release` preserves an
+`setup` writes all 30 operations, while `setup --adopt-release` preserves an
 existing list. After an approved release installation the operator adds
 `omega_bash_run`, configures `remote_bash` including the privileged
 host-identity helper service, runs `mpm gateway doctor`, and restarts the
@@ -4825,12 +4828,13 @@ any backend call:
 
 **Truthful mutating transport outcome.** A transport/backend error or
 post-dispatch cancellation on a mutating call (`omega_working_context_replace`,
-`omega_pigeonhole_send`, `omega_pigeonhole_reply`,
+`omega_compaction_dispose`, `omega_pigeonhole_send`, `omega_pigeonhole_reply`,
 `omega_activation_request`) may occur after the commit succeeded. The gateway
 reports these distinctly as an **unknown outcome** (audit category
 `backend_outcome_unknown`) and instructs the caller to retry the exact same
-request with the same idempotency key and never mint a new key; it does not
-call them a confirmed refusal. Structured backend `success:false` envelopes
+request with the same idempotency identity (idempotency key, or the same
+`wake_id` for the fixed compaction-wake path) and never mint a new one; it does
+not call them a confirmed refusal. Structured backend `success:false` envelopes
 remain confirmed refusals with no durable write, and read-only backend
 failures remain bounded `backend_unavailable` refusals.
 
@@ -4885,6 +4889,121 @@ gateway, refreshes the connector/plugin tool schema from gateway `tools/list`,
 and runs an operator-approved recovery smoke test. Rollback removes the two
 operations and restarts; created checkpoint rows remain harmless append-only
 history and Stage-1 tables require no migration.
+
+### 6.27 Fixed-Omega remote epistemic-compaction wake disposition (issue #347)
+
+Issue #347 closes the observed gap where remote Omega received the timely
+nightly `cron:epistemic-compaction` wake but the gateway connector exposed
+neither a compaction operation nor a wake lifecycle path to disposition it. It
+reuses existing host machinery: the scheduled `epistemic-compaction` task still
+only injects/delivers the wake (the scheduler never compacts), the canonical
+`epistemic_pressure_v` gauge and `CompactEpistemologyDrain` keep owning the
+pressure gate, stop taxonomy and PENDING lesson proposals, and the existing
+`scheduled_wakes` row/metadata owns the wake and its disposition receipt. There
+is no new scheduler, table, column or migration.
+
+#### Backend fixed-scope actions on `mpm_system`
+
+- `compaction_wake_status` — read-only. Requires the fixed
+  `project_id=cpj-f2fe1ca0fc4475d6` and `agent_id=omega` identity arguments;
+  overrides are refused. Returns the canonical pressure gauge
+  (`raw_count`, `lesson_count`, `deferred_count`, `actionable_pending`,
+  `ratio`, `threshold`, `exceeded`, `last_compacted_at`) plus a bounded
+  newest-first list of recent `cron:epistemic-compaction` wakes with their full
+  `wk-<32 hex>` ids, target time, age/overdue seconds, stale flag (>24h), fired
+  state and any durable disposition summary. It never folds, acknowledges,
+  retires or compacts a wake (the normal opportunistic fold on the MCP response
+  path is unchanged).
+- `compaction_wake_dispose` — requires the same fixed identity arguments, an
+  exact `wake_id` (`wk-<32 hex>`), and optional `max_batches` (1..8, default
+  **5**; the existing semantic-stage budget). `force` is structurally absent
+  and always false; no caller field can set it. The row must carry reason
+  `cron:epistemic-compaction`, metadata `kind=cron` and
+  `task_id=epistemic-compaction`; corrupt metadata or disposition is refused
+  untouched. A wake older than **24 hours** is stale: it is retired with reason
+  `obsolete` and **never compacted** — `outcome=stale_retired`, a durable
+  receipt under metadata key `remote_compaction_disposition` preserving all
+  existing keys (`kind`, `task_id`, `directive_id`, `expired`); a still-pending
+  row is also marked `fired=1` with `fired_by=wake-resolver`, while an
+  already-delivered row keeps its fold `fired_at`. A timely wake runs **one**
+  `CompactEpistemologyDrain(force=false, max_batches)` invocation: the existing
+  pressure threshold gate stops below-threshold work without synthesis; the
+  drain records each synthesis as a **PENDING** `lesson_proposals` row
+  (`lessons_created` stays 0; no promotion); it stops on the first
+  non-continuing stop reason and reports truthful `drain.{stop_reason,
+  skipped_reason, batches_processed, raw_processed, proposals_created,
+  raw_remaining, actionable_pending, semantic_stages_spent, rows_deferred,
+  raw_deferred, proposal_ids, failed_batch, failure_reason}`. `outcome` is
+  `completed` (`stop_reason` no_work/completed), `stopped`
+  (`threshold_reached`/`max_batches_reached`), `failed` (`failure`, with bounded
+  `failure_reason` and partial counts), `stale_retired`, or `in_progress`.
+
+Replay safety: before any synthesis, the disposition writes and commits an
+`in_progress` claim (CAS on the row metadata) and reads it back; the final
+receipt is written in a second transaction under the same claim token and read
+back. Repeating the exact `wake_id` returns the stored receipt with
+`duplicate:true` and never drains again; an interrupted or concurrent claim
+returns truthful `outcome=in_progress` rather than retrying, so no duplicate
+drain or retry loop exists. A first response has `duplicate:false`. The
+dispose action's top-level `success:true` means the disposition receipt was
+durably recorded; inspect `outcome`/`drain.stop_reason` for the compaction
+result (a recorded `outcome=failed` is not a transport refusal).
+
+#### Gateway operations
+
+Two strict reviewed operations extend the exact allowlist (30 operations total
+with the prior 28):
+
+- `omega_compaction_status` — no arguments; maps to
+  `mpm_system/compaction_wake_status` with the fixed trusted project/agent.
+  Audit outcome `compaction_status`.
+- `omega_compaction_dispose` — required `wake_id` (`wk-<32 hex>`) and optional
+  `max_batches` (1..8, default 5); maps to
+  `mpm_system/compaction_wake_dispose` with the fixed trusted project/agent.
+  Caller-supplied project/agent/identity/force/scope/unknown fields are refused
+  before any backend call. It is classified mutating (non-read-only,
+  non-destructive, idempotent): a backend/transport error or post-dispatch
+  cancellation reports `backend_outcome_unknown` instructing exact-retry with
+  the same `wake_id` (never another id). Audit outcome `compaction_disposed`
+  is metadata-only and never logs pressure/wake payloads, proposal ids,
+  failure text or wake metadata.
+
+There is no generic Bash, project/identity override, force=true, generic
+compact, requeue-deferred/operator promotion, arbitrary wake list/resolve,
+scheduler takeover, live config/install/activation change or wider authority.
+
+**Supported remote workflow.** (1) On a delivered `cron:epistemic-compaction`
+wake (or when checking what is pending), call `omega_compaction_status`; use
+the returned full wake id matched by the delivered notification's id prefix,
+reason and overdue age. (2) Call `omega_compaction_dispose` with that exact
+`wake_id` (omit `max_batches` for the documented default 5). (3) Inspect
+`outcome` and `drain.stop_reason`/remaining backlog; a stale wake is already
+retired without compaction. Do not retry a non-continuing stop reason inside
+the same wake. (4) If the response was lost or the transport reported an
+unknown outcome, repeat the exact same request with the same `wake_id`; the
+recorded receipt returns with `duplicate:true` and no second drain runs.
+(5) `omega_compaction_status` readback shows the durable disposition summary.
+
+**Operator enablement (separate).** Existing explicit `permitted_operations`
+allowlists do not gain these operations automatically; `setup` writes all 30
+reviewed operations. After an operator-approved release installation, the
+operator backs up the gateway config, adds `omega_compaction_status` and
+`omega_compaction_dispose` to `permitted_operations` (the same explicit
+exposure gate as prior slices), runs `mpm gateway doctor`, restarts the
+gateway, refreshes the connector/plugin tool schema from gateway `tools/list`,
+and runs a read-only status check before the first disposition. Rollback removes
+the two names and restarts; stored receipts on wake rows are harmless audit
+metadata and require no schema change.
+
+**Remaining remote limitations.** The gateway's `backend_timeout_ms` bounds the
+synchronous drain; a timeout is an unknown outcome, leaves the durable
+`in_progress` claim, and is deliberately not auto-retried. `status` returns only
+the newest bounded wake list (10) and disposition summaries, while the full
+receipt lives in the dispose envelope/wake metadata. The path still requires
+the existing model provider for synthesis and an operator-exposed gateway
+operation; it does not add `read_wake_context`/cluster triage (#338 F1),
+activation-monitor changes (#349), wake-rendering changes (#352), scheduled
+cleanup, or automatic lesson promotion.
 
 ## 7. Core Stability
 

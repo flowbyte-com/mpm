@@ -498,6 +498,38 @@ refresh the connector/plugin tool schema from gateway `tools/list`, and run the
 approved recovery smoke test. Keep `max_inflight=1` and all existing activation
 limits unchanged; no live mutation/install/restart is performed by this change.
 
+## Fixed-Omega epistemic-compaction wake disposition — issue #347 `[IMPLEMENTED]`
+
+Two strict operations expose the fixed-scope remote response to the nightly
+`cron:epistemic-compaction` wake over existing machinery (`mpm_system` backend
+actions, `epistemic_pressure_v`, `CompactEpistemologyDrain`, `scheduled_wakes`
+metadata; no new table/migration/scheduler). The scheduler still only delivers
+the wake and never compacts; synthesis still writes PENDING lesson proposals
+and never promotes a lesson.
+
+| Operation | Purpose |
+|---|---|
+| `omega_compaction_status` | Read-only: canonical epistemic pressure gauge plus the newest 10 `cron:epistemic-compaction` wakes with full `wk-<32 hex>` ids, target/age/overdue, stale (>24h), fired state and recorded disposition summary. Never compacts, retires or acknowledges. |
+| `omega_compaction_dispose` | Disposition one exact compaction wake. A stale (>24h) wake is retired with reason `obsolete` and never compacted. A timely wake runs one bounded `force=false` drain (`max_batches` 1..8, default 5), reports truthful stop reason/remaining backlog and records a durable replay-safe receipt. Repeating the same `wake_id` returns the recorded receipt (`duplicate:true`) without another drain; an interrupted/concurrent claim reports `in_progress` and is not retried. |
+
+Fixed identity (`omega` / `cpj-f2fe1ca0fc4475d6`) comes only from trusted
+config; caller-supplied project/agent/identity/force/scope/unknown fields are
+refused before the backend call. Gateway audit records only metadata outcomes
+`compaction_status` / `compaction_disposed` and never pressure/wake payloads,
+proposal ids, failure text or metadata. Mutating transport/backend failure is
+reported as `backend_outcome_unknown` requiring exact retry with the same
+`wake_id`, never another id. See MPM SPEC §6.27 and `TOOL-CONTRACT.md`.
+
+**Operator exposure step:** existing explicit `permitted_operations` allowlists
+do not gain these operations automatically. After an operator-approved release
+installation, back up the gateway config, add `omega_compaction_status` and
+`omega_compaction_dispose`, run `mpm gateway doctor`, restart the gateway,
+refresh the connector/plugin tool schema from gateway `tools/list`, and run the
+read-only status check before the first disposition. No live exposure, config,
+compaction, install or restart is performed by this change. The gateway
+backend timeout bounds one synchronous drain: a timeout is an unknown outcome
+leaving a durable `in_progress` claim and is deliberately not auto-retried.
+
 ## Gates (run before any change)
 
 ```bash

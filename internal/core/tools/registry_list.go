@@ -666,11 +666,15 @@ Per-action semantics:
 
 - gc_run: Lifecycle decay sweep. Optional params: dry_run (default true), aggressive, max_age_hours (default 24). gc_run is NOT for epistemic compaction — it decays stale/expired artifacts by age. Use "compact" instead when epistemic_pressure.exceeded is true.
 
-- compact: Drain eligible raw memories into LESSON PROPOSALS in sequential batches of at most 50 (the LLM context safeguard); each batch is independently synthesized, validated, and committed. TRUST: the drain records its synthesis as a PENDING lesson proposal (lesson_proposals), NOT as a trusted lesson — the raw memories it reads are agent-writable, so the derivation is the agent's and an operator must review it. The operator promotes it with 'mpm lesson promote <id>'; until then it is invisible to every trusted read path (search, lists, wake context). lessons_created is therefore always 0; read proposals_created and proposal_ids instead. force=false (default) RELIEVES pressure — the drain stops as soon as raw_count <= threshold and may leave eligible raw memories remaining. force=true DRAINS everything — the threshold gate is bypassed and the drain continues until the substrate is empty or the per-invocation cap is hit. force does NOT widen the 50-item per-batch limit. A refused batch is NOT an error: the model declining to synthesise a lesson is a considered judgement, so the rows are annotated and held back (deferred) instead of being offered again on the next drain. Optional params: force (default false), max_batches (default 8, hard cap 8, silently clamped) — a budget of SEMANTIC STAGES, not batches: a successful batch costs 1 stage, a refused batch costs 3 (the attempt plus up to two split children). Result envelope: success (false ONLY on mid-drain failure), batches_processed, raw_processed, lessons_created (always 0 — see TRUST above), proposals_created, raw_remaining, semantic_stages_spent, rows_deferred, raw_deferred, actionable_pending, deferral_batch_ids, proposal_ids, stop_reason ("no_work" | "completed" | "threshold_reached" | "max_batches_reached" | "failure"), skipped_reason (set on no_work / threshold_reached / synthesis_refused), and failed_batch + failure_reason on "failure". Inspect actionable_pending (not raw_remaining) to know whether work is still OFFERABLE: raw_remaining includes rows the model has declined, which no amount of re-invoking this tool will clear. Requeueing those is an operator-only CLI action and is deliberately not exposed here.`,
+- compact: Drain eligible raw memories into LESSON PROPOSALS in sequential batches of at most 50 (the LLM context safeguard); each batch is independently synthesized, validated, and committed. TRUST: the drain records its synthesis as a PENDING lesson proposal (lesson_proposals), NOT as a trusted lesson — the raw memories it reads are agent-writable, so the derivation is the agent's and an operator must review it. The operator promotes it with 'mpm lesson promote <id>'; until then it is invisible to every trusted read path (search, lists, wake context). lessons_created is therefore always 0; read proposals_created and proposal_ids instead. force=false (default) RELIEVES pressure — the drain stops as soon as raw_count <= threshold and may leave eligible raw memories remaining. force=true DRAINS everything — the threshold gate is bypassed and the drain continues until the substrate is empty or the per-invocation cap is hit. force does NOT widen the 50-item per-batch limit. A refused batch is NOT an error: the model declining to synthesise a lesson is a considered judgement, so the rows are annotated and held back (deferred) instead of being offered again on the next drain. Optional params: force (default false), max_batches (default 8, hard cap 8, silently clamped) — a budget of SEMANTIC STAGES, not batches: a successful batch costs 1 stage, a refused batch costs 3 (the attempt plus up to two split children). Result envelope: success (false ONLY on mid-drain failure), batches_processed, raw_processed, lessons_created (always 0 — see TRUST above), proposals_created, raw_remaining, semantic_stages_spent, rows_deferred, raw_deferred, actionable_pending, deferral_batch_ids, proposal_ids, stop_reason ("no_work" | "completed" | "threshold_reached" | "max_batches_reached" | "failure"), skipped_reason (set on no_work / threshold_reached / synthesis_refused), and failed_batch + failure_reason on "failure". Inspect actionable_pending (not raw_remaining) to know whether work is still OFFERABLE: raw_remaining includes rows the model has declined, which no amount of re-invoking this tool will clear. Requeueing those is an operator-only CLI action and is deliberately not exposed here.
+
+- compaction_wake_status: Fixed-Omega read-only inventory for the remote gateway's compaction wake path (issue #347). Requires project_id and agent_id naming the fixed institutional project cpj-f2fe1ca0fc4475d6 and Omega identity omega; overrides are refused. Non-mutating: returns the canonical epistemic pressure gauge plus a bounded newest-first list of recent cron:epistemic-compaction wakes with full ids, age/staleness and any durable disposition summary. Does not fold, acknowledge, retire or compact.
+
+- compaction_wake_dispose: Fixed-Omega durable, replay-safe disposition of ONE exact cron:epistemic-compaction wake (wk-<32 hex>). Requires project_id, agent_id (fixed), wake_id; optional max_batches (1..8, default 5) is the existing semantic-stage budget. force is structurally fixed false and cannot be supplied. A wake older than 24 hours is stale: it is retired with reason obsolete and NEVER compacted. A timely wake runs one bounded CompactEpistemologyDrain(force=false) — synthesis remains PENDING lesson proposals, stop_reason and remaining backlog are reported truthfully in drain. The durable outcome (completed | stopped | failed | stale_retired | in_progress) is recorded in the wake metadata; repeating the same wake_id returns the recorded receipt (duplicate:true) and never drains twice. An interrupted in_progress claim is reported as blocked rather than retried.`,
 		Schema: json.RawMessage(`{
 			"type": "object",
 			"properties": {
-				"action": {"type": "string", "enum": ["gc_run","compact","health_check","migrate","query_audit_log","list_clusters","snooze_cluster","unsnooze_cluster","resolve_cluster","annotate_cluster","critic_findings","event_ingest","event_counters"]},
+				"action": {"type": "string", "enum": ["gc_run","compact","health_check","migrate","query_audit_log","list_clusters","snooze_cluster","unsnooze_cluster","resolve_cluster","annotate_cluster","critic_findings","event_ingest","event_counters","compaction_wake_status","compaction_wake_dispose"]},
 				"params": {"type": "object", "description": "Action-specific params envelope. Per-action shape is constrained by the oneOf branches below; the top-level declaration here exists so the schema accurately reflects what handleMpmSystem reads (via extractParamsOrFail)."}
 			},
 			"required": ["action"],
@@ -854,6 +858,38 @@ Per-action semantics:
 						"params": {
 							"type": "object",
 							"properties": {},
+							"additionalProperties": false
+						}
+					},
+					"required": ["params"]
+				},
+				{
+					"properties": {
+						"action": {"const": "compaction_wake_status"},
+						"params": {
+							"type": "object",
+							"properties": {
+								"project_id": {"type": "string", "description": "Fixed institutional project id cpj-f2fe1ca0fc4475d6; overrides are refused."},
+								"agent_id":   {"type": "string", "description": "Fixed Omega identity omega; overrides are refused."}
+							},
+							"required": ["project_id", "agent_id"],
+							"additionalProperties": false
+						}
+					},
+					"required": ["params"]
+				},
+				{
+					"properties": {
+						"action": {"const": "compaction_wake_dispose"},
+						"params": {
+							"type": "object",
+							"properties": {
+								"project_id": {"type": "string", "description": "Fixed institutional project id cpj-f2fe1ca0fc4475d6; overrides are refused."},
+								"agent_id":   {"type": "string", "description": "Fixed Omega identity omega; overrides are refused."},
+								"wake_id":    {"type": "string", "description": "Exact cron:epistemic-compaction wake id (wk-<32 hex>)."},
+								"max_batches": {"type": "integer", "minimum": 1, "maximum": 8, "default": 5, "description": "Semantic-stage budget for the bounded force=false drain (1..8, default 5). force is structurally fixed false."}
+							},
+							"required": ["project_id", "agent_id", "wake_id"],
 							"additionalProperties": false
 						}
 					},
