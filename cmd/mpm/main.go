@@ -956,7 +956,7 @@ func (r *DeepScanResult) HasUnknownDrift() bool {
 // runDeepScanCheck performs the three integrity checks and returns a structured
 // result. The DB is opened read-only; the caller is responsible for any writes.
 func runDeepScanCheck(dbPath string) (*DeepScanResult, error) {
-	sqlDB, err := sql.Open("sqlite3", dbPath+"?mode=ro")
+	sqlDB, err := sql.Open("sqlite3", mpminternal.SqliteReadOnlyDSN(dbPath))
 	if err != nil {
 		return nil, fmt.Errorf("open db: %w", err)
 	}
@@ -1805,7 +1805,7 @@ func runDoctorDatabaseChecks(report *DoctorReport) {
 	}
 	check.Details = append(check.Details, fmt.Sprintf("Size: %s", formatBytes(dbSize)))
 
-	sqlDB, err := sql.Open("sqlite3", dbPath+"?mode=ro")
+	sqlDB, err := sql.Open("sqlite3", mpminternal.SqliteReadOnlyDSN(dbPath))
 	if err != nil {
 		check.Status = "FAIL"
 		check.Details = append(check.Details, "Cannot open: "+err.Error())

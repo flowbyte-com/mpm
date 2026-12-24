@@ -31,6 +31,7 @@ import (
 	"testing"
 	"time"
 
+	mpminternal "github.com/flowbyte-com/mpm-core"
 	"github.com/flowbyte-com/mpm-core/config"
 	"github.com/flowbyte-com/mpm-core/synth"
 
@@ -1193,7 +1194,7 @@ func TestMulti_AH_HelperIsSingleSourceOfTruth(t *testing.T) {
 func readProfilesBlock(t *testing.T, ws string) map[string]string {
 	t.Helper()
 	dbPath := filepath.Join(ws, "src", "db", "mpm.db")
-	db, err := sql.Open("sqlite3", dbPath+"?mode=ro")
+	db, err := sql.Open("sqlite3", mpminternal.SqliteReadOnlyDSN(dbPath))
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}

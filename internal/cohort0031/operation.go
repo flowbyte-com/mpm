@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"time"
 
+	mpmcore "github.com/flowbyte-com/mpm-core"
 	"github.com/flowbyte-com/mpm/cohortsql"
 )
 
@@ -72,7 +73,7 @@ func DBPath(workspace string) (string, error) {
 func openDB(path string, ro bool) (*sql.DB, error) {
 	dsn := "file:" + path + "?_foreign_keys=1&_busy_timeout=5000"
 	if ro {
-		dsn = "file:" + path + "?mode=ro&_foreign_keys=1&_busy_timeout=5000"
+		dsn = mpmcore.SqliteReadOnlyDSN(path) + "&_foreign_keys=1&_busy_timeout=5000"
 	}
 	db, err := sql.Open("sqlite3", dsn)
 	if err != nil {
@@ -85,7 +86,7 @@ func openDB(path string, ro bool) (*sql.DB, error) {
 }
 
 func openReadOnlyDB(path string) (*sql.DB, error) {
-	db, err := sql.Open("sqlite3", "file:"+path+"?mode=ro&_foreign_keys=1&_busy_timeout=5000")
+	db, err := sql.Open("sqlite3", mpmcore.SqliteReadOnlyDSN(path)+"&_foreign_keys=1&_busy_timeout=5000")
 	if err != nil {
 		return nil, err
 	}

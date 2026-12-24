@@ -128,7 +128,7 @@ func TestActivationMonitorPromptQuestionFixtureNotificationAndResumeBoundary(t *
 	}
 	env := monitorOrientEnv(t, ws, fakePath+":/usr/bin:/bin:/usr/local/go/bin", "MPM_TEST_NOTIFY_LOG="+notifyLog)
 	p := monitorStartLive(t, env, "activation", "monitor", "--notify", "--json")
-	monitorWaitFor(t, "baseline snapshot", 5*time.Second, func() bool {
+	p.waitFor(t, "baseline snapshot", 5*time.Second, func() bool {
 		view := p.lines.text()
 		return strings.Contains(view, "ses_question_fixture") &&
 			monitorFindJSONLine(view, `"baseline":true`) != ""
@@ -145,7 +145,7 @@ func TestActivationMonitorPromptQuestionFixtureNotificationAndResumeBoundary(t *
 		subject, body, commissionID,
 		"https://example.test/question?signature=questionrefsecret", time.Now().Unix())
 	askAt := time.Now()
-	monitorWaitFor(t, "prompt question notification", 4*time.Second, func() bool {
+	p.waitFor(t, "prompt question notification", 4*time.Second, func() bool {
 		return monitorNotificationCount(monitorReadFile(notifyLog), "Agent report from bravo") == 1
 	})
 	if elapsed := time.Since(askAt); elapsed > 3*time.Second {
@@ -177,7 +177,7 @@ func TestActivationMonitorPromptQuestionFixtureNotificationAndResumeBoundary(t *
 	}
 	monitorSeedReport(t, db, monitorTestProject, "delta", "omega",
 		"status from delta", "delta body", time.Now().Unix())
-	monitorWaitFor(t, "barrier report notification", 4*time.Second, func() bool {
+	p.waitFor(t, "barrier report notification", 4*time.Second, func() bool {
 		return monitorNotificationCount(monitorReadFile(notifyLog), "Agent report from delta") == 1
 	})
 	if count := monitorNotificationCount(monitorReadFile(notifyLog), "Agent report from bravo"); count != 1 {
@@ -194,7 +194,7 @@ func TestActivationMonitorPromptQuestionFixtureNotificationAndResumeBoundary(t *
 	if _, err := db.Exec(`UPDATE activation_requests SET state = 'succeeded' WHERE id = ?`, reqID); err != nil {
 		t.Fatal(err)
 	}
-	monitorWaitFor(t, "clean-exit native completion notification", 4*time.Second, func() bool {
+	p.waitFor(t, "clean-exit native completion notification", 4*time.Second, func() bool {
 		return monitorNotificationCount(monitorReadFile(notifyLog), "MPM agent completed: bravo") == 1
 	})
 	completionBlock := monitorNotificationBlock(t, monitorReadFile(notifyLog), "MPM agent completed: bravo")
@@ -217,7 +217,7 @@ func TestActivationMonitorPromptQuestionFixtureNotificationAndResumeBoundary(t *
 		questionID, "", time.Now().Unix())
 	monitorSeedReport(t, db, monitorTestProject, "delta", "omega",
 		"second status from delta", "delta body 2", time.Now().Unix())
-	monitorWaitFor(t, "answer barrier report notification", 4*time.Second, func() bool {
+	p.waitFor(t, "answer barrier report notification", 4*time.Second, func() bool {
 		return monitorNotificationCount(monitorReadFile(notifyLog), "Agent report from delta") == 2
 	})
 	log := monitorReadFile(notifyLog)

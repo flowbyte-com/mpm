@@ -22,14 +22,15 @@
 package main
 
 import (
-	stdlibexec "os/exec"
 	"database/sql"
 	"os"
+	stdlibexec "os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 
+	mpminternal "github.com/flowbyte-com/mpm-core"
 	_ "github.com/mattn/go-sqlite3"
 )
 
@@ -166,7 +167,7 @@ func TestRunawaySafeguard_NoDiagnosticLeaksSecrets(t *testing.T) {
 //
 // Invariant (verified for the same unit, in the same run):
 //
-//   processed + remaining == initial eligible count
+//	processed + remaining == initial eligible count
 //
 // We do NOT assume `tc.seed == initial eligible count`. The
 // substrate's seed catalog auto-loads additional memories into
@@ -178,7 +179,7 @@ func TestRunawaySafeguard_NoDiagnosticLeaksSecrets(t *testing.T) {
 // CLI's own query surface (`mpm memory list`) before running
 // `mpm synthesize`. Both surfaces hit the same SQL:
 //
-//   SELECT id FROM memories WHERE deleted_at IS NULL AND is_long_term = 0
+//	SELECT id FROM memories WHERE deleted_at IS NULL AND is_long_term = 0
 //
 // so `list-count == scan-total` by construction; the test
 // asserts the scan's reported `processed + remaining` matches
@@ -344,7 +345,7 @@ func atoiTrim(s string) (int, error) {
 // `mpm synthesize` would query internally, bypassing the
 // `mpm memory list` surface (which uses a different filter).
 func sqlOpen(path string) (*sql.DB, error) {
-	return sql.Open("sqlite3", path+"?mode=ro")
+	return sql.Open("sqlite3", mpminternal.SqliteReadOnlyDSN(path))
 }
 
 // --- helpers ---
