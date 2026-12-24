@@ -695,6 +695,8 @@ func lookupInt(fs *flag.FlagSet, name string) int {
 func cmdRemoteBashHelper(args []string) int {
 	cfgPath := ""
 	allowedUID, allowedGID := -1, -1
+	printUnit := false
+	usage := "usage: mpm-gateway _remote-bash-helper --config PATH --allowed-uid UID --allowed-gid GID [--print-systemd-unit]"
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		name, inline, hasInline := strings.Cut(a, "=")
@@ -740,8 +742,10 @@ func cmdRemoteBashHelper(args []string) int {
 				return 2
 			}
 			allowedGID = n
+		case "--print-systemd-unit":
+			printUnit = true
 		case "-h", "--help", "help":
-			fmt.Fprintln(os.Stderr, "usage: mpm-gateway _remote-bash-helper --config PATH --allowed-uid UID --allowed-gid GID")
+			fmt.Fprintln(os.Stderr, usage)
 			return 0
 		default:
 			fmt.Fprintf(os.Stderr, "remote-bash-helper: unknown argument %q\n", a)
@@ -749,8 +753,22 @@ func cmdRemoteBashHelper(args []string) int {
 		}
 	}
 	if cfgPath == "" || allowedUID <= 0 || allowedGID <= 0 {
-		fmt.Fprintln(os.Stderr, "usage: mpm-gateway _remote-bash-helper --config PATH --allowed-uid UID --allowed-gid GID")
+		fmt.Fprintln(os.Stderr, usage)
 		return 2
+	}
+	if printUnit {
+		cfg, err := config.Load(cfgPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "remote-bash-helper: config error: %v\n", err)
+			return 1
+		}
+		unit, err := managed.RemoteBashHelperUnitText(cfg, allowedUID, allowedGID)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "remote-bash-helper: %v\n", err)
+			return 1
+		}
+		fmt.Print(unit)
+		return 0
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

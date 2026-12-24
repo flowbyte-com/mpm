@@ -21,7 +21,16 @@ const (
 	helperProtocolVersion  = 1
 	maxHelperResponseBytes = 1 << 20
 	helperCallTimeout      = 5 * time.Second
+	helperServiceUnitName  = "mpm-remote-bash-helper.service"
+	helperProvisioningRef  = "gateway/CONFIGURATION.md (Restricted remote Bash configuration)"
 )
+
+func helperDirMissingDetail(dir string) string {
+	return fmt.Sprintf("worker_helper directory %s is missing (tmpfs /run is cleared on host reboot); "+
+		"the privileged helper's systemd unit recreates it via RuntimeDirectory= at boot: enable and start %s "+
+		"(or recreate %s root-owned mode 0755 and start the helper) before starting the gateway; see %s",
+		dir, helperServiceUnitName, dir, helperProvisioningRef)
+}
 
 // ErrHostIdentityUnavailable marks a failure to verify or invoke the
 // privileged host-identity boundary. Callers map it to identity_unavailable.
@@ -76,6 +85,9 @@ func validateHelperDir(dir string) (string, error) {
 	}
 	st, err := os.Lstat(dir)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return "", errors.New(helperDirMissingDetail(dir))
+		}
 		return "", fmt.Errorf("worker_helper unavailable: %w", err)
 	}
 	if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
@@ -96,6 +108,10 @@ func helperSocketPath(dir string) (string, error) {
 	sock := filepath.Join(dir, helperSocketName)
 	st, err := os.Lstat(sock)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return "", fmt.Errorf("worker helper socket unavailable: %w (the privileged helper service %s is not running or not ready; start/enable it, verify worker_helper %s is root-owned mode 0755, and see %s)",
+				err, helperServiceUnitName, dir, helperProvisioningRef)
+		}
 		return "", fmt.Errorf("worker helper socket unavailable: %w", err)
 	}
 	if st.Mode()&os.ModeSymlink != 0 || st.Mode()&os.ModeSocket == 0 {

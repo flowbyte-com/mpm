@@ -98,6 +98,9 @@ func loadHelperContext(opts HostHelperOptions) (*helperContext, error) {
 		return nil, helperPrereq("config", "remote_bash is not configured")
 	}
 	if err := validateTrustedDir(rb.WorkerHelper, uid, true, false); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, helperPrereq("trust", "remote-bash helper directory trust: %s (%v)", helperDirMissingDetail(rb.WorkerHelper), err)
+		}
 		return nil, helperPrereq("trust", "remote-bash helper directory trust: %v", err)
 	}
 	if _, err := validateHelperExecutableTrust(uid); err != nil {

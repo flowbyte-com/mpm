@@ -284,12 +284,49 @@ and also validates `bwrap`, `bash`, `id`, `/etc/passwd` and its own executable:
 ```sh
 sudo install -o root -g root -m 0755 <release>/bin/mpm-gateway /usr/local/libexec/mpm-gateway-helper
 sudo install -o root -g root -m 0644 <root-policy-copy.json> /etc/mpm-gateway/remote-bash-helper.json
-sudo install -d -o root -g root -m 0755 /run/mpm-remote-bash-helper
-sudo install -d -o root -g root -m 0700 /var/lib/mpm-remote-bash-helper
+```
+
+Run the privileged helper as an enabled root systemd service. Render its unit
+from the root-owned helper config (this only prints the unit; it performs no
+installation or service change by itself):
+
+```sh
 sudo /usr/local/libexec/mpm-gateway-helper _remote-bash-helper \
   --config /etc/mpm-gateway/remote-bash-helper.json \
-  --allowed-uid <gateway-service-uid> --allowed-gid <gateway-service-gid>
+  --allowed-uid <gateway-service-uid> --allowed-gid <gateway-service-gid> \
+  --print-systemd-unit | sudo tee /etc/systemd/system/mpm-remote-bash-helper.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now mpm-remote-bash-helper.service
 ```
+
+`--print-systemd-unit` reads policy from the supplied `--config PATH` but
+always renders `ExecStart` with the canonical helper config path
+`/etc/mpm-gateway/remote-bash-helper.json`; install the unit only with that
+canonical config path in place (or adjust the rendered `ExecStart` manually if
+the host intentionally uses another path). The canonical helper config must
+remain the root-owned copy kept in sync by the operator.
+
+For the documented paths the rendered unit declares `RuntimeDirectory=mpm-remote-bash-helper`
+(`0755`), `RuntimeDirectoryPreserve=restart`, and `StateDirectory=mpm-remote-bash-helper`
+(`0700`). `RuntimeDirectoryPreserve=restart` keeps the volatile `worker_helper`
+directory and its authorization state across automatic and manual helper
+restarts, including `Restart=always` crash restarts. A clean stop
+(`systemctl stop`) or host reboot still clears `/run`, so authorization state
+resets to default off; after reboot systemd recreates the root-owned `0755`
+directory and starts the enabled helper, which recreates `helper.sock`, while
+durable `history_dir` history survives reboot. Start or restart the helper before `mpm gateway start`
+(`systemctl status mpm-remote-bash-helper.service`). If the helper directory
+or socket is absent, gateway preflight fails closed and `mpm gateway doctor`
+reports an actionable diagnostic naming the missing directory/socket and this
+helper service. For custom `worker_helper`/`history_dir` paths outside `/run`
+and `/var/lib`, the rendered unit emits a comment instead of a systemd
+directory directive; provision those root-owned directories (`0755` for
+`worker_helper`, `0700` for `history_dir`) and start the helper before starting
+the gateway. The unit must run as root; do not add `User=`. Without systemd,
+recreate `/run/mpm-remote-bash-helper` root-owned `0755` after every reboot
+(`sudo install -d -o root -g root -m 0755 /run/mpm-remote-bash-helper`),
+provision `/var/lib/mpm-remote-bash-helper` root-owned `0700`, and invoke the
+helper command shown above before starting the gateway.
 
 `worker_helper` names the helper's dedicated root-owned volatile directory
 containing `helper.sock` (root helper; socket owned by the gateway service

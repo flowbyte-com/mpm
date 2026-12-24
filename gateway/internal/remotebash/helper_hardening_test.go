@@ -690,6 +690,105 @@ func TestHelperDurableHistorySurvivesVolatileStateLoss(t *testing.T) {
 	}
 }
 
+func TestMissingVolatileHelperDirAfterRebootIsActionableAndFailClosed(t *testing.T) {
+	hctx, ws, _ := newHelperRefusalContext(t, true)
+	// Record one durable history entry while the helper directory exists.
+	resp := helperRun(context.Background(), hctx, helperRequest{
+		Version: helperProtocolVersion, Operation: "run", Workspace: "../bad", Command: "echo before-reboot",
+	})
+	if resp.OK || resp.Reason != ReasonInvalidWorkspace {
+		t.Fatalf("initial refusal response = %+v", resp)
+	}
+	historyFile := hctx.store.historyPath()
+	if entries, err := hctx.store.readHistory(); err != nil || len(entries) != 1 {
+		t.Fatalf("initial history = %+v %v", entries, err)
+	}
+
+	// Simulate a host reboot clearing the tmpfs /run directory: the root-owned
+	// helper directory and its volatile state/socket disappear while durable
+	// config/history outside /run remain.
+	if err := os.RemoveAll(hctx.dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(hctx.dir); !os.IsNotExist(err) {
+		t.Fatalf("helper directory was not removed: %v", err)
+	}
+
+	m, gatewayWorkspace := newTestManager(t)
+	m.runner = helperRunner{}
+	m.Config.WorkerHelper = hctx.dir
+	m.Config.HistoryDir = hctx.historyDir
+
+	blockers := m.PrerequisiteBlockers()
+	joined := strings.Join(blockers, "\n")
+	for _, want := range []string{
+		"worker_helper directory " + hctx.dir + " is missing",
+		"clear",
+		"RuntimeDirectory=",
+		"mpm-remote-bash-helper.service",
+		"gateway/CONFIGURATION.md",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("missing-directory blocker lacks actionable detail %q: %v", want, blockers)
+		}
+	}
+	report := m.PrerequisiteReport()
+	if len(report.Blockers) == 0 || report.ProbeVerified {
+		t.Fatalf("missing helper directory reported ready: %+v", report)
+	}
+	if _, err := os.Stat(hctx.dir); !os.IsNotExist(err) {
+		t.Fatalf("failed preflight recreated the volatile helper directory: %v", err)
+	}
+
+	marker := filepath.Join(gatewayWorkspace, "must-not-exist")
+	res, err := m.Run(context.Background(), RunRequest{Workspace: "proj", Command: "touch " + marker})
+	if err == nil || res.Outcome != OutcomeRefused || res.Reason != ReasonIdentity {
+		t.Fatalf("run with missing helper directory = %+v %v", res, err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("run executed despite missing helper directory")
+	}
+	if _, err := os.Stat(filepath.Join(ws, "must-not-exist")); !os.IsNotExist(err) {
+		t.Fatal("command executed in approved workspace despite missing helper")
+	}
+
+	// Durable history survives the loss of volatile runtime state, and
+	// authorization state fails closed to default off.
+	st, err := hctx.store.State()
+	if err != nil || st.Enabled {
+		t.Fatalf("lost helper directory did not default to disabled: %+v %v", st, err)
+	}
+	entries, err := hctx.store.readHistory()
+	if err != nil || len(entries) != 1 || entries[0].Reason != ReasonInvalidWorkspace {
+		t.Fatalf("durable history after helper directory loss = %+v %v", entries, err)
+	}
+	if info, err := os.Stat(historyFile); err != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("durable history file after loss = %v %v", info, err)
+	}
+	if info, err := os.Stat(hctx.historyDir); err != nil || info.Mode().Perm() != 0700 {
+		t.Fatalf("durable history dir after loss = %v %v", info, err)
+	}
+}
+
+func TestMissingHelperSocketDiagnosticNamesService(t *testing.T) {
+	m, _ := newTestManager(t)
+	m.runner = helperRunner{}
+	helperDir := filepath.Join(t.TempDir(), "helper")
+	if err := os.Mkdir(helperDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	m.Config.WorkerHelper = helperDir
+	joined := strings.Join(m.PrerequisiteBlockers(), "\n")
+	for _, want := range []string{"worker helper socket unavailable", "mpm-remote-bash-helper.service", "root-owned mode 0755", "gateway/CONFIGURATION.md"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("missing-socket blocker lacks actionable detail %q: %s", want, joined)
+		}
+	}
+	if m.PrerequisiteReport().ProbeVerified {
+		t.Fatal("missing helper socket reported probe verified")
+	}
+}
+
 func TestHelperDurableHistoryRotation(t *testing.T) {
 	hctx, _, _ := newHelperRefusalContext(t, false)
 	seed := make([]Attempt, MaxHistoryEntries)
