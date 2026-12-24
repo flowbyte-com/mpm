@@ -215,8 +215,10 @@ func handleActivationMonitor(args []string) int {
 		}
 		initialHistory = &history
 	}
-	if !f.json && isatty(os.Stdout) && isatty(os.Stdin) {
-		return runActivationDashboard(ctx, mon, watcher, notifier, f.notify, initialHistory)
+	// --notify is always the independent background observer, even on a TTY;
+	// only the notification-free dashboard path may enter the live dashboard.
+	if !f.json && !f.notify && isatty(os.Stdout) && isatty(os.Stdin) {
+		return runActivationDashboard(ctx, mon, watcher, initialHistory)
 	}
 	err = mon.Run(ctx, watcher, activationmonitor.RunOptions{
 		Out:            os.Stdout,
@@ -234,18 +236,16 @@ func handleActivationMonitor(args []string) int {
 }
 
 // runActivationDashboard runs the single live read-only TTY dashboard over
-// the shared Monitor loop. It never notifies; desktop notifications remain
-// owned by the independent --notify observer.
-func runActivationDashboard(parent context.Context, mon *activationmonitor.Monitor, watcher activationmonitor.EventSource, notifier activationmonitor.Notifier, notify bool, initialHistory *activationmonitor.HistoryView) int {
+// the shared Monitor loop. It never notifies; --notify is excluded from this
+// path and remains the independent background observer.
+func runActivationDashboard(parent context.Context, mon *activationmonitor.Monitor, watcher activationmonitor.EventSource, initialHistory *activationmonitor.HistoryView) int {
 	runCtx, cancel := context.WithCancel(parent)
 	defer cancel()
 	updates := make(chan activationmonitor.Update, 1)
 	loopDone := make(chan error, 1)
 	go func() {
 		loopErr := mon.RunLoop(runCtx, watcher, activationmonitor.RunOptions{
-			ErrOut:   os.Stderr,
-			Notify:   notify,
-			Notifier: notifier,
+			ErrOut: os.Stderr,
 		}, func(update activationmonitor.Update) error {
 			select {
 			case updates <- update:

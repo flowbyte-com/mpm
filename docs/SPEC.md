@@ -4206,17 +4206,18 @@ timeout-evidence status.
   concise and bounded: every active session (at most 10 shown, with an honest
   remainder note), at most the latest 5 recently-completed rows, and at most
   the latest 5 report-metadata rows; counts always state the full total and
-  the bounded slice. On an interactive TTY, live `mpm activation monitor` is a
-  single bounded read-only live dashboard (alternate-screen redraw, no
-  full-history replay into scrollback) presenting active agents and elapsed,
-  outstanding question/blocked reports and missing reports, latest terminal
-  outcomes, and an agent correspondence metadata summary. `h` fetches bounded
-  redacted historical excerpts on demand (`q`/Esc quits). Pipes and non-TTY
-  output append only concise real transition lines (never repeated full
-  snapshots); `--json` preserves one JSON object per update and emits no
-  terminal escape sequences. Reopening/reconnecting the dashboard never
-  sends desktop notifications; notifications remain the independent
-  `--notify` observer's responsibility.
+  the bounded slice. On an interactive TTY without `--notify`, live
+  `mpm activation monitor` is a single bounded read-only live dashboard
+  (alternate-screen redraw, no full-history replay into scrollback)
+  presenting active agents and elapsed, outstanding question/blocked reports,
+  missing reports, active watchdog alerts, latest terminal outcomes, and an
+  agent correspondence metadata summary. `h` fetches bounded redacted
+  historical excerpts on demand (`q`/Esc quits). Pipes and non-TTY output
+  append only concise real transition lines (never repeated full snapshots);
+  `--json` preserves one JSON object per update and emits no terminal escape
+  sequences. Reopening/reconnecting the dashboard never sends desktop
+  notifications; notifications remain the independent `--notify` observer's
+  responsibility, including on a TTY.
 - **Completion boundary.** Every session row carries
   `completion_scope: "native_session_outcome_only"` and
   `commissioned_work_verified: false`. A successful native session outcome is
@@ -4436,7 +4437,10 @@ timeout-evidence status.
   wait and exits cleanly, closing the inotify/eventfd descriptors.
 
 The monitor uses existing read-only database handles (`?mode=ro`) and does not
-create a missing database, lock file, workspace state or output file. A
+create a missing database, workspace state or output file. The `--notify`
+observer additionally creates only the tiny content-free advisory lock file
+described above (under `$XDG_RUNTIME_DIR` or the OS temp directory); it never
+creates a database and holds no database handle. A
 missing/unreopenable path is reported as a clear unavailable diagnostic and
 the live monitor waits for authoritative reappearance rather than reading a
 stale inode. It is local-operator-only CLI and is not registered as an MCP

@@ -97,7 +97,7 @@ func RenderHumanWithOptions(w io.Writer, update Update, opts RenderOptions) erro
 	fmt.Fprintln(&b)
 	writeActiveSection(&b, s.ActiveSessions)
 	fmt.Fprintln(&b)
-	writeRecentSection(&b, s.RecentSessions)
+	writeRecentSection(&b, s.RecentSessions, opts.History != nil)
 	fmt.Fprintln(&b)
 	writeReportSection(&b, s.RecentAgentReports)
 	if opts.History != nil {
@@ -195,7 +195,7 @@ func writeActiveSection(b *strings.Builder, sessions []SessionView) {
 	}
 }
 
-func writeRecentSection(b *strings.Builder, sessions []SessionView) {
+func writeRecentSection(b *strings.Builder, sessions []SessionView, historyRequested bool) {
 	fmt.Fprintf(b, "Recently completed sessions: %d\n", len(sessions))
 	if len(sessions) == 0 {
 		fmt.Fprintln(b, "  (none)")
@@ -241,7 +241,11 @@ func writeRecentSection(b *strings.Builder, sessions []SessionView) {
 			CompletionScopeNativeOnly, s.CommissionedWorkVerified, CommissionedWorkNote)
 	}
 	if len(sessions) > 0 {
-		fmt.Fprintln(b, "  historical output excerpts: not queried by default (on demand: --history or dashboard h)")
+		if historyRequested {
+			fmt.Fprintln(b, "  historical output excerpts: requested (bounded excerpts below)")
+		} else {
+			fmt.Fprintln(b, "  historical output excerpts: not queried by default (on demand: --history or dashboard h)")
+		}
 	}
 }
 

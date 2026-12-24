@@ -360,3 +360,129 @@ func TestActivationMonitor349TTYDashboardBoundedAndHistoryKey(t *testing.T) {
 	}
 	<-readDone
 }
+
+func TestActivationMonitor349TTYNotifyRemainsObserver(t *testing.T) {
+	if mpmBin == "" {
+		t.Skip("mpm binary not built (see TestMain)")
+	}
+	ws := orientWorkspace(t, monitorTestProject)
+	db := monitorOpenDB(t, ws)
+	now := time.Now().Unix()
+	monitorSeedAttempt(t, db, monitorTestProject, "alpha", "running", "running",
+		"ses_349_tty_notify_baseline", "provider/base", "default", now-30)
+	fakePath := t.TempDir()
+	notifyLog := filepath.Join(t.TempDir(), "notify.log")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$MPM_TEST_NOTIFY_LOG\"\nprintf '%s\\n' '---' >> \"$MPM_TEST_NOTIFY_LOG\"\n"
+	if err := os.WriteFile(filepath.Join(fakePath, "notify-send"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runDir := t.TempDir()
+	env := append(testenv.WithExtra(t,
+		"MPM_WORKSPACE="+ws,
+		"MPM_SCHEDULER_DISABLED=1",
+		"MPM_LOG=error",
+		"TERM=xterm-256color",
+		"NO_COLOR=1",
+		"XDG_RUNTIME_DIR="+runDir,
+	), monitorEnvExtras(fakePath+":/usr/bin:/bin:/usr/local/go/bin", "MPM_TEST_NOTIFY_LOG="+notifyLog)...)
+
+	cmd := exec.Command(mpmBin, "activation", "monitor", "--notify")
+	cmd.Env = env
+	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: 24, Cols: 100})
+	if err != nil {
+		t.Skipf("pseudo-terminal unavailable: %v", err)
+	}
+	defer ptmx.Close()
+	var mu sync.Mutex
+	var screen strings.Builder
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		buf := make([]byte, 4096)
+		for {
+			n, readErr := ptmx.Read(buf)
+			if n > 0 {
+				chunk := string(buf[:n])
+				mu.Lock()
+				screen.WriteString(chunk)
+				mu.Unlock()
+				// Answer package-level terminal capability queries so the PTY
+				// behaves like a real terminal before the observer starts.
+				if strings.Contains(chunk, "\x1b[6n") {
+					_, _ = ptmx.Write([]byte("\x1b[1;1R"))
+				}
+				if strings.Contains(chunk, "\x1b]11;?") {
+					_, _ = ptmx.Write([]byte("\x1b]11;rgb:0000/0000/0000\x1b\\"))
+				}
+			}
+			if readErr != nil {
+				return
+			}
+		}
+	}()
+	view := func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return screen.String()
+	}
+	wait := func(label string, timeout time.Duration, cond func(string) bool) string {
+		deadline := time.Now().Add(timeout)
+		for time.Now().Before(deadline) {
+			if s := view(); cond(s) {
+				return s
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s; view=%q", label, view())
+		return ""
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	exited := false
+	t.Cleanup(func() {
+		if !exited && cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+	})
+	startup := wait("TTY observer startup", 5*time.Second, func(s string) bool {
+		return strings.Contains(s, "MPM activation monitor — read-only") &&
+			strings.Contains(s, "ses_349_tty_notify_baseline")
+	})
+	if strings.Contains(startup, "MPM activation dashboard") || strings.Contains(startup, "\x1b[?1049h") {
+		t.Fatalf("TTY --notify entered the dashboard:\n%q", startup)
+	}
+	if log := monitorReadFile(notifyLog); strings.Contains(log, "ses_349_tty_notify_baseline") ||
+		strings.Contains(log, "MPM agent launched") {
+		t.Fatalf("TTY --notify replayed baseline notifications:\n%s", log)
+	}
+	// The dashboard quit key must not stop the independent observer.
+	if _, err := ptmx.Write([]byte("q")); err != nil {
+		t.Fatalf("write q: %v", err)
+	}
+	select {
+	case err := <-done:
+		exited = true
+		t.Fatalf("TTY --notify exited on q: %v view=%q", err, view())
+	case <-time.After(500 * time.Millisecond):
+	}
+	monitorSeedReport(t, db, monitorTestProject, "charlie", "omega", "TTY report", "body", time.Now().Unix())
+	monitorWaitFor(t, "TTY observer report notification", 5*time.Second, func() bool {
+		return strings.Contains(monitorReadFile(notifyLog), "Agent report from charlie")
+	})
+	wait("TTY observer transition", 5*time.Second, func(s string) bool {
+		return strings.Contains(s, "transition: report from=charlie to=omega")
+	})
+	if err := cmd.Process.Signal(os.Interrupt); err != nil {
+		t.Fatalf("signal TTY observer: %v", err)
+	}
+	select {
+	case err := <-done:
+		exited = true
+		if err != nil {
+			t.Fatalf("TTY observer exit: %v view=%q", err, view())
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatalf("TTY observer did not exit on SIGINT: %q", view())
+	}
+	<-readDone
+}

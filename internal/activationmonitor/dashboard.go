@@ -353,12 +353,6 @@ func renderDashboardAttention(s Snapshot) []string {
 			unknownEvidence++
 		}
 	}
-	total := questionReports + missing + unknownEvidence
-	lines = append(lines, fmt.Sprintf("Attention: %d (outstanding questions/blocked=%d missing reports=%d reply evidence unavailable=%d)",
-		total, questionReports, missing, unknownEvidence))
-	if total == 0 {
-		return append(lines, "  (none)")
-	}
 	var questionDetails, missingDetails, activeDetails, evidenceDetails []string
 	for _, r := range s.RecentAgentReports {
 		class, ok := isOutstandingReport(r)
@@ -393,6 +387,13 @@ func renderDashboardAttention(s Snapshot) []string {
 			activeDetails = append(activeDetails, fmt.Sprintf("  active alert agent=%s condition=telemetry_unavailable (not inactivity; no hang claimed)",
 				safeLabel(sess.Agent, 64)))
 		}
+	}
+	activeAlerts := len(activeDetails)
+	total := questionReports + missing + activeAlerts + unknownEvidence
+	lines = append(lines, fmt.Sprintf("Attention: %d (outstanding questions/blocked=%d missing reports=%d active watchdog alerts=%d reply evidence unavailable=%d)",
+		total, questionReports, missing, activeAlerts, unknownEvidence))
+	if total == 0 {
+		return append(lines, "  (none)")
 	}
 	// Priority: actionable question/blocked reports and missing reports stay
 	// visible ahead of repeated reply-evidence-unavailable rows.

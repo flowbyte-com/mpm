@@ -323,6 +323,8 @@ func TestMonitor349HistoryOnDemandBoundedRedactedAndNotPushed(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !strings.Contains(human.String(), "Historical output excerpts (on demand): 3 of 5") ||
+		strings.Contains(human.String(), "not queried by default") ||
+		!strings.Contains(human.String(), "historical output excerpts: requested (bounded excerpts below)") ||
 		strings.Contains(human.String(), secret) {
 		t.Fatalf("human history render = %s", human.String())
 	}
@@ -483,7 +485,7 @@ func TestMonitor349DashboardBoundedAttentionAndHistoryOnDemand(t *testing.T) {
 	for _, want := range []string{
 		"MPM activation dashboard — read-only",
 		"Active agents: 1", "agent=alpha state=running elapsed=2m0s",
-		"Attention: 3 (outstanding questions/blocked=1 missing reports=1 reply evidence unavailable=1)",
+		"Attention: 3 (outstanding questions/blocked=1 missing reports=1 active watchdog alerts=0 reply evidence unavailable=1)",
 		"question report from=bravo to=omega", "QUESTION — operator authority required",
 		"missing report agent=agent-02", "commission=msg-commission-missing",
 		"reply evidence unavailable agent=agent-03 session=ses_dash_03 (not claimed missing)",
@@ -541,6 +543,104 @@ func TestMonitor349DashboardBoundedAttentionAndHistoryOnDemand(t *testing.T) {
 	outErr := renderDashboardView(snap, dashboardViewState{historyVisible: true, historyErr: "boom " + secret}, 120, 40)
 	if strings.Contains(outErr, secret) || !strings.Contains(outErr, "unavailable") {
 		t.Fatalf("dashboard history error leaked secret:\n%s", outErr)
+	}
+}
+
+func TestMonitor349DashboardAttentionActiveAlertsOnly(t *testing.T) {
+	now := time.Unix(1_800_007_500, 0).UTC()
+	snap := Snapshot{
+		GeneratedAt:         now.Unix(),
+		GeneratedAtRFC3339:  now.Format(time.RFC3339),
+		RecentWindowSeconds: int64(24 * time.Hour / time.Second),
+		ActiveSessions: []SessionView{
+			{
+				Agent: "alpha", State: "running", Elapsed: "2h0m0s", ElapsedSeconds: 7200,
+				NativeSessionID: "ses_active_only_1", CompletionScope: CompletionScopeNativeOnly,
+				Watchdog: SessionWatchdogView{
+					LongRunExceeded:   true,
+					ActivityStatus:    ActivityStatusObservedInactive,
+					InactivityElapsed: "12m0s",
+					TelemetryStatus:   TelemetryStatusAvailable,
+				},
+			},
+			{
+				Agent: "beta", State: "running", Elapsed: "5m0s", ElapsedSeconds: 300,
+				NativeSessionID: "ses_active_only_2", CompletionScope: CompletionScopeNativeOnly,
+				Watchdog: SessionWatchdogView{
+					ActivityStatus:  ActivityStatusTelemetryUnavailable,
+					TelemetryStatus: TelemetryStatusUnavailable,
+				},
+			},
+		},
+	}
+	out := renderDashboardView(snap, dashboardViewState{}, 120, 40)
+	for _, want := range []string{
+		"Attention: 3 (outstanding questions/blocked=0 missing reports=0 active watchdog alerts=3 reply evidence unavailable=0)",
+		"active alert agent=alpha condition=long_run_exceeded elapsed=2h0m0s",
+		"active alert agent=alpha condition=observed_inactive inactivity_elapsed=12m0s",
+		"active alert agent=beta condition=telemetry_unavailable (not inactivity; no hang claimed)",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("active-only attention missing %q:\n%s", want, out)
+		}
+	}
+	attention := out[strings.Index(out, "Attention:"):]
+	if end := strings.Index(attention, "Recent terminal outcomes:"); end >= 0 {
+		attention = attention[:end]
+	}
+	if strings.Contains(attention, "(none)") {
+		t.Fatalf("active-only attention rendered as none:\n%s", attention)
+	}
+}
+
+func TestMonitor349DashboardAttentionMixedWithActiveAlerts(t *testing.T) {
+	now := time.Unix(1_800_007_600, 0).UTC()
+	snap := Snapshot{
+		GeneratedAt:         now.Unix(),
+		GeneratedAtRFC3339:  now.Format(time.RFC3339),
+		RecentWindowSeconds: int64(24 * time.Hour / time.Second),
+		ActiveSessions: []SessionView{{
+			Agent: "alpha", State: "running", Elapsed: "2h0m0s", ElapsedSeconds: 7200,
+			NativeSessionID: "ses_mixed_active", CompletionScope: CompletionScopeNativeOnly,
+			Watchdog: SessionWatchdogView{
+				LongRunExceeded: true,
+				ActivityStatus:  ActivityStatusActive,
+				TelemetryStatus: TelemetryStatusAvailable,
+			},
+		}},
+		RecentSessions: []SessionView{
+			{
+				Agent: "beta", State: "succeeded", NativeSessionID: "ses_mixed_missing",
+				CompletionScope: CompletionScopeNativeOnly,
+				Watchdog: SessionWatchdogView{
+					ReplyStatus:         ReplyStatusMissingReply,
+					CommissionMessageID: "msg-commission-mixed",
+				},
+			},
+			{
+				Agent: "gamma", State: "failed", NativeSessionID: "ses_mixed_evidence",
+				CompletionScope: CompletionScopeNativeOnly,
+				Watchdog: SessionWatchdogView{
+					ReplyStatus: ReplyStatusEvidenceUnavailable,
+				},
+			},
+		},
+		RecentAgentReports: []AgentReportView{{
+			ID: "msg-rep-mixed", Sender: "delta", Recipient: "omega",
+			Subject: "QUESTION — authority required", Elapsed: "5s",
+		}},
+	}
+	out := renderDashboardView(snap, dashboardViewState{}, 120, 40)
+	for _, want := range []string{
+		"Attention: 4 (outstanding questions/blocked=1 missing reports=1 active watchdog alerts=1 reply evidence unavailable=1)",
+		"question report from=delta to=omega",
+		"missing report agent=beta session=ses_mixed_missing commission=msg-commission-mixed",
+		"active alert agent=alpha condition=long_run_exceeded elapsed=2h0m0s",
+		"… (1 more attention items bounded; use --once --json for full metadata)",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("mixed attention missing %q:\n%s", want, out)
+		}
 	}
 }
 
