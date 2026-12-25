@@ -73,6 +73,14 @@ WORKFLOW = REPO_ROOT / ".github" / "workflows" / "build-test.yml"
 OPENCODE_PKG_JSON = REPO_ROOT / "agent_installation" / "mpm-opencode" / "package.json"
 OPENCODE_PKG_LOCK = REPO_ROOT / "agent_installation" / "mpm-opencode" / "package-lock.json"
 
+# Exact `run:` scalar for the `make test-release` step. It must not match
+# the longer `make test-release-remote-bash` step, which runs only
+# -run '^TestGatewayRemoteBash' and would silently drop the rest of the
+# release_acceptance suite if the exact step were removed.
+MAKE_TEST_RELEASE_STEP_RE = re.compile(
+    r"(?m)^[ \t]*run:[ \t]*make[ \t]+test-release[ \t]*$"
+)
+
 
 def _read_workflow() -> str:
     return WORKFLOW.read_text(encoding="utf-8")
@@ -163,14 +171,14 @@ class TestReleaseGateBootstrap(unittest.TestCase):
         inside the release-acceptance job.
         """
         npm_ci_match = re.search(r"run:\s*npm\s+ci\b", self.job)
-        gate_match = re.search(r"run:\s*make\s+test-release", self.job)
+        gate_match = MAKE_TEST_RELEASE_STEP_RE.search(self.job)
         self.assertIsNotNone(
             npm_ci_match,
             "release-acceptance must contain an `npm ci` step.",
         )
         self.assertIsNotNone(
             gate_match,
-            "release-acceptance must contain a `make test-release` step.",
+            "release-acceptance must contain an exact `make test-release` step.",
         )
         self.assertLess(
             npm_ci_match.start(),
@@ -178,6 +186,28 @@ class TestReleaseGateBootstrap(unittest.TestCase):
             "the `npm ci` step must run before `make test-release` "
             "so the suite has devDependencies when the Makefile "
             "test-agent-adapters TS branch needs node_modules/.bin/tsc.",
+        )
+
+    def test_make_release_step_guard_rejects_remote_bash_only_mutation(self):
+        """Negative control: dropping `run: make test-release` while
+        retaining `run: make test-release-remote-bash` must remove the
+        match; the guard must not accept the longer command as a prefix."""
+        self.assertIsNotNone(MAKE_TEST_RELEASE_STEP_RE.search(self.job))
+        mutated = re.sub(
+            r"(?m)^      - name: Release acceptance\n"
+            r"        run: make test-release\n",
+            "",
+            self.job,
+            count=1,
+        )
+        self.assertNotEqual(
+            mutated, self.job,
+            "could not locate the exact `make test-release` step to mutate",
+        )
+        self.assertIn("run: make test-release-remote-bash", mutated)
+        self.assertIsNone(
+            MAKE_TEST_RELEASE_STEP_RE.search(mutated),
+            "guard accepts `make test-release-remote-bash` as `make test-release`",
         )
 
     def test_cache_uses_lockfile_path(self):

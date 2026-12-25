@@ -1184,11 +1184,39 @@ func TestBuildConfig_CIWiringForIssue14(t *testing.T) {
 			"make test-release",
 			"make test-release-remote-bash",
 		} {
-			if !strings.Contains(stripped, "run: "+command) {
+			if !hasExactRunCommand(stripped, command) {
 				t.Errorf("CI `release-acceptance` job does not invoke `%s`.\n"+
+					"  It must be an exact `run:` command, not merely a substring of a longer command.\n"+
 					"  Without it a release-only or adapter regression can merge unchecked.\n\n"+
 					"  release-acceptance body:\n%s", command, indentForMessage(body))
 			}
+		}
+	})
+
+	// Negative control for the release-acceptance guard: dropping the
+	// exact `make test-release` step while keeping
+	// `make test-release-remote-bash` must fail the guard. The earlier
+	// substring check stayed green on this mutation because
+	// `make test-release` is a prefix of `make test-release-remote-bash`
+	// (which runs only -run '^TestGatewayRemoteBash', silently dropping
+	// the rest of the release_acceptance suite).
+	t.Run("release-acceptance guard rejects remote-bash-only mutation", func(t *testing.T) {
+		body, ok := jobs["release-acceptance"]
+		if !ok {
+			t.Fatalf("CI workflow is missing a `release-acceptance` job")
+		}
+		stripped := stripYAMLCommentLines(body)
+		const releaseStep = "      - name: Release acceptance\n        run: make test-release\n"
+		mutated := strings.Replace(stripped, releaseStep, "", 1)
+		if mutated == stripped {
+			t.Fatalf("could not locate the exact `make test-release` step to mutate")
+		}
+		if !hasExactRunCommand(mutated, "make test-release-remote-bash") {
+			t.Fatalf("mutation removed the remote-bash step too; setup is wrong")
+		}
+		if hasExactRunCommand(mutated, "make test-release") {
+			t.Errorf("guard accepts `make test-release-remote-bash` as `make test-release`; " +
+				"the release-acceptance guard is vacuous when the exact step is removed")
 		}
 	})
 
@@ -1270,6 +1298,16 @@ func TestBuildConfig_CIWiringForIssue14(t *testing.T) {
 				"  release-gate body:\n%s", indentForMessage(body))
 		}
 	})
+}
+
+// hasExactRunCommand reports whether a job body contains a `run:` step
+// whose command is exactly command. It matches a whole YAML scalar, not
+// a substring, so `make test-release` is not satisfied by
+// `make test-release-remote-bash` (whose `-run` filter executes only the
+// remote-Bash test and silently drops the rest of the suite).
+func hasExactRunCommand(jobBody, command string) bool {
+	pattern := `(?m)^[ \t]*run:[ \t]*` + regexp.QuoteMeta(command) + `[ \t]*$`
+	return regexp.MustCompile(pattern).MatchString(jobBody)
 }
 
 // stripYAMLCommentLines removes whole-line YAML comments from a job
