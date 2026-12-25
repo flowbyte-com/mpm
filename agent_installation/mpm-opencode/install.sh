@@ -389,6 +389,24 @@ ensure_toolchain() {
     exit 3
 }
 
+# The adapter's source tree is what makes it a checkout rather than a
+# provisioned runtime package. A staged bundle carries the compiled
+# payload (and host assets) but NOT src/, package-lock.json or
+# node_modules/ — the payload manifest and host-asset declaration
+# define its contents. Detecting by src/*.ts keeps the build/provenance
+# rules intact for source checkouts while letting an installed bundle
+# reconcile without attempting an impossible npm build.
+adapter_has_source_tree() {
+    local f
+    for f in "$SCRIPT_DIR"/src/*.ts; do
+        [ -f "$f" ] && return 0
+    done
+    return 1
+}
+
+# build_dist — compile dist/ when the installer is running from a source
+# checkout; use the release-bundled payload as-is when it is running from
+# a provisioned runtime package.
 build_dist() {
     # The staged payload is dist/index.v2.js (the OpenCode-2 plugin
     # implementation); dist/index.js remains the V1-era build and is not
@@ -397,7 +415,23 @@ build_dist() {
     local payload="$SCRIPT_DIR/dist/index.v2.js"
     local newer=""
     if [ ! -f "$payload" ]; then
+        if ! adapter_has_source_tree; then
+            err "the installed mpm-opencode package has no compiled payload at $payload"
+            err "  this is a provisioned runtime package, not a source checkout;"
+            err "  refusing to fabricate a build. Reinstall the MPM release."
+            exit 3
+        fi
         newer="missing"
+    elif ! adapter_has_source_tree; then
+        # Provisioned runtime package: the release bundle ships the
+        # compiled payload and its integrity is bound by the bundle's
+        # own payload declaration (checked when the release is staged or
+        # promoted). There is no src/ or package-lock.json to rebuild
+        # from, and running npm ci here fails on a missing lockfile.
+        # Leave the payload untouched and do not invent a provenance
+        # sidecar: provenance is recorded only when a build happens.
+        log "dist/ payload present in the provisioned runtime package (no source tree to rebuild); leaving payload untouched"
+        return 0
     else
         local f
         for f in "$SCRIPT_DIR"/src/*.ts; do
@@ -931,7 +965,10 @@ case "$MODE" in
             err "  expected: ${CANONICAL_ADAPTER_DIR}/dist/index.v2.js"
             ok=0
         fi
-        if [ ! -x "$SCRIPT_DIR/node_modules/.bin/tsc" ]; then
+        verify_source_tree=0
+        adapter_has_source_tree && verify_source_tree=1
+        if [ "$verify_source_tree" -eq 1 ] \
+                && [ ! -x "$SCRIPT_DIR/node_modules/.bin/tsc" ]; then
             warn "verify: local TypeScript compiler missing at $SCRIPT_DIR/node_modules/.bin/tsc"
             warn "  (the installer installs it automatically — re-run this installer)"
         fi
@@ -956,9 +993,11 @@ PY
                 warn "  but the deployed payload was built from ${recorded}"
                 warn "  (re-run this installer to rebuild the payload)"
             fi
-        else
+        elif [ "$verify_source_tree" -eq 1 ]; then
             warn "verify: no build provenance at $CANONICAL_ADAPTER_DIR/$PROVENANCE_FILE"
             warn "  (the payload predates provenance recording; re-run this installer)"
+        else
+            log "verify: provisioned runtime package (release-bundled payload; no source tree or build-provenance sidecar)"
         fi
         if [ ! -f "$OPENCODE_CONFIG" ]; then
             err "verify: $OPENCODE_CONFIG missing"

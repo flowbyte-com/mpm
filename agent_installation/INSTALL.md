@@ -400,7 +400,7 @@ Remove the MCP registration separately with Claude Code's own CLI.
 | File / dir | Managed by | Purpose |
 |---|---|---|
 | `~/.config/opencode/opencode.jsonc` → `plugins[]` entry | `mpm-opencode/install.sh` (via `scripts/jsonc_config.py`) | OpenCode plugin registration: a `file://` URL pointing at the plugin **package directory** (TypeScript, 17 typed tools — 14 Domain Tools + 3 Standalone Tools — + `mpm call` CLI fallback to the full MPM Registry) |
-| `~/.mpm/agent_installation/mpm-opencode/dist/` | `mpm-opencode/install.sh` | The compiled plugin payload (`dist/index.v2.js` + `dist/mpm-build-provenance.json`) |
+| `~/.mpm/agent_installation/mpm-opencode/dist/` | `mpm-opencode/install.sh` | The compiled plugin payload (`dist/index.v2.js`); a source build also records `dist/mpm-build-provenance.json` beside it |
 | `~/.config/opencode/AGENTS.md` (or `<project>/AGENTS.md`) | `install_agents_instructions.py` (invoked by `install.sh`) | Persistent instructions: MPM behavioral protocol in a managed block |
 | `~/.mpm/bin/mpm` | External (Makefile + install.sh) | `mpm` binary on `$PATH` |
 | `~/.config/opencode/agents/mpm-reviewer.md` | `install_reviewer_agent.py` (invoked by `install.sh` and `make install`) | The **isolated reviewer agent**: the permission rules that keep a review subagent away from the production substrate |
@@ -638,12 +638,19 @@ that names the missing prerequisite and registers nothing — a partially
 installed plugin is never reported as a successful install.
 
 The compiled payload's source revision is recorded in
-`dist/mpm-build-provenance.json` next to it, so the deployed payload can
-be tied back to a revision:
+`dist/mpm-build-provenance.json` next to it when a source build runs, so
+the deployed payload can be tied back to a revision:
 
 ```bash
 cat ~/.mpm/agent_installation/mpm-opencode/dist/mpm-build-provenance.json
 ```
+
+An installed runtime package (a versioned release bundle) carries the
+compiled payload without `src/`, `package-lock.json`, `node_modules/` or
+necessarily a provenance sidecar. Reconciliation from such a package
+leaves the bundled payload untouched and never fabricates a provenance
+record; a source checkout that has `src/` keeps the fail-closed rebuild
+rule (missing or mismatched provenance rebuilds).
 
 To confirm that the deployed payload was built from the deployed release:
 

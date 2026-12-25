@@ -1584,6 +1584,44 @@ class OpenCodePayloadRevisionContract(unittest.TestCase):
             "deployed revision",
         )
 
+    def test_a_missing_provenance_sidecar_in_a_source_checkout_still_rebuilds(self):
+        """Fail-closed provenance must survive the installed-bundle fix.
+
+        A source checkout that carries a payload but no provenance
+        sidecar cannot prove which revision produced it, so it must
+        rebuild — the installed-package shortcut (no src/ tree) must not
+        leak into a checkout that has source files.
+        """
+        canonical = self._stage_adapter()
+        self._install_fake_npm()
+
+        dist = canonical / "dist"
+        dist.mkdir(exist_ok=True)
+        payload = dist / "index.v2.js"
+        payload.write_text("// UNVERIFIED PAYLOAD WITHOUT PROVENANCE\n")
+        self.assertFalse(
+            (dist / "mpm-build-provenance.json").exists(),
+            "fixture already has a provenance sidecar",
+        )
+        old_time = 1_600_000_000
+        for src in (canonical / "src").glob("*.ts"):
+            os.utime(src, (old_time, old_time))
+        os.utime(payload, (old_time + 60, old_time + 60))
+
+        result = self._run_install(canonical, self.NEW_REVISION)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        self.assertNotIn(
+            "UNVERIFIED PAYLOAD WITHOUT PROVENANCE", payload.read_text(),
+            "a source checkout deployed a payload with no recorded "
+            "provenance instead of rebuilding it",
+        )
+        sidecar = dist / "mpm-build-provenance.json"
+        self.assertTrue(sidecar.exists(), "the rebuild recorded no provenance")
+        self.assertEqual(
+            json.loads(sidecar.read_text())["source_commit"], self.NEW_REVISION,
+        )
+
 
 class OpenCodeProvisioningThroughTheGenericReconciler(unittest.TestCase):
     """The installation path that was broken, exercised end to end.
@@ -1736,6 +1774,192 @@ class OpenCodeProvisioningThroughTheGenericReconciler(unittest.TestCase):
         self.assertTrue(
             provision.get("required"),
             "a provisioning failure would not be reported as a failure",
+        )
+
+
+class OpenCodeStagedReleaseReconciliation(unittest.TestCase):
+    """An installed runtime bundle must reconcile without a source tree.
+
+    A versioned release carries the OpenCode adapter's host assets and
+    its compiled payload, but NOT src/, package-lock.json, node_modules/
+    or (unless a source build wrote one later) the build-provenance
+    sidecar. The provision block in reconcile.json invokes install.sh,
+    so reconciliation must treat the bundled compiled payload as
+    authoritative rather than mistaking the installed bundle for a
+    fresh checkout with missing build provenance and attempting an npm
+    build that cannot succeed.
+    """
+
+    REVISION = "4444444444444444444444444444444444444444"
+
+    def setUp(self):
+        self._tmp = Path(tempfile.mkdtemp(prefix="mpm-opencode-staged-release-"))
+        self.addCleanup(lambda: shutil.rmtree(self._tmp, ignore_errors=True))
+        self.home = self._tmp / "home"
+        self.home.mkdir()
+        (self.home / ".config" / "opencode").mkdir(parents=True)
+        self.release = self.home / ".mpm" / "releases" / self.REVISION
+        self.release.mkdir(parents=True)
+
+        repo_root = ADAPTER_DIR.parents[1]
+        base_env = os.environ.copy()
+        base_env["HOME"] = str(self.home)
+        base_env.pop("MPM_WORKSPACE", None)
+        staged = subprocess.run(
+            [
+                sys.executable,
+                str(repo_root / "scripts" / "install_runtime_assets.py"),
+                "--source-root", str(repo_root),
+                "--runtime-root", str(self.release),
+                "--groups", "host-assets",
+            ],
+            capture_output=True, text=True, timeout=120, env=base_env,
+        )
+        self.assertEqual(
+            staged.returncode, 0,
+            "host-assets staging failed:\n" + staged.stdout + staged.stderr,
+        )
+
+        # Compile the payload hermetically with the stub compiler, then
+        # stage ONLY the manifest's payload files beside the host
+        # assets — exactly what a release bundle carries.
+        build = self._tmp / "payload-build"
+        shutil.copytree(
+            ADAPTER_DIR, build,
+            ignore=shutil.ignore_patterns("node_modules", "dist", "__pycache__"),
+        )
+        bin_dir = build / "node_modules" / ".bin"
+        bin_dir.mkdir(parents=True)
+        tsc = bin_dir / "tsc"
+        tsc.write_text(FAKE_TSC_BODY)
+        tsc.chmod(0o755)
+        subprocess.run(
+            [str(tsc)], cwd=str(build), capture_output=True,
+            check=True, timeout=120,
+        )
+        manifest = json.loads(
+            (repo_root / "scripts" / "runtime_payloads.json").read_text()
+        )
+        record = next(
+            p for p in manifest["payloads"] if p["adapter"] == "mpm-opencode"
+        )
+        self.adapter = (
+            self.release / "agent_installation" / "mpm-opencode"
+        )
+        for rel in record["files"]:
+            src = build / rel
+            dst = self.adapter / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+        shutil.copy2(
+            repo_root / "scripts" / "runtime_payloads.json",
+            self.release / "agent_installation" / "runtime_payloads.json",
+        )
+
+        # The versioned-bundle stable paths.
+        os.symlink(
+            "releases/" + self.REVISION, self.home / ".mpm" / "current"
+        )
+        os.symlink(
+            "current/agent_installation",
+            self.home / ".mpm" / "agent_installation",
+        )
+
+        self.npm_log = self._tmp / "npm-calls.log"
+        fakebin = self._tmp / "bin"
+        fakebin.mkdir()
+        npm = fakebin / "npm"
+        npm.write_text(
+            "#!/usr/bin/env bash\n"
+            f"printf '%s\\n' \"$*\" >> {self.npm_log}\n"
+            "exit 41\n"
+        )
+        npm.chmod(0o755)
+        node = fakebin / "node"
+        node.write_text("#!/usr/bin/env bash\nexit 0\n")
+        node.chmod(0o755)
+        self._fakebin = fakebin
+
+    def _run_reconciler(self):
+        env = os.environ.copy()
+        env["HOME"] = str(self.home)
+        env.pop("MPM_WORKSPACE", None)
+        env["PATH"] = f"{self._fakebin}:{BOOTSTRAP_PATH}"
+        script = (
+            self.release / "agent_installation" / "scripts"
+            / "reconcile_managed_blocks.py"
+        )
+        return subprocess.run(
+            [sys.executable, str(script), "--home", str(self.home)],
+            capture_output=True, text=True, timeout=180, env=env,
+        )
+
+    def test_release_shape_has_no_source_lock_or_provenance_sidecar(self):
+        self.assertFalse((self.adapter / "src").exists())
+        self.assertFalse((self.adapter / "package-lock.json").exists())
+        self.assertFalse((self.adapter / "node_modules").exists())
+        self.assertFalse(
+            (self.adapter / "dist" / "mpm-build-provenance.json").exists()
+        )
+        self.assertTrue((self.adapter / "dist" / "index.v2.js").is_file())
+        self.assertTrue(
+            (
+                self.adapter / "templates" / "agents" / "mpm-reviewer.md"
+            ).is_file(),
+            "the staged release carries no reviewer agent definition",
+        )
+
+    def test_installed_bundle_reconciles_without_rebuilding_or_fabricating_provenance(self):
+        payload = self.adapter / "dist" / "index.v2.js"
+        before = payload.read_bytes()
+
+        result = self._run_reconciler()
+
+        self.assertEqual(
+            result.returncode, 0, result.stdout + result.stderr
+        )
+        self.assertFalse(
+            self.npm_log.exists(),
+            "reconciliation attempted an npm build in an installed bundle",
+        )
+        self.assertEqual(
+            payload.read_bytes(), before,
+            "reconciliation altered the release's compiled payload",
+        )
+        self.assertFalse(
+            (self.adapter / "dist" / "mpm-build-provenance.json").exists(),
+            "reconciliation fabricated a build-provenance sidecar without a build",
+        )
+        self.assertTrue(
+            (self.home / ".config" / "opencode" / "agents" / "mpm-reviewer.md").is_file(),
+            "the isolated reviewer agent was not installed from the staged release",
+        )
+        cfg = self.home / ".config" / "opencode" / "opencode.jsonc"
+        self.assertTrue(cfg.is_file(), "no OpenCode registration was written")
+        expected = "file://" + str(
+            self.home / ".mpm" / "agent_installation" / "mpm-opencode"
+        )
+        self.assertIn(expected, cfg.read_text())
+
+    def test_a_staged_release_missing_its_payload_fails_closed(self):
+        (self.adapter / "dist" / "index.v2.js").unlink()
+        env = os.environ.copy()
+        env["HOME"] = str(self.home)
+        env.pop("MPM_WORKSPACE", None)
+        env["PATH"] = f"{self._fakebin}:{BOOTSTRAP_PATH}"
+        result = subprocess.run(
+            ["bash", str(self.adapter / "install.sh")],
+            capture_output=True, text=True, timeout=120, env=env,
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(
+            "no compiled payload",
+            result.stdout + result.stderr,
+            "a release missing its payload did not report the cause",
+        )
+        self.assertFalse(
+            self.npm_log.exists(),
+            "a release missing its payload attempted an npm build",
         )
 
 
