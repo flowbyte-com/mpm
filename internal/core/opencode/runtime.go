@@ -88,6 +88,15 @@ type Config struct {
 	ReadTimeout time.Duration
 }
 
+// LaunchIdentity is the exact process-level orientation identity for one
+// single-logical-agent OpenCode process. The runtime writes only the three
+// fixed MPM_AGENT_* variables; it is not an arbitrary environment overlay.
+type LaunchIdentity struct {
+	AgentID   string
+	ProjectID string
+	Address   string
+}
+
 // LaunchRequest is one bounded execution.
 type LaunchRequest struct {
 	// SessionID is CALLER-MINTED and is what recovery reconciles on.
@@ -100,6 +109,11 @@ type LaunchRequest struct {
 	Title string
 	// Prompt is the bounded objective plus its references.
 	Prompt string
+	// Identity is the optional exact launch identity stamped into the child
+	// as MPM_AGENT_ID, MPM_AGENT_PROJECT and MPM_AGENT_ADDRESS, replacing
+	// inherited values of the same names. All three fields must be set
+	// together; the zero value stamps nothing.
+	Identity LaunchIdentity
 }
 
 // SessionState is the runtime's own report about a session.
@@ -386,6 +400,10 @@ func (r *Runtime) Launch(ctx context.Context, req LaunchRequest) (*LaunchResult,
 	if !filepath.IsAbs(req.Workspace) {
 		return nil, fmt.Errorf("opencode: the workspace must be absolute, got %q", req.Workspace)
 	}
+	launchEnv, envErr := launchEnvForIdentity(req.Identity)
+	if envErr != nil {
+		return nil, envErr
+	}
 
 	// The definition must exist before anything is recorded against it.
 	if err := r.VerifyAgent(ctx, req.Agent); err != nil {
@@ -409,6 +427,7 @@ func (r *Runtime) Launch(ctx context.Context, req LaunchRequest) (*LaunchResult,
 		args:    argv,
 		dir:     req.Workspace,
 		timeout: r.cfg.Timeout,
+		env:     launchEnv,
 	})
 	if cerr != nil {
 		return nil, cerr

@@ -172,6 +172,7 @@ case "$*" in
       exit 1
     fi
     pwd > "$state_dir/run_pwd"
+    env | grep -E '^MPM_AGENT_(ID|PROJECT|ADDRESS)=' | sort > "$state_dir/env_identity"
     : > "$state_dir/run_args"
     prev=""
     for a in "$@"; do
@@ -258,6 +259,10 @@ func TestLauncherSuccessExactIdentityAndBootstrap(t *testing.T) {
 	}
 	if len(args) == 0 || args[len(args)-1] != "You are Alpha. Check MPM." {
 		t.Fatalf("minimal bootstrap prompt = %q", args[len(args)-1])
+	}
+	wantEnv := "MPM_AGENT_ADDRESS=alpha\nMPM_AGENT_ID=alpha\nMPM_AGENT_PROJECT=" + f.project + "\n"
+	if got := f.read("env_identity"); got != wantEnv {
+		t.Fatalf("launch identity env = %q, want %q", got, wantEnv)
 	}
 	// No correspondence/request body/reference ever appears in launch argv.
 	for _, a := range args {
@@ -349,6 +354,27 @@ func TestLauncherBravoTargetIdentityAndApprovedSelection(t *testing.T) {
 	}
 	if len(args) == 0 || args[len(args)-1] != "You are Bravo. Check MPM." {
 		t.Fatalf("bravo bootstrap prompt = %v", args)
+	}
+	wantEnv := "MPM_AGENT_ADDRESS=bravo\nMPM_AGENT_ID=bravo\nMPM_AGENT_PROJECT=" + f.project + "\n"
+	if got := f.read("env_identity"); got != wantEnv {
+		t.Fatalf("bravo launch identity env = %q, want %q", got, wantEnv)
+	}
+}
+
+func TestLauncherIdentityEnvOverridesInheritedValues(t *testing.T) {
+	f := newLaunchFixture(t)
+	// The scheduler's own process environment may carry unrelated or stale
+	// identity variables; the launched session must get only the verified
+	// target's exact identity, never a duplicate or inherited value.
+	t.Setenv("MPM_AGENT_ID", "stale-other-agent")
+	t.Setenv("MPM_AGENT_PROJECT", "cpj-ffffffffffffffff")
+	t.Setenv("MPM_AGENT_ADDRESS", "stale-address")
+	if _, err := f.launcher().LaunchActivation(context.Background(), f.req); err != nil {
+		t.Fatalf("LaunchActivation: %v", err)
+	}
+	wantEnv := "MPM_AGENT_ADDRESS=alpha\nMPM_AGENT_ID=alpha\nMPM_AGENT_PROJECT=" + f.project + "\n"
+	if got := f.read("env_identity"); got != wantEnv {
+		t.Fatalf("launch identity env = %q, want %q", got, wantEnv)
 	}
 }
 

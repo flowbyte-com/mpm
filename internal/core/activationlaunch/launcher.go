@@ -274,12 +274,21 @@ func (l *Launcher) LaunchActivation(ctx context.Context, req core.ActivationLaun
 
 	prompt := tcfg.Prompt(req.Target)
 	title := "MPM activation " + req.Target
+	// The launched OpenCode process serves exactly one verified logical
+	// agent, so stamp its canonical orientation as process-level launch
+	// context. The wake-context orientation then resolves without an
+	// operator prompt, and every child inherits the same exact identity.
 	res, launchErr := rt.Launch(ctx, oc.LaunchRequest{
 		SessionID: req.NativeSessionID,
 		Agent:     tcfg.Agent,
 		Workspace: tcfg.Workspace,
 		Title:     title,
 		Prompt:    prompt,
+		Identity: oc.LaunchIdentity{
+			AgentID:   orientation.AgentID,
+			ProjectID: orientation.ProjectID,
+			Address:   orientation.Address,
+		},
 	})
 	if launchErr != nil {
 		var le *oc.LaunchError
