@@ -428,12 +428,13 @@ contract, MCP registration, verification and uninstall procedure.
 - A `hooks.pre_llm_call` entry merged into `~/.hermes/config.yaml` (or
   `$HERMES_HOME/config.yaml`, honoring custom profiles) while preserving all
   unrelated settings and hooks. Unsupported YAML outside the conservative
-  supported boundary (single block-style document, block mappings/sequences,
-  plain unquoted simple keys; no anchors/aliases, merge keys `<<`, tags,
-  explicit/complex keys `?`, quoted or escaped structural keys,
-  document-end/multiple-document markers, or flow-style document/sequence
-  nodes) fails closed before any write. Block scalars and ordinary flow
-  values elsewhere are preserved untouched. The reconciler's `reconcile_if`
+  supported boundary (single block-style document, at most one standalone
+  leading `---` with no inline content, no tab indentation, block
+  mappings/sequences, plain unquoted simple keys; no anchors/aliases, merge
+  keys `<<`, tags, explicit/complex keys `?`, quoted or escaped structural
+  keys, document-end/multiple-document markers, or flow-style
+  document/sequence nodes) fails closed before any write. Block scalars and
+  ordinary flow values elsewhere are preserved untouched. The reconciler's `reconcile_if`
   probes resolve `HERMES_HOME` (fallback `~/.hermes`). The installer does not
   approve the hook in Hermes's allowlist; the operator approves it through
   Hermes's normal consent flow (or explicitly launches with `--accept-hooks`).

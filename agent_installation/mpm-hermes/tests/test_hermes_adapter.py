@@ -429,8 +429,60 @@ class InstallerHookTests(unittest.TestCase):
                 self.assertFalse(self.target.exists(),
                                  f"{label}: must fail before block write")
 
+    def test_review_validation_defects_fail_closed_before_writes(self):
+        """Inline doc-start content, repeated '---', and tab indent fail
+        closed before any filesystem writes."""
+        cases = {
+            "inline document-start flow mapping": (
+                "--- {hooks: {pre_llm_call: [{command: /other}]}}\n"
+            ),
+            "inline document-start flow sequence": "--- [1, 2]\n",
+            "inline document-start scalar": '--- "scalar"\n',
+            "inline document-start tag": "--- !!map\n",
+            "repeated document-start markers": (
+                "---\n"
+                "---\n"
+                "hooks:\n"
+                "  pre_llm_call:\n"
+                "    - command: /other\n"
+            ),
+            "leading tab indentation": "\tmodel: x\n",
+            "leading spaces then tab indentation": "  \tmodel: x\n",
+        }
+
+        def snapshot():
+            return sorted(
+                (
+                    str(path.relative_to(self.home)),
+                    path.is_dir(),
+                    b"" if path.is_dir() else path.read_bytes(),
+                )
+                for path in self.home.rglob("*")
+            )
+
+        for label, text in cases.items():
+            with self.subTest(shape=label):
+                self.config.parent.mkdir(parents=True, exist_ok=True)
+                self.config.write_text(text, encoding="utf-8")
+                if self.target.exists():
+                    self.target.unlink()
+                if self.installed_hook.exists():
+                    self.installed_hook.unlink()
+                before = snapshot()
+                proc = install("user", self.home, self.target, install_hook=True)
+                self.assertEqual(
+                    proc.returncode, 2,
+                    f"{label}: must fail closed; stdout={proc.stdout} stderr={proc.stderr}",
+                )
+                self.assertEqual(
+                    snapshot(), before,
+                    f"{label}: rejection must happen before any filesystem write",
+                )
+                self.assertEqual(self.config.read_text(encoding="utf-8"), text)
+
     def test_supported_yaml_boundary_preserves_existing_configuration(self):
         seed = (
+            "---\n"
             "# operator comment\n"
             'model: "provider:model"\n'
             "platform_toolsets:\n"

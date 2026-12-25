@@ -35,12 +35,13 @@ Behaviour:
     deliberately narrow: only the `hooks.pre_llm_call` list is touched,
     comments and formatting elsewhere are preserved byte-for-byte, and
     `config.yaml` must stay within a conservative supported syntax boundary:
-    a single block-style document with block mappings/sequences, plain
-    unquoted simple mapping keys, and no YAML anchors/aliases, merge keys
-    (`<<`), tags, explicit/complex keys (`?`), quoted or escaped structural
-    keys, document-end markers (`...`), multiple documents, or flow-style
-    document/sequence nodes. Anything outside that boundary fails closed
-    before a write.
+    a single block-style document (at most one standalone leading `---`, with
+    no inline content on the marker line and no tab indentation), block
+    mappings/sequences, plain unquoted simple mapping keys, and no YAML
+    anchors/aliases, merge keys (`<<`), tags, explicit/complex keys (`?`),
+    quoted or escaped structural keys, document-end markers (`...`), multiple
+    documents, or flow-style document/sequence nodes. Anything outside that
+    boundary fails closed before a write.
 
 This script does NOT touch live state outside the paths passed to it.
 """
@@ -359,6 +360,7 @@ def _validate_supported_yaml(lines: list[str]) -> None:
     before writing a single byte, preserving the operator's config file.
     """
     seen_content = False
+    document_start_seen = False
     top_keys: set[str] = set()
     block_scalar_indent: int | None = None
     for line in lines:
@@ -372,7 +374,8 @@ def _validate_supported_yaml(lines: list[str]) -> None:
             continue
         content = _content(line)
         indent = _indent_of(line)
-        if "\t" in content[:indent]:
+        leading_ws = content[: len(content) - len(content.lstrip(" \t"))]
+        if "\t" in leading_ws:
             raise ValueError("config.yaml uses tab indentation; refusing to edit it")
         stripped = content.strip()
         if re.match(r"^\.\.\.(?:\s|$)", stripped):
@@ -380,10 +383,16 @@ def _validate_supported_yaml(lines: list[str]) -> None:
                 "config.yaml has a top-level YAML document-end marker; refusing to edit it"
             )
         if stripped == "---" or re.match(r"^---(?:\s|$)", stripped):
-            if seen_content:
+            if seen_content or document_start_seen:
                 raise ValueError(
                     "config.yaml has multiple YAML documents; refusing to edit it"
                 )
+            remainder = stripped[3:]
+            if _strip_inline_comment(remainder).strip():
+                raise ValueError(
+                    "config.yaml has inline content after a YAML document-start marker; refusing to edit it"
+                )
+            document_start_seen = True
             continue
         if not seen_content:
             seen_content = True
