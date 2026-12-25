@@ -427,12 +427,16 @@ contract, MCP registration, verification and uninstall procedure.
   Hermes hook timeout (10s orient + 15s wake + 8s ack; 38s global deadline).
 - A `hooks.pre_llm_call` entry merged into `~/.hermes/config.yaml` (or
   `$HERMES_HOME/config.yaml`, honoring custom profiles) while preserving all
-  unrelated settings and hooks. Unsupported YAML shapes (flow-style top-level
-  documents, quoted top-level or `pre_llm_call`/entry keys, YAML document-end
-  markers) fail closed. The reconciler's `reconcile_if` probes resolve
-  `HERMES_HOME` (fallback `~/.hermes`). The installer does not approve the
-  hook in Hermes's allowlist; the operator approves it through Hermes's
-  normal consent flow (or explicitly launches with `--accept-hooks`).
+  unrelated settings and hooks. Unsupported YAML outside the conservative
+  supported boundary (single block-style document, block mappings/sequences,
+  plain unquoted simple keys; no anchors/aliases, merge keys `<<`, tags,
+  explicit/complex keys `?`, quoted or escaped structural keys,
+  document-end/multiple-document markers, or flow-style document/sequence
+  nodes) fails closed before any write. Block scalars and ordinary flow
+  values elsewhere are preserved untouched. The reconciler's `reconcile_if`
+  probes resolve `HERMES_HOME` (fallback `~/.hermes`). The installer does not
+  approve the hook in Hermes's allowlist; the operator approves it through
+  Hermes's normal consent flow (or explicitly launches with `--accept-hooks`).
 
 The MCP server is registered separately with the existing emitter
 (`mpm integration export-mcp --framework hermes`) through Hermes's own

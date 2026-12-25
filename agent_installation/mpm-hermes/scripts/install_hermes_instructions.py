@@ -34,10 +34,13 @@ Behaviour:
     else `$HERMES_HOME`, else `<home>/.hermes`. The YAML edit is
     deliberately narrow: only the `hooks.pre_llm_call` list is touched,
     comments and formatting elsewhere are preserved byte-for-byte, and
-    any shape it cannot parse safely (including top-level flow-style
-    documents such as `{}`, quoted top-level `hooks` keys, quoted
-    `pre_llm_call`/entry keys, and YAML document-end markers) fails
-    closed before a write.
+    `config.yaml` must stay within a conservative supported syntax boundary:
+    a single block-style document with block mappings/sequences, plain
+    unquoted simple mapping keys, and no YAML anchors/aliases, merge keys
+    (`<<`), tags, explicit/complex keys (`?`), quoted or escaped structural
+    keys, document-end markers (`...`), multiple documents, or flow-style
+    document/sequence nodes. Anything outside that boundary fails closed
+    before a write.
 
 This script does NOT touch live state outside the paths passed to it.
 """
@@ -201,17 +204,13 @@ def _hook_source() -> Path:
 # Narrow, comment-preserving YAML edit for hooks.pre_llm_call
 # ---------------------------------------------------------------------------
 
-_TOP_KEY_RE = re.compile(r"^([A-Za-z0-9_.-]+)\s*:(.*)$")
 _HOOKS_KEY_RE = re.compile(r"^hooks\s*:(.*)$")
 _PRE_KEY_RE = re.compile(r"^(\s+)pre_llm_call\s*:(.*)$")
 _ITEM_START_RE = re.compile(r"^(\s*)-\s*(.*)$")
 _COMMAND_RE = re.compile(r"^\s*(?:-\s*)?command\s*:\s*(.*)$")
-_QUOTED_KEY_RE = re.compile(
-    r'^(\s+)(?:"((?:[^"\\]|\\.)*)"|\'((?:[^\']|\'\')*)\')\s*:(.*)$'
-)
-_QUOTED_ENTRY_KEY_RE = re.compile(
-    r'^\s*(?:-\s*)?(?:"((?:[^"\\]|\\.)*)"|\'((?:[^\']|\'\')*)\')\s*:'
-)
+_SIMPLE_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_BLOCK_SCALAR_RE = re.compile(r"^[|>](?:[+-]?[1-9]?|[1-9][+-]?)$")
+_SAFE_SEQUENCE_RE = re.compile(r"^-(?:\s+(.*))?$")
 
 
 def _content(line: str) -> str:
@@ -284,27 +283,97 @@ def _strip_inline_comment(raw: str) -> str:
     return value.strip()
 
 
-_QUOTED_TOP_KEY_RE = re.compile(
-    r'^(?:"((?:[^"\\]|\\.)*)"|\'((?:[^\']|\'\')*)\')\s*:(.*)$'
-)
+def _parse_supported_mapping_line(body: str) -> tuple[str, str] | None:
+    """Return (key, value_tail) for a supported block mapping line.
+
+    Supported structural keys are plain, single-line keys matching
+    ``[A-Za-z0-9_.-]+``. Quoted keys (including escaped double-quoted keys)
+    and YAML merge keys are outside the supported boundary and fail closed,
+    so decoded-key aliases cannot collide with the keys this editor owns.
+    Returns None for non-mapping lines (scalars, comments handled by caller).
+    """
+    if not body:
+        return None
+    if body[0] in ("'", '"'):
+        quote = body[0]
+        i = 1
+        while i < len(body):
+            ch = body[i]
+            if quote == '"' and ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                if quote == "'" and i + 1 < len(body) and body[i + 1] == "'":
+                    i += 2
+                    continue
+                j = i + 1
+                while j < len(body) and body[j] in " \t":
+                    j += 1
+                if (
+                    j < len(body)
+                    and body[j] == ":"
+                    and (j + 1 == len(body) or body[j + 1] in " \t")
+                ):
+                    raise ValueError(
+                        "config.yaml has a quoted mapping key; refusing to edit it"
+                    )
+                return None
+            i += 1
+        return None
+    for i, ch in enumerate(body):
+        if ch == ":" and (i + 1 == len(body) or body[i + 1] in " \t"):
+            key = body[:i].strip()
+            if key == "<<":
+                raise ValueError(
+                    "config.yaml uses a YAML merge key ('<<'); refusing to edit it"
+                )
+            if not _SIMPLE_KEY_RE.match(key):
+                raise ValueError(
+                    "config.yaml uses an unsupported mapping key; refusing to edit it"
+                )
+            return key, body[i + 1 :]
+        if ch == "#" and (i == 0 or body[i - 1] in " \t"):
+            break
+    return None
 
 
-def _validate_top_level_shape(lines: list[str]) -> None:
-    """Fail closed on YAML shapes this narrow block editor cannot edit safely.
+def _validate_supported_yaml(lines: list[str]) -> None:
+    """Fail closed outside a conservative, documented YAML syntax boundary.
 
-    The editor rewrites a block-style top-level mapping preserving every
-    other line. A top-level flow document (``{}`` / ``{model: x}``), a
-    top-level sequence, or a quoted top-level ``hooks`` key would be
-    silently corrupted or duplicated by appending a block ``hooks:`` key,
-    YAML document-end/multiple-document markers are refused too: appending a
-    hooks block after a ``...`` terminator (or into a second document) would
-    produce invalid YAML.
+    The editor preserves every line outside the narrow
+    ``hooks.pre_llm_call`` block, so it only accepts YAML it can reason about
+    structurally without a full parser:
+
+    - a single block-style document (one optional leading ``---``; no
+      ``...`` document-end marker and no second document);
+    - block mappings with plain, unquoted, simple keys (no quoted or escaped
+      keys, no merge keys ``<<``, no anchors ``&``, aliases ``*``, tags ``!``
+      or explicit/complex ``?`` keys);
+    - block sequences; flow collections are allowed only as untouched scalar
+      values on a mapping line (except the supported empty ``hooks: {}`` and
+      ``pre_llm_call: []`` upgrades), never as document or sequence nodes;
+    - block scalar values are skipped as opaque text so their content is
+      never mistaken for structure.
+
+    Anything outside that boundary raises ValueError and the installer exits
+    before writing a single byte, preserving the operator's config file.
     """
     seen_content = False
+    top_keys: set[str] = set()
+    block_scalar_indent: int | None = None
     for line in lines:
+        if block_scalar_indent is not None:
+            if _is_blank_or_comment(line):
+                continue
+            if _indent_of(line) > block_scalar_indent:
+                continue
+            block_scalar_indent = None
         if _is_blank_or_comment(line):
             continue
         content = _content(line)
+        indent = _indent_of(line)
+        if "\t" in content[:indent]:
+            raise ValueError("config.yaml uses tab indentation; refusing to edit it")
         stripped = content.strip()
         if re.match(r"^\.\.\.(?:\s|$)", stripped):
             raise ValueError(
@@ -326,20 +395,81 @@ def _validate_top_level_shape(lines: list[str]) -> None:
                 raise ValueError(
                     "config.yaml is not a top-level block mapping; refusing to edit it"
                 )
-        if content[0].isspace():
-            continue
-        quoted = _QUOTED_TOP_KEY_RE.match(content)
-        if quoted:
-            key = quoted.group(1) if quoted.group(1) is not None else quoted.group(2)
-            if key == "hooks":
-                raise ValueError(
-                    "config.yaml has a quoted top-level 'hooks' key; refusing to edit it"
-                )
-            continue
-        if content.lstrip().startswith(("{", "[", "?", ":")):
+        if indent == 0 and stripped.startswith(("{", "[", "?", ":", "-")):
             raise ValueError(
                 "config.yaml has an unsupported top-level YAML shape; refusing to edit it"
             )
+        body = content[indent:]
+        sequence = _SAFE_SEQUENCE_RE.match(body)
+        if sequence:
+            if indent == 0:
+                raise ValueError(
+                    "config.yaml is not a top-level block mapping; refusing to edit it"
+                )
+            rest = (sequence.group(1) or "").strip()
+            if not rest:
+                continue
+            if rest.startswith(("{", "[")):
+                raise ValueError(
+                    "config.yaml uses a flow-style sequence item; refusing to edit it"
+                )
+            if rest[0] in "&*!":
+                raise ValueError(
+                    "config.yaml uses a YAML anchor, alias or tag; refusing to edit it"
+                )
+            if re.match(r"^\?(?:\s|$)", rest) or re.match(r"^:(?:\s|$)", rest):
+                raise ValueError(
+                    "config.yaml uses an explicit YAML key; refusing to edit it"
+                )
+            parsed = _parse_supported_mapping_line(rest)
+            if parsed is not None:
+                _key, value = parsed
+                value_code = _strip_inline_comment(value).strip()
+                if value_code.startswith(("&", "*", "!")):
+                    raise ValueError(
+                        "config.yaml uses a YAML anchor, alias or tag; refusing to edit it"
+                    )
+                if _BLOCK_SCALAR_RE.match(value_code):
+                    block_scalar_indent = indent
+            else:
+                scalar_code = _strip_inline_comment(rest).strip()
+                if _BLOCK_SCALAR_RE.match(scalar_code):
+                    block_scalar_indent = indent
+            continue
+        if body.startswith(("&", "*", "!")):
+            raise ValueError(
+                "config.yaml uses a YAML anchor, alias or tag; refusing to edit it"
+            )
+        if re.match(r"^\?(?:\s|$)", body) or re.match(r"^:(?:\s|$)", body):
+            raise ValueError(
+                "config.yaml uses an explicit YAML key; refusing to edit it"
+            )
+        parsed = _parse_supported_mapping_line(body)
+        if parsed is None:
+            if indent == 0:
+                raise ValueError(
+                    "config.yaml is not a top-level block mapping; refusing to edit it"
+                )
+            continue
+        key, value = parsed
+        if indent == 0:
+            if key in top_keys:
+                raise ValueError(
+                    "config.yaml has more than one top-level mapping key; refusing to edit it"
+                )
+            top_keys.add(key)
+        value_code = _strip_inline_comment(value).strip()
+        if value_code.startswith(("&", "*", "!")):
+            raise ValueError(
+                "config.yaml uses a YAML anchor, alias or tag; refusing to edit it"
+            )
+        if _BLOCK_SCALAR_RE.match(value_code):
+            block_scalar_indent = indent
+
+
+def _validate_top_level_shape(lines: list[str]) -> None:
+    """Compatibility alias for the full supported-YAML boundary check."""
+    _validate_supported_yaml(lines)
 
 
 def _find_hooks_block(lines: list[str]) -> tuple[int, int] | None:
@@ -370,19 +500,22 @@ def _find_hooks_block(lines: list[str]) -> tuple[int, int] | None:
 
 def _find_pre_block(lines: list[str], hooks_idx: int, block_end: int) -> tuple[int, int] | None:
     pre_idx = None
+    child_indent: int | None = None
     for i in range(hooks_idx + 1, block_end):
         line = lines[i]
         if _is_blank_or_comment(line):
             continue
-        if "\t" in _content(line)[: _indent_of(line)]:
-            raise ValueError("config.yaml uses tab indentation under 'hooks'; refusing to edit")
-        quoted_key = _QUOTED_KEY_RE.match(_content(line))
-        if quoted_key and (
-            quoted_key.group(2) if quoted_key.group(2) is not None else quoted_key.group(3)
-        ) == "pre_llm_call":
-            raise ValueError(
-                "config.yaml has a quoted hooks.pre_llm_call key; refusing to edit it"
-            )
+        indent = _indent_of(line)
+        if indent <= _indent_of(lines[hooks_idx]):
+            raise ValueError("unexpected indentation under 'hooks'; refusing to edit")
+        if child_indent is None:
+            child_indent = indent
+        if indent < child_indent:
+            raise ValueError("inconsistent indentation under 'hooks'; refusing to edit")
+        if indent > child_indent:
+            # Nested content of another hook; the support boundary already
+            # validated its syntax, and it is not hooks.pre_llm_call.
+            continue
         m = _PRE_KEY_RE.match(_content(line))
         if m:
             if pre_idx is not None:
@@ -453,11 +586,6 @@ def _chunk_command(lines: list[str], start: int, end: int) -> str:
         line = lines[i]
         if _is_blank_or_comment(line):
             continue
-        quoted_key = _QUOTED_ENTRY_KEY_RE.match(_content(line))
-        if quoted_key:
-            raise ValueError(
-                "a hooks.pre_llm_call entry uses a quoted mapping key; refusing to edit it"
-            )
         m = _COMMAND_RE.match(_content(line))
         if m:
             found.append(_parse_scalar(m.group(1)))

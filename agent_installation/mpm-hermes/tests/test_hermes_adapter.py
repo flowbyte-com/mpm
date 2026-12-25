@@ -377,6 +377,91 @@ class InstallerHookTests(unittest.TestCase):
                 self.assertFalse(self.target.exists(),
                                  f"{label}: must fail before block write")
 
+    def test_yaml_boundary_bypasses_fail_closed_without_data_loss(self):
+        """All reported YAML boundary bypasses must fail closed untouched."""
+        cases = {
+            "top-level merge key with anchor": (
+                "defaults: &d\n"
+                "  hooks:\n"
+                "    pre_llm_call:\n"
+                "      - command: /other\n"
+                "<<: *d\n"
+            ),
+            "hooks-level merge key with anchor": (
+                "common: &c\n"
+                "  pre_llm_call:\n"
+                "    - command: /other\n"
+                "hooks:\n"
+                "  <<: *c\n"
+            ),
+            "escaped double-quoted nested key": (
+                'hooks:\n  "pre_llm_\\x63all":\n    - command: /other\n'
+            ),
+            "escaped double-quoted top-level key": (
+                '"hook\\x73":\n  pre_llm_call:\n    - command: /other\n'
+            ),
+            "escaped double-quoted hook entry key": (
+                'hooks:\n  pre_llm_call:\n    - "comm\\x61nd": /tmp/hook\n'
+            ),
+            "merge key without anchor": (
+                "hooks:\n  <<: {pre_llm_call: []}\n"
+            ),
+            "explicit nested complex key": (
+                "hooks:\n  ? pre_llm_call\n  : - command: /other\n"
+            ),
+        }
+        for label, text in cases.items():
+            with self.subTest(shape=label):
+                self.config.parent.mkdir(parents=True, exist_ok=True)
+                self.config.write_text(text, encoding="utf-8")
+                if self.target.exists():
+                    self.target.unlink()
+                if self.installed_hook.exists():
+                    self.installed_hook.unlink()
+                proc = install("user", self.home, self.target, install_hook=True)
+                self.assertEqual(
+                    proc.returncode, 2,
+                    f"{label}: must fail closed; stdout={proc.stdout} stderr={proc.stderr}",
+                )
+                self.assertEqual(self.config.read_text(encoding="utf-8"), text)
+                self.assertFalse(self.installed_hook.exists(),
+                                 f"{label}: must fail before hook script write")
+                self.assertFalse(self.target.exists(),
+                                 f"{label}: must fail before block write")
+
+    def test_supported_yaml_boundary_preserves_existing_configuration(self):
+        seed = (
+            "# operator comment\n"
+            'model: "provider:model"\n'
+            "platform_toolsets:\n"
+            "  disabled: []\n"
+            "description: |\n"
+            "  literal text with <<: *alias and \"quotes\" and ? marker\n"
+            "  second line\n"
+            "hooks:\n"
+            "  pre_llm_call:\n"
+            "    - command: /usr/bin/other-hook\n"
+            "      timeout: 10\n"
+            "  extra_hook:\n"
+            "    nested: value\n"
+        )
+        self.config.parent.mkdir(parents=True, exist_ok=True)
+        self.config.write_text(seed, encoding="utf-8")
+        proc = install("user", self.home, self.target, install_hook=True)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        text = self.config.read_text(encoding="utf-8")
+        self.assertIn("# operator comment\n", text)
+        self.assertIn('model: "provider:model"\n', text)
+        self.assertIn("  disabled: []\n", text)
+        self.assertIn(
+            "  literal text with <<: *alias and \"quotes\" and ? marker\n", text
+        )
+        self.assertIn("    - command: /usr/bin/other-hook\n", text)
+        self.assertIn("      timeout: 10\n", text)
+        self.assertIn("  extra_hook:\n    nested: value\n", text)
+        self.assertIn(f"- command: {os.path.abspath(self.installed_hook)}\n", text)
+        self.assertIn("timeout: 45", text)
+
     def test_hermes_home_env_is_honored_by_direct_installer(self):
         custom = self.tmp / "custom-hermes"
         proc = install(

@@ -156,8 +156,13 @@ cd ~/.mpm/agent_installation/mpm-hermes
 The installer is idempotent, backs up files before modifying them, preserves
 everything outside its managed markers and all unrelated settings/hooks,
 refreshes legacy Hermes blocks, and fails closed on malformed markers or an
-unreadable/unsupported `config.yaml` (exit 2, no write), including top-level
-flow-style YAML and quoted top-level keys. It does not approve the hook in
+unreadable/unsupported `config.yaml` (exit 2, no write). The supported YAML
+boundary is conservative: a single block-style document with block
+mappings/sequences and plain unquoted simple keys; no YAML anchors/aliases,
+merge keys (`<<`), tags, explicit/complex keys (`?`), quoted or escaped
+structural keys, document-end/multiple-document markers, or flow-style
+document/sequence nodes. Block scalars and ordinary flow values elsewhere are
+preserved untouched. It does not approve the hook in
 Hermes's allowlist: on the first session Hermes prompts for consent, or the
 operator explicitly launches with `--accept-hooks` / `HERMES_ACCEPT_HOOKS=1` /
 `hooks_auto_accept: true`.
