@@ -1,12 +1,12 @@
 """
 test_release_gate_bootstrap_wiring.py — Pin the contract that the
-GitHub Actions `release-gate` job installs the mpm-opencode npm
-devDependencies before invoking `make release-gate`.
+GitHub Actions `release-acceptance` job installs the mpm-opencode npm
+devDependencies before running the adapter and release suites.
 
 Background:
-  `make release-gate` -> `make test-race` -> `make test-agent-
-  installation` -> `make test-agent-adapters` reaches the
-  mpm-opencode TypeScript suite, which compiles its `.test.ts` files
+  `make test-agent-installation` -> `make test-agent-adapters`
+  reaches the mpm-opencode TypeScript suite, which compiles its
+  `.test.ts` files
   via the adapter-local `node_modules/.bin/tsc` and runs the
   resulting `.test.js` through the same `node --test --test-reporter=
   tap` pipeline the JS branch uses. The Makefile target fails closed
@@ -19,14 +19,14 @@ Background:
 
   This file pins the wiring that makes that bootstrap explicit:
 
-    * the release-gate job uses `actions/setup-node` to pin Node 20
+    * the release-acceptance job uses `actions/setup-node` to pin Node 20
       (the LTS that satisfies `engines.node: ">=20"` in
       agent_installation/mpm-opencode/package.json);
-    * the release-gate job runs `npm ci` against
+    * the release-acceptance job runs `npm ci` against
       `agent_installation/mpm-opencode/package-lock.json` BEFORE
-      `make release-gate` (the order matters: `make` invokes the
-      gate, the gate would fail without the dependency, so the
-      bootstrap must precede the gate);
+      `make test-release` (the order matters: the release/adapter
+      suites reach the TypeScript build and would fail without the
+      dependency, so the bootstrap must precede them);
     * the lockfile is committed (so `npm ci` is reproducible
       rather than re-resolving transitive deps);
     * cache configuration is keyed to the lockfile path (so a
@@ -39,7 +39,7 @@ Background:
 
 Negative controls (executable reproductions of the regression class):
 
-  * Removing the `npm ci` step from the release-gate job would
+  * Removing the `npm ci` step from the release-acceptance job would
     leave the Makefile gate to fail-closed with its FATAL
     message; a CI red would still surface. But the FAILURE
     message would be confusing (it would say "no local
@@ -55,7 +55,7 @@ Negative controls (executable reproductions of the regression class):
     push/PR where it is not needed, costing ~30-60s of
     install time across the matrix without any reachability
     benefit. The scope assertion below pins the bootstrap to
-    the release-gate job specifically.
+    the release-acceptance job specifically.
 
 Hermeticity:
   No subprocess is spawned. The workflow file is parsed as text.
@@ -115,13 +115,13 @@ class TestReleaseGateBootstrap(unittest.TestCase):
         )
 
     def test_release_gate_uses_setup_node(self):
-        """The release-gate job must use actions/setup-node so
+        """The release-acceptance job must use actions/setup-node so
         `npm ci` has a pinned Node binary to run against.
         """
         self.assertRegex(
             self.job,
             r"uses:\s*actions/setup-node@v\d+",
-            "release-gate must invoke actions/setup-node so npm ci "
+            "release-acceptance must invoke actions/setup-node so npm ci "
             "has a Node binary.",
         )
 
@@ -133,7 +133,7 @@ class TestReleaseGateBootstrap(unittest.TestCase):
         self.assertRegex(
             self.job,
             r"node-version:\s*['\"]?20['\"]?",
-            "release-gate must pin Node 20 (LTS; satisfies the "
+            "release-acceptance must pin Node 20 (LTS; satisfies the "
             "package.json engines.node floor).",
         )
 
@@ -145,13 +145,13 @@ class TestReleaseGateBootstrap(unittest.TestCase):
         self.assertRegex(
             self.job,
             r"working-directory:\s*agent_installation/mpm-opencode",
-            "release-gate must run npm ci with "
+            "release-acceptance must run npm ci with "
             "working-directory: agent_installation/mpm-opencode.",
         )
         self.assertRegex(
             self.job,
             r"run:\s*npm\s+ci\b",
-            "release-gate must invoke `npm ci` (idempotent, "
+            "release-acceptance must invoke `npm ci` (idempotent, "
             "lockfile-driven install).",
         )
 
@@ -159,14 +159,14 @@ class TestReleaseGateBootstrap(unittest.TestCase):
         """The bootstrap must run before the gate. A future edit
         that reorders the steps would leave the gate to fail
         with a confusing FATAL. We assert the byte offset of
-        `npm ci` is less than the offset of `make release-gate`
-        inside the release-gate job.
+        `npm ci` is less than the offset of `make test-release`
+        inside the release-acceptance job.
         """
         npm_ci_match = re.search(r"run:\s*npm\s+ci\b", self.job)
         gate_match = re.search(r"run:\s*make\s+test-release", self.job)
         self.assertIsNotNone(
             npm_ci_match,
-            "release-gate must contain an `npm ci` step.",
+            "release-acceptance must contain an `npm ci` step.",
         )
         self.assertIsNotNone(
             gate_match,
@@ -175,8 +175,8 @@ class TestReleaseGateBootstrap(unittest.TestCase):
         self.assertLess(
             npm_ci_match.start(),
             gate_match.start(),
-            "the `npm ci` step must run before `make release-gate` "
-            "so the gate has devDependencies when the Makefile "
+            "the `npm ci` step must run before `make test-release` "
+            "so the suite has devDependencies when the Makefile "
             "test-agent-adapters TS branch needs node_modules/.bin/tsc.",
         )
 
@@ -190,7 +190,7 @@ class TestReleaseGateBootstrap(unittest.TestCase):
             self.job,
             r"cache-dependency-path:\s*"
             r"['\"]?agent_installation/mpm-opencode/package-lock\.json['\"]?",
-            "release-gate must cache by the package-lock.json path.",
+            "release-acceptance must cache by the package-lock.json path.",
         )
 
     def test_opencode_lockfile_is_tracked(self):

@@ -14,6 +14,7 @@ EXPECTED_JOBS = (
     "gate",
     "full-suite",
     "race-root",
+    "race-core",
     "race-tools",
     "scripts-bench",
     "release-acceptance",
