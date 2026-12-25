@@ -481,6 +481,15 @@ def discover_source_assets(source_root: Path) -> list[str]:
                     # `entry` is absolute, so glob returns absolute paths;
                     # every other entry here is source-root relative.
                     found.append(tmpl.relative_to(source_root).as_posix())
+            # Per-adapter agent definitions under templates/agents/.
+            # OpenCode's install.sh installs the isolated reviewer from
+            # templates/agents/mpm-reviewer.md; omitting them from the
+            # release-scoped assets made a provisioned runtime unable
+            # to reconcile. Stage every regular file beside the
+            # snippets so a new agent definition travels with them.
+            for tmpl in sorted(entry.glob("templates/agents/*")):
+                if tmpl.is_file():
+                    found.append(tmpl.relative_to(source_root).as_posix())
             # Per-adapter installer modules and runtime helper scripts.
             # SECTION_BUILDERS (check_installed_managed_blocks.py:149) maps
             # an adapter to a module it imports by file path to build the

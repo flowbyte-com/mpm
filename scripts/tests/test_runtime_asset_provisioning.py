@@ -742,6 +742,43 @@ class TestStagedClaudeCodeAdapterRuntime(unittest.TestCase):
         self.assertNotIn("hook source missing", proc.stderr)
 
 
+class TestStagedOpenCodeAdapterRuntime(unittest.TestCase):
+    """A provisioned runtime carries the files the OpenCode installer
+    uses during reconciliation, including the reviewer agent template.
+
+    The adapter's install.sh installs the isolated reviewer from
+    templates/agents/mpm-reviewer.md. Staging only templates/*.snippet
+    left that file out of the release-scoped host assets, so a
+    provisioned bundle could build/reconcile its plugin but failed
+    closed when it tried to install the reviewer definition.
+    """
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.mkdtemp(prefix="mpm-staged-opencode-")
+        self.addCleanup(shutil.rmtree, self._tmp, True)
+        self.base = Path(self._tmp)
+        self.runtime = self.base / "bundle"
+        proc = run_reconciler(REPO_ROOT, self.runtime, "--groups", "host-assets")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_agent_definitions_are_staged_and_declared(self) -> None:
+        manifest = json.loads(
+            (self.runtime / MANIFEST_RELPATH).read_text(encoding="utf-8")
+        )
+        for name in ("mpm-reviewer.md", "mpm-worker.md"):
+            rel = f"agent_installation/mpm-opencode/templates/agents/{name}"
+            path = self.runtime / rel
+            self.assertTrue(
+                path.is_file(),
+                f"staged host assets omit {rel}; a provisioned OpenCode "
+                "adapter cannot install its reviewer definition",
+            )
+            self.assertIn(
+                rel, manifest["assets"],
+                f"{rel} was staged but is absent from the host-asset declaration",
+            )
+
+
 # ---------------------------------------------------------------------------
 # Project .mcp.json wiring
 # ---------------------------------------------------------------------------

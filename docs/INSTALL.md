@@ -246,6 +246,31 @@ degrade to a silent no-op), and only then is it renamed into
 `rename(2)`, so `current` never dangles and never names a half-installed
 release.
 
+**A fresh checkout needs the compiled OpenCode payload first.** `dist/` is
+gitignored generated output, so a clean Git checkout has no
+`agent_installation/mpm-opencode/dist/index.v2.js`. Before
+`./install.sh --bundle` (or the updater's checkout build) stages the
+release, build the adapter payload once:
+
+```bash
+cd agent_installation/mpm-opencode
+npm ci
+npm run build
+```
+
+Without it, staging fails closed before activation with `manifest entry not
+found in source: dist/index.v2.js`. That is a build prerequisite of a
+source checkout, not bundle corruption and not a reason to weaken the
+staging manifest check. An installed release is different: it carries the
+compiled payload and the release-scoped host assets, but not `src/`,
+`package-lock.json` or `node_modules/`. Reconciling from an installed
+release verifies every declared payload file against the release's
+`agent_installation/runtime_payloads.json` sha256 map before staging —
+a missing/unreadable manifest or any digest mismatch fails closed — then
+leaves its bundled compiled payload untouched and does not attempt an
+npm build; the build-provenance sidecar is written only when a source
+build runs.
+
 **A candidate is checked for construction; an installed release is checked
 for integrity.** A bundle being assembled must account for EVERY file it
 carries — a file nobody provisioned is a file nobody owns. A release that
