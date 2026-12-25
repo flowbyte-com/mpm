@@ -1118,7 +1118,7 @@ func orDefault(s, fallback string) string {
 // is the authoritative list. TestOnboardHostInventoryMatchesPython
 // parses that Python file and fails if the two drift, so this table
 // can never quietly become a second source of truth.
-var onboardHostLabels = []string{"claude_code", "opencode"}
+var onboardHostLabels = []string{"claude_code", "hermes", "opencode"}
 
 // collectHosts runs the substrate's read-only managed-block
 // diagnostic and maps its verdict vocabulary onto the report.
@@ -1324,6 +1324,8 @@ func displayHostName(label string) string {
 	switch label {
 	case "claude_code":
 		return "Claude Code"
+	case "hermes":
+		return "Hermes"
 	case "opencode":
 		return "OpenCode"
 	case "pi":

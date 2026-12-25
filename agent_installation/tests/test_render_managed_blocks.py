@@ -649,7 +649,6 @@ class AdapterExclusion(unittest.TestCase):
     """
 
     RETIRED = (
-        "mpm-hermes",
         "mpm-pi",
         "mpm-memory-openclaw",
         "mpm-auto-mode-persona-openclaw",
@@ -661,12 +660,12 @@ class AdapterExclusion(unittest.TestCase):
             self.assertNotIn(
                 retired, names,
                 f"{retired} was retired on 2026-10-27 and must not be in "
-                "the renderer\'s adapter list",
+                "the renderer's adapter list",
             )
 
     def test_supported_hosts_are_in_the_adapter_list(self):
         names = {a["name"] for a in _render.ADAPTERS}
-        for supported in ("mpm-opencode", "mpm-claude-code"):
+        for supported in ("mpm-opencode", "mpm-claude-code", "mpm-hermes"):
             self.assertIn(
                 supported, names,
                 f"{supported} is a supported host and must be in ADAPTERS",

@@ -2,7 +2,7 @@
 
 > **License:** [AGPL-3.0](../LICENSE) — copyleft with network-use clause. See [LICENSE](../LICENSE) for the full text.
 
-> **Looking to install?** See [`agent_installation/INSTALL.md`](../agent_installation/INSTALL.md) for the supported agent hosts (OpenCode and Claude Code) or jump to [§5 Quick Start](#5-quick-start) for MPM-only install.
+> **Looking to install?** See [`agent_installation/INSTALL.md`](../agent_installation/INSTALL.md) for the supported agent hosts (OpenCode, Claude Code and Hermes) or jump to [§5 Quick Start](#5-quick-start) for MPM-only install.
 
 MPM is an observable substrate for long-lived autonomous systems. Persistent memory is just one capability. Work, provenance, decisions, theories, and execution telemetry are all governed by the same self-observing foundation. The substrate is closed under observation: every operation on MPM is itself observable through MPM's own tools.
 
@@ -1350,18 +1350,21 @@ Wiring an unsupported host: add `mpm-mcp` to that host's MCP server config. The 
 
 #### Supported integrations at a glance
 
-**OpenCode and Claude Code are the supported agent hosts in this release.**
-The Pi, Hermes and OpenClaw adapters were retired on 2026-10-27; their
+**OpenCode, Claude Code and Hermes are the supported agent hosts in this release.**
+The Pi and OpenClaw adapters were retired on 2026-10-27; their
 directories are gone from the tree. Retiring an adapter stops MPM from
 *configuring* that host. It does not touch an integration an operator already
 has, and the diagnostic no longer reports it. The Claude Code adapter was
 restored on 2026-12-24 with explicit identity/project binding, a verified
-SessionStart wake hook and fail-closed orientation handling.
+SessionStart wake hook and fail-closed orientation handling. The Hermes adapter
+was restored on 2026-12-25 with explicit identity/project binding, a verified
+`pre_llm_call` first-turn wake hook and fail-closed orientation handling.
 
 | Host | Mechanism | Wake delivery |
 |---|---|---|
 | **OpenCode** | TypeScript plugin (17 typed tools + `mpm call` CLI fallback to the full registry) + the `AGENTS.md` managed block | Automatic (push into the system prompt before the first model call) |
 | **Claude Code** | Canonical `mpm-mcp` stdio server + `CLAUDE.md` managed block + SessionStart hook with explicit identity/project binding | Verified automatic first-turn wake injection through `hookSpecificOutput.additionalContext`; fail-closed notice + explicit `read_wake_context` recovery when verification fails |
+| **Hermes** | Canonical `mpm-mcp` stdio server + `.hermes.md` managed block + `pre_llm_call` hook with explicit identity/project binding | Verified automatic first-turn wake injection through `{"context": ...}` when `extra.is_first_turn` is true; fail-closed notice + explicit `read_wake_context` recovery when verification fails |
 
 The mechanism details, installation steps and host-specific constraints live in
 [`agent_installation/`](../agent_installation/README.md); the procedural manual
@@ -6455,7 +6458,7 @@ scope = "global" | "framework:<id>"
 ```
 
 - `"global"` — every agent framework receives this directive
-- `"framework:<id>"` — only the named framework receives it. The id is an arbitrary string recorded from `MPM_PROVENANCE_FRAMEWORK`; `opencode` and `claude-code` are the ids the supported adapters set. Ids of retired adapters (`pi`, `hermes`, `openclaw`) remain valid vocabulary for existing rows.
+- `"framework:<id>"` — only the named framework receives it. The id is an arbitrary string recorded from `MPM_PROVENANCE_FRAMEWORK`; `opencode`, `claude-code` and `hermes` are the ids the supported adapters set. Ids of retired adapters (`pi`, `openclaw`) remain valid vocabulary for existing rows.
 - empty / unset — treated as `"global"` at materialisation time (legacy-row backward compat — rows seeded before scope existed match the same predicate)
 
 How a framework identifies itself: the MCP host exports `MPM_PROVENANCE_FRAMEWORK=<id>` on the `mpm-mcp` child process env (the canonical name, same pattern as `MPM_ACTIVE_MODE`/`MPM_ACTIVE_PERSONA`). `mpmcli.ActiveContextFromEnv` reads `MPM_PROVENANCE_FRAMEWORK` first and falls back to the legacy alias `MPM_FRAMEWORK` (used by the shipped `agent_installation/` adapters for backward compatibility), populating `ActiveContext.FrameworkName` in either case. The MCP `handleReadDirectives` uses that to filter via `ReadDirectivesForFramework(fw)`. When both env vars are unset, `FrameworkName` defaults to `"mcp"` — existing single-MCP callers see no behaviour change.

@@ -583,7 +583,7 @@ why pre-compute `next_run_at`) documented in [Specification: Agentic Cron](SPEC.
 
 ## 3. Wire to your host
 
-> **OpenCode is the officially supported agent host for this release.**
+> **OpenCode, Claude Code and Hermes are the officially supported agent hosts for this release.**
 > The supported integration is the `mpm-opencode` adapter: an OpenCode
 > plugin plus a managed behavioural block in the host's `AGENTS.md`.
 >
@@ -613,7 +613,17 @@ why pre-compute `next_run_at`) documented in [Specification: Agentic Cron](SPEC.
 > `agent_installation/mpm-claude-code/README.md` and
 > `agent_installation/INSTALL.md`.
 >
-> **The other adapters.** The Pi, Hermes and OpenClaw adapters were retired
+> **Hermes.** The restored Hermes adapter installs a project-scope
+> `.hermes.md` managed block (Hermes discovers it from the session cwd up to
+> the git root; the `--scope user` target `~/.mpm/.hermes.md` is only the
+> MPM-workspace scope, not global) and a profile-global `pre_llm_call` hook
+> that verifies explicit identity (`MPM_AGENT_ID`, e.g. `hermes`) and an
+> operator-registered workspace binding for the Hermes session `cwd` before
+> injecting first-turn wake context. It never infers identity and fails closed
+> to an explicit recovery notice. See `agent_installation/mpm-hermes/README.md`
+> and `agent_installation/INSTALL.md`.
+>
+> **The other adapters.** The Pi and OpenClaw adapters were retired
 > on 2026-10-27; their directories are gone from the tree. Retiring an adapter
 > stops MPM from CONFIGURING that host — it never removes, rewrites or
 > disables an integration an operator already has installed. No `sudo` is
@@ -669,16 +679,49 @@ The managed block carries ICP-001 and the orientation workflow; the hook
 delivers a verified first-turn wake or an explicit fail-closed recovery
 notice.
 
-### 3c. Other adapters (retired)
+### 3c. Hermes (supported host)
 
-The Pi, Hermes and OpenClaw adapters were retired on 2026-10-27. Their
+See `agent_installation/mpm-hermes/README.md` for the authoritative
+walkthrough. Hermes discovers `.hermes.md` by walking from the session cwd
+up to the git root and has no global user-level `.hermes.md`, so install
+into each project root with project scope; `--scope user` targets
+`~/.mpm/.hermes.md`, which Hermes loads only inside the `~/.mpm` checkout.
+
+```bash
+# Explicit identity is operator-supplied (for example MPM_AGENT_ID=hermes,
+# MPM_AGENT_ADDRESS=hermes); register the project workspace binding first
+# (operator action).
+cd <project> && ~/.mpm/agent_installation/mpm-hermes/install.sh --scope project --target "$PWD/.hermes.md"
+# (MPM workspace only: ~/.mpm/agent_installation/mpm-hermes/install.sh writes ~/.mpm/.hermes.md)
+# Restart Hermes, then verify (custom profiles: export HERMES_HOME first):
+grep -c 'BEGIN MPM-MANAGED SECTION:hermes-instructions' ./.hermes.md
+test -x "${HERMES_HOME:-$HOME/.hermes}/agent-hooks/mpm-pre-llm-call"
+grep -n 'mpm-pre-llm-call' "${HERMES_HOME:-$HOME/.hermes}/config.yaml"
+MPM_AGENT_ID=hermes mpm orientation resolve --project-dir "$PWD" --json
+```
+
+The managed block carries ICP-001 and the orientation workflow; the
+`pre_llm_call` hook delivers a verified first-turn wake or an explicit
+fail-closed recovery notice. Hermes fires `pre_llm_call` on every turn; the
+hook acts only on `extra.is_first_turn` and emits `{}` on later turns and
+resumed sessions. The logical agent identity and address are independent of
+the underlying model. MCP registration uses
+`mpm integration export-mcp --framework hermes`; its emitted
+`mcp_servers.mpm.env` includes explicit `MPM_AGENT_ID=hermes` /
+`MPM_AGENT_ADDRESS=hermes` (plus optional `MPM_AGENT_PROJECT` when set in
+the emitter environment), because Hermes filters stdio MCP child
+environments. The installer and reconciler honor `HERMES_HOME`.
+
+### 3d. Other adapters (retired)
+
+The Pi and OpenClaw adapters were retired on 2026-10-27. Their
 directories are gone from `agent_installation/`, and this release configures
-OpenCode and Claude Code only.
+OpenCode, Claude Code and Hermes only.
 
 **What that means for an existing installation.** Retiring an adapter
 stops MPM from CONFIGURING that host. It never removes, rewrites or
 disables an integration an operator already has: an existing
-`~/.pi/agent/AGENTS.md`, `~/.openclaw/workspace/SOUL.md` or `.hermes.md`
+`~/.pi/agent/AGENTS.md` or `~/.openclaw/workspace/SOUL.md`
 is left exactly as it is, and the diagnostic no longer reports it (a
 retired host is not MPM's business any more — reporting it would tell the
 operator to repair an integration MPM no longer supports).

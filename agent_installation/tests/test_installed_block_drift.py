@@ -204,9 +204,8 @@ def _integration_installed(adapter_name: str, home: Path) -> bool:
 # Host-by-host install target map. Each entry pairs the adapter name
 # (as registered in render_managed_blocks.ADAPTERS) with the canonical
 # install path the per-host installer writes to. The list deliberately
-# covers ONLY persistent-file hosts; runtime-injection-only hosts
-# (Hermes via its session-start hook, when the persistent file is
-# absent) are out of scope for this test.
+# covers ONLY persistent-file hosts; runtime-injection-only hosts are
+# out of scope for this test.
 #
 # Path resolution follows the same conventions as the per-host
 # installers themselves (the mpm-opencode installer uses
@@ -223,6 +222,15 @@ HOST_INSTALL_TARGETS: list[dict] = [
         "relative_to_home": ".config/opencode/AGENTS.md",
         "outer_begin": "<!-- BEGIN MPM-MANAGED SECTION:opencode-instructions -->",
         "outer_end": "<!-- END MPM-MANAGED SECTION:opencode-instructions -->",
+    },
+    {
+        "host": "hermes",
+        "adapter": "mpm-hermes",
+        "filename": ".hermes.md",
+        "relative_to_home": ".mpm/.hermes.md",
+        "outer_begin": "<!-- BEGIN MPM-MANAGED SECTION:hermes-instructions -->",
+        "outer_end": "<!-- END MPM-MANAGED SECTION:hermes-instructions -->",
+        "integration_probe": "mpm-hermes",
     },
 ]
 

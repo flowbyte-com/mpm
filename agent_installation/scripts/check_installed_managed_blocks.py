@@ -127,6 +127,15 @@ HOST_INSTALL_TARGETS: list[dict] = [
         "outer_end": "<!-- END MPM-MANAGED SECTION:claude-code-instructions -->",
         "integration_probe": "mpm-claude-code",
     },
+    {
+        "host": "hermes",
+        "adapter": "mpm-hermes",
+        "filename": ".hermes.md",
+        "relative_to_home": ".mpm/.hermes.md",
+        "outer_begin": "<!-- BEGIN MPM-MANAGED SECTION:hermes-instructions -->",
+        "outer_end": "<!-- END MPM-MANAGED SECTION:hermes-instructions -->",
+        "integration_probe": "mpm-hermes",
+    },
 ]
 
 

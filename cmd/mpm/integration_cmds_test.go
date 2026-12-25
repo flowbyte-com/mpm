@@ -14,6 +14,11 @@ import (
 // snippet resolves deterministically.
 func runIntegrationCLI(t *testing.T, args ...string) (string, string, error) {
 	t.Helper()
+	return runIntegrationCLIWithEnv(t, nil, args...)
+}
+
+func runIntegrationCLIWithEnv(t *testing.T, extraEnv []string, args ...string) (string, string, error) {
+	t.Helper()
 	if mpmBin == "" {
 		t.Skip("mpm binary not built (see TestMain)")
 	}
@@ -26,11 +31,11 @@ func runIntegrationCLI(t *testing.T, args ...string) (string, string, error) {
 		t.Fatalf("write fake mcp binary: %v", err)
 	}
 	cmd := exec.Command(mpmBin, args...)
-	cmd.Env = []string{
+	cmd.Env = append([]string{
 		"PATH=" + os.Getenv("PATH"),
 		"HOME=" + home,
 		"MPM_SCHEDULER_DISABLED=1",
-	}
+	}, extraEnv...)
 	var stdout, stderr strings.Builder
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -86,7 +91,40 @@ func TestIntegrationExportMcp_DocumentedInvocations(t *testing.T) {
 			if !strings.HasSuffix(command, filepath.Join(".mpm", "bin", "mpm-mcp")) {
 				t.Fatalf("command = %q, want canonical installed mpm-mcp path", command)
 			}
+			if tc.name == "framework hermes" {
+				envMap, _ := server["env"].(map[string]interface{})
+				for key, want := range map[string]string{
+					"MPM_PROVENANCE_FRAMEWORK": "hermes",
+					"MPM_AGENT_ID":             "hermes",
+					"MPM_AGENT_ADDRESS":        "hermes",
+				} {
+					if envMap[key] != want {
+						t.Fatalf("hermes env[%s] = %v, want %q", key, envMap[key], want)
+					}
+				}
+				if _, hasProject := envMap["MPM_AGENT_PROJECT"]; hasProject {
+					t.Fatalf("unset MPM_AGENT_PROJECT must not be emitted: %v", envMap)
+				}
+			}
 		})
+	}
+}
+
+func TestIntegrationExportMcp_HermesEmitsOptionalAgentProject(t *testing.T) {
+	stdout, stderr, err := runIntegrationCLIWithEnv(
+		t,
+		[]string{"MPM_AGENT_PROJECT=cpj-0102030405060708"},
+		"integration", "export-mcp", "--framework", "hermes",
+	)
+	out := decodeJSONObject(t, stdout, stderr, err)
+	servers, _ := out["mcp_servers"].(map[string]interface{})
+	server, _ := servers["mpm"].(map[string]interface{})
+	envMap, _ := server["env"].(map[string]interface{})
+	if envMap["MPM_AGENT_PROJECT"] != "cpj-0102030405060708" {
+		t.Fatalf("MPM_AGENT_PROJECT = %v, want explicit project assertion", envMap["MPM_AGENT_PROJECT"])
+	}
+	if envMap["MPM_AGENT_ID"] != "hermes" || envMap["MPM_AGENT_ADDRESS"] != "hermes" {
+		t.Fatalf("identity env missing: %v", envMap)
 	}
 }
 

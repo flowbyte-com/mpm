@@ -388,16 +388,16 @@ class TestRetiredAdapters(GateTestCase):
     def test_retired_adapter_path_fails(self):
         self.fx.write(
             "docs/INSTALL.md",
-            "Run `agent_installation/mpm-hermes/install.sh` to wire it up.\n",
+            "Run `agent_installation/mpm-pi/install.sh` to wire it up.\n",
         )
         self.assert_error_mentioning(
-            self.fx.run({"retired-adapter-paths"}), "mpm-hermes"
+            self.fx.run({"retired-adapter-paths"}), "mpm-pi"
         )
 
     def test_retirement_sentence_passes(self):
         self.fx.write(
             "docs/INSTALL.md",
-            "The `agent_installation/mpm-hermes/` adapter was retired and its "
+            "The `agent_installation/mpm-pi/` adapter was retired and its "
             "directory is gone.\n",
         )
         self.assertTrue(self.fx.run({"retired-adapter-paths"}).ok())

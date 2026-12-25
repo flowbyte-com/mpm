@@ -217,6 +217,7 @@ def _sandbox_home(case: unittest.TestCase) -> tuple[Path, dict]:
 
     env = os.environ.copy()
     env["HOME"] = str(home)
+    env.pop("HERMES_HOME", None)
     env["PATH"] = f"{bindir}{os.pathsep}{env.get('PATH', '')}"
     # Break the D-Bus session as a second line of defence: even if a
     # stub were bypassed, `systemctl --user` has no bus to talk to.
@@ -884,7 +885,7 @@ class RetiredHostDiagnostics(unittest.TestCase):
         )
         proc = self._check()
         self.assertEqual(
-            self._hosts(proc), ["claude_code", "opencode"],
+            self._hosts(proc), ["claude_code", "hermes", "opencode"],
             "the diagnostic must report exactly the shipped hosts",
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -895,7 +896,7 @@ class RetiredHostDiagnostics(unittest.TestCase):
         self.target.write_text("persona only, no block\n", encoding="utf-8")
         proc = self._check()
         self.assertEqual(
-            self._hosts(proc), ["claude_code", "opencode"],
+            self._hosts(proc), ["claude_code", "hermes", "opencode"],
             "a retired host with a missing block must not be reported",
         )
         self.assertEqual(
@@ -914,7 +915,7 @@ class RetiredHostDiagnostics(unittest.TestCase):
         )
         proc = self._check()
         self.assertEqual(
-            self._hosts(proc), ["claude_code", "opencode"],
+            self._hosts(proc), ["claude_code", "hermes", "opencode"],
             "a retired host with a stale block must not be reported",
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -925,7 +926,7 @@ class RetiredHostDiagnostics(unittest.TestCase):
         self.target.write_text("persona only, no block\n", encoding="utf-8")
         proc = self._check()
         self.assertEqual(
-            self._hosts(proc), ["claude_code", "opencode"],
+            self._hosts(proc), ["claude_code", "hermes", "opencode"],
             "the retired host must not appear in the diagnostic at all",
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -1032,7 +1033,7 @@ class RetiredHostCliFallbackShape(unittest.TestCase):
 
         proc = self._check()
         self.assertEqual(
-            self._hosts(proc), ["claude_code", "opencode"],
+            self._hosts(proc), ["claude_code", "hermes", "opencode"],
             "the diagnostic must not report a retired host, even on the "
             "CLI-fallback shape",
         )
@@ -1042,7 +1043,7 @@ class RetiredHostCliFallbackShape(unittest.TestCase):
         """The other half of the consistency property."""
         _install_unrelated_openclaw(self.home)
         proc = self._check()
-        self.assertEqual(self._hosts(proc), ["claude_code", "opencode"])
+        self.assertEqual(self._hosts(proc), ["claude_code", "hermes", "opencode"])
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_the_diagnostic_reports_pass_for_the_shipped_host(self):

@@ -254,6 +254,15 @@ def probe_matches(probe, home: str) -> bool:
     This keeps host-specific path knowledge in the manifest instead of
     hard-coding one machine's layout in the generic evaluator.
 
+    For hosts whose root directory is selected by an environment variable
+    (with a fixed fallback), `path_from` can resolve an env variable too:
+
+      {"path_from": {"env": "HERMES_HOME", "fallback": "~/.hermes"},
+       "suffix": "config.yaml", "kind": "file"}
+
+    An empty or unset variable falls back to `fallback`; both values are
+    `~`-expanded against the reconciler's `--home` before probing.
+
     The `kind` key is optional; without it any existing filesystem
     node satisfies the probe. Keeping the probe vocabulary to
     filesystem existence, a plain JSON read, a literal substring
@@ -334,17 +343,29 @@ def probe_matches(probe, home: str) -> bool:
 
 
 def _resolve_indirect_path(spec: dict, home: str) -> Path | None:
-    """Resolve a probe path indirectly, through a host config value.
+    """Resolve a probe path indirectly, through a host config or env value.
 
-    `spec` names a config file, a dotted key inside it, and an optional
-    fallback path used when the config is absent, unreadable, or does not
-    carry the key. A config value that names a workspace is expanded with
-    `~` like any other probe path, so a config written as `~/ws` and one
-    written as an absolute path behave identically.
+    `spec` names a config file and dotted key, or an environment variable,
+    plus an optional fallback path used when the config is absent,
+    unreadable, or does not carry the key, or when the environment variable
+    is unset/empty. A resolved value is expanded with `~` relative to the
+    reconciler's `--home`, so a value written as `~/ws` and one written as
+    an absolute path behave identically.
 
     Returns None only when there is no usable path at all, which the
     caller treats as "probe does not match" — fail closed.
     """
+    env_name = spec.get("env")
+    if env_name is not None:
+        if not isinstance(env_name, str) or not env_name:
+            return None
+        candidate = os.environ.get(env_name, "").strip()
+        if not candidate:
+            fallback = spec.get("fallback")
+            if not isinstance(fallback, str) or not fallback:
+                return None
+            candidate = fallback
+        return Path(expand_home(candidate, home))
     config = spec.get("config")
     if not isinstance(config, str):
         return None
@@ -409,7 +430,12 @@ def _describe_probe(probe) -> str:
         return f"all_of({inner})"
     indirect = probe.get("path_from")
     if isinstance(indirect, dict):
-        label = str(indirect.get("config"))
+        if indirect.get("env"):
+            label = f"${indirect['env']}"
+            if indirect.get("fallback"):
+                label = f"{label}|{indirect['fallback']}"
+        else:
+            label = str(indirect.get("config"))
         if indirect.get("json_key"):
             label = f"{label}#{indirect['json_key']}"
     else:
