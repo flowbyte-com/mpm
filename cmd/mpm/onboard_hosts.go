@@ -46,6 +46,7 @@ import (
 // so this cannot quietly become a second source of truth.
 var onboardHostAdapters = map[string]string{
 	"claude_code": "mpm-claude-code",
+	"hermes":      "mpm-hermes",
 	"opencode":    "mpm-opencode",
 }
 

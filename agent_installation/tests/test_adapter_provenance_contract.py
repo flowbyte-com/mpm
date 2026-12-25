@@ -25,7 +25,7 @@ Canonical framework identifiers (mirrored from
 internal/core/activity_classifier.go::knownAgentFrameworks):
   claude-code, openclaw, opencode, pi, hermes
 
-OpenCode and Claude Code are the supported hosts, so the adapter table
+OpenCode, Claude Code and Hermes are the supported hosts, so the adapter table
 below has one entry per host. The substrate's known framework set is NOT
 narrowed with it: those identifiers are historical provenance in the
 audit trail, and an operator's existing rows keep their values.
@@ -93,6 +93,19 @@ ADAPTERS = [
         "source_must_declare": [
             r"MPM_PROVENANCE_FRAMEWORK.{0,40}\bclaude-code\b",
             r"MPM_FRAMEWORK.{0,40}\bclaude-code\b",
+        ],
+    },
+    {
+        "host_dir": "mpm-hermes",
+        "canonical": "hermes",
+        "rendered_pattern": r"mpm-hermes",
+        "expected_in_rendered": [
+            r"MPM_PROVENANCE_FRAMEWORK[^\n]*\bhermes\b",
+            r"MPM_FRAMEWORK[^\n]*\bhermes\b",
+        ],
+        "source_must_declare": [
+            r"MPM_PROVENANCE_FRAMEWORK.{0,40}\bhermes\b",
+            r"MPM_FRAMEWORK.{0,40}\bhermes\b",
         ],
     },
 ]
@@ -325,8 +338,7 @@ class AdapterProvenanceContract(unittest.TestCase):
         # Stage 2C.2 positive coverage: every adapter that exposes a
         # native session identifier MUST propagate it through the
         # canonical MPM_PROVENANCE_FRAMEWORK_SESSION_ID slot. Adapters
-        # that have no native session id (Pi, Hermes) must NOT
-        # fabricate one.
+        # that have no native session id must NOT fabricate one.
         # OpenCode: must write the env var.
         #
         # The retired hosts' entries are gone with their adapters. Their
@@ -336,6 +348,7 @@ class AdapterProvenanceContract(unittest.TestCase):
         propagated = {
             "mpm-opencode": True,
             "mpm-claude-code": True,
+            "mpm-hermes": True,
         }
         workspaces = self._adapter_workspace()
         offenders: list[str] = []
@@ -359,8 +372,9 @@ class AdapterProvenanceContract(unittest.TestCase):
                     f"MPM_PROVENANCE_FRAMEWORK_SESSION_ID (Stage 2C.2)"
                 )
             if not expects_write and wrote:
-                # Pi / Hermes do not have native session ids. If a
-                # future change exposes one, this assertion flips.
+                # An adapter with no native session id must not
+                # fabricate one. If a future change exposes one, this
+                # assertion flips.
                 offenders.append(
                     f"{a['host_dir']}: writes "
                     f"MPM_PROVENANCE_FRAMEWORK_SESSION_ID without a "
@@ -369,8 +383,8 @@ class AdapterProvenanceContract(unittest.TestCase):
         self.assertEqual(
             offenders, [],
             "Every adapter with a native session id must propagate it "
-            "via MPM_PROVENANCE_FRAMEWORK_SESSION_ID; Pi and Hermes "
-            "must not fabricate one. " + str(offenders)
+            "via MPM_PROVENANCE_FRAMEWORK_SESSION_ID; adapters without "
+            "one must not fabricate it. " + str(offenders)
         )
 
 

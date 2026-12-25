@@ -71,14 +71,16 @@ OPENCODE_ADAPTER = "mpm-opencode"
 OPENCODE_TARGET = Path(".config") / "opencode" / "AGENTS.md"
 
 # Install targets that must NOT be created by a fresh install:
-#   * the retired hosts (Pi, Hermes, OpenClaw) are never configured again;
-#   * Claude Code is supported but its adapter is gated by `reconcile_if`
-#     on an existing MPM integration, so a fresh home never opts it in.
+#   * the retired hosts (Pi, OpenClaw) are never configured again;
+#   * Claude Code and Hermes are supported but their adapters are gated by
+#     `reconcile_if` on an existing MPM integration, so a fresh home never
+#     opts them in.
 RETIRED_HOST_TARGETS = (
     Path(".claude") / "CLAUDE.md",
     Path(".pi") / "agent" / "AGENTS.md",
     Path(".openclaw") / "workspace" / "SOUL.md",
     Path(".hermes.md"),
+    Path(".mpm") / ".hermes.md",
 )
 
 # The directories those hosts would have needed. Their ABSENCE is a
@@ -89,6 +91,7 @@ RETIRED_HOST_DIRS = (
     Path(".claude"),
     Path(".pi"),
     Path(".openclaw"),
+    Path(".hermes"),
 )
 
 OPENCODE_BEGIN = "<!-- BEGIN MPM-MANAGED SECTION:opencode-instructions -->"

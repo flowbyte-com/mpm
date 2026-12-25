@@ -3,7 +3,7 @@ test_install_update_path.py — End-to-end regression for the
 git-pull-then-update-path contract.
 
 Demonstrates:
-    stale installed managed blocks (OpenCode and Claude Code — supported hosts)
+    stale installed managed blocks (OpenCode, Claude Code and Hermes — supported hosts)
         ↓
     ./install.sh --reconcile  (the documented update entry point)
         ↓
@@ -49,6 +49,7 @@ import block_provenance  # noqa: E402
 HOST_TARGETS = {
     "opencode":    ".config/opencode/AGENTS.md",
     "claude_code": ".claude/CLAUDE.md",
+    "hermes":      ".mpm/.hermes.md",
 }
 HOST_MARKERS = {
     "opencode":    (
@@ -59,10 +60,15 @@ HOST_MARKERS = {
         "<!-- BEGIN MPM-MANAGED SECTION:claude-code-instructions -->",
         "<!-- END MPM-MANAGED SECTION:claude-code-instructions -->",
     ),
+    "hermes":      (
+        "<!-- BEGIN MPM-MANAGED SECTION:hermes-instructions -->",
+        "<!-- END MPM-MANAGED SECTION:hermes-instructions -->",
+    ),
 }
 HOST_ADAPTERS = {
     "opencode": "mpm-opencode",
     "claude_code": "mpm-claude-code",
+    "hermes": "mpm-hermes",
 }
 
 # The install targets of the hosts that were retired on 2026-10-27.
@@ -181,6 +187,24 @@ class UpdatePathRegression(unittest.TestCase):
         # block rather than flagging an unreachable namespace.
         (self.home / ".claude.json").write_text(
             json.dumps({"mcpServers": {"mpm": {"command": "mpm-mcp"}}}),
+            encoding="utf-8",
+        )
+        # Hermes's managed block uses the same MCP namespace; seed a
+        # config.yaml that registers the MPM MCP server and the hook so
+        # the diagnostic can verify the block and the reconciler can
+        # refresh the hook registration.
+        hermes_config = self.home / ".hermes" / "config.yaml"
+        hermes_config.parent.mkdir(parents=True, exist_ok=True)
+        hermes_config.write_text(
+            "mcp_servers:\n"
+            "  mpm:\n"
+            "    command: /home/user/.mpm/bin/mpm-mcp\n"
+            "    env:\n"
+            "      MPM_WORKSPACE: /home/user/.mpm\n"
+            "hooks:\n"
+            "  pre_llm_call:\n"
+            f"    - command: {self.home}/.hermes/agent-hooks/mpm-pre-llm-call\n"
+            "      timeout: 25\n",
             encoding="utf-8",
         )
 
@@ -392,7 +416,7 @@ class UpdatePathRegression(unittest.TestCase):
         payload = _json.loads(proc.stdout)
         by_host = {row["host"]: row for row in payload}
 
-        for host in ("opencode", "claude_code"):
+        for host in ("opencode", "claude_code", "hermes"):
             self.assertEqual(
                 by_host[host]["verdict"], "PASS",
                 f"{host}: diagnostic verdict after reconcile is "

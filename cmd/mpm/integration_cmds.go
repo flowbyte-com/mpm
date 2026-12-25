@@ -135,6 +135,11 @@ func emitterClaudeCode(mpmBin, mpmWorkspace string, env []string) ([]byte, error
 // this implementation; if their config schema changes, this emitter
 // is the single place to update.
 func emitterHermes(mpmBin, mpmWorkspace string, env []string) ([]byte, error) {
+	// Hermes attributes MCP calls through the same provenance env as its
+	// hook. The logical agent identity/address remain explicit launch
+	// context (MPM_AGENT_ID / MPM_AGENT_ADDRESS), never derived from the
+	// model.
+	env = append(env, "MPM_PROVENANCE_FRAMEWORK=hermes")
 	servers := buildServersObject(mpmBin, mpmWorkspace, env)
 	return json.MarshalIndent(map[string]interface{}{
 		"mcp_servers": servers,
@@ -282,7 +287,7 @@ func init() {
 		},
 		{
 			name:        "hermes",
-			description: "Hermes ~/.hermes/mcp.json (mcp_servers, snake_case at top level)",
+			description: "Hermes ~/.hermes/config.yaml (mcp_servers map at top level)",
 			emit:        emitterHermes,
 		},
 		{
@@ -324,7 +329,7 @@ func printIntegrationHelp() int {
 	fmt.Println()
 	fmt.Println("Examples:")
 	fmt.Println("  mpm integration export-mcp                       # Claude Code (default)")
-	fmt.Println("  mpm integration export-mcp --framework hermes   # Hermes mcp.json")
+	fmt.Println("  mpm integration export-mcp --framework hermes   # Hermes config.yaml mcp_servers")
 	fmt.Println("  mpm integration export-mcp --framework opencl  # OpenClaw — diff against your config")
 	fmt.Println("  mpm integration export-mcp | pbcopy             # copy to clipboard")
 	return 0

@@ -19,7 +19,7 @@ file present without a managed block: the managed behavioural block is
 a required part of a functional host integration, so a host that
 exposes MPM tools without the block is drifting, not healthy.
 
-OpenCode and Claude Code are the supported hosts, so this file
+OpenCode, Claude Code and Hermes are the supported hosts, so this file
 exercises the whole verdict vocabulary against them — and pins that the
 retired hosts are no longer reported at all.
 """
@@ -62,12 +62,20 @@ HOST_INSTALL_TARGETS: list[dict] = [
         "outer_begin": "<!-- BEGIN MPM-MANAGED SECTION:claude-code-instructions -->",
         "outer_end": "<!-- END MPM-MANAGED SECTION:claude-code-instructions -->",
     },
+    {
+        "host": "hermes",
+        "adapter": "mpm-hermes",
+        "filename": ".hermes.md",
+        "relative_to_home": ".mpm/.hermes.md",
+        "outer_begin": "<!-- BEGIN MPM-MANAGED SECTION:hermes-instructions -->",
+        "outer_end": "<!-- END MPM-MANAGED SECTION:hermes-instructions -->",
+    },
 ]
 
 # The hosts this repository used to support and no longer does. The
 # diagnostic must not report them: a retired host is not "absent", it
 # is not MPM's business any more.
-RETIRED_HOSTS = ("pi", "hermes", "openclaw")
+RETIRED_HOSTS = ("pi", "openclaw")
 
 
 def _load_render_module():
@@ -298,12 +306,13 @@ class SupportedHostsAreReported(_DiagnosticFixture):
         self._run_and_get({
             "opencode": self._blocks["opencode"],
             "claude_code": self._blocks["claude_code"],
+            "hermes": self._blocks["hermes"],
         })
         proc = _run_script(self.tmpdir)
         results = json.loads(proc.stdout)
         hosts = sorted(r["host"] for r in results)
         self.assertEqual(
-            hosts, ["claude_code", "opencode"],
+            hosts, ["claude_code", "hermes", "opencode"],
             "the diagnostic must report exactly the supported hosts",
         )
         for retired in RETIRED_HOSTS:

@@ -86,6 +86,12 @@ func TestIntegrationExportMcp_DocumentedInvocations(t *testing.T) {
 			if !strings.HasSuffix(command, filepath.Join(".mpm", "bin", "mpm-mcp")) {
 				t.Fatalf("command = %q, want canonical installed mpm-mcp path", command)
 			}
+			if tc.name == "framework hermes" {
+				envMap, _ := server["env"].(map[string]interface{})
+				if envMap["MPM_PROVENANCE_FRAMEWORK"] != "hermes" {
+					t.Fatalf("hermes env = %v, want MPM_PROVENANCE_FRAMEWORK=hermes", envMap)
+				}
+			}
 		})
 	}
 }

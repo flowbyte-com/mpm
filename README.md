@@ -57,7 +57,7 @@ The instructions that make MPM usable are split deliberately:
 | Tool descriptions, schemas, discovery surfaces | **How** to use MPM | MPM's own tool registry |
 | [Agent protocol](agent_installation/mpm-agent-protocol.md) | Detailed semantics | Repository documentation |
 
-For the supported agent hosts — **OpenCode** and **Claude Code** — the
+For the supported agent hosts — **OpenCode**, **Claude Code** and **Hermes** — the
 integration is layered:
 
 ```text
@@ -66,6 +66,9 @@ OpenCode:  AGENTS.md managed block -> persistent behavioural bootstrap
 
 Claude Code: CLAUDE.md managed block -> persistent behavioural bootstrap
              SessionStart hook       -> verified first-turn wake injection
+
+Hermes:    .hermes.md managed block -> persistent behavioural bootstrap
+           pre_llm_call hook        -> verified first-turn wake injection
 ```
 
 Dynamic injection **supplements** the persistent managed block. It does not
@@ -73,9 +76,9 @@ replace it: wake context supplies current durable state, and the managed block
 is what tells the agent how to behave with MPM across the session.
 
 The approved managed block is shown below. It is host-neutral — bare canonical
-tool names, no host-specific prefix. OpenCode and Claude Code are the supported
+tool names, no host-specific prefix. OpenCode, Claude Code and Hermes are the supported
 hosts in this release; OpenCode renders this block unmodified, while Claude
-Code applies its `mcp__mpm__` namespace only to the compact-surface native
+Code and Hermes apply their `mcp__mpm__` namespace only to the compact-surface native
 tools (`mpm_memory`, `mpm_context`, `mpm_help`). Non-native destinations stay
 bare canonical names for the `mpm call <tool> --payload ...` fallback. The
 canonical source and renderer live in

@@ -1,0 +1,365 @@
+#!/usr/bin/env python3
+"""mpm-pre-llm-call — Hermes pre_llm_call hook for MPM.
+
+Contract: read the Hermes shell-hook JSON payload from stdin and emit a
+JSON object on stdout. Hermes injects `{"context": "..."}` into the user
+message for the turn; any other object (including `{}`) contributes
+nothing.
+
+Behaviour:
+  * Only the first turn of a session is handled. Hermes fires
+    `pre_llm_call` on every turn; when `extra.is_first_turn` is not true
+    (later turns, resumed sessions) the hook emits `{}` and makes no MPM
+    calls.
+  * Uses ONLY explicit launch context for orientation: MPM_AGENT_ID (and
+    optional MPM_AGENT_PROJECT / MPM_AGENT_ADDRESS assertions) plus the
+    operator-registered workspace binding for the Hermes hook payload's
+    `cwd` (passed as `--project-dir`). It never infers a logical agent or
+    project from the prompt, model, provider, session id, working
+    directory, git remote or host lifecycle id.
+  * Runs `mpm orientation resolve --json` to verify the explicit
+    orientation before the first model turn. A refusal is reported with
+    its typed status.
+  * Only after orientation resolves successfully, calls `mpm call
+    mpm_context` action `read_wake_context` with format=system-prompt and
+    read_only=true to preview wake content WITHOUT consuming the handoff.
+    It verifies the orientation line names exactly the resolved
+    agent/project/address, requires structured wake content (orientation
+    line + active directive headlines + consistent handoff metadata), and
+    only then acknowledges the exact handoff_id via `mpm call mpm_handoff`
+    action `read` with mark_read=true. A failed, mismatched, refused or
+    incomplete wake can therefore never consume an unread handoff.
+  * On any failure, emits an explicit fail-closed message telling the
+    agent to recover through explicit `read_wake_context` and
+    `read_directives` calls and to state plainly that orientation could
+    not be confirmed. It never emits an empty context silently and never
+    fabricates identity.
+  * Exits 0 on every path so a broken MPM installation cannot block the
+    turn; the injected notice is the failure signal, not a non-zero exit.
+
+Provenance:
+  * MPM_PROVENANCE_FRAMEWORK / MPM_FRAMEWORK default to `hermes`.
+  * MPM_PROVENANCE_MODEL comes from the hook payload `extra.model`.
+  * MPM_PROVENANCE_FRAMEWORK_SESSION_ID comes from the hook payload
+    `session_id` (Hermes's native conversational session identity — NOT
+    a causal parent invocation).
+  * MPM_PROVENANCE_PARENT_INVOCATION_ID is never populated: Hermes does
+    not deliver `parent_session_id` to shell hooks.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+HOOK_EVENT = "pre_llm_call"
+DEFAULT_FRAMEWORK = "hermes"
+ORIENT_TIMEOUT_SECS = 15
+WAKE_TIMEOUT_SECS = 20
+ACK_TIMEOUT_SECS = 10
+
+
+def emit_empty() -> None:
+    sys.stdout.write("{}")
+
+
+def emit_context(context: str) -> None:
+    sys.stdout.write(json.dumps({"context": context}))
+
+
+def read_payload() -> dict | None:
+    raw = sys.stdin.read()
+    try:
+        value = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def find_json(raw: str) -> dict | None:
+    """Return the best JSON object found in stdout (logs may precede it)."""
+    if not raw or not raw.strip():
+        return None
+    text = raw.strip()
+    try:
+        value = json.loads(text)
+        if isinstance(value, dict):
+            return value
+    except json.JSONDecodeError:
+        pass
+    dec = json.JSONDecoder()
+    best = None
+    idx = 0
+    while True:
+        i = text.find("{", idx)
+        if i < 0:
+            break
+        try:
+            value, end = dec.raw_decode(text, i)
+            if isinstance(value, dict):
+                if "success" in value or "hookSpecificOutput" in value:
+                    best = value
+                idx = max(i + 1, end)
+                continue
+        except json.JSONDecodeError:
+            pass
+        idx = i + 1
+    return best
+
+
+def find_mpm_binary(env: dict[str, str]) -> str:
+    explicit = env.get("MPM_BIN", "")
+    if explicit:
+        return explicit if os.path.isfile(explicit) and os.access(explicit, os.X_OK) else ""
+    home = env.get("HOME") or str(Path.home())
+    candidates = [
+        os.path.join(home, ".mpm", "bin", "mpm"),
+        os.path.join(home, ".mpm", "current", "bin", "mpm"),
+        os.path.join(home, ".local", "bin", "mpm"),
+        "/usr/local/bin/mpm",
+    ]
+    for candidate in candidates:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return shutil.which("mpm", path=env.get("PATH")) or ""
+
+
+def run_mpm(argv: list[str], *, cwd: str, env: dict[str, str], timeout: int) -> str:
+    try:
+        proc = subprocess.run(
+            argv,
+            cwd=cwd or None,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return proc.stdout or ""
+
+
+def fallback(reason: str) -> str:
+    return (
+        "**MPM WAKE UNVERIFIED — fail closed.** First-turn wake could not be "
+        f"verified ({reason}). No agent identity, project, assignment or "
+        "authority is established by this message.\n\n"
+        "Before substantive work:\n"
+        "1. Resolve explicit orientation from operator-supplied context only — "
+        "never infer identity from the model, provider, session id, cwd or git remote:\n"
+        "   `mpm orientation resolve --agent <name> --project-dir \"$PWD\" --json`\n"
+        "   (requires explicit `MPM_AGENT_ID` and an operator-registered workspace binding; "
+        "an unbound workspace refuses `unbound_workspace`).\n"
+        "2. Read wake context explicitly:\n"
+        "   `mpm call mpm_context --payload '{\"action\":\"read_wake_context\"}'`\n"
+        "   or MCP `mcp__mpm__mpm_context` action `read_wake_context`.\n"
+        "3. Read the active directives in full:\n"
+        "   `mpm call mpm_context --payload '{\"action\":\"read_directives\"}'`\n\n"
+        "State plainly that orientation could not be confirmed. Do not act on "
+        "unverified wake content or assume authority from a wake or message."
+    )
+
+
+def build_first_turn_context(payload: dict, extra: dict) -> str:
+    env = os.environ.copy()
+    env["MPM_PROVENANCE_FRAMEWORK"] = env.get("MPM_PROVENANCE_FRAMEWORK") or DEFAULT_FRAMEWORK
+    env["MPM_FRAMEWORK"] = env.get("MPM_FRAMEWORK") or DEFAULT_FRAMEWORK
+
+    model = extra.get("model")
+    if isinstance(model, str) and model.strip():
+        env["MPM_PROVENANCE_MODEL"] = model
+
+    session_id = payload.get("session_id")
+    if not isinstance(session_id, str) or not session_id.strip():
+        session_id = extra.get("session_id")
+    if isinstance(session_id, str) and session_id.strip():
+        # Native conversational session identity — NOT a causal parent invocation.
+        env["MPM_PROVENANCE_FRAMEWORK_SESSION_ID"] = session_id
+
+    mpm_bin = find_mpm_binary(env)
+    if not mpm_bin:
+        return fallback("mpm_binary_unavailable")
+
+    workspace = env.get("MPM_WORKSPACE") or os.path.join(
+        env.get("HOME") or str(Path.home()), ".mpm"
+    )
+    if not workspace or not os.path.isdir(workspace):
+        return fallback("workspace_unavailable")
+
+    orient_args = [mpm_bin, "orientation", "resolve"]
+    # Preserve the distinction between an absent env var and an explicitly
+    # empty one: an explicit empty label is invalid_agent_context, not absent.
+    if "MPM_AGENT_ID" in env:
+        orient_args += ["--agent", env["MPM_AGENT_ID"]]
+    cwd = payload.get("cwd")
+    if isinstance(cwd, str) and cwd.strip():
+        orient_args += ["--project-dir", cwd]
+    orient_args.append("--json")
+
+    orient_raw = run_mpm(
+        orient_args, cwd=workspace, env=env, timeout=ORIENT_TIMEOUT_SECS
+    )
+    orient_d = find_json(orient_raw)
+
+    orient_success = (
+        isinstance(orient_d, dict)
+        and orient_d.get("success") is True
+        and bool(orient_d.get("agent_id"))
+        and bool(orient_d.get("project_id"))
+        and bool(orient_d.get("address"))
+    )
+    if not orient_success:
+        if isinstance(orient_d, dict):
+            if orient_d.get("success") is True:
+                status = "orientation_unavailable"
+                reason = "mpm orientation resolve returned an incomplete binding"
+            else:
+                status = str(orient_d.get("status") or "resolution_failed")
+                reason = str(orient_d.get("reason") or orient_d.get("error") or "")
+        else:
+            status = "orientation_unavailable"
+            reason = "mpm orientation resolve returned no parseable result"
+        detail = status + (f" — {reason}" if reason else "")
+        return fallback(f"orientation not confirmed — {detail}")
+
+    resolved_agent = str(orient_d.get("agent_id") or "")
+    resolved_project = str(orient_d.get("project_id") or "")
+    resolved_address = str(orient_d.get("address") or "")
+
+    # Carry the canonical resolved binding into the wake-context call so the
+    # injected orientation line matches the same verified binding rather than
+    # a second independent guess.
+    env["MPM_AGENT_ID"] = resolved_agent
+    env["MPM_AGENT_PROJECT"] = resolved_project
+    env["MPM_AGENT_ADDRESS"] = resolved_address
+
+    wake_payload = json.dumps({
+        "action": "read_wake_context",
+        "params": {"format": "system-prompt", "read_only": True},
+    })
+    wake_raw = run_mpm(
+        [mpm_bin, "call", "mpm_context", "--payload", wake_payload],
+        cwd=workspace, env=env, timeout=WAKE_TIMEOUT_SECS,
+    )
+    wake_d = find_json(wake_raw)
+    wake_success = isinstance(wake_d, dict) and wake_d.get("success") is True
+    content = wake_d.get("content") if wake_success else None
+    if not isinstance(content, str):
+        content = ""
+
+    content_missing: list[str] = []
+    if not wake_success:
+        wake_reason = "mpm call mpm_context read_wake_context failed or returned malformed output"
+    elif not content.strip():
+        wake_reason = "read_wake_context returned empty content"
+        content_missing.append("wake content")
+    else:
+        wake_reason = ""
+        if "**Orientation:**" not in content:
+            content_missing.append("orientation line")
+        if "**Active Directives (" not in content:
+            content_missing.append("active directive headlines")
+
+    if not wake_success or not content.strip() or content_missing:
+        details = wake_reason
+        if content_missing:
+            details = (details + "; " if details else "") + "missing: " + ", ".join(content_missing)
+        return fallback(details)
+
+    orientation_line = ""
+    for line in content.splitlines():
+        if line.startswith("**Orientation:**"):
+            orientation_line = line
+            break
+    orientation_match = None
+    if orientation_line:
+        orientation_match = re.fullmatch(
+            r"\*\*Orientation:\*\* (.+) → project (.+), address (.+) \((\d+) outstanding\)",
+            orientation_line,
+        )
+    wake_orientation_confirmed = bool(
+        orientation_match is not None
+        and orientation_match.group(1) == resolved_agent
+        and orientation_match.group(2) == resolved_project
+        and orientation_match.group(3) == resolved_address
+    )
+    if not wake_orientation_confirmed:
+        return fallback(
+            "wake content did not confirm the resolved orientation "
+            f"({resolved_agent} / {resolved_project} / {resolved_address}; "
+            f"orientation line: {orientation_line or 'missing'})"
+        )
+
+    raw_handoff_id = wake_d.get("handoff_id") if wake_success else None
+    handoff_id_malformed = raw_handoff_id not in (None, "") and not isinstance(raw_handoff_id, str)
+    handoff_id = raw_handoff_id.strip() if isinstance(raw_handoff_id, str) else ""
+    has_handoff_block = "**Previous Session Handoff**" in content
+    handoff_inconsistent = bool(
+        not handoff_id_malformed
+        and (
+            (has_handoff_block and not handoff_id)
+            or (handoff_id and not has_handoff_block)
+        )
+    )
+    if handoff_id_malformed:
+        return fallback("wake metadata carried a malformed handoff_id; unread handoff left intact")
+    if handoff_inconsistent:
+        return fallback(
+            "wake content and handoff metadata did not agree on the delivered handoff; "
+            "unread handoff left intact"
+        )
+
+    if handoff_id:
+        ack_payload = json.dumps({
+            "action": "read",
+            "params": {"handoff_id": handoff_id, "mark_read": True},
+        })
+        ack_raw = run_mpm(
+            [mpm_bin, "call", "mpm_handoff", "--payload", ack_payload],
+            cwd=workspace, env=env, timeout=ACK_TIMEOUT_SECS,
+        )
+        ack_d = find_json(ack_raw)
+        handoff = ack_d.get("handoff") if isinstance(ack_d, dict) else None
+        if (
+            not isinstance(ack_d, dict)
+            or ack_d.get("success") is not True
+            or not isinstance(handoff, dict)
+            or handoff.get("id") != handoff_id
+        ):
+            return fallback(
+                "validated wake handoff could not be acknowledged; unread handoff left intact"
+            )
+
+    return content
+
+
+def main() -> int:
+    payload = read_payload()
+    if payload is None:
+        emit_context(fallback("hook payload was not a valid JSON object"))
+        return 0
+    event = payload.get("hook_event_name")
+    if event not in (None, HOOK_EVENT):
+        emit_empty()
+        return 0
+    extra = payload.get("extra")
+    if not isinstance(extra, dict):
+        extra = {}
+    if extra.get("is_first_turn") is not True:
+        emit_empty()
+        return 0
+    try:
+        context = build_first_turn_context(payload, extra)
+    except Exception as exc:  # noqa: BLE001 — fail closed on every path
+        context = fallback(f"hook error: {type(exc).__name__}: {exc}")
+    emit_context(context)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

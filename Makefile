@@ -232,7 +232,7 @@ AGENT_ADAPTER_TEST_MIN_TS_TESTS := 15
 # Adapters whose Python suites are reachable via `unittest discover`.
 # Every directory with a tests/ package is listed explicitly; a new
 # adapter must be added here or it is silently skipped.
-AGENT_ADAPTERS := mpm-opencode mpm-claude-code
+AGENT_ADAPTERS := mpm-opencode mpm-claude-code mpm-hermes
 # Adapters that additionally ship a `node --test` suite.
 #
 # DECISION (Session A's adjudication on PR #126, 2026-10-27): the

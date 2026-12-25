@@ -23,6 +23,8 @@ The procedure is host-agnostic and applies to supported integrations including:
 
 ```text
 OpenCode
+Claude Code
+Hermes
 ```
 
 Hosts that MPM no longer supports are still worth checking by hand if

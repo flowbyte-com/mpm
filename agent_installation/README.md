@@ -1,10 +1,10 @@
 # `~/.mpm/agent_installation/` — Agent Integration Surfaces
 
 This directory holds the canonical agent-facing integration code for MPM.
-Each supported host gets one subdirectory here. **OpenCode and Claude Code
-are the supported hosts in this release** — `mpm-opencode/` and
-`mpm-claude-code/` are the adapter directories, and `lib/`, `scripts/` and
-`tests/` are host-independent.
+Each supported host gets one subdirectory here. **OpenCode, Claude Code and
+Hermes are the supported hosts in this release** — `mpm-opencode/`,
+`mpm-claude-code/` and `mpm-hermes/` are the adapter directories, and `lib/`,
+`scripts/` and `tests/` are host-independent.
 
 > **Invariant:** Any new integration code, scripts, manifests, skills,
 > extensions, plugins, adapters, or onboarding helpers for an MPM-aware
@@ -21,9 +21,9 @@ are the supported hosts in this release** — `mpm-opencode/` and
 **→ [`MPM_AGENT_INTEGRATION_SNIPPETS.md`](./MPM_AGENT_INTEGRATION_SNIPPETS.md)**
 
 The top of that file carries the copy/paste blocks for the supported
-hosts (OpenCode and Claude Code) — with the exact wording to paste into the
-host's persistent instruction file (`~/.config/opencode/AGENTS.md` or
-`~/.claude/CLAUDE.md`). The same content is what each host's installer
+hosts (OpenCode, Claude Code and Hermes) — with the exact wording to paste into the
+host's persistent instruction file (`~/.config/opencode/AGENTS.md`,
+`~/.claude/CLAUDE.md` or `~/.mpm/.hermes.md`). The same content is what each host's installer
 writes; the installer is a convenience, not a requirement.
 
 For installation, the rest of this README explains the architecture;
@@ -36,7 +36,7 @@ A bundle of per-agent installation assets:
 | Kind | Examples | Purpose |
 |---|---|---|
 | **Plugins / extensions** | `mpm-opencode/` | Native host extension code (TypeScript) |
-| **Behavioral-instruction installers** | `mpm-opencode/`, `mpm-claude-code/` | Snippet + installer that writes the MPM behavioral protocol into the host's persistent instruction file (`AGENTS.md`, `CLAUDE.md`) and (for Claude Code) the verified SessionStart hook |
+| **Behavioral-instruction installers** | `mpm-opencode/`, `mpm-claude-code/`, `mpm-hermes/` | Snippet + installer that writes the MPM behavioral protocol into the host's persistent instruction file (`AGENTS.md`, `CLAUDE.md`, `.hermes.md`) and (for Claude Code / Hermes) the verified first-turn wake hook |
 | **Host-independent libraries** | `lib/` | Code that belongs to no single host (the telemetry adapter) — retiring a host must not take it with it |
 | **Canonical protocol doc** | `mpm-agent-protocol.md` | Host-independent behavioral contract — the single source of truth that host adapters reference |
 
@@ -114,15 +114,17 @@ canonical source.
 
 ## Supported hosts
 
-**OpenCode and Claude Code are the supported agent hosts in this release.**
-The Pi, Hermes and OpenClaw adapters were retired on 2026-10-27; their
+**OpenCode, Claude Code and Hermes are the supported agent hosts in this release.**
+The Pi and OpenClaw adapters were retired on 2026-10-27; their
 directories are gone from the tree. The Claude Code adapter was restored on
 2026-12-24 with explicit identity/project binding, verified SessionStart wake
-delivery and fail-closed orientation handling.
+delivery and fail-closed orientation handling. The Hermes adapter was restored
+on 2026-12-25 with explicit identity/project binding, a verified `pre_llm_call`
+first-turn wake hook and fail-closed orientation handling.
 
 Retiring an adapter stops MPM from CONFIGURING that host. It does not
 touch an integration an operator already has: an existing
-`~/.pi/agent/AGENTS.md`, `~/.openclaw/workspace/SOUL.md` or `.hermes.md`
+`~/.pi/agent/AGENTS.md` or `~/.openclaw/workspace/SOUL.md`
 is left exactly as it is, and the diagnostic no longer reports it (a retired
 host is not MPM's business any more, and reporting it would tell the operator
 to repair an integration MPM no longer supports).
@@ -131,6 +133,7 @@ to repair an integration MPM no longer supports).
 |---|---|---|---|---|
 | **OpenCode** | **supported** | [`mpm-opencode/`](./mpm-opencode/) | OpenCode plugin (TypeScript, 17 typed tools + `mpm call` CLI fallback to the full MPM Registry) + AGENTS.md managed block | `<project>/AGENTS.md` or `~/.config/opencode/AGENTS.md` (managed-block convention) |
 | **Claude Code** | **supported** | [`mpm-claude-code/`](./mpm-claude-code/) | Canonical `mpm-mcp` stdio server + SessionStart hook verifying explicit orientation and first-turn wake + CLAUDE.md managed block | `~/.claude/CLAUDE.md` (user scope) or `<project>/CLAUDE.md` (project scope) |
+| **Hermes** | **supported** | [`mpm-hermes/`](./mpm-hermes/) | Canonical `mpm-mcp` stdio server + `pre_llm_call` hook verifying explicit orientation and first-turn wake + `.hermes.md` managed block | `~/.mpm/.hermes.md` (user scope) or `<project>/.hermes.md` (project scope) |
 
 > **The MPM substrate is host-independent.** The `mpm` CLI, `mpm call
 > <tool> --payload '<json>'`, and the `mpm-mcp` stdio server work from any
@@ -143,6 +146,7 @@ to repair an integration MPM no longer supports).
 |---|---|
 | `mpm-opencode/` | TypeScript plugin (`src/index.v2.ts`, 17 typed tools + `mpm call` fallback to full registry) + AGENTS.md behavioral-protocol installer (snippet + Python installer) + the **isolated reviewer agent** definition and its installer |
 | `mpm-claude-code/` | CLAUDE.md managed-block installer + SessionStart hook (explicit identity/project binding, verified wake, fail-closed orientation fallback) + MCP wiring via `mpm integration export-mcp --framework claude-code` |
+| `mpm-hermes/` | `.hermes.md` managed-block installer + `pre_llm_call` hook (explicit identity/project binding, verified first-turn wake, fail-closed orientation fallback) + MCP wiring via `mpm integration export-mcp --framework hermes` |
 | `lib/` | Host-independent libraries (the telemetry adapter) |
 | `scripts/` | Shared host-independent tooling: the renderer, the reconciler, the diagnostic, the managed-block convergence engine, the runtime-package staging library |
 | `tests/` | The cross-adapter contract suite (renderer parity, reconciliation, provenance, diagnostics) |
@@ -212,6 +216,7 @@ One-line entry points (full procedure in INSTALL.md):
 |---|---|
 | **OpenCode** (supported) | `cd mpm-opencode && ./install.sh` — builds the payload, registers the plugin in `~/.config/opencode/opencode.jsonc`, and refreshes the AGENTS.md managed block |
 | **Claude Code** (supported) | `cd mpm-claude-code && ./install.sh` — installs the CLAUDE.md managed block, SessionStart hook, and settings.json hook entry |
+| **Hermes** (supported) | `cd mpm-hermes && ./install.sh` — installs the `.hermes.md` managed block, `pre_llm_call` hook, and `config.yaml` hook entry |
 
 To remove the OpenCode MPM integration cleanly (without touching the
 MPM substrate):

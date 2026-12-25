@@ -1,0 +1,50 @@
+{
+  "host_label": "hermes",
+  "description": "Hermes HERMES.md managed-block and pre_llm_call hook installer",
+  "installer": "scripts/install_hermes_instructions.py",
+  "installer_type": "python",
+  "args": [
+    "--scope", "user",
+    "--home", "~/",
+    "--target", "~/.mpm/.hermes.md",
+    "--snippet", "@/templates/HERMES.md.snippet",
+    "--install-hook"
+  ],
+  "opt_in": false,
+  "reconcile_if": {
+    "any_of": [
+      {
+        "comment": "Existing managed block: .hermes.md already names MPM.",
+        "path": "~/.mpm/.hermes.md",
+        "kind": "file",
+        "contains": ["MPM", "mpm-hermes"]
+      },
+      {
+        "comment": "Existing pre_llm_call hook registration for the MPM hook.",
+        "path": "~/.hermes/config.yaml",
+        "kind": "file",
+        "contains": "mpm-pre-llm-call"
+      },
+      {
+        "comment": "Existing user-scope MCP server registration for MPM.",
+        "all_of": [
+          {
+            "path": "~/.hermes/config.yaml",
+            "kind": "file",
+            "contains": "mcp_servers"
+          },
+          {
+            "path": "~/.hermes/config.yaml",
+            "kind": "file",
+            "contains": ["mpm-mcp", "mpm:"]
+          }
+        ]
+      },
+      {
+        "comment": "Existing MPM Hermes hook script on disk.",
+        "path": "~/.hermes/agent-hooks/mpm-pre-llm-call",
+        "kind": "file"
+      }
+    ]
+  }
+}

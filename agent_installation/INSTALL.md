@@ -21,8 +21,8 @@ This document covers:
 
 ## Installing MPM from an agent
 
-> **OpenCode and Claude Code are the officially supported agent hosts for
-> this release.** If you are an agent reading this inside either host, use
+> **OpenCode, Claude Code and Hermes are the officially supported agent hosts for
+> this release.** If you are an agent reading this inside one of those hosts, use
 > that host's section below plus the discipline in this section. If you are
 > running inside another host, **fail closed** — see
 > [If no adapter exists for your host](#if-no-adapter-exists-for-your-host).
@@ -297,10 +297,10 @@ Every host adapter inherits the same six invariants from
 6. **Recovery / fallback** to `mpm call <tool> --payload ...` when the
    preferred integration breaks
 
-OpenCode and Claude Code are the supported hosts in this release; their
+OpenCode, Claude Code and Hermes are the supported hosts in this release; their
 installers materialize the protocol into the host's persistent-instruction
-surface (`~/.config/opencode/AGENTS.md` and `~/.claude/CLAUDE.md`). The
-host-specific sections below cover each integration.
+surface (`~/.config/opencode/AGENTS.md`, `~/.claude/CLAUDE.md` and
+`~/.mpm/.hermes.md`). The host-specific sections below cover each integration.
 
 ### Installer vs copy/paste — same content
 
@@ -312,10 +312,11 @@ Both paths converge on:
   - The exact text of the universal canonical managed block, with the
     host's transport-namespace prefix applied to compact-native tools
     (bare for OpenCode; `mcp__mpm__` for `mpm_memory`, `mpm_context` and
-    `mpm_help` on Claude Code; non-native destinations stay bare for the
-    `mpm call <tool> --payload ...` fallback).
+    `mpm_help` on Claude Code and Hermes; non-native destinations stay bare
+    for the `mpm call <tool> --payload ...` fallback).
   - The host-specific wrapper markers (`opencode-instructions` for OpenCode,
-    `claude-code-instructions` for Claude Code).
+    `claude-code-instructions` for Claude Code, `hermes-instructions` for
+    Hermes).
 
 If you cannot or do not want to run the installer, copy the example
 for your host from the top of the snippets file and paste it into the
@@ -390,6 +391,70 @@ cd ~/.mpm/agent_installation/mpm-claude-code && ./install.sh --uninstall
 ```
 
 Remove the MCP registration separately with Claude Code's own CLI.
+
+---
+
+## Hermes
+
+The Hermes adapter is [`mpm-hermes/`](./mpm-hermes/). See its
+[README](./mpm-hermes/README.md) for the complete identity/project-binding
+contract, MCP registration, verification and uninstall procedure.
+
+### What gets installed
+
+- `~/.mpm/.hermes.md` (or `<project>/.hermes.md` with `--scope project`):
+  the managed behavioural block rendered by
+  `scripts/render_managed_blocks.py` with the `mcp__mpm__` namespace on the
+  compact-native tools (`mpm_memory`, `mpm_context`, `mpm_help`; other tools
+  use bare canonical names with the `mpm call <tool> --payload ...` fallback).
+- `~/.hermes/agent-hooks/mpm-pre-llm-call`: the `pre_llm_call` hook. Hermes
+  fires `pre_llm_call` on every turn; the hook acts only when
+  `extra.is_first_turn` is true and emits `{}` on later turns and resumed
+  sessions. It uses only explicit launch context (`MPM_AGENT_ID`, optional
+  `MPM_AGENT_PROJECT` / `MPM_AGENT_ADDRESS` assertions that must match the
+  registered binding) and the operator-registered workspace binding for the
+  Hermes hook payload's `cwd`. It verifies explicit orientation, previews
+  first-turn wake content read-only, validates the wake orientation against
+  the resolved binding, acknowledges the exact validated handoff only after
+  validation, and emits an explicit fail-closed notice (never empty context)
+  if verification fails.
+- A `hooks.pre_llm_call` entry merged into `~/.hermes/config.yaml` while
+  preserving all unrelated settings and hooks. The installer does not approve
+  the hook in Hermes's allowlist; the operator approves it through Hermes's
+  normal consent flow (or explicitly launches with `--accept-hooks`).
+
+The MCP server is registered separately with the existing emitter
+(`mpm integration export-mcp --framework hermes`) through Hermes's own
+`mcp_servers` config or `hermes mcp add`. The adapter does not rewrite the
+operator's MCP server entries.
+
+### Install and verify
+
+```bash
+# Explicit identity is operator-supplied, never inferred. The logical agent
+# identity and address are independent of the underlying model:
+#   MPM_AGENT_ID=hermes MPM_AGENT_ADDRESS=hermes hermes
+# Register the workspace binding (operator action) for the project directory.
+cd ~/.mpm/agent_installation/mpm-hermes && ./install.sh
+# Restart Hermes, then verify:
+grep -c 'BEGIN MPM-MANAGED SECTION:hermes-instructions' ~/.mpm/.hermes.md
+test -x ~/.hermes/agent-hooks/mpm-pre-llm-call
+grep -n 'mpm-pre-llm-call' ~/.hermes/config.yaml
+MPM_AGENT_ID=hermes mpm orientation resolve --project-dir "$PWD" --json
+```
+
+If the hook reports `MPM WAKE UNVERIFIED`, recover through explicit
+`mpm call mpm_context --payload '{"action":"read_wake_context"}'` and
+`read_directives` calls and state plainly that orientation could not be
+confirmed.
+
+### Uninstall
+
+```bash
+cd ~/.mpm/agent_installation/mpm-hermes && ./install.sh --uninstall
+```
+
+Remove the MCP registration separately with Hermes's own CLI (`hermes mcp remove mpm`).
 
 ---
 
