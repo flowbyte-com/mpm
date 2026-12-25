@@ -368,6 +368,10 @@ class TestGatingJobsStillExist(unittest.TestCase):
                       "the race-core job no longer runs the internal/core race sweep")
         self.assertIn("-tags fts5", block,
                       "the race-core job must keep the FTS5 build tag")
+        self.assertIn("-timeout 30m", block,
+                      "the race-core job must keep the 30m timeout budget")
+        self.assertIn("timeout-minutes: 45", block,
+                      "the race-core job must keep an outer budget above 30m")
 
     def test_the_release_gate_job_is_a_fail_closed_aggregate(self):
         aggregate = _job_block(_workflow_text(), "release-gate")

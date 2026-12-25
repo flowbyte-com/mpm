@@ -609,6 +609,17 @@ gen-cli:
 # slow machine can extend it without editing the Makefile.
 CMD_TEST_TIMEOUT ?= 20m
 
+# The per-test-binary wall-clock budget for the nested internal/core race
+# sweep in `test-race`.
+#
+# internal/core is the other large pack under `-race`. A green CI run
+# measured 1093s (18m13s) for the full `./...` sweep, while a ~10-15%
+# slower runner hit the old 20m shared CMD_TEST_TIMEOUT at 1200s with no
+# failing test and ~124 tests still queued. 20m left ~107s of headroom;
+# 30m keeps the full sweep and still fails a genuine deadlock or hang.
+# Independent of CMD_TEST_TIMEOUT so cmd/... retains its 20m budget.
+CORE_RACE_TEST_TIMEOUT ?= 30m
+
 # THE test entry point. One command, correct from a fresh clone.
 #
 # Depends on `build`, and must keep depending on it.
@@ -1461,9 +1472,10 @@ release-gate: test-race test-release test-release-remote-bash
 # that unconditionally assume FTS5 is compiled in. Both flags are part of
 # the substrate's mandatory FTS5 integrity guarantee — see CLAUDE.md §3.
 #
-# The internal/core pack carries the project's own CMD_TEST_TIMEOUT
-# budget explicitly, because it is the largest pack in this target and
-# Go's DEFAULT 10-minute timeout is shorter than that budget. Without
+# The internal/core pack carries its own CORE_RACE_TEST_TIMEOUT budget
+# explicitly, because it is the other large pack in this target and Go's
+# DEFAULT 10-minute timeout is shorter than that budget (and 20m proved
+# too tight under CI runner variance — see CORE_RACE_TEST_TIMEOUT). Without
 # it, the pack dies on a loaded CI runner (which is ~1.5x slower than a
 # developer host) with "panic: test timed out after 10m0s" — a
 # timeout, not a test failure, and one that takes the whole pack's
@@ -1473,7 +1485,7 @@ test-race: build
 	CGO_CFLAGS=$(CGO_CFLAGS) CGO_LDFLAGS=$(CGO_LDFLAGS) $(GO) test -race -tags fts5 -timeout $(CMD_TEST_TIMEOUT) -v ./cmd/...
 	CGO_CFLAGS=$(CGO_CFLAGS) CGO_LDFLAGS=$(CGO_LDFLAGS) $(GO) test -race -tags fts5 -v ./internal/telemetry/...
 	CGO_CFLAGS=$(CGO_CFLAGS) CGO_LDFLAGS=$(CGO_LDFLAGS) $(GO) test -race -tags fts5 -v ./internal/buildinfo/...
-	cd internal/core && CGO_CFLAGS=$(CGO_CFLAGS) CGO_LDFLAGS=$(CGO_LDFLAGS) $(GO) test -race -tags fts5 -timeout $(CMD_TEST_TIMEOUT) -v ./...
+	cd internal/core && CGO_CFLAGS=$(CGO_CFLAGS) CGO_LDFLAGS=$(CGO_LDFLAGS) $(GO) test -race -tags fts5 -timeout $(CORE_RACE_TEST_TIMEOUT) -v ./...
 	CGO_CFLAGS=$(CGO_CFLAGS) CGO_LDFLAGS=$(CGO_LDFLAGS) $(GO) test -race -tags fts5 -v ./internal/scheduler/...
 	CGO_CFLAGS=$(CGO_CFLAGS) CGO_LDFLAGS=$(CGO_LDFLAGS) $(GO) test -race -tags fts5 -v ./internal/critic/...
 	$(MAKE) test-testenv-race
