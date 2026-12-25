@@ -402,6 +402,10 @@ jobs:
   race-core:
     name: Race (internal/core)
     runs-on: ubuntu-latest
+    # Outer job budget: above the 30m Go test timeout in the sweep step so a
+    # genuinely hung test is reported by `go test` (with its goroutine dump)
+    # rather than killed by the runner without a test log.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -415,7 +419,12 @@ jobs:
       # `test-race` leaf that `make release-gate` used to exercise, once,
       # in its own parallel job.
       - name: internal/core race sweep
-        run: cd internal/core && go test -race -tags fts5 -timeout 20m -count=1 -v ./...
+        # -timeout 30m: a green internal/core race sweep measured 1093s
+        # (18m13s) on one runner and timed out at 1200s on a ~10-15% slower
+        # runner with no failing test. The old 20m budget left ~107s of
+        # headroom; 30m gives ~11m while still failing a real hang. Keeps
+        # the full `./...` sweep — no package or test is skipped.
+        run: cd internal/core && go test -race -tags fts5 -timeout 30m -count=1 -v ./...
 
   race-tools:
     name: Nested tools race

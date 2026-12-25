@@ -103,8 +103,13 @@ class WorkflowFanOut(unittest.TestCase):
         self.assertIn("make test-bench", runs["scripts-bench"])
         self.assertIn("make test-continuity-controls", runs["scripts-bench"])
         self.assertIn("make test-tools-race", runs["race-tools"])
-        self.assertIn("cd internal/core && go test -race -tags fts5",
-                      runs["race-core"])
+        self.assertIn(
+            "cd internal/core && go test -race -tags fts5 -timeout 30m "
+            "-count=1 -v ./...",
+            runs["race-core"],
+        )
+        self.assertEqual(jobs["race-core"].get("timeout-minutes"), 45,
+                         "race-core needs an outer job budget above its 30m Go timeout")
         self.assertIn("-race", runs["race-root"])
         self.assertIn("coverage.out", runs["race-root"])
         self.assertTrue(has_exact_step_command(

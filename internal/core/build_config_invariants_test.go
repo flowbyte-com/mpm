@@ -87,6 +87,22 @@ func TestBuildConfig_MakefileHasRaceDetectorTarget(t *testing.T) {
 			"Makefile-level `$(CGO_CFLAGS)` variable; risk of drift if the "+
 			"FTS5 flag definition changes (got: %q)", recipe)
 	}
+
+	// The internal/core race sweep keeps its own 30m budget, separate from
+	// the 20m CMD_TEST_TIMEOUT for cmd/... . A green internal/core sweep
+	// measured 1093s while a slower runner hit 1200s with no failing test;
+	// pin both budgets so raising one cannot silently widen the other.
+	if !strings.Contains(recipe, "-timeout $(CORE_RACE_TEST_TIMEOUT)") {
+		t.Errorf("`test-race` internal/core sweep must use `-timeout $(CORE_RACE_TEST_TIMEOUT)` "+
+			"(got: %q)", recipe)
+	}
+	if !strings.Contains(text, "CORE_RACE_TEST_TIMEOUT ?= 30m") {
+		t.Errorf("Makefile must define `CORE_RACE_TEST_TIMEOUT ?= 30m` for the internal/core race sweep")
+	}
+	if !strings.Contains(recipe, "-timeout $(CMD_TEST_TIMEOUT) -v ./cmd/...") ||
+		!strings.Contains(text, "CMD_TEST_TIMEOUT ?= 20m") {
+		t.Errorf("cmd/... race sweep must keep its 20m `CMD_TEST_TIMEOUT` budget")
+	}
 }
 
 // TestBuildConfig_PrecommitUsesMakefileTestTarget pins the structural
@@ -1242,6 +1258,25 @@ func TestBuildConfig_CIWiringForIssue14(t *testing.T) {
 		if !strings.Contains(stripped, "-tags fts5") {
 			t.Errorf("CI `race-core` invocation is missing `-tags fts5`; "+
 				"it would compile the non-FTS5 driver path.\n\n"+
+				"  race-core body:\n%s", indentForMessage(body))
+		}
+		// The full sweep must keep its exact 30m Go timeout. The old 20m
+		// budget timed out on a slower runner with no failing test while
+		// a green run took 1093s; pin both the budget and the full `./...`
+		// reach so neither can silently regress.
+		const raceCoreCommand = "run: cd internal/core && go test -race -tags fts5 -timeout 30m -count=1 -v ./..."
+		if !strings.Contains(stripped, raceCoreCommand) {
+			t.Errorf("CI `race-core` job does not run the full internal/core race sweep "+
+				"with the 30m budget.\n"+
+				"  Expected exact command: %s\n\n"+
+				"  race-core body:\n%s", raceCoreCommand, indentForMessage(body))
+		}
+		// The outer GitHub Actions job budget must stay above the inner
+		// Go timeout so a real hang is reported by `go test` with its
+		// goroutine dump rather than killed by the runner without a log.
+		if !strings.Contains(stripped, "timeout-minutes: 45") {
+			t.Errorf("CI `race-core` job is missing its outer `timeout-minutes: 45` budget; "+
+				"it must sit above the 30m Go timeout.\n\n"+
 				"  race-core body:\n%s", indentForMessage(body))
 		}
 	})

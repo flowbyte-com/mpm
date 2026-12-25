@@ -138,9 +138,14 @@ registry/dispatcher drift is caught.
     `go test -tags fts5 -race ... ./...` sweep with a coverage profile.
     Required for merge.
   - `race-core` — `make build` then the `internal/core` module's
-    `go test -tags fts5 -race ... ./...` sweep. `internal/core` is a
-    separate Go module, so `race-root`'s root `./...` cannot reach it.
-    Required for merge.
+    `go test -tags fts5 -race -timeout 30m ... ./...` sweep, with a
+    45-minute outer job budget. `internal/core` is a separate Go module,
+    so `race-root`'s root `./...` cannot reach it. The 30m Go budget
+    keeps the full `./...` coverage; 20m was raised because a green sweep
+    measured 1093s while a ~10-15% slower runner timed out at 1200s with
+    no failing test. Local `make test-race` uses the same 30m budget
+    (`CORE_RACE_TEST_TIMEOUT`) and leaves `cmd/...` at 20m
+    (`CMD_TEST_TIMEOUT`). Required for merge.
   - `race-tools` — `make build` then `make test-tools-race` for the
     nested `internal/core/tools` module. Required for merge.
   - `scripts-bench` — `make build`, `make test-scripts` (the
