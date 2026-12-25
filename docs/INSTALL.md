@@ -264,8 +264,11 @@ source checkout, not bundle corruption and not a reason to weaken the
 staging manifest check. An installed release is different: it carries the
 compiled payload and the release-scoped host assets, but not `src/`,
 `package-lock.json` or `node_modules/`. Reconciling from an installed
-release leaves its bundled compiled payload untouched and does not attempt
-an npm build; the build-provenance sidecar is written only when a source
+release verifies every declared payload file against the release's
+`agent_installation/runtime_payloads.json` sha256 map before staging —
+a missing/unreadable manifest or any digest mismatch fails closed — then
+leaves its bundled compiled payload untouched and does not attempt an
+npm build; the build-provenance sidecar is written only when a source
 build runs.
 
 **A candidate is checked for construction; an installed release is checked

@@ -1851,9 +1851,22 @@ class OpenCodeStagedReleaseReconciliation(unittest.TestCase):
             dst = self.adapter / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
-        shutil.copy2(
-            repo_root / "scripts" / "runtime_payloads.json",
-            self.release / "agent_installation" / "runtime_payloads.json",
+        # The release carries a declaration whose digests must match the
+        # payload it actually shipped. The fixture compiles with the stub
+        # compiler, so its bytes differ from the committed source-build
+        # hashes: write the accurate declaration for THIS release.
+        record["sha256"] = {
+            rel: hashlib.sha256(
+                (self.adapter / rel).read_bytes()
+            ).hexdigest()
+            for rel in record["files"]
+        }
+        manifest_path = (
+            self.release / "agent_installation" / "runtime_payloads.json"
+        )
+        manifest_path.write_text(
+            json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
         )
 
         # The versioned-bundle stable paths.
@@ -1941,16 +1954,37 @@ class OpenCodeStagedReleaseReconciliation(unittest.TestCase):
         )
         self.assertIn(expected, cfg.read_text())
 
-    def test_a_staged_release_missing_its_payload_fails_closed(self):
-        (self.adapter / "dist" / "index.v2.js").unlink()
+    def _run_direct_install(self):
         env = os.environ.copy()
         env["HOME"] = str(self.home)
         env.pop("MPM_WORKSPACE", None)
         env["PATH"] = f"{self._fakebin}:{BOOTSTRAP_PATH}"
-        result = subprocess.run(
+        return subprocess.run(
             ["bash", str(self.adapter / "install.sh")],
             capture_output=True, text=True, timeout=120, env=env,
         )
+
+    def test_install_summary_does_not_report_provisioned_provenance_as_failure(self):
+        result = self._run_direct_install()
+        combined = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, combined)
+        self.assertNotIn(
+            "[FAIL] build provenance missing", combined,
+            "a supported provisioned release reported a misleading "
+            "build-provenance failure:\n" + combined,
+        )
+        self.assertIn(
+            "provisioned runtime package", combined,
+            "the install summary did not explain the provisioned shape",
+        )
+        self.assertFalse(
+            (self.adapter / "dist" / "mpm-build-provenance.json").exists(),
+            "install fabricated a provenance sidecar for a provisioned release",
+        )
+
+    def test_a_staged_release_missing_its_payload_fails_closed(self):
+        (self.adapter / "dist" / "index.v2.js").unlink()
+        result = self._run_direct_install()
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(
             "no compiled payload",
@@ -1960,6 +1994,77 @@ class OpenCodeStagedReleaseReconciliation(unittest.TestCase):
         self.assertFalse(
             self.npm_log.exists(),
             "a release missing its payload attempted an npm build",
+        )
+
+    def test_a_corrupt_payload_digest_mismatch_fails_closed(self):
+        payload = self.adapter / "dist" / "index.v2.js"
+        payload.write_text(
+            "// CORRUPTED PAYLOAD - not the declared build\n"
+            "export const x = 1;\n",
+            encoding="utf-8",
+        )
+        result = self._run_reconciler()
+        combined = result.stdout + result.stderr
+        self.assertNotEqual(
+            result.returncode, 0,
+            "reconciliation accepted a payload whose sha256 mismatched "
+            "the release manifest:\n" + combined,
+        )
+        self.assertFalse(
+            self.npm_log.exists(),
+            "a corrupt provisioned payload attempted an npm build",
+        )
+        self.assertFalse(
+            (self.home / ".config" / "opencode" / "opencode.jsonc").exists(),
+            "a corrupt payload was registered with OpenCode",
+        )
+        self.assertFalse(
+            (
+                self.home / ".config" / "opencode" / "agents"
+                / "mpm-reviewer.md"
+            ).exists(),
+            "a corrupt payload still installed the reviewer agent",
+        )
+        direct = self._run_direct_install()
+        direct_output = direct.stdout + direct.stderr
+        self.assertNotEqual(
+            direct.returncode, 0,
+            "install accepted a digest-mismatched payload:\n" + direct_output,
+        )
+        self.assertRegex(
+            direct_output, r"sha256|digest",
+            "the failure did not name the digest mismatch:\n" + direct_output,
+        )
+
+    def test_a_missing_payload_manifest_fails_closed(self):
+        (
+            self.release / "agent_installation" / "runtime_payloads.json"
+        ).unlink()
+        result = self._run_reconciler()
+        combined = result.stdout + result.stderr
+        self.assertNotEqual(
+            result.returncode, 0,
+            "reconciliation accepted a provisioned payload with no "
+            "manifest declaration:\n" + combined,
+        )
+        self.assertFalse(
+            self.npm_log.exists(),
+            "a package missing its manifest attempted an npm build",
+        )
+        self.assertFalse(
+            (self.home / ".config" / "opencode" / "opencode.jsonc").exists(),
+            "a payload without a manifest was registered with OpenCode",
+        )
+        direct = self._run_direct_install()
+        direct_output = direct.stdout + direct.stderr
+        self.assertNotEqual(
+            direct.returncode, 0,
+            "install accepted a payload without its manifest:\n"
+            + direct_output,
+        )
+        self.assertIn(
+            "runtime_payloads.json", direct_output,
+            "the failure did not name the missing manifest:\n" + direct_output,
         )
 
 

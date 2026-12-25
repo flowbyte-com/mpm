@@ -647,10 +647,13 @@ cat ~/.mpm/agent_installation/mpm-opencode/dist/mpm-build-provenance.json
 
 An installed runtime package (a versioned release bundle) carries the
 compiled payload without `src/`, `package-lock.json`, `node_modules/` or
-necessarily a provenance sidecar. Reconciliation from such a package
-leaves the bundled payload untouched and never fabricates a provenance
-record; a source checkout that has `src/` keeps the fail-closed rebuild
-rule (missing or mismatched provenance rebuilds).
+necessarily a provenance sidecar. Before staging or registration,
+reconciliation verifies every declared payload file against the release's
+`agent_installation/runtime_payloads.json` sha256 map; a missing or
+unreadable manifest, or any digest mismatch, fails closed. When valid,
+reconciliation leaves the bundled payload untouched and never fabricates
+a provenance record; a source checkout that has `src/` keeps the
+fail-closed rebuild rule (missing or mismatched provenance rebuilds).
 
 To confirm that the deployed payload was built from the deployed release:
 

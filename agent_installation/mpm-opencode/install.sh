@@ -404,6 +404,135 @@ adapter_has_source_tree() {
     return 1
 }
 
+# validate_provisioned_payload_manifest — verify a release-bundled
+# payload against the manifest that travelled with the release.
+#
+# A provisioned runtime package has no src/ tree and no build step: the
+# bytes in dist/* are the plugin OpenCode loads. The release carries
+# agent_installation/runtime_payloads.json declaring every payload file
+# and its sha256; without checking them, a corrupt or substituted
+# payload would be re-staged and registered as if it were the release.
+#
+# FAIL CLOSED. A missing or unreadable manifest, an unreadable or
+# missing sha256 declaration, a missing payload file or a digest
+# mismatch all stop installation before anything is staged or
+# registered.
+validate_provisioned_payload_manifest() {
+    local manifest="$SCRIPT_DIR/../runtime_payloads.json"
+    local adapter
+    adapter="$(basename "$SCRIPT_DIR")"
+    if [ ! -f "$manifest" ] || [ ! -r "$manifest" ]; then
+        err "provisioned payload manifest missing or unreadable at $manifest"
+        err "  the release bundle must declare payload digests; refusing to stage or register"
+        exit 3
+    fi
+    if ! command -v python3 >/dev/null 2>&1; then
+        err "python3 is required to verify the provisioned payload manifest at $manifest"
+        exit 3
+    fi
+    if ! python3 - "$manifest" "$SCRIPT_DIR" "$adapter" <<'PY'
+import hashlib
+import json
+import os
+import re
+import sys
+
+manifest_path, adapter_dir, adapter = sys.argv[1:4]
+
+
+def fail(message):
+    print(f"[mpm-opencode install] ERROR: {message}", file=sys.stderr)
+    sys.exit(1)
+
+
+try:
+    with open(manifest_path, encoding="utf-8") as fh:
+        manifest = json.load(fh)
+except Exception as exc:
+    fail(f"provisioned payload manifest at {manifest_path} cannot be read: {exc}")
+
+payloads = manifest.get("payloads") if isinstance(manifest, dict) else None
+record = None
+if isinstance(payloads, list):
+    for entry in payloads:
+        if isinstance(entry, dict) and entry.get("adapter") == adapter:
+            record = entry
+            break
+if record is None:
+    fail(
+        f"provisioned payload manifest at {manifest_path} declares no "
+        f"payload for adapter {adapter!r}"
+    )
+
+files = record.get("files")
+digests = record.get("sha256")
+if not isinstance(files, list) or not files:
+    fail(
+        f"provisioned payload manifest at {manifest_path} declares no "
+        f"files for adapter {adapter!r}"
+    )
+if not isinstance(digests, dict) or not digests:
+    fail(
+        f"provisioned payload manifest at {manifest_path} declares no "
+        f"sha256 map for adapter {adapter!r}; refusing to verify by "
+        "omission"
+    )
+
+digest_pattern = re.compile(r"^[0-9a-f]{64}$")
+errors = []
+seen = set()
+for rel in files:
+    if (
+        not isinstance(rel, str)
+        or not rel
+        or "\\" in rel
+        or "\x00" in rel
+        or os.path.isabs(rel)
+        or rel == ".."
+        or rel.startswith("../")
+        or os.path.normpath(rel) != rel
+    ):
+        errors.append(f"invalid payload file path {rel!r}")
+        continue
+    if rel in seen:
+        errors.append(f"payload file {rel} is declared more than once")
+        continue
+    seen.add(rel)
+    digest = digests.get(rel)
+    if not isinstance(digest, str) or not digest_pattern.fullmatch(digest):
+        errors.append(f"no valid sha256 declared for {rel}")
+        continue
+    path = os.path.join(adapter_dir, rel)
+    try:
+        hasher = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                hasher.update(chunk)
+    except OSError as exc:
+        errors.append(f"declared payload file {rel} cannot be read at {path}: {exc}")
+        continue
+    actual = hasher.hexdigest()
+    if actual != digest:
+        errors.append(
+            f"sha256 mismatch for {rel}: manifest declares {digest}, "
+            f"file has {actual}"
+        )
+
+extra = sorted(set(digests) - seen)
+if extra:
+    errors.append(f"manifest sha256 map names undeclared files: {', '.join(extra)}")
+
+if errors:
+    for message in errors:
+        print(f"[mpm-opencode install] ERROR: {message}", file=sys.stderr)
+    sys.exit(1)
+PY
+    then
+        err "provisioned runtime payload failed manifest verification; refusing to stage or register"
+        exit 3
+    fi
+}
+
 # build_dist — compile dist/ when the installer is running from a source
 # checkout; use the release-bundled payload as-is when it is running from
 # a provisioned runtime package.
@@ -424,13 +553,16 @@ build_dist() {
         newer="missing"
     elif ! adapter_has_source_tree; then
         # Provisioned runtime package: the release bundle ships the
-        # compiled payload and its integrity is bound by the bundle's
-        # own payload declaration (checked when the release is staged or
-        # promoted). There is no src/ or package-lock.json to rebuild
-        # from, and running npm ci here fails on a missing lockfile.
-        # Leave the payload untouched and do not invent a provenance
-        # sidecar: provenance is recorded only when a build happens.
-        log "dist/ payload present in the provisioned runtime package (no source tree to rebuild); leaving payload untouched"
+        # compiled payload and its integrity is declared by the
+        # bundle's agent_installation/runtime_payloads.json. Verify
+        # every declared payload file BEFORE staging/registration so a
+        # corrupt or substituted payload fails closed. There is no src/
+        # or package-lock.json to rebuild from, and running npm ci here
+        # fails on a missing lockfile. Leave the payload untouched and
+        # do not invent a provenance sidecar: provenance is recorded
+        # only when a build happens.
+        validate_provisioned_payload_manifest
+        log "dist/ payload present in the provisioned runtime package (manifest digests verified; no source tree to rebuild); leaving payload untouched"
         return 0
     else
         local f
@@ -912,9 +1044,13 @@ case "$MODE" in
             log "  [FAIL] $OPENCODE_CONFIG does not register the package directory"
             log "         (a historical file-path registration also fails this check)"
         fi
+        summary_source_tree=0
+        adapter_has_source_tree && summary_source_tree=1
         if [ -f "$CANONICAL_ADAPTER_DIR/$PROVENANCE_FILE" ]; then
             log "  [ok]   build provenance recorded for the deployed payload"
             log "         $(cat "$CANONICAL_ADAPTER_DIR/$PROVENANCE_FILE" | tr -d '\n' | sed 's/  */ /g')"
+        elif [ "$summary_source_tree" -eq 0 ]; then
+            log "  [ok]   provisioned runtime package (release-bundled payload; no source-tree build-provenance sidecar expected)"
         else
             log "  [FAIL] build provenance missing at $CANONICAL_ADAPTER_DIR/$PROVENANCE_FILE"
         fi
