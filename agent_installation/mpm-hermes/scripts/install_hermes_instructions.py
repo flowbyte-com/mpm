@@ -5,11 +5,17 @@ behavioural block, pre_llm_call hook and hook registration idempotently.
 
 Usage:
     python3 install_hermes_instructions.py \
-        --scope user \
+        --scope project \
         --home "$HOME" \
-        --target "$HOME/.mpm/.hermes.md" \
+        --target "$PWD/.hermes.md" \
         --snippet /path/to/HERMES.md.snippet \
         --install-hook
+
+    # MPM workspace scope (~/.mpm/.hermes.md) is the --scope user form.
+    # Hermes has no global user-level .hermes.md: it discovers .hermes.md
+    # from the session cwd up to the git root. The user-scope target is
+    # therefore loaded only by Hermes sessions whose cwd is inside the
+    # ~/.mpm checkout. Project scope is the general cross-project install.
 
 Behaviour:
   * The managed section is byte-equal to the canonical renderer output
@@ -24,10 +30,13 @@ Behaviour:
   * With `--install-hook` the pre_llm_call hook is materialized under
     `<hermes-root>/agent-hooks/mpm-pre-llm-call` (mode 0755, read back
     verified) and merged into `<hermes-root>/config.yaml` while preserving
-    unrelated settings and hooks. The YAML edit is deliberately narrow:
-    only the `hooks.pre_llm_call` list is touched, comments and formatting
-    elsewhere are preserved byte-for-byte, and any shape it cannot parse
-    safely fails closed before a write.
+    unrelated settings and hooks. The hermes root is `--hermes-home`,
+    else `$HERMES_HOME`, else `<home>/.hermes`. The YAML edit is
+    deliberately narrow: only the `hooks.pre_llm_call` list is touched,
+    comments and formatting elsewhere are preserved byte-for-byte, and
+    any shape it cannot parse safely (including top-level flow-style
+    documents such as `{}` and quoted top-level `hooks` keys) fails
+    closed before a write.
 
 This script does NOT touch live state outside the paths passed to it.
 """
@@ -100,7 +109,7 @@ markers is preserved.
 To uninstall: re-run install.sh with --uninstall.
 -->"""
 
-HOOK_TIMEOUT_SECS = 25
+HOOK_TIMEOUT_SECS = 45
 HOOK_FILENAME = "mpm-pre-llm-call"
 
 
@@ -175,6 +184,9 @@ def write_bytes_atomic(path: Path, data: bytes, mode: int) -> None:
 def _hermes_root(home: str | None, hermes_home: str | None) -> Path:
     if hermes_home:
         return Path(hermes_home).expanduser()
+    env_home = os.environ.get("HERMES_HOME", "")
+    if env_home:
+        return Path(env_home).expanduser()
     if not home:
         raise ValueError("--home is required with --install-hook")
     return Path(home).expanduser() / ".hermes"
@@ -265,8 +277,57 @@ def _strip_inline_comment(raw: str) -> str:
     return value.strip()
 
 
+_QUOTED_TOP_KEY_RE = re.compile(
+    r'^(?:"((?:[^"\\]|\\.)*)"|\'((?:[^\']|\'\')*)\')\s*:(.*)$'
+)
+
+
+def _validate_top_level_shape(lines: list[str]) -> None:
+    """Fail closed on YAML shapes this narrow block editor cannot edit safely.
+
+    The editor rewrites a block-style top-level mapping preserving every
+    other line. A top-level flow document (``{}`` / ``{model: x}``), a
+    top-level sequence, or a quoted top-level ``hooks`` key would be
+    silently corrupted or duplicated by appending a block ``hooks:`` key,
+    so those shapes are refused before any write.
+    """
+    seen_content = False
+    for line in lines:
+        if _is_blank_or_comment(line):
+            continue
+        content = _content(line)
+        stripped = content.strip()
+        if not seen_content and stripped in ("---", "..."):
+            continue
+        if not seen_content:
+            seen_content = True
+            if stripped.startswith(("{", "[")):
+                raise ValueError(
+                    "config.yaml is a top-level flow-style document; refusing to edit it"
+                )
+            if stripped.startswith(("-", "?")):
+                raise ValueError(
+                    "config.yaml is not a top-level block mapping; refusing to edit it"
+                )
+        if content[0].isspace():
+            continue
+        quoted = _QUOTED_TOP_KEY_RE.match(content)
+        if quoted:
+            key = quoted.group(1) if quoted.group(1) is not None else quoted.group(2)
+            if key == "hooks":
+                raise ValueError(
+                    "config.yaml has a quoted top-level 'hooks' key; refusing to edit it"
+                )
+            continue
+        if content.lstrip().startswith(("{", "[", "?", ":")):
+            raise ValueError(
+                "config.yaml has an unsupported top-level YAML shape; refusing to edit it"
+            )
+
+
 def _find_hooks_block(lines: list[str]) -> tuple[int, int] | None:
     """Return (hooks_line_index, block_end_index) or None."""
+    _validate_top_level_shape(lines)
     hooks_idx = None
     for i, line in enumerate(lines):
         if _is_top_level(line) and _HOOKS_KEY_RE.match(_content(line)):

@@ -13,9 +13,11 @@ inside temporary directories.
 
 from __future__ import annotations
 
+import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -23,6 +25,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ADAPTER = Path(__file__).resolve().parent.parent
 AGENT_INSTALLATION = ADAPTER.parent
@@ -202,6 +205,31 @@ class InstallerBlockTests(unittest.TestCase):
         self.assertNotIn(OUTER_BEGIN, text)
         self.assertNotIn(OUTER_END, text)
 
+    def test_project_scope_target_is_written_where_hermes_loads_it(self):
+        project = self.tmp / "project"
+        project.mkdir()
+        target = project / ".hermes.md"
+        proc = install("project", self.home, target, install_hook=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(target.is_file(), "project-scope .hermes.md was not written")
+        text = target.read_text(encoding="utf-8")
+        self.assertIn(OUTER_BEGIN, text)
+        self.assertIn("mcp__mpm__mpm_context", text)
+        self.assertFalse(
+            (self.home / ".mpm" / ".hermes.md").exists(),
+            "project scope must not write the MPM-workspace block",
+        )
+
+    def test_docs_stop_describing_mpm_target_as_global_user_scope(self):
+        readme = (ADAPTER / "README.md").read_text(encoding="utf-8")
+        self.assertIn("no global user-level `.hermes.md`", readme)
+        self.assertIn("MPM workspace scope", readme)
+        self.assertIn("not a general user-scope block", readme)
+        self.assertIn("--scope project", readme)
+        wrapper = (ADAPTER / "install.sh").read_text(encoding="utf-8")
+        self.assertIn("no global user-level .hermes.md", wrapper)
+        self.assertIn("MPM workspace scope", wrapper)
+
 
 class InstallerHookTests(unittest.TestCase):
     def setUp(self):
@@ -242,7 +270,7 @@ class InstallerHookTests(unittest.TestCase):
         self.assertIn("/usr/bin/end-hook", text)
         self.assertEqual(text.count(os.path.abspath(self.installed_hook)), 1)
         self.assertIn(f"- command: {os.path.abspath(self.installed_hook)}", text)
-        self.assertIn("timeout: 25", text)
+        self.assertIn("timeout: 45", text)
 
         before = self.config.read_bytes()
         second = install("user", self.home, self.target, install_hook=True)
@@ -269,6 +297,79 @@ class InstallerHookTests(unittest.TestCase):
                          "unsupported config must fail before the hook script is written")
         self.assertFalse(self.target.exists(),
                          "unsupported config must fail before .hermes.md is written")
+
+    def test_flow_and_quoted_top_level_shapes_fail_closed(self):
+        cases = {
+            "empty flow document": "{}\n",
+            "flow mapping": "{model: x}\n",
+            "quoted hooks key": '"hooks": {}\n',
+            "single-quoted hooks key": "'hooks': {}\n",
+            "doc marker plus flow mapping": "---\n{model: x}\n",
+            "top-level sequence": "- a\n",
+        }
+        for label, text in cases.items():
+            with self.subTest(shape=label):
+                self.config.parent.mkdir(parents=True, exist_ok=True)
+                self.config.write_text(text, encoding="utf-8")
+                if self.target.exists():
+                    self.target.unlink()
+                if self.installed_hook.exists():
+                    self.installed_hook.unlink()
+                proc = install("user", self.home, self.target, install_hook=True)
+                self.assertEqual(
+                    proc.returncode, 2,
+                    f"{label}: must fail closed; stdout={proc.stdout} stderr={proc.stderr}",
+                )
+                self.assertEqual(self.config.read_text(encoding="utf-8"), text)
+                self.assertFalse(self.installed_hook.exists(),
+                                 f"{label}: must fail before hook script write")
+                self.assertFalse(self.target.exists(),
+                                 f"{label}: must fail before block write")
+
+    def test_empty_flow_hooks_mapping_and_inline_empty_list_are_upgraded_safely(self):
+        for label, seed in (
+            ("hooks: {}", "hooks: {}\nmodel: x\n"),
+            ("pre_llm_call: []", "model: x\nhooks:\n  pre_llm_call: []\n"),
+        ):
+            with self.subTest(shape=label):
+                self.config.parent.mkdir(parents=True, exist_ok=True)
+                self.config.write_text(seed, encoding="utf-8")
+                if self.target.exists():
+                    self.target.unlink()
+                if self.installed_hook.exists():
+                    self.installed_hook.unlink()
+                proc = install("user", self.home, self.target, install_hook=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                text = self.config.read_text(encoding="utf-8")
+                self.assertIn("model: x", text)
+                self.assertIn("pre_llm_call:", text)
+                self.assertIn(os.path.abspath(self.installed_hook), text)
+                self.assertNotIn("hooks: {}", text)
+                self.assertNotIn("pre_llm_call: []", text)
+
+    def test_hermes_home_env_is_honored_by_direct_installer(self):
+        custom = self.tmp / "custom-hermes"
+        proc = install(
+            "user", self.home, self.target, install_hook=True,
+            extra_env={"HERMES_HOME": str(custom)},
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue((custom / "agent-hooks" / "mpm-pre-llm-call").is_file())
+        self.assertTrue((custom / "config.yaml").is_file())
+        self.assertFalse((self.home / ".hermes").exists(),
+                         "HERMES_HOME must win over <home>/.hermes")
+
+    def test_explicit_hermes_home_argument_wins_over_env(self):
+        explicit = self.tmp / "explicit-hermes"
+        env_home = self.tmp / "env-hermes"
+        proc = install(
+            "user", self.home, self.target, install_hook=True,
+            hermes_home=explicit,
+            extra_env={"HERMES_HOME": str(env_home)},
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue((explicit / "config.yaml").is_file())
+        self.assertFalse(env_home.exists())
 
     def test_hook_uninstall_removes_only_our_hook_and_preserves_other_hooks(self):
         self.config.parent.mkdir(parents=True)
@@ -668,6 +769,30 @@ class HookTests(unittest.TestCase):
         self.assertEqual(len(entries), 3, f"unexpected calls: {entries}")
         self.assertEqual(entries[-1]["argv"][:2], ["call", "mpm_handoff"])
 
+    def test_nonzero_ack_exit_with_success_json_fails_closed(self):
+        out, entries = self.run_hook(
+            extra_env={
+                "MPM_AGENT_ID": "hermes",
+                "FAKE_ACK_EXIT": "1",
+            },
+        )
+        self.assertIn("MPM WAKE UNVERIFIED", out.get("context", ""))
+        self.assertNotIn("Continue the work.", out.get("context", ""))
+        self.assertEqual(len(entries), 3, f"unexpected calls: {entries}")
+        self.assertEqual(entries[-1]["argv"][:2], ["call", "mpm_handoff"])
+
+    def test_nonzero_wake_exit_with_success_json_fails_closed(self):
+        out, entries = self.run_hook(
+            extra_env={
+                "MPM_AGENT_ID": "hermes",
+                "FAKE_WAKE_EXIT": "1",
+            },
+        )
+        self.assertIn("MPM WAKE UNVERIFIED", out.get("context", ""))
+        self.assertNotIn("Continue the work.", out.get("context", ""))
+        self.assertEqual(len(entries), 2, f"unexpected calls: {entries}")
+        self.assertFalse(any(e["argv"][:2] == ["call", "mpm_handoff"] for e in entries))
+
     def test_wake_failure_or_malformed_output_emits_explicit_fallback(self):
         for label, kwargs in (
             ("malformed", {"wake_raw": "this is not json"}),
@@ -717,6 +842,62 @@ class HookTests(unittest.TestCase):
         self.assertEqual(orient["argv"][:2], ["orientation", "resolve"])
         self.assertIn("--agent", orient["argv"])
         self.assertEqual(orient["argv"][orient["argv"].index("--agent") + 1], "")
+
+
+class BudgetAndDeadlineTests(unittest.TestCase):
+    def test_subprocess_budgets_fit_inside_installed_hook_timeout(self):
+        hook_text = HOOK.read_text(encoding="utf-8")
+        installer_text = INSTALLER.read_text(encoding="utf-8")
+        values: dict[str, int] = {}
+        for name in ("ORIENT_TIMEOUT_SECS", "WAKE_TIMEOUT_SECS",
+                     "ACK_TIMEOUT_SECS", "TOTAL_BUDGET_SECS"):
+            m = re.search(rf"^{name}\s*=\s*(\d+)", hook_text, re.MULTILINE)
+            self.assertIsNotNone(m, f"{name} not found in hook source")
+            values[name] = int(m.group(1))
+        m = re.search(r"^HOOK_TIMEOUT_SECS\s*=\s*(\d+)", installer_text, re.MULTILINE)
+        self.assertIsNotNone(m, "HOOK_TIMEOUT_SECS not found in installer source")
+        external = int(m.group(1))
+        self.assertEqual(external, 45)
+        self.assertGreater(values["TOTAL_BUDGET_SECS"], 0)
+        self.assertLessEqual(
+            values["ORIENT_TIMEOUT_SECS"] + values["WAKE_TIMEOUT_SECS"]
+            + values["ACK_TIMEOUT_SECS"],
+            values["TOTAL_BUDGET_SECS"],
+        )
+        self.assertLess(values["TOTAL_BUDGET_SECS"], external,
+                        "global deadline must leave margin before Hermes kills the hook")
+
+    def test_exhausted_global_deadline_emits_fail_closed_notice(self):
+        loader = importlib.machinery.SourceFileLoader("mpm_hook_budget_test", str(HOOK))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        self.assertIsNotNone(spec)
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+
+        tmp = Path(tempfile.mkdtemp(prefix="mpm-hermes-budget-"))
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        workspace = tmp / "workspace"
+        workspace.mkdir()
+        fake = tmp / "fake-mpm"
+        fake.write_text(FAKE_MPM, encoding="utf-8")
+        fake.chmod(0o755)
+        payload = make_payload(cwd=str(tmp))
+        extra = payload["extra"]
+        with mock.patch.dict(os.environ, {
+            "HOME": str(tmp),
+            "MPM_WORKSPACE": str(workspace),
+            "MPM_BIN": str(fake),
+            "MPM_AGENT_ID": "hermes",
+        }, clear=True):
+            original = module.TOTAL_BUDGET_SECS
+            module.TOTAL_BUDGET_SECS = 0
+            try:
+                context = module.build_first_turn_context(payload, extra)
+            finally:
+                module.TOTAL_BUDGET_SECS = original
+        self.assertIn("MPM WAKE UNVERIFIED", context)
+        self.assertIn("orientation_unavailable", context)
+        self.assertNotIn("Continue the work.", context)
 
 
 MUTATING_MPM_WRAPPER = r'''#!/usr/bin/env python3
@@ -1004,13 +1185,15 @@ class ReconcileIntegrationTests(unittest.TestCase):
         self.home.mkdir()
         self.reconcile = AGENT_INSTALLATION / "scripts" / "reconcile_managed_blocks.py"
 
-    def _run(self, *extra):
+    def _run(self, *extra, extra_env=None):
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "HOME": str(self.home),
             "MPM_WORKSPACE": str(self.tmp / "workspace"),
         }
         env.pop("HERMES_HOME", None)
+        if extra_env:
+            env.update(extra_env)
         return subprocess.run(
             [sys.executable, str(self.reconcile), "--home", str(self.home),
              "--only", "mpm-hermes", *extra],
@@ -1058,6 +1241,27 @@ class ReconcileIntegrationTests(unittest.TestCase):
         cfg = (self.home / ".hermes" / "config.yaml").read_text(encoding="utf-8")
         self.assertIn("pre_llm_call:", cfg)
         self.assertIn(os.path.abspath(hook), cfg)
+
+    def test_custom_hermes_home_is_honored_by_reconcile(self):
+        target = self.home / ".mpm" / ".hermes.md"
+        target.parent.mkdir(parents=True)
+        target.write_text(
+            f"{OUTER_BEGIN}\n"
+            "<!-- BEGIN MPM MANAGED BLOCK -->\nSTALE\n<!-- END MPM MANAGED BLOCK -->\n"
+            f"{OUTER_END}\n",
+            encoding="utf-8",
+        )
+        custom = self.tmp / "custom-hermes"
+        proc = self._run(extra_env={"HERMES_HOME": str(custom)})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        hook = custom / "agent-hooks" / "mpm-pre-llm-call"
+        self.assertTrue(hook.is_file(), "reconcile did not honor HERMES_HOME")
+        cfg = (custom / "config.yaml").read_text(encoding="utf-8")
+        self.assertIn(os.path.abspath(hook), cfg)
+        self.assertFalse(
+            (self.home / ".hermes").exists(),
+            "custom HERMES_HOME reconcile must not write <home>/.hermes",
+        )
 
 
 class StagedRuntimeReconciliationTests(unittest.TestCase):

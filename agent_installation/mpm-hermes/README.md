@@ -1,9 +1,35 @@
 # mpm-hermes
 
-Hermes ↔ MPM integration: the persistent behavioural managed block in
-`~/.mpm/.hermes.md` (or `<project>/.hermes.md`) plus a `pre_llm_call` hook
-that verifies and injects first-turn wake context. MCP transport is the
-canonical `mpm-mcp` stdio server, registered by the operator (see below).
+Hermes ↔ MPM integration: a managed behavioural block in a `.hermes.md`
+file Hermes actually discovers, plus a `pre_llm_call` hook that verifies and
+injects first-turn wake context. MCP transport is the canonical `mpm-mcp`
+stdio server, registered by the operator (see below).
+
+## Where the managed block loads
+
+Hermes discovers `.hermes.md` / `HERMES.md` by walking from the session cwd
+up to the git root; it has **no global user-level `.hermes.md`**. A file at
+`~/.hermes/AGENTS.md` or `~/.mpm/.hermes.md` is not loaded for arbitrary
+projects, and `SOUL.md` is identity-only (do not put MPM instructions there).
+
+- **Project scope (recommended for any project).** Install into the project
+  root (or any directory on the path from the session cwd to its git root):
+
+  ```bash
+  cd ~/.mpm/agent_installation/mpm-hermes
+  ./install.sh --scope project --target /path/to/project/.hermes.md
+  # or from inside the project: ./install.sh --scope project
+  ```
+
+  Hermes sessions launched in that project or any subdirectory below it load
+  the block. Install once per project.
+
+- **MPM workspace scope (`--scope user`, the default).** Writes
+  `~/.mpm/.hermes.md`. This is **not a general user-scope block**: it is
+  loaded only by Hermes sessions whose cwd is inside the `~/.mpm` checkout
+  (its git root). Reconciliation manages this target plus the profile-global
+  hook/config; project-scope blocks are installed and refreshed per project
+  by running the installer with `--scope project`.
 
 ## What this adapter enforces
 
@@ -39,7 +65,12 @@ canonical `mpm-mcp` stdio server, registered by the operator (see below).
    **MPM WAKE UNVERIFIED — fail closed** notice (never an empty context). The
    notice tells the agent to recover through explicit `read_wake_context` and
    `read_directives` calls and to state plainly that orientation could not be
-   confirmed. It never fabricates identity, project or authority.
+   confirmed. It never fabricates identity, project or authority. Subprocess
+   budgets are 10s orientation + 15s wake + 8s acknowledgement under a 38s
+   global deadline, inside the 45s Hermes hook timeout, so a slow stage still
+   emits the notice before Hermes kills the hook. Non-zero exit codes on the
+   wake/acknowledgement paths are failures; a non-zero ack exit cannot be
+   accepted on the strength of success-shaped stdout JSON.
 5. **Session continuity and handoff contract.** The hook carries Hermes's
    native `session_id` as `MPM_PROVENANCE_FRAMEWORK_SESSION_ID` and the
    payload's `extra.model` as `MPM_PROVENANCE_MODEL`; it never populates
@@ -77,12 +108,25 @@ canonical `mpm-mcp` stdio server, registered by the operator (see below).
 
   ```bash
   mpm integration export-mcp --framework hermes
+  # optional explicit project assertion when the agent has several live
+  # projects or no current orientation:
+  MPM_AGENT_PROJECT=cpj-… mpm integration export-mcp --framework hermes
   ```
 
-  The emitted `mcp_servers.mpm` entry belongs in `~/.hermes/config.yaml`
-  (Hermes's `mcp_servers` map) or can be added with Hermes's own CLI
-  (`hermes mcp add mpm --command … --env …`). Hermes discovers the MPM tools
-  through its native MCP client.
+  The emitted `mcp_servers.mpm.env` explicitly carries `MPM_WORKSPACE`,
+  `MPM_PROVENANCE_FRAMEWORK=hermes`, `MPM_AGENT_ID=hermes` and
+  `MPM_AGENT_ADDRESS=hermes` (plus `MPM_AGENT_PROJECT` when set in the
+  emitter's environment). Hermes filters stdio MCP child environments to a
+  safe-key whitelist plus `mcp_servers.<name>.env`, so launch-shell identity
+  variables do **not** reach `mpm-mcp` unless they are in that `env` map.
+  Edit the identity/address values if you use a different logical agent.
+  Place the entry in `~/.hermes/config.yaml` (Hermes's `mcp_servers` map) or
+  add it with Hermes's own CLI (`hermes mcp add mpm --command … --env …`).
+  Hermes discovers the MPM tools through its native MCP client.
+
+  The installer and reconciler honor `HERMES_HOME` (an explicit
+  `--hermes-home` argument wins) so a custom profile receives the hook and
+  `config.yaml` entry rather than `~/.hermes`.
 
 ## Install
 
@@ -94,22 +138,26 @@ example:
 MPM_AGENT_ID=hermes MPM_AGENT_ADDRESS=hermes hermes
 ```
 
-Then install the behavioural block and hook:
+Then install the behavioural block and hook. Use project scope for any
+project you work in (repeat per project); `--scope user` is the MPM workspace
+(`~/.mpm`) scope only:
 
 ```bash
 cd ~/.mpm/agent_installation/mpm-hermes
-./install.sh                 # user scope: ~/.mpm/.hermes.md + hook + config.yaml entry
-# or project scope:
-./install.sh --scope project --target ./.hermes.md
+# recommended: install into the project Hermes works in
+./install.sh --scope project --target /path/to/project/.hermes.md
+# MPM workspace only (~/.mpm/.hermes.md; not loaded in other projects)
+./install.sh
 ```
 
 The installer is idempotent, backs up files before modifying them, preserves
 everything outside its managed markers and all unrelated settings/hooks,
 refreshes legacy Hermes blocks, and fails closed on malformed markers or an
-unreadable/unsupported `config.yaml` (exit 2, no write). It does not approve
-the hook in Hermes's allowlist: on the first session Hermes prompts for
-consent, or the operator explicitly launches with `--accept-hooks` /
-`HERMES_ACCEPT_HOOKS=1` / `hooks_auto_accept: true`.
+unreadable/unsupported `config.yaml` (exit 2, no write), including top-level
+flow-style YAML and quoted top-level keys. It does not approve the hook in
+Hermes's allowlist: on the first session Hermes prompts for consent, or the
+operator explicitly launches with `--accept-hooks` / `HERMES_ACCEPT_HOOKS=1` /
+`hooks_auto_accept: true`.
 
 Restart Hermes after installing or changing the hook or MCP registration. On
 the next first turn, the hook resolves the explicit orientation and injects
@@ -119,13 +167,15 @@ wake, the fail-closed notice names the exact recovery commands.
 ## Verify
 
 ```bash
-# Managed block is current and carries the Hermes namespace prefix:
-grep -c 'BEGIN MPM-MANAGED SECTION:hermes-instructions' ~/.mpm/.hermes.md
-grep -c 'mcp__mpm__mpm_context' ~/.mpm/.hermes.md
+# Managed block is current and carries the Hermes namespace prefix.
+# Use the project target you installed into; ~/.mpm/.hermes.md is the
+# MPM-workspace scope example and is NOT loaded in other projects:
+grep -c 'BEGIN MPM-MANAGED SECTION:hermes-instructions' /path/to/project/.hermes.md
+grep -c 'mcp__mpm__mpm_context' /path/to/project/.hermes.md
 
-# Hook is executable and registered:
-test -x ~/.hermes/agent-hooks/mpm-pre-llm-call
-grep -n 'mpm-pre-llm-call' ~/.hermes/config.yaml
+# Hook is executable and registered (HERMES_HOME defaults to ~/.hermes):
+test -x "${HERMES_HOME:-$HOME/.hermes}/agent-hooks/mpm-pre-llm-call"
+grep -n 'mpm-pre-llm-call' "${HERMES_HOME:-$HOME/.hermes}/config.yaml"
 
 # Hermes sees the hook and its JSON output:
 hermes hooks list
@@ -148,12 +198,16 @@ confirmed.
 
 ```bash
 cd ~/.mpm/agent_installation/mpm-hermes
+# project scope (repeat with each project target you installed):
+./install.sh --scope project --target /path/to/project/.hermes.md --uninstall
+# MPM workspace scope + global hook/config entry:
 ./install.sh --uninstall
 ```
 
-This removes the managed section, the hook entry in `config.yaml` (leaving
-other hooks/settings intact) and the hook script, preserving backups. Remove
-the MCP registration separately with Hermes's own CLI (`hermes mcp remove mpm`).
+This removes the managed section, the hook entry in
+`${HERMES_HOME:-$HOME/.hermes}/config.yaml` (leaving other hooks/settings
+intact) and the hook script, preserving backups. Remove the MCP registration
+separately with Hermes's own CLI (`hermes mcp remove mpm`).
 
 ## Files
 

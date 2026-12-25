@@ -23,7 +23,8 @@ Hermes are the supported hosts in this release** — `mpm-opencode/`,
 The top of that file carries the copy/paste blocks for the supported
 hosts (OpenCode, Claude Code and Hermes) — with the exact wording to paste into the
 host's persistent instruction file (`~/.config/opencode/AGENTS.md`,
-`~/.claude/CLAUDE.md` or `~/.mpm/.hermes.md`). The same content is what each host's installer
+`~/.claude/CLAUDE.md` or a project's `.hermes.md`; `~/.mpm/.hermes.md` is
+loaded only inside the MPM checkout). The same content is what each host's installer
 writes; the installer is a convenience, not a requirement.
 
 For installation, the rest of this README explains the architecture;
@@ -133,7 +134,7 @@ to repair an integration MPM no longer supports).
 |---|---|---|---|---|
 | **OpenCode** | **supported** | [`mpm-opencode/`](./mpm-opencode/) | OpenCode plugin (TypeScript, 17 typed tools + `mpm call` CLI fallback to the full MPM Registry) + AGENTS.md managed block | `<project>/AGENTS.md` or `~/.config/opencode/AGENTS.md` (managed-block convention) |
 | **Claude Code** | **supported** | [`mpm-claude-code/`](./mpm-claude-code/) | Canonical `mpm-mcp` stdio server + SessionStart hook verifying explicit orientation and first-turn wake + CLAUDE.md managed block | `~/.claude/CLAUDE.md` (user scope) or `<project>/CLAUDE.md` (project scope) |
-| **Hermes** | **supported** | [`mpm-hermes/`](./mpm-hermes/) | Canonical `mpm-mcp` stdio server + `pre_llm_call` hook verifying explicit orientation and first-turn wake + `.hermes.md` managed block | `~/.mpm/.hermes.md` (user scope) or `<project>/.hermes.md` (project scope) |
+| **Hermes** | **supported** | [`mpm-hermes/`](./mpm-hermes/) | Canonical `mpm-mcp` stdio server + `pre_llm_call` hook verifying explicit orientation and first-turn wake + `.hermes.md` managed block | `<project>/.hermes.md` (project scope, recommended; Hermes walks cwd to git root). `~/.mpm/.hermes.md` is MPM-workspace scope only, not global |
 
 > **The MPM substrate is host-independent.** The `mpm` CLI, `mpm call
 > <tool> --payload '<json>'`, and the `mpm-mcp` stdio server work from any
@@ -146,7 +147,7 @@ to repair an integration MPM no longer supports).
 |---|---|
 | `mpm-opencode/` | TypeScript plugin (`src/index.v2.ts`, 17 typed tools + `mpm call` fallback to full registry) + AGENTS.md behavioral-protocol installer (snippet + Python installer) + the **isolated reviewer agent** definition and its installer |
 | `mpm-claude-code/` | CLAUDE.md managed-block installer + SessionStart hook (explicit identity/project binding, verified wake, fail-closed orientation fallback) + MCP wiring via `mpm integration export-mcp --framework claude-code` |
-| `mpm-hermes/` | `.hermes.md` managed-block installer + `pre_llm_call` hook (explicit identity/project binding, verified first-turn wake, fail-closed orientation fallback) + MCP wiring via `mpm integration export-mcp --framework hermes` |
+| `mpm-hermes/` | `.hermes.md` managed-block installer (project scope recommended; `--scope user` is the MPM-workspace `~/.mpm/.hermes.md` scope only, not global) + profile-global `pre_llm_call` hook honoring `HERMES_HOME` (explicit identity/project binding, verified first-turn wake, fail-closed orientation fallback) + MCP env/identity wiring via `mpm integration export-mcp --framework hermes` |
 | `lib/` | Host-independent libraries (the telemetry adapter) |
 | `scripts/` | Shared host-independent tooling: the renderer, the reconciler, the diagnostic, the managed-block convergence engine, the runtime-package staging library |
 | `tests/` | The cross-adapter contract suite (renderer parity, reconciliation, provenance, diagnostics) |
@@ -216,7 +217,7 @@ One-line entry points (full procedure in INSTALL.md):
 |---|---|
 | **OpenCode** (supported) | `cd mpm-opencode && ./install.sh` — builds the payload, registers the plugin in `~/.config/opencode/opencode.jsonc`, and refreshes the AGENTS.md managed block |
 | **Claude Code** (supported) | `cd mpm-claude-code && ./install.sh` — installs the CLAUDE.md managed block, SessionStart hook, and settings.json hook entry |
-| **Hermes** (supported) | `cd mpm-hermes && ./install.sh` — installs the `.hermes.md` managed block, `pre_llm_call` hook, and `config.yaml` hook entry |
+| **Hermes** (supported) | `cd mpm-hermes && ./install.sh --scope project --target <project>/.hermes.md` — installs the managed block where Hermes loads it, the profile-global `pre_llm_call` hook, and `config.yaml` hook entry (honors `HERMES_HOME`) |
 
 To remove the OpenCode MPM integration cleanly (without touching the
 MPM substrate):

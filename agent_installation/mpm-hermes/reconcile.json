@@ -1,6 +1,6 @@
 {
   "host_label": "hermes",
-  "description": "Hermes HERMES.md managed-block and pre_llm_call hook installer",
+  "description": "Hermes profile hook/config installer honoring HERMES_HOME; MPM workspace-scope .hermes.md block (loaded only inside ~/.mpm, not a global context file). Project-scope blocks are installed per project.",
   "installer": "scripts/install_hermes_instructions.py",
   "installer_type": "python",
   "args": [

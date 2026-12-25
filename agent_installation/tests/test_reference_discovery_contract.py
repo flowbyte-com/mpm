@@ -571,6 +571,7 @@ class ReferenceGuidanceSurvivesInstallation(unittest.TestCase):
                 argv.append(raw)
 
         env = {**os.environ, "HOME": str(self.home)}
+        env.pop("HERMES_HOME", None)
         proc = subprocess.run(
             argv, capture_output=True, text=True, env=env, timeout=120,
         )

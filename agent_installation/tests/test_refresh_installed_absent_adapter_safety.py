@@ -217,6 +217,7 @@ def _sandbox_home(case: unittest.TestCase) -> tuple[Path, dict]:
 
     env = os.environ.copy()
     env["HOME"] = str(home)
+    env.pop("HERMES_HOME", None)
     env["PATH"] = f"{bindir}{os.pathsep}{env.get('PATH', '')}"
     # Break the D-Bus session as a second line of defence: even if a
     # stub were bypassed, `systemctl --user` has no bus to talk to.

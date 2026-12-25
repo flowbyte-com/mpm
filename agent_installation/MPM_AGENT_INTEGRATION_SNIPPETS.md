@@ -286,9 +286,12 @@ Full contract: `~/.mpm/agent_installation/mpm-agent-protocol.md`.
 
 ## Hermes
 
-**Target file:** `~/.mpm/.hermes.md` (user scope) or `<project>/.hermes.md`
-(project scope; Hermes also reads `HERMES.md` in the project root)
-**Scope:** both user and project scopes supported
+**Target file:** `<project>/.hermes.md` (project scope, recommended — Hermes
+discovers `.hermes.md` / `HERMES.md` by walking cwd up to the git root) or,
+for MPM-workspace sessions only, `~/.mpm/.hermes.md` (not a global user
+context file; Hermes loads it only when cwd is inside the `~/.mpm` checkout)
+**Scope:** project scope is the general cross-project install; `--scope user`
+is the MPM-workspace scope (`~/.mpm/.hermes.md`), not a global user scope
 **Marker convention:** the block must sit between
 `<!-- BEGIN MPM-MANAGED SECTION:hermes-instructions -->` and
 `<!-- END MPM-MANAGED SECTION:hermes-instructions -->`.
@@ -299,7 +302,9 @@ operator-registered workspace binding for the Hermes session `cwd` are
 required; missing or ambiguous context is refused fail-closed and the hook
 tells the agent to recover through explicit `read_wake_context` and
 `read_directives` calls. Hermes fires `pre_llm_call` on every turn; the hook
-acts only when `extra.is_first_turn` is true.
+acts only when `extra.is_first_turn` is true. Install the block into each
+project root with `--scope project`; the profile-global hook and
+`mcp_servers.mpm.env` identity are managed separately.
 
 ```markdown
 <!-- BEGIN MPM-MANAGED SECTION:hermes-instructions -->
@@ -621,7 +626,7 @@ wrapper markers, and verification command for the host.
 |---|---|---|---|
 | OpenCode | `~/.config/opencode/AGENTS.md` (user) or `<project>/AGENTS.md` (project) | `<!-- BEGIN/END MPM-MANAGED SECTION:opencode-instructions -->` | open a project in OpenCode; agent's system prompt contains MPM wake content |
 | Claude Code | `~/.claude/CLAUDE.md` (user) or `<project>/CLAUDE.md` (project) | `<!-- BEGIN/END MPM-MANAGED SECTION:claude-code-instructions -->` | run `mpm-claude-code/install.sh`; SessionStart hook injects verified wake context |
-| Hermes | `~/.mpm/.hermes.md` (user) or `<project>/.hermes.md` (project) | `<!-- BEGIN/END MPM-MANAGED SECTION:hermes-instructions -->` | run `mpm-hermes/install.sh`; `pre_llm_call` hook injects verified wake context on the first turn |
+| Hermes | `<project>/.hermes.md` (project scope; loaded up to git root) — `~/.mpm/.hermes.md` only inside the MPM checkout | `<!-- BEGIN/END MPM-MANAGED SECTION:hermes-instructions -->` | run `mpm-hermes/install.sh --scope project`; `pre_llm_call` hook injects verified wake context on the first turn |
 
 For the host, when editing the persistent file by hand:
 

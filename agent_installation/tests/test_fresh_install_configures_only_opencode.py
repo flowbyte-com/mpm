@@ -160,6 +160,7 @@ class _FreshHome(unittest.TestCase):
     def env(self) -> dict:
         env = os.environ.copy()
         env["HOME"] = str(self.home)
+        env.pop("HERMES_HOME", None)
         # Keep the workspace inside the sandbox too: the reconciler and
         # the installers must not reach the operator's runtime root.
         env["MPM_WORKSPACE"] = str(self.tmpdir / "workspace")

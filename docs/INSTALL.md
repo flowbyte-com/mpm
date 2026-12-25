@@ -588,13 +588,15 @@ why pre-compute `next_run_at`) documented in [Specification: Agentic Cron](SPEC.
 > `agent_installation/mpm-claude-code/README.md` and
 > `agent_installation/INSTALL.md`.
 >
-> **Hermes.** The restored Hermes adapter installs the managed
-> `~/.mpm/.hermes.md` block and a `pre_llm_call` hook that verifies explicit
-> identity (`MPM_AGENT_ID`, e.g. `hermes`) and an operator-registered workspace
-> binding for the Hermes session `cwd` before injecting first-turn wake
-> context. It never infers identity and fails closed to an explicit recovery
-> notice. See `agent_installation/mpm-hermes/README.md` and
-> `agent_installation/INSTALL.md`.
+> **Hermes.** The restored Hermes adapter installs a project-scope
+> `.hermes.md` managed block (Hermes discovers it from the session cwd up to
+> the git root; the `--scope user` target `~/.mpm/.hermes.md` is only the
+> MPM-workspace scope, not global) and a profile-global `pre_llm_call` hook
+> that verifies explicit identity (`MPM_AGENT_ID`, e.g. `hermes`) and an
+> operator-registered workspace binding for the Hermes session `cwd` before
+> injecting first-turn wake context. It never infers identity and fails closed
+> to an explicit recovery notice. See `agent_installation/mpm-hermes/README.md`
+> and `agent_installation/INSTALL.md`.
 >
 > **The other adapters.** The Pi and OpenClaw adapters were retired
 > on 2026-10-27; their directories are gone from the tree. Retiring an adapter
@@ -655,18 +657,21 @@ notice.
 ### 3c. Hermes (supported host)
 
 See `agent_installation/mpm-hermes/README.md` for the authoritative
-walkthrough. The short form:
+walkthrough. Hermes discovers `.hermes.md` by walking from the session cwd
+up to the git root and has no global user-level `.hermes.md`, so install
+into each project root with project scope; `--scope user` targets
+`~/.mpm/.hermes.md`, which Hermes loads only inside the `~/.mpm` checkout.
 
 ```bash
 # Explicit identity is operator-supplied (for example MPM_AGENT_ID=hermes,
 # MPM_AGENT_ADDRESS=hermes); register the project workspace binding first
 # (operator action).
-cd ~/.mpm/agent_installation/mpm-hermes
-./install.sh
-# Restart Hermes, then verify:
-grep -c 'BEGIN MPM-MANAGED SECTION:hermes-instructions' ~/.mpm/.hermes.md
-test -x ~/.hermes/agent-hooks/mpm-pre-llm-call
-grep -n 'mpm-pre-llm-call' ~/.hermes/config.yaml
+cd <project> && ~/.mpm/agent_installation/mpm-hermes/install.sh --scope project --target "$PWD/.hermes.md"
+# (MPM workspace only: ~/.mpm/agent_installation/mpm-hermes/install.sh writes ~/.mpm/.hermes.md)
+# Restart Hermes, then verify (custom profiles: export HERMES_HOME first):
+grep -c 'BEGIN MPM-MANAGED SECTION:hermes-instructions' ./.hermes.md
+test -x "${HERMES_HOME:-$HOME/.hermes}/agent-hooks/mpm-pre-llm-call"
+grep -n 'mpm-pre-llm-call' "${HERMES_HOME:-$HOME/.hermes}/config.yaml"
 MPM_AGENT_ID=hermes mpm orientation resolve --project-dir "$PWD" --json
 ```
 
@@ -675,7 +680,12 @@ The managed block carries ICP-001 and the orientation workflow; the
 fail-closed recovery notice. Hermes fires `pre_llm_call` on every turn; the
 hook acts only on `extra.is_first_turn` and emits `{}` on later turns and
 resumed sessions. The logical agent identity and address are independent of
-the underlying model.
+the underlying model. MCP registration uses
+`mpm integration export-mcp --framework hermes`; its emitted
+`mcp_servers.mpm.env` includes explicit `MPM_AGENT_ID=hermes` /
+`MPM_AGENT_ADDRESS=hermes` (plus optional `MPM_AGENT_PROJECT` when set in
+the emitter environment), because Hermes filters stdio MCP child
+environments. The installer and reconciler honor `HERMES_HOME`.
 
 ### 3d. Other adapters (retired)
 

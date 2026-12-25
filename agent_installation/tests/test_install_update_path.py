@@ -176,6 +176,9 @@ class UpdatePathRegression(unittest.TestCase):
         # We don't move them; we just point HOME at the sandbox.
         self.env = os.environ.copy()
         self.env["HOME"] = str(self.home)
+        # Never let a developer's active Hermes profile bleed into the
+        # disposable HOME: the Hermes installer honors HERMES_HOME.
+        self.env.pop("HERMES_HOME", None)
 
         # Seed a stale installed file for each supported host.
         for host in HOST_TARGETS:
@@ -204,7 +207,7 @@ class UpdatePathRegression(unittest.TestCase):
             "hooks:\n"
             "  pre_llm_call:\n"
             f"    - command: {self.home}/.hermes/agent-hooks/mpm-pre-llm-call\n"
-            "      timeout: 25\n",
+            "      timeout: 45\n",
             encoding="utf-8",
         )
 

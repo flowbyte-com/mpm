@@ -135,11 +135,22 @@ func emitterClaudeCode(mpmBin, mpmWorkspace string, env []string) ([]byte, error
 // this implementation; if their config schema changes, this emitter
 // is the single place to update.
 func emitterHermes(mpmBin, mpmWorkspace string, env []string) ([]byte, error) {
-	// Hermes attributes MCP calls through the same provenance env as its
-	// hook. The logical agent identity/address remain explicit launch
-	// context (MPM_AGENT_ID / MPM_AGENT_ADDRESS), never derived from the
-	// model.
-	env = append(env, "MPM_PROVENANCE_FRAMEWORK=hermes")
+	// Hermes filters stdio MCP child environments to a safe-key whitelist
+	// plus the server entry's own `env` map. Explicit identity/address
+	// therefore has to be carried in mcp_servers.mpm.env, not inherited
+	// from the launch shell. The framework default is the `hermes`
+	// logical identity/address (independent of the model); an operator
+	// using a different logical agent can edit these values.
+	env = append(env,
+		"MPM_PROVENANCE_FRAMEWORK=hermes",
+		"MPM_AGENT_ID=hermes",
+		"MPM_AGENT_ADDRESS=hermes",
+	)
+	if project := os.Getenv("MPM_AGENT_PROJECT"); strings.TrimSpace(project) != "" {
+		// Optional assertion when the agent has several live projects or
+		// no configured current orientation. Not emitted when unset.
+		env = append(env, "MPM_AGENT_PROJECT="+project)
+	}
 	servers := buildServersObject(mpmBin, mpmWorkspace, env)
 	return json.MarshalIndent(map[string]interface{}{
 		"mcp_servers": servers,
