@@ -2,6 +2,7 @@
 
 import importlib.util
 import pathlib
+import re
 import unittest
 
 import yaml
@@ -25,6 +26,22 @@ def workflow():
 
 def step_runs(job):
     return "\n".join(str(step.get("run", "")) for step in job.get("steps", []))
+
+
+def has_exact_step_command(job, command):
+    """True when a step's `run:` scalar contains `command` as a whole
+    command line, not as a prefix or substring of a longer command.
+
+    This rejects the vacuous match where `make test-release` is satisfied
+    by `make test-release-remote-bash` (which runs only
+    -run '^TestGatewayRemoteBash' and silently drops the rest of the
+    release_acceptance suite).
+    """
+    pattern = re.compile(rf"(?m)^[ \t]*{re.escape(command)}[ \t]*$")
+    return any(
+        pattern.search(str(step.get("run", "")))
+        for step in job.get("steps", [])
+    )
 
 
 class AggregateFailClosed(unittest.TestCase):
@@ -62,7 +79,7 @@ class WorkflowFanOut(unittest.TestCase):
     def test_job_set_and_aggregate(self):
         jobs = workflow()["jobs"]
         expected = {
-            "gate", "full-suite", "race-root", "race-tools",
+            "gate", "full-suite", "race-root", "race-core", "race-tools",
             "scripts-bench", "release-acceptance", "release-gate",
         }
         self.assertEqual(set(jobs), expected)
@@ -86,9 +103,14 @@ class WorkflowFanOut(unittest.TestCase):
         self.assertIn("make test-bench", runs["scripts-bench"])
         self.assertIn("make test-continuity-controls", runs["scripts-bench"])
         self.assertIn("make test-tools-race", runs["race-tools"])
+        self.assertIn("cd internal/core && go test -race -tags fts5",
+                      runs["race-core"])
         self.assertIn("-race", runs["race-root"])
         self.assertIn("coverage.out", runs["race-root"])
-        self.assertIn("make test-release", runs["release-acceptance"])
+        self.assertTrue(has_exact_step_command(
+            jobs["release-acceptance"], "make test-release"))
+        self.assertTrue(has_exact_step_command(
+            jobs["release-acceptance"], "make test-release-remote-bash"))
         self.assertIn("make test-agent-installation", runs["release-acceptance"])
         self.assertIn("npm ci", runs["release-acceptance"])
         self.assertIn("make test-tools", runs["full-suite"])
@@ -98,6 +120,37 @@ class WorkflowFanOut(unittest.TestCase):
         for leaf in ("make test-scripts", "make test-bench", "make test-tools-race",
                      "make test-continuity-controls", "coverage.out"):
             self.assertNotIn(leaf, runs["gate"], f"{leaf} still duplicated in gate")
+        self.assertNotIn("cd internal/core && go test -race", runs["gate"],
+                         "internal/core race sweep must not be duplicated in gate")
+        for name, body in runs.items():
+            if name == "race-core":
+                continue
+            self.assertNotIn(
+                "cd internal/core && go test -race", body,
+                f"internal/core race sweep must run only in race-core, not {name}",
+            )
+
+    def test_release_step_guard_rejects_remote_bash_only_mutation(self):
+        """Negative control: dropping the exact `make test-release` step
+        while retaining `make test-release-remote-bash` must fail the
+        guard, not be satisfied by the longer command as a substring."""
+        job = workflow()["jobs"]["release-acceptance"]
+        self.assertTrue(has_exact_step_command(job, "make test-release"))
+        mutated = dict(job)
+        mutated["steps"] = [
+            step for step in job.get("steps", [])
+            if str(step.get("run", "")).strip() != "make test-release"
+        ]
+        self.assertEqual(
+            len(mutated["steps"]), len(job.get("steps", [])) - 1,
+            "mutation did not remove exactly the make test-release step",
+        )
+        self.assertTrue(has_exact_step_command(
+            mutated, "make test-release-remote-bash"))
+        self.assertFalse(
+            has_exact_step_command(mutated, "make test-release"),
+            "guard accepts make test-release-remote-bash as make test-release",
+        )
 
     def test_required_distinct_checks_unchanged(self):
         jobs = workflow()["jobs"]

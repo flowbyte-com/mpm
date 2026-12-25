@@ -45,12 +45,16 @@ concurrency:
 #   gate                build/vet/lint/focused core/containment/renderer/docs
 #   full-suite          distinct non-race `./...` sweep + `make test-tools`
 #   race-root           root race + coverage (one execution, one profile)
+#   race-core           `internal/core` race sweep (nested module)
 #   race-tools          `make test-tools-race`
 #   scripts-bench       installer contract, bench, negative controls
 #   release-acceptance  adapter suites + `make test-release`
 #   release-gate        fail-closed aggregate (unchanged required-check name)
 # The duplicated race/tools/scripts/bench leaves that used to run in both
-# `gate` and `make release-gate` now run exactly once. release_acceptance
+# `gate` and `make release-gate` now run exactly once. `race-core` covers
+# the nested `internal/core` module that the root `./...` sweep cannot
+# reach; it is the same `test-race` leaf that `make release-gate` used to
+# run, restored without duplicating any other job. release_acceptance
 # stays out of the everyday gate because its cases spawn real CLI
 # subprocesses. The aggregate always runs and fails on any failed,
 # cancelled, skipped or missing required job; see
@@ -395,6 +399,24 @@ jobs:
           path: coverage.out
           retention-days: 14
 
+  race-core:
+    name: Race (internal/core)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.5'
+          cache: true
+      - name: Build
+        run: make build
+      # `internal/core` is its own Go module, so the root `go test ./...`
+      # sweep in `race-root` never descends into it. This restores the
+      # `test-race` leaf that `make release-gate` used to exercise, once,
+      # in its own parallel job.
+      - name: internal/core race sweep
+        run: cd internal/core && go test -race -tags fts5 -timeout 20m -count=1 -v ./...
+
   race-tools:
     name: Nested tools race
     runs-on: ubuntu-latest
@@ -461,7 +483,7 @@ jobs:
     name: Release gate (cross-agent continuity + public-CLI subprocess suite)
     runs-on: ubuntu-latest
     if: always()
-    needs: [gate, full-suite, race-root, race-tools, scripts-bench, release-acceptance]
+    needs: [gate, full-suite, race-root, race-core, race-tools, scripts-bench, release-acceptance]
     steps:
       # The checker lives in the repository, so the aggregate must check out
       # the exact head it is gating before invoking it.

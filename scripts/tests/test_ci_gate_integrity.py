@@ -104,6 +104,14 @@ def _strip_comments(text: str) -> str:
     return "\n".join(out)
 
 
+def _invokes_exact_run(job_text: str, command: str) -> bool:
+    """True when the job has a `run:` scalar whose command is exactly
+    `command`, not a prefix or substring of a longer command."""
+    body = _strip_comments(job_text)
+    pattern = rf"(?m)^[ \t]*run:[ \t]*{re.escape(command)}[ \t]*$"
+    return re.search(pattern, body) is not None
+
+
 def _has_pipeline(body: str) -> bool:
     """True if the body contains a shell pipeline.
 
@@ -130,7 +138,10 @@ class TestPipelineStepsCanFail(unittest.TestCase):
     def test_no_step_pipes_without_pipefail(self):
         offenders = []
         text = _workflow_text()
-        for job_name in ("gate", "full-suite", "release-gate"):
+        for job_name in (
+            "gate", "full-suite", "race-root", "race-core", "race-tools",
+            "scripts-bench", "release-acceptance", "release-gate",
+        ):
             job_text = _job_block(text, job_name)
             self.assertTrue(job_text, f"the {job_name} job is absent")
             for step_name, step_text in _step_blocks(job_text):
@@ -227,24 +238,34 @@ class TestSupersededRunsAreCancelled(unittest.TestCase):
 
 
 class TestGatingJobsStillExist(unittest.TestCase):
-    """The three jobs, and what each is responsible for, must survive."""
+    """The gating jobs, and what each is responsible for, must survive."""
 
-    def test_the_three_gating_jobs_are_present(self):
+    def test_the_gating_jobs_are_present(self):
         text = _workflow_text()
-        for job in ("gate", "full-suite", "release-gate"):
+        for job in (
+            "gate", "full-suite", "race-root", "race-core", "race-tools",
+            "scripts-bench", "release-acceptance", "release-gate",
+        ):
             self.assertTrue(
                 _job_block(text, job),
                 f"the workflow no longer defines the {job} job",
             )
 
-    def test_the_gate_job_still_runs_the_installer_contract_suite(self):
+    def test_the_scripts_bench_job_runs_the_installer_contract_suite(self):
+        text = _workflow_text()
         self.assertIn(
-            "make test-scripts", _job_block(_workflow_text(), "gate"),
-            "the installer-contract suite is no longer run by the gate job",
+            "make test-scripts",
+            _strip_comments(_job_block(text, "scripts-bench")),
+            "the installer-contract suite is no longer run by the scripts-bench job",
+        )
+        self.assertNotIn(
+            "make test-scripts",
+            _strip_comments(_job_block(text, "gate")),
+            "the installer-contract suite is duplicated in the gate job",
         )
 
-    def test_the_gate_job_still_runs_the_negative_control_harness(self):
-        """The Continuity 001 PR 2 harness must run in the gate job.
+    def test_the_scripts_bench_job_runs_the_negative_control_harness(self):
+        """The Continuity 001 PR 2 harness must run in the scripts-bench job.
 
         It removes one invariant from the service's SOURCE at a time and
         requires the acceptance suite to notice; the harness's exit code
@@ -266,7 +287,7 @@ class TestGatingJobsStillExist(unittest.TestCase):
             "the negative-control harness is no longer run by the scripts-bench job",
         )
 
-    def test_the_gate_job_cannot_swallow_the_harness_exit_status(self):
+    def test_the_scripts_bench_job_cannot_swallow_the_harness_exit_status(self):
         """The harness's exit code IS the gate. A step that discards it
         is not running a gate.
 
@@ -289,7 +310,7 @@ class TestGatingJobsStillExist(unittest.TestCase):
                 break
         self.assertTrue(
             block,
-            "the gate job no longer has a 'Negative-control harness' step",
+            "the scripts-bench job no longer has a 'Negative-control harness' step",
         )
         body = _strip_comments(block)
         for pattern, what in (
@@ -334,22 +355,63 @@ class TestGatingJobsStillExist(unittest.TestCase):
             "measures one control out of sixteen and certifies it",
         )
 
-    def test_the_gate_job_still_runs_the_race_sweep_with_coverage(self):
+    def test_the_race_root_job_still_runs_the_race_sweep_with_coverage(self):
         block = _job_block(_workflow_text(), "race-root")
         self.assertIn("-race", block,
                       "the race-root job no longer runs a race-detector sweep")
         self.assertIn("-coverprofile=coverage.out", block,
                       "the race-root job no longer produces a coverage profile")
 
-    def test_the_release_gate_job_still_runs_the_release_gate(self):
+    def test_the_race_core_job_runs_the_internal_core_race_sweep(self):
+        block = _strip_comments(_job_block(_workflow_text(), "race-core"))
+        self.assertIn("cd internal/core && go test -race", block,
+                      "the race-core job no longer runs the internal/core race sweep")
+        self.assertIn("-tags fts5", block,
+                      "the race-core job must keep the FTS5 build tag")
+
+    def test_the_release_gate_job_is_a_fail_closed_aggregate(self):
         aggregate = _job_block(_workflow_text(), "release-gate")
         self.assertIn("ci_aggregate_check.py", aggregate,
                       "the release-gate aggregate no longer fails closed")
         self.assertIn("always()", aggregate,
                       "the aggregate must also run when a prerequisite fails")
         acceptance = _job_block(_workflow_text(), "release-acceptance")
-        self.assertIn("make test-release", acceptance,
-                      "release acceptance is no longer run")
+        self.assertTrue(
+            _invokes_exact_run(acceptance, "make test-release"),
+            "release acceptance is no longer run",
+        )
+        self.assertTrue(
+            _invokes_exact_run(acceptance, "make test-release-remote-bash"),
+            "remote Bash host-identity acceptance is no longer run",
+        )
+
+    def test_release_step_guard_rejects_remote_bash_only_mutation(self):
+        """Negative control: dropping the exact `make test-release` step
+        while retaining `make test-release-remote-bash` must make the
+        guard fail rather than matching the longer command as a prefix."""
+        text = _workflow_text()
+        acceptance = _job_block(text, "release-acceptance")
+        self.assertTrue(_invokes_exact_run(acceptance, "make test-release"))
+        mutated_text = re.sub(
+            r"(?m)^      - name: Release acceptance\n"
+            r"        run: make test-release\n",
+            "",
+            text,
+            count=1,
+        )
+        self.assertNotEqual(
+            mutated_text, text,
+            "could not locate the exact `make test-release` step to mutate",
+        )
+        mutated = _job_block(mutated_text, "release-acceptance")
+        self.assertTrue(
+            _invokes_exact_run(mutated, "make test-release-remote-bash"),
+            "mutation must retain the remote-bash step",
+        )
+        self.assertFalse(
+            _invokes_exact_run(mutated, "make test-release"),
+            "guard accepts `make test-release-remote-bash` as `make test-release`",
+        )
 
     def test_no_job_or_step_is_marked_continue_on_error(self):
         """`continue-on-error` hides a red job behind a green conclusion.

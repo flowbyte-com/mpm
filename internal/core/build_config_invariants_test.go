@@ -869,9 +869,9 @@ func indentForMessage(s string) string {
 // supposed to cover never ran.
 //
 // Both gates are checked, not just `test`, because `release-gate` is
-// defined as `test-race test-release`, so a package absent from
-// test-race is absent from release-gate too (test-release only runs
-// the separate release_acceptance module).
+// defined as `test-race test-release test-release-remote-bash`, so a
+// package absent from test-race is absent from release-gate too
+// (test-release only runs the separate release_acceptance module).
 //
 // The match is scoped to each target's OWN recipe region, extracted
 // the same way TestBuildConfig_MakefileHasRaceDetectorTarget does it.
@@ -950,8 +950,11 @@ func TestBuildConfig_CriticInCanonicalGates(t *testing.T) {
 // THE DEFECT THESE GUARD. `release_acceptance` is a separate Go module
 // (release_acceptance/go.mod:1). `go test ./...` from the repo root
 // cannot descend into it; the only Makefile target that runs it is
-// `make test-release`, and the only aggregate that wires it is
-// `make release-gate: build test-release` (Makefile).
+// `make test-release`, and the Makefile aggregate that wires it is
+// `make release-gate` (which also composes `test-race` and
+// `test-release-remote-bash`). CI runs `make test-release` in its
+// `release-acceptance` job and gates it through the fail-closed
+// `release-gate` aggregate (GUARD C).
 //
 // Before this guard was added, three failure modes were possible:
 //
@@ -1043,19 +1046,21 @@ func TestBuildConfig_ReleaseAcceptanceHasNonVacuityFloor(t *testing.T) {
 // the only path from the Makefile surface to the `release_acceptance`
 // Go module (a separate go.mod that `./...` from the root cannot
 // reach), so dropping the prerequisite takes the cross-agent
-// continuity and public-CLI subprocess suite out of every gate that
-// composes `release-gate` — including the `release-gate` CI job.
+// continuity / public-CLI subprocess suite out of every local gate
+// that composes `release-gate` (`make release-gate` also composes
+// `test-race` and `test-release-remote-bash`; CI runs the same leaves
+// in parallel and gates them with the fail-closed `release-gate`
+// aggregate pinned by GUARD C).
 //
 // The match is on the release-gate target header line itself, not
 // the whole file. A comment mentioning `test-release` elsewhere in
 // the Makefile cannot satisfy the guard.
 //
 // (Earlier revisions of this target composed `test-race test-release`
-// so a single `make release-gate` covered both. That meant an extra
-// `make test-scripts` invocation per CI run, since `test-race`
-// pulls in `$(MAKE) test-scripts` as a leaf. The current
-// `release-gate: build test-release` is the smaller aggregate; the
-// race suite is owned by the `gate` job.)
+// so a single `make release-gate` covered both. The current
+// `release-gate: test-race test-release test-release-remote-bash`
+// keeps the comprehensive local gate reach while CI fans the same
+// leaves out once each in parallel.)
 func TestBuildConfig_ReleaseAcceptanceWiredIntoReleaseGate(t *testing.T) {
 	makefilePath := makeFilePath(t)
 	data, err := os.ReadFile(makefilePath)
@@ -1083,22 +1088,44 @@ func TestBuildConfig_ReleaseAcceptanceWiredIntoReleaseGate(t *testing.T) {
 
 // TestBuildConfig_CIWiringForIssue14 — GUARD C
 //
-// The CI workflow (.github/workflows/build-test.yml) must run
-// `make test-scripts` in the gate job (so PRs catch installer-contract
-// regressions) and must contain a `release-gate` job that invokes
-// `make release-gate` (so cross-agent continuity / public-CLI
-// subprocess regressions cannot merge into main).
+// The CI workflow (.github/workflows/build-test.yml) fans the release
+// gate out into parallel jobs and composes them with a fail-closed
+// aggregate:
 //
-// Before this guard was added, neither was true: the scripts/tests
-// suite was reachable only from local `make test`/`make test-race`,
-// and release_acceptance had no CI entry point at all. A green PR
-// could ship a regression in either suite; only a developer who
-// remembered to type `make test` or `make test-release` locally
-// would catch it.
+//	gate                build/vet/lint/focused core/containment/renderer/docs
+//	full-suite          distinct non-race `./...` sweep + `make test-tools`
+//	race-root           root race + coverage (one execution, one profile)
+//	race-core           nested `internal/core` race sweep
+//	race-tools          `make test-tools-race`
+//	scripts-bench       installer contract, bench, negative controls
+//	release-acceptance  adapter suites + `make test-release`
+//	release-gate        fail-closed aggregate (unchanged required-check name)
 //
-// Each subtest pins ONE job + step, scoped to the job's own step
-// region, so a comment elsewhere in the workflow cannot satisfy the
-// guard.
+// This guard pins the workflow-side reach that the parallel design must
+// preserve:
+//
+//  1. `scripts-bench` runs `make test-scripts` (installer contract);
+//  2. `release-acceptance` runs the adapter suites, `make test-release`
+//     (cross-agent continuity / public-CLI subprocess suite in the
+//     separate `release_acceptance` module) and the non-short remote
+//     Bash host-identity acceptance;
+//  3. `race-core` runs the nested `internal/core` race sweep, which
+//     `race-root`'s root-module `./...` sweep cannot reach;
+//  4. `release-gate` is a fail-closed aggregate: it has `if: always()`,
+//     depends on every required parallel job, and invokes
+//     `scripts/tests/ci_aggregate_check.py`, which accepts only the
+//     exact expected job set with every result == success.
+//
+// Before the Phase 1 fan-out, the CI `release-gate` job invoked
+// `make release-gate` directly (composing `test-race` +
+// `test-release` + `test-release-remote-bash`). This guard originally
+// pinned that older shape. The workflow was intentionally changed to
+// run the same leaves once each in parallel jobs; this guard was
+// reconciled (issue #303) to pin the parallel architecture's reach and
+// aggregate, and `race-core` restores the `internal/core` race leaf
+// that the fan-out otherwise dropped. Each assertion is scoped to one
+// job's own body with comment lines stripped, so a mention in a comment
+// cannot satisfy the guard.
 func TestBuildConfig_CIWiringForIssue14(t *testing.T) {
 	workflowPath := filepath.Join(findRepoRoot(t), ".github", "workflows", "build-test.yml")
 	data, err := os.ReadFile(workflowPath)
@@ -1114,70 +1141,188 @@ func TestBuildConfig_CIWiringForIssue14(t *testing.T) {
 	// two-space-indented keys under `jobs:`.
 	jobs := parseYAMLJobs(t, text)
 
-	// (1) `gate` job must invoke `make test-scripts` (directly or
-	// transitively). The Makefile target is the canonical
-	// scripts/tests/ entry point; it carries the
+	// (1) `scripts-bench` owns the installer-contract suite
+	// (`make test-scripts`). The Makefile target is the canonical
+	// scripts/tests/ entry point and carries the
 	// SCRIPTS_TEST_MIN_TESTS non-vacuity floor so a sabotaged
-	// scripts/tests cannot be reported as a green run.
-	gateBody, ok := jobs["gate"]
-	if !ok {
-		t.Errorf("CI workflow is missing a `gate` job; the merge-gate job " +
-			"must run the install-contract tests.")
-	} else {
-		if !strings.Contains(gateBody, "make test-scripts") {
-			t.Errorf("CI `gate` job does not invoke `make test-scripts`; "+
-				"  scripts/tests/ (24 files, ~139 cases, install-contract regression "+
-				"  coverage) is unreachable from CI.\n"+
+	// scripts/tests cannot be reported as a green run. Comments are
+	// stripped first: a mention in a step comment is not an
+	// invocation.
+	t.Run("scripts-bench runs installer contract", func(t *testing.T) {
+		body, ok := jobs["scripts-bench"]
+		if !ok {
+			t.Fatalf("CI workflow is missing a `scripts-bench` job; the " +
+				"installer-contract suite is unreachable from CI.")
+		}
+		stripped := stripYAMLCommentLines(body)
+		if !strings.Contains(stripped, "run: make test-scripts") {
+			t.Errorf("CI `scripts-bench` job does not invoke `make test-scripts`; "+
+				"scripts/tests/ install-contract coverage is unreachable from CI.\n"+
 				"  Add a step:\n"+
 				"    - name: Installer contract (scripts/tests)\n"+
 				"      run: make test-scripts\n"+
-				"  to the `gate` job.\n\n"+
-				"  gate body:\n%s", indentForMessage(gateBody))
+				"  to the `scripts-bench` job.\n\n"+
+				"  scripts-bench body:\n%s", indentForMessage(body))
 		}
-	}
+	})
 
-	// (2) `release-gate` job must exist AND must invoke
-	// `make release-gate` (the aggregate that composes
-	// `test-race` + `test-release`). Without the job, cross-agent
-	// continuity regressions can merge without CI objecting.
-	rgBody, ok := jobs["release-gate"]
-	if !ok {
-		t.Errorf("CI workflow is missing a `release-gate` job; " +
-			"  release_acceptance (cross-agent continuity, public-CLI subprocess " +
-			"  suite, FTS5 invariant) is unreachable from CI.\n" +
-			"  Add a job:\n" +
-			"    release-gate:\n" +
-			"      name: Release gate (...)\n" +
-			"      runs-on: ubuntu-latest\n" +
-			"      steps:\n" +
-			"        - uses: actions/checkout@v7\n" +
-			"        - uses: actions/setup-go@v7\n" +
-			"          with: { go-version: '1.26.6', cache: true }\n" +
-			"        - name: Build\n" +
-			"          run: make build\n" +
-			"        - name: Release gate\n" +
-			"          run: make release-gate")
-	} else {
-		if !strings.Contains(rgBody, "make release-gate") {
-			t.Errorf("CI `release-gate` job exists but does not invoke "+
-				"  `make release-gate`; the job is a no-op wrapper.\n"+
-				"  Add a step:\n"+
-				"    - name: Release gate\n"+
-				"      run: make release-gate\n"+
-				"  to the `release-gate` job.\n\n"+
-				"  release-gate body:\n%s", indentForMessage(rgBody))
+	// (2) `release-acceptance` owns the separate `release_acceptance`
+	// Go module (`make test-release`) plus the adapter suites and the
+	// non-short remote-Bash host-identity acceptance. The module is not
+	// reachable from the root `./...` sweep, so dropping any of these
+	// steps lets cross-agent-continuity / public-CLI subprocess
+	// regressions merge via a green PR.
+	t.Run("release-acceptance runs release and adapter suites", func(t *testing.T) {
+		body, ok := jobs["release-acceptance"]
+		if !ok {
+			t.Fatalf("CI workflow is missing a `release-acceptance` job; " +
+				"the release_acceptance module and adapter suites are unreachable from CI.")
 		}
-		// The build prerequisite lives in the Makefile (the
-		// `release-gate: test-race test-release` target, which
-		// transitively pulls in `test-race: build`).
-		// `make release-gate` triggers a build without a
-		// separate CI step, so we do not assert `make build`
-		// shows up as a step here: asserting both would force a
-		// redundant `make build` invocation per CI run. The
-		// `TestBuildConfig_*` family above pins the Makefile
-		// shape; this contract is on the workflow-side reach.
-		_ = rgBody
+		stripped := stripYAMLCommentLines(body)
+		for _, command := range []string{
+			"make test-agent-installation",
+			"make test-release",
+			"make test-release-remote-bash",
+		} {
+			if !hasExactRunCommand(stripped, command) {
+				t.Errorf("CI `release-acceptance` job does not invoke `%s`.\n"+
+					"  It must be an exact `run:` command, not merely a substring of a longer command.\n"+
+					"  Without it a release-only or adapter regression can merge unchecked.\n\n"+
+					"  release-acceptance body:\n%s", command, indentForMessage(body))
+			}
+		}
+	})
+
+	// Negative control for the release-acceptance guard: dropping the
+	// exact `make test-release` step while keeping
+	// `make test-release-remote-bash` must fail the guard. The earlier
+	// substring check stayed green on this mutation because
+	// `make test-release` is a prefix of `make test-release-remote-bash`
+	// (which runs only -run '^TestGatewayRemoteBash', silently dropping
+	// the rest of the release_acceptance suite).
+	t.Run("release-acceptance guard rejects remote-bash-only mutation", func(t *testing.T) {
+		body, ok := jobs["release-acceptance"]
+		if !ok {
+			t.Fatalf("CI workflow is missing a `release-acceptance` job")
+		}
+		stripped := stripYAMLCommentLines(body)
+		const releaseStep = "      - name: Release acceptance\n        run: make test-release\n"
+		mutated := strings.Replace(stripped, releaseStep, "", 1)
+		if mutated == stripped {
+			t.Fatalf("could not locate the exact `make test-release` step to mutate")
+		}
+		if !hasExactRunCommand(mutated, "make test-release-remote-bash") {
+			t.Fatalf("mutation removed the remote-bash step too; setup is wrong")
+		}
+		if hasExactRunCommand(mutated, "make test-release") {
+			t.Errorf("guard accepts `make test-release-remote-bash` as `make test-release`; " +
+				"the release-acceptance guard is vacuous when the exact step is removed")
+		}
+	})
+
+	// (3) `race-core` must cover the nested `internal/core` module's
+	// race-detector sweep. The root `./...` sweep in `race-root` cannot
+	// descend into `internal/core` because it is a separate Go module;
+	// before the Phase 1 parallel fan-out, `make release-gate` reached
+	// this leaf through `test-race`. Without `race-core` the leaf is
+	// silently absent from CI.
+	t.Run("race-core covers internal/core race sweep", func(t *testing.T) {
+		body, ok := jobs["race-core"]
+		if !ok {
+			t.Fatalf("CI workflow is missing a `race-core` job; the nested " +
+				"`internal/core` race sweep is unreachable from CI.")
+		}
+		stripped := stripYAMLCommentLines(body)
+		if !strings.Contains(stripped, "cd internal/core && go test -race") {
+			t.Errorf("CI `race-core` job does not run the internal/core race sweep.\n"+
+				"  internal/core is a separate Go module, so race-root's root "+
+				"`go test -race ./...` never reaches it.\n\n"+
+				"  race-core body:\n%s", indentForMessage(body))
+		}
+		if !strings.Contains(stripped, "-tags fts5") {
+			t.Errorf("CI `race-core` invocation is missing `-tags fts5`; "+
+				"it would compile the non-FTS5 driver path.\n\n"+
+				"  race-core body:\n%s", indentForMessage(body))
+		}
+	})
+
+	// (4) `release-gate` is the unchanged required-check name and must
+	// remain a fail-closed aggregate over every parallel required job.
+	// `if: always()` makes it run even when a prerequisite failed, and
+	// `ci_aggregate_check.py` accepts only every expected job reporting
+	// `success`. Without either half a skipped/failed prerequisite would
+	// leave the required check green.
+	t.Run("release-gate is fail-closed aggregate", func(t *testing.T) {
+		body, ok := jobs["release-gate"]
+		if !ok {
+			t.Fatalf("CI workflow is missing the `release-gate` aggregate job; " +
+				"the required check would be absent or could not gate the " +
+				"parallel prerequisite jobs.")
+		}
+		stripped := stripYAMLCommentLines(body)
+		if !strings.Contains(stripped, "if: always()") {
+			t.Errorf("CI `release-gate` aggregate is missing `if: always()`; "+
+				"it would be skipped when a prerequisite fails instead of "+
+				"reporting the failure.\n\n  release-gate body:\n%s",
+				indentForMessage(body))
+		}
+		needsLine := ""
+		for _, line := range strings.Split(stripped, "\n") {
+			if strings.HasPrefix(strings.TrimSpace(line), "needs:") {
+				needsLine = line
+				break
+			}
+		}
+		if needsLine == "" {
+			t.Errorf("CI `release-gate` aggregate has no `needs:` list.\n\n"+
+				"  release-gate body:\n%s", indentForMessage(body))
+		}
+		for _, required := range []string{
+			"gate",
+			"full-suite",
+			"race-root",
+			"race-core",
+			"race-tools",
+			"scripts-bench",
+			"release-acceptance",
+		} {
+			if !strings.Contains(needsLine, required) {
+				t.Errorf("CI `release-gate` aggregate does not depend on `%s`;\n"+
+					"  a failure in that job would not fail the required check.\n"+
+					"  needs: %s", required, strings.TrimSpace(needsLine))
+			}
+		}
+		if !strings.Contains(stripped, "scripts/tests/ci_aggregate_check.py") {
+			t.Errorf("CI `release-gate` aggregate does not invoke the fail-closed "+
+				"`scripts/tests/ci_aggregate_check.py` checker.\n\n"+
+				"  release-gate body:\n%s", indentForMessage(body))
+		}
+	})
+}
+
+// hasExactRunCommand reports whether a job body contains a `run:` step
+// whose command is exactly command. It matches a whole YAML scalar, not
+// a substring, so `make test-release` is not satisfied by
+// `make test-release-remote-bash` (whose `-run` filter executes only the
+// remote-Bash test and silently drops the rest of the suite).
+func hasExactRunCommand(jobBody, command string) bool {
+	pattern := `(?m)^[ \t]*run:[ \t]*` + regexp.QuoteMeta(command) + `[ \t]*$`
+	return regexp.MustCompile(pattern).MatchString(jobBody)
+}
+
+// stripYAMLCommentLines removes whole-line YAML comments from a job
+// body so a guard on a `run:` command cannot be satisfied by prose in
+// an explanatory comment.
+func stripYAMLCommentLines(body string) string {
+	var b strings.Builder
+	for _, line := range strings.Split(body, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "#") {
+			continue
+		}
+		b.WriteString(line)
+		b.WriteString("\n")
 	}
+	return b.String()
 }
 
 // parseYAMLJobs is a minimal YAML reader: it splits a workflow file

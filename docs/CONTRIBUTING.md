@@ -123,59 +123,62 @@ registry/dispatcher drift is caught.
 - CI coverage (the contract every PR is checked against). The
   `.github/workflows/build-test.yml` workflow is the single source of
   truth; this section describes it for reviewers, not for CI to read.
-  Three jobs, all gating:
-  - `gate` — `make build`, `mpm-lint --gate`, the
+  It fans the gate out into parallel jobs and composes them through a
+  fail-closed aggregate:
+  - `gate` — `make build`, `go vet`, `mpm-lint --gate`, the focused
     synthesis/reliability/lifecycle/hybrid/`TestGetRecentUserTopics`/
-    `TestDBSafety` core subset, the renderer-parity tests, the
-    `scripts/tests/` installer-contract suite (via `make test-scripts`),
-    the full root-module race-detector sweep with coverage, and the
-    nested `internal/core/tools` race-detector sweep. Required for merge.
-  - `full-suite` — `make build` then a non-race full sweep of the root
-    module plus `internal/core/tools`. Required for merge.
-  - `release-gate` — `make release-gate`, which composes
-    `test-race` (root-module + `internal/core/tools` race-detector
-    sweep, plus `scripts/tests/`) with `test-release`
+    `TestDBSafety` core subset, the OpenCode runtime readiness and
+    containment-launcher steps, the gateway module suites (including
+    `make test-gateway` and `make test-gateway-race`), renderer-parity
+    tests, and `scripts/docs_check`. Required for merge.
+  - `full-suite` — `make build` then the non-race root-module `./...`
+    sweep under `pipefail`, plus `make test-tools` for the nested tools
+    module. Required for merge.
+  - `race-root` — `make build` then the root-module
+    `go test -tags fts5 -race ... ./...` sweep with a coverage profile.
+    Required for merge.
+  - `race-core` — `make build` then the `internal/core` module's
+    `go test -tags fts5 -race ... ./...` sweep. `internal/core` is a
+    separate Go module, so `race-root`'s root `./...` cannot reach it.
+    Required for merge.
+  - `race-tools` — `make build` then `make test-tools-race` for the
+    nested `internal/core/tools` module. Required for merge.
+  - `scripts-bench` — `make build`, `make test-scripts` (the
+    `scripts/tests/` installer-contract suite), `make test-bench`, and
+    `make test-continuity-controls` (the Continuity 001 PR 2
+    negative-control harness). Required for merge.
+  - `release-acceptance` — Node 20 with `npm ci` in
+    `agent_installation/mpm-opencode`, `make build`,
+    `make test-agent-installation` (per-adapter suites plus
+    `agent_installation/tests/`), bubblewrap, `make test-release`
     (cross-agent continuity, public-CLI subprocess suite, FTS5
-    invariant, in the `release_acceptance` Go module).
-    `make release-gate` depends on `test-race` which depends on
-    `build`, so a fresh `$(BUILD_DIR)/mpm` is available without a
-    separate `make build` step in the workflow. Required for merge.
-    Without this job, regressions in the release-only suite can
-    land via a green PR; the contract that pins the wiring lives
-    in `TestBuildConfig_CIWiringForIssue14` in
-    `internal/core/build_config_invariants_test.go`, alongside the
-    Makefile wiring contract
-    (`TestBuildConfig_ReleaseAcceptanceHasNonVacuityFloor`,
-    `TestBuildConfig_ReleaseAcceptanceWiredIntoReleaseGate`).
+    invariant in the separate `release_acceptance` Go module), and
+    `make test-release-remote-bash` (non-short remote Bash
+    host-identity acceptance). Required for merge.
+  - `release-gate` — the unchanged required-check name and the
+    fail-closed aggregate over all seven jobs above. It has
+    `if: always()` and `needs:` those seven jobs, and runs
+    `scripts/tests/ci_aggregate_check.py` with `toJSON(needs)`. The
+    checker accepts only when the dependency set is EXACTLY the
+    expected set and every result is `success`; failed, cancelled,
+    skipped or missing jobs all fail the aggregate.
 
-  Suite ownership — what each CI job runs and what it does NOT run,
-  so a reviewer can answer "is X exercised in CI?" by reading this
-  list:
-  - `gate` owns: root-module `-race` sweep, `internal/core/tools`
-    `-race` sweep, `scripts/tests/`, renderer-parity Python tests,
-    core precommit subset, `mpm-lint --gate`.
-  - `full-suite` owns: root-module non-race sweep,
-    `internal/core/tools` non-race sweep.
-  - `release-gate` owns: the `release-gate` aggregate
-    (`test-race` + `test-release`). The race suite and
-    `scripts/tests/` therefore run in BOTH the `gate` and
-    `release-gate` jobs. That overlap is intentional, not
-    accidental duplication: it is the design pinned by
-    `scripts/tests/test_makefile_agent_adapter_wiring.py`
-    `TestGateReachability`, which asserts that
-    `make release-gate` reaches `test-agent-installation` and
-    `test-agent-adapters` (and therefore the per-adapter suites
-    are exercised from every gate).
-  - `make test` and `make test-race` are local-developer aggregates
-    that compose the above into a single command. CI does not invoke
-    either; the jobs above are split so that the non-trivial
-    release-only suite (`test-release`) runs in its own job, while
-    the developer-loop gate (`test-race` + `scripts/tests/`) is
-    covered in the `gate` job too.
-  The non-vacuity floors (`SCRIPTS_TEST_MIN_TESTS` in the `test-scripts`
-  recipe, `RELEASE_TEST_MIN_TESTS` in the `test-release` recipe) are
-  enforced inside the Makefile targets themselves, so a sabotaged
-  `scripts/tests/` or `release_acceptance/` cannot report a green run.
+  Each parallel job owns its leaves once; the aggregate does not
+  re-run them. Local `make test`, `make test-race`, and
+  `make release-gate` still compose the same Makefile targets (with
+  `release-gate` reaching `test-race`, `test-release`, and
+  `test-release-remote-bash`). The workflow wiring and aggregate are
+  pinned by `TestBuildConfig_CIWiringForIssue14` and
+  `TestBuildConfig_ReleaseAcceptanceWiredIntoReleaseGate` in
+  `internal/core/build_config_invariants_test.go`, alongside
+  `scripts/tests/test_ci_aggregate_check.py`,
+  `scripts/tests/test_ci_gate_integrity.py`, and
+  `scripts/tests/test_release_gate_bootstrap_wiring.py`.
+  The non-vacuity floors (`SCRIPTS_TEST_MIN_TESTS` in the
+  `test-scripts` recipe, `RELEASE_TEST_MIN_TESTS` in the `test-release`
+  recipe) are enforced inside the Makefile targets themselves, so a
+  sabotaged `scripts/tests/` or `release_acceptance/` cannot report a
+  green run.
 - Stranger test (the hermetic specification quickstart gate):
   ```bash
   bash scripts/stranger-test.sh

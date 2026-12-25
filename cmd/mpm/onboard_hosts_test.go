@@ -876,15 +876,15 @@ func TestOnboardHostInstallRunsTheRealAdapter(t *testing.T) {
 	}
 	// The OpenCode adapter compiles its own payload before it can be
 	// staged, so the checkout must be bootstrapped first (`npm ci` in
-	// agent_installation/mpm-opencode). The release-gate job does that
-	// before `make release-gate`; a job that has not bootstrapped the
-	// adapter skips this test rather than running a network install
-	// inside a unit test.
+	// agent_installation/mpm-opencode). The release-acceptance CI job
+	// does that before running the adapter and release suites; a
+	// checkout that has not bootstrapped the adapter skips this test
+	// rather than running a network install inside a unit test.
 	adapterDir := filepath.Join(repoRoot(t), "agent_installation", "mpm-opencode")
 	if !adapterBootstrapped(adapterDir) {
 		t.Skip("the OpenCode adapter's build toolchain is not bootstrapped; " +
-			"run `npm ci` in agent_installation/mpm-opencode (the release-gate " +
-			"job does this before `make release-gate`)")
+			"run `npm ci` in agent_installation/mpm-opencode (the release-acceptance " +
+			"job does this before running the adapter and release suites)")
 	}
 
 	f := newOnboardFixture(t, "fresh")

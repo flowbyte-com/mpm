@@ -376,7 +376,7 @@ func TestAcceptance_CrossProcessSerialisation(t *testing.T) {
 	// Pre-compile the subprocess binary OUTSIDE the timing-sensitive
 	// section. Earlier this test used `go run` which forces a fresh
 	// compile on every invocation; on a 2-vCPU shared CI runner where
-	// this release-gate job runs alongside the full-suite and gate
+	// this release-gate CI job runs alongside the other required
 	// jobs, that compile+link can exceed the 2s parent deadline
 	// before the subprocess has even started. The deadline is meant
 	// to detect failure to acquire the lock — not to race the
