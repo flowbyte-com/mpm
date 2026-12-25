@@ -20,29 +20,33 @@
         "contains": ["MPM", "mpm-hermes"]
       },
       {
-        "comment": "Existing pre_llm_call hook registration for the MPM hook.",
-        "path": "~/.hermes/config.yaml",
+        "comment": "Existing pre_llm_call hook registration for the MPM hook in HERMES_HOME (or ~/.hermes).",
+        "path_from": {"env": "HERMES_HOME", "fallback": "~/.hermes"},
+        "suffix": "config.yaml",
         "kind": "file",
         "contains": "mpm-pre-llm-call"
       },
       {
-        "comment": "Existing user-scope MCP server registration for MPM.",
+        "comment": "Existing user-scope MCP server registration for MPM in HERMES_HOME (or ~/.hermes).",
         "all_of": [
           {
-            "path": "~/.hermes/config.yaml",
+            "path_from": {"env": "HERMES_HOME", "fallback": "~/.hermes"},
+            "suffix": "config.yaml",
             "kind": "file",
             "contains": "mcp_servers"
           },
           {
-            "path": "~/.hermes/config.yaml",
+            "path_from": {"env": "HERMES_HOME", "fallback": "~/.hermes"},
+            "suffix": "config.yaml",
             "kind": "file",
             "contains": ["mpm-mcp", "mpm:"]
           }
         ]
       },
       {
-        "comment": "Existing MPM Hermes hook script on disk.",
-        "path": "~/.hermes/agent-hooks/mpm-pre-llm-call",
+        "comment": "Existing MPM Hermes hook script on disk in HERMES_HOME (or ~/.hermes).",
+        "path_from": {"env": "HERMES_HOME", "fallback": "~/.hermes"},
+        "suffix": "agent-hooks/mpm-pre-llm-call",
         "kind": "file"
       }
     ]

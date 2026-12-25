@@ -35,7 +35,8 @@ Behaviour:
     deliberately narrow: only the `hooks.pre_llm_call` list is touched,
     comments and formatting elsewhere are preserved byte-for-byte, and
     any shape it cannot parse safely (including top-level flow-style
-    documents such as `{}` and quoted top-level `hooks` keys) fails
+    documents such as `{}`, quoted top-level `hooks` keys, quoted
+    `pre_llm_call`/entry keys, and YAML document-end markers) fails
     closed before a write.
 
 This script does NOT touch live state outside the paths passed to it.
@@ -205,6 +206,12 @@ _HOOKS_KEY_RE = re.compile(r"^hooks\s*:(.*)$")
 _PRE_KEY_RE = re.compile(r"^(\s+)pre_llm_call\s*:(.*)$")
 _ITEM_START_RE = re.compile(r"^(\s*)-\s*(.*)$")
 _COMMAND_RE = re.compile(r"^\s*(?:-\s*)?command\s*:\s*(.*)$")
+_QUOTED_KEY_RE = re.compile(
+    r'^(\s+)(?:"((?:[^"\\]|\\.)*)"|\'((?:[^\']|\'\')*)\')\s*:(.*)$'
+)
+_QUOTED_ENTRY_KEY_RE = re.compile(
+    r'^\s*(?:-\s*)?(?:"((?:[^"\\]|\\.)*)"|\'((?:[^\']|\'\')*)\')\s*:'
+)
 
 
 def _content(line: str) -> str:
@@ -289,7 +296,9 @@ def _validate_top_level_shape(lines: list[str]) -> None:
     other line. A top-level flow document (``{}`` / ``{model: x}``), a
     top-level sequence, or a quoted top-level ``hooks`` key would be
     silently corrupted or duplicated by appending a block ``hooks:`` key,
-    so those shapes are refused before any write.
+    YAML document-end/multiple-document markers are refused too: appending a
+    hooks block after a ``...`` terminator (or into a second document) would
+    produce invalid YAML.
     """
     seen_content = False
     for line in lines:
@@ -297,7 +306,15 @@ def _validate_top_level_shape(lines: list[str]) -> None:
             continue
         content = _content(line)
         stripped = content.strip()
-        if not seen_content and stripped in ("---", "..."):
+        if re.match(r"^\.\.\.(?:\s|$)", stripped):
+            raise ValueError(
+                "config.yaml has a top-level YAML document-end marker; refusing to edit it"
+            )
+        if stripped == "---" or re.match(r"^---(?:\s|$)", stripped):
+            if seen_content:
+                raise ValueError(
+                    "config.yaml has multiple YAML documents; refusing to edit it"
+                )
             continue
         if not seen_content:
             seen_content = True
@@ -359,6 +376,13 @@ def _find_pre_block(lines: list[str], hooks_idx: int, block_end: int) -> tuple[i
             continue
         if "\t" in _content(line)[: _indent_of(line)]:
             raise ValueError("config.yaml uses tab indentation under 'hooks'; refusing to edit")
+        quoted_key = _QUOTED_KEY_RE.match(_content(line))
+        if quoted_key and (
+            quoted_key.group(2) if quoted_key.group(2) is not None else quoted_key.group(3)
+        ) == "pre_llm_call":
+            raise ValueError(
+                "config.yaml has a quoted hooks.pre_llm_call key; refusing to edit it"
+            )
         m = _PRE_KEY_RE.match(_content(line))
         if m:
             if pre_idx is not None:
@@ -429,6 +453,11 @@ def _chunk_command(lines: list[str], start: int, end: int) -> str:
         line = lines[i]
         if _is_blank_or_comment(line):
             continue
+        quoted_key = _QUOTED_ENTRY_KEY_RE.match(_content(line))
+        if quoted_key:
+            raise ValueError(
+                "a hooks.pre_llm_call entry uses a quoted mapping key; refusing to edit it"
+            )
         m = _COMMAND_RE.match(_content(line))
         if m:
             found.append(_parse_scalar(m.group(1)))

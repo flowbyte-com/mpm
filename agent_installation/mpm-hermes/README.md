@@ -125,8 +125,11 @@ projects, and `SOUL.md` is identity-only (do not put MPM instructions there).
   Hermes discovers the MPM tools through its native MCP client.
 
   The installer and reconciler honor `HERMES_HOME` (an explicit
-  `--hermes-home` argument wins) so a custom profile receives the hook and
-  `config.yaml` entry rather than `~/.hermes`.
+  `--hermes-home` argument wins; unset/empty falls back to `~/.hermes`) so a
+  custom profile receives the hook and `config.yaml` entry rather than
+  `~/.hermes`. The reconciler's `reconcile_if` probes resolve
+  `HERMES_HOME` too, so a profile whose only MPM integration is its existing
+  hook/config is discovered and refreshed rather than skipped.
 
 ## Install
 

@@ -347,6 +347,36 @@ class InstallerHookTests(unittest.TestCase):
                 self.assertNotIn("hooks: {}", text)
                 self.assertNotIn("pre_llm_call: []", text)
 
+    def test_review_yaml_shapes_fail_closed_without_data_loss(self):
+        """Exact YAML shapes from the PR #369 re-review must fail closed."""
+        cases = {
+            "quoted hooks.pre_llm_call key": (
+                'hooks:\n  "pre_llm_call":\n    - command: /other\n'
+            ),
+            "quoted command field in hook entry": (
+                'hooks:\n  pre_llm_call:\n    - "command": /tmp/hook\n'
+            ),
+            "YAML document-end marker": "model: x\n...\n",
+        }
+        for label, text in cases.items():
+            with self.subTest(shape=label):
+                self.config.parent.mkdir(parents=True, exist_ok=True)
+                self.config.write_text(text, encoding="utf-8")
+                if self.target.exists():
+                    self.target.unlink()
+                if self.installed_hook.exists():
+                    self.installed_hook.unlink()
+                proc = install("user", self.home, self.target, install_hook=True)
+                self.assertEqual(
+                    proc.returncode, 2,
+                    f"{label}: must fail closed; stdout={proc.stdout} stderr={proc.stderr}",
+                )
+                self.assertEqual(self.config.read_text(encoding="utf-8"), text)
+                self.assertFalse(self.installed_hook.exists(),
+                                 f"{label}: must fail before hook script write")
+                self.assertFalse(self.target.exists(),
+                                 f"{label}: must fail before block write")
+
     def test_hermes_home_env_is_honored_by_direct_installer(self):
         custom = self.tmp / "custom-hermes"
         proc = install(
@@ -1262,6 +1292,37 @@ class ReconcileIntegrationTests(unittest.TestCase):
             (self.home / ".hermes").exists(),
             "custom HERMES_HOME reconcile must not write <home>/.hermes",
         )
+
+    def test_custom_hermes_home_is_discovered_without_mpm_block(self):
+        """Re-review finding: a custom profile must trigger reconciliation
+        even when only HERMES_HOME carries the existing integration."""
+        custom = self.tmp / "custom-profile"
+        (custom / "agent-hooks").mkdir(parents=True)
+        hook = custom / "agent-hooks" / "mpm-pre-llm-call"
+        hook.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        hook.chmod(0o755)
+        config = custom / "config.yaml"
+        config.write_text(
+            "model: some-model\n"
+            "hooks:\n"
+            "  pre_llm_call:\n"
+            f"    - command: {hook}\n"
+            "      timeout: 25\n",
+            encoding="utf-8",
+        )
+        self.assertFalse((self.home / ".mpm").exists(),
+                         "test must exercise discovery without a managed block")
+        proc = self._run(extra_env={"HERMES_HOME": str(custom)})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("SKIP", proc.stdout,
+                         "custom HERMES_HOME profile was skipped by reconcile_if")
+        self.assertIn("invoking", proc.stdout)
+        refreshed = config.read_text(encoding="utf-8")
+        self.assertIn("timeout: 45", refreshed,
+                      "custom profile hook timeout was not refreshed to 45s")
+        self.assertIn(os.path.abspath(hook), refreshed)
+        self.assertFalse((self.home / ".hermes").exists(),
+                         "custom profile reconcile must not write <home>/.hermes")
 
 
 class StagedRuntimeReconciliationTests(unittest.TestCase):
