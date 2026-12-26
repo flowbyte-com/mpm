@@ -19,7 +19,7 @@ func TestActivationMonitorUnitTextBackgroundReadOnlyAndGatewayLifecycle(t *testi
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		"ExecStart='/opt/mpm/bin/mpm' activation monitor --background",
+		"ExecStart='/opt/mpm/bin/mpm' activation monitor --background --notify",
 		`Environment="MPM_WORKSPACE=/home/v/.mpm"`,
 		`Environment="MPM_DB_PATH=/home/v/.mpm/src/db/mpm.db"`,
 		"PartOf=mpm-gateway.service",
@@ -33,10 +33,8 @@ func TestActivationMonitorUnitTextBackgroundReadOnlyAndGatewayLifecycle(t *testi
 			t.Errorf("monitor unit missing %q:\n%s", want, unit)
 		}
 	}
-	for _, unwanted := range []string{"--notify", "User="} {
-		if strings.Contains(unit, unwanted) {
-			t.Errorf("monitor unit unexpectedly contains %q:\n%s", unwanted, unit)
-		}
+	if strings.Contains(unit, "User=") {
+		t.Errorf("monitor unit unexpectedly contains User=:\n%s", unit)
 	}
 	for _, line := range strings.Split(unit, "\n") {
 		if strings.HasPrefix(strings.TrimSpace(line), "ExecStart=") && strings.Contains(line, "dashboard") {

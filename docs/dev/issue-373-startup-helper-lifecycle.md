@@ -59,13 +59,16 @@ After the 2026-12-26 host reboot on the installed `ad98e1ee` release:
 - **Activation monitor auto-start with gateway (operator clarification).**
   `mpm gateway start` also writes/enables/restarts the existing read-only
   activation monitor as the background user unit
-  `mpm-activation-monitor.service` (`mpm activation monitor --background`,
-  no terminal/dashboard, no desktop notifications, existing redaction/read-only
-  preserved). The unit uses `PartOf=`/`WantedBy=mpm-gateway.service` and the
-  gateway unit `Wants=mpm-activation-monitor.service`; the monitor's new
-  `--background` mode acquires the existing observer lock so duplicate
-  instances fail closed (plus systemd singleton). Monitor readiness is included
-  in `mpm status --json`/text services and `mpm gateway status`.
+  `mpm-activation-monitor.service` (`mpm activation monitor --background
+  --notify`, no terminal/dashboard, existing redaction/read-only preserved).
+  Automatic `--notify` desktop notifications are preserved when a user desktop
+  session/notify-send is available and degrade gracefully on headless hosts
+  (observer continues without notifications). The unit uses
+  `PartOf=`/`WantedBy=mpm-gateway.service` and the gateway unit
+  `Wants=mpm-activation-monitor.service`; the monitor's new `--background` mode
+  acquires the existing observer lock so duplicate instances fail closed (plus
+  systemd singleton). Monitor readiness is included in `mpm status --json`/text
+  services and `mpm gateway status`.
 - **Simple `mpm start` / `mpm status [--json]` recovery view.** `mpm start`
   enables/starts installed scheduler and optional telemetry user units (absent
   telemetry is skipped, not failed), starts or recovers the configured gateway

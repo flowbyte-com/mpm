@@ -120,8 +120,8 @@ func handleActivationMonitor(args []string) int {
 		usererror.Error("mpm activation monitor: --notify enables live desktop notifications; omit --once")
 		return 1
 	}
-	if f.background && (f.once || f.notify) {
-		usererror.Error("mpm activation monitor: --background runs the non-interactive read-only service observer; omit --once and --notify")
+	if f.background && f.once {
+		usererror.Error("mpm activation monitor: --background runs the non-interactive read-only service observer; omit --once")
 		return 1
 	}
 	ro, err := getDBReadOnly()
@@ -205,13 +205,28 @@ func handleActivationMonitor(args []string) int {
 		defer func() { _ = lock.Release() }()
 	}
 	var notifier activationmonitor.Notifier
+	notifyActive := f.notify
 	if f.notify {
 		n, err := activationmonitor.NewNotifySend()
 		if err != nil {
-			usererror.Error("mpm activation monitor: %v", err)
-			return 1
+			if f.background {
+				// Automatic monitor startup must remain useful on headless
+				// hosts: keep the read-only observer running without desktop
+				// notifications instead of crash-looping the systemd unit.
+				fmt.Fprintf(os.Stderr, "activation monitor: %v; continuing read-only background observer without desktop notifications\n", err)
+				notifyActive = false
+			} else {
+				usererror.Error("mpm activation monitor: %v", err)
+				return 1
+			}
+		} else if f.background {
+			if !activationmonitor.DesktopSessionAvailable() {
+				fmt.Fprintln(os.Stderr, "activation monitor: no active user desktop session; continuing read-only background observer and skipping notifications until a session is available")
+			}
+			notifier = activationmonitor.SessionAwareNotifier{Inner: n}
+		} else {
+			notifier = n
 		}
-		notifier = n
 	}
 	watcher, err := activationmonitor.NewInotifyWatcher(ro.DBPath())
 	if err != nil {
@@ -237,7 +252,7 @@ func handleActivationMonitor(args []string) int {
 		Out:            os.Stdout,
 		ErrOut:         os.Stderr,
 		JSON:           f.json,
-		Notify:         f.notify,
+		Notify:         notifyActive,
 		Notifier:       notifier,
 		InitialHistory: initialHistory,
 	})

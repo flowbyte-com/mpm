@@ -468,11 +468,13 @@ mpm status [--json]     # substrate dashboard + per-service readiness/hints
 `mpm gateway start` writes the user gateway unit (with a bounded
 `_wait-helper` `ExecStartPre` step when remote Bash is configured) and the
 background read-only activation monitor user unit
-`mpm-activation-monitor.service` (running `mpm activation monitor --background`,
-auto-started with the gateway via Wants/PartOf, no terminal dashboard, no
-duplicate instances because systemd singleton plus the monitor observer lock
-refuse duplicates; existing read-only/redaction behavior is preserved and
-monitor readiness is reported in `mpm status`/`mpm gateway status`). It enables
+`mpm-activation-monitor.service` (running `mpm activation monitor --background
+--notify`, auto-started with the gateway via Wants/PartOf, no terminal
+dashboard, no duplicate instances because systemd singleton plus the monitor
+observer lock refuse duplicates; existing read-only/redaction behavior is
+preserved, automatic desktop notifications are delivered when a user session
+is available and degrade gracefully on headless hosts, and monitor readiness is
+reported in `mpm status`/`mpm gateway status`). It enables
 both units for boot/login recovery; `mpm start` preserves that behavior and
 restarts a gateway that is active but not ready. Optional telemetry is started
 only when its user unit is installed; an absent telemetry unit is reported as

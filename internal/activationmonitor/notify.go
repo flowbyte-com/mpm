@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -20,6 +22,39 @@ type Notifier interface {
 type NotifySend struct {
 	Path    string
 	Timeout time.Duration
+}
+
+// DesktopSessionAvailable reports whether a user desktop notification session
+// appears available: a session bus address/display variable is set, or the
+// per-user systemd/DBus session socket exists. Headless services degrade
+// gracefully by skipping notifications rather than failing.
+func DesktopSessionAvailable() bool {
+	for _, key := range []string{"DBUS_SESSION_BUS_ADDRESS", "DISPLAY", "WAYLAND_DISPLAY"} {
+		if strings.TrimSpace(os.Getenv(key)) != "" {
+			return true
+		}
+	}
+	if dir := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")); dir != "" {
+		if st, err := os.Stat(filepath.Join(dir, "bus")); err == nil && st.Mode()&os.ModeSocket != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// SessionAwareNotifier wraps a Notifier for background services: it skips
+// notifications while no user desktop session is available and resumes
+// automatically if a session becomes available later. It never fails the
+// monitor loop for headless operation.
+type SessionAwareNotifier struct {
+	Inner Notifier
+}
+
+func (n SessionAwareNotifier) Notify(ctx context.Context, ev Event) error {
+	if !DesktopSessionAvailable() || n.Inner == nil {
+		return nil
+	}
+	return n.Inner.Notify(ctx, ev)
 }
 
 // NewNotifySend locates notify-send on PATH. A clear error is returned when

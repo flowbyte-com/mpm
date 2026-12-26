@@ -3954,10 +3954,11 @@ recovers the configured gateway through `mpm gateway start`, restarts only an
 active-but-unready gateway, and never invokes sudo or escalates privilege.
 `mpm gateway start` also installs/enables/restarts the background read-only
 activation monitor user unit (`mpm-activation-monitor.service`, running
-`mpm activation monitor --background` non-interactively with Wants/PartOf
-gateway lifecycle, no TTY dashboard, and the monitor observer lock plus
-systemd singleton refusing duplicate instances; existing read-only/redaction
-behavior is preserved). Monitor readiness is reported in `mpm status` and
+`mpm activation monitor --background --notify` non-interactively with
+Wants/PartOf gateway lifecycle, no TTY dashboard, automatic desktop
+notifications when a user session is available with graceful headless
+fallback, and the monitor observer lock plus systemd singleton refusing
+duplicate instances; existing read-only/redaction behavior is preserved). Monitor readiness is reported in `mpm status` and
 `mpm gateway status`.
 The privileged remote-bash helper lifecycle is an explicit root
 provisioning/refresh (`sudo mpm gateway remote-bash provision|refresh
@@ -4221,17 +4222,20 @@ mutates request/attempt state, or consumes correspondence (no `read_at` /
 mpm activation monitor [--once] [--history] [--json|-j]
 mpm activation monitor --notify [--history] [--json|-j] \
     [--long-run <duration>] [--inactivity <duration>] [--reply-grace <duration>]
-mpm activation monitor --background [--history] [--json|-j] \
+mpm activation monitor --background [--notify] [--history] [--json|-j] \
     [--long-run <duration>] [--inactivity <duration>] [--reply-grace <duration>]
 ```
 
 `--background` is the non-interactive read-only service observer used by the
 enabled background user unit `mpm-activation-monitor.service` started with the
 gateway (`PartOf=`/`WantedBy=mpm-gateway.service`): it never enters the TTY
-dashboard, never sends desktop notifications, acquires the existing observer
-single-instance lock so duplicate background instances fail closed, and keeps
-the existing read-only/redaction behavior. Monitor readiness is part of
-`mpm status`/`mpm gateway status` and gateway startup.
+dashboard, acquires the existing observer single-instance lock so duplicate
+background instances fail closed, and keeps the existing read-only/redaction
+behavior. `--background --notify` preserves automatic desktop notifications
+when a user desktop session/notify-send is available and degrades gracefully
+on headless hosts (skipping notifications without failing the observer).
+Monitor readiness is part of `mpm status`/`mpm gateway status` and gateway
+startup.
 
 Watchdog settings are positive Go durations with documented defaults:
 `--long-run` 1h, `--inactivity` 15m, `--reply-grace` 5m. They may be combined

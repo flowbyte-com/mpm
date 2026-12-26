@@ -342,9 +342,11 @@ manager boundary, and `mpm gateway start` enables the user unit so configured
 services recover after reboot/login without manual commands. `mpm gateway
 start` also installs/enables/restarts the background read-only activation
 monitor user unit (`mpm-activation-monitor.service`, running `mpm activation
-monitor --background` non-interactively with the gateway, `Wants`/`PartOf`
+monitor --background --notify` non-interactively with the gateway, `Wants`/`PartOf`
 lifecycle, systemd singleton plus the monitor observer lock refusing duplicate
-instances; existing redaction/read-only behavior is unchanged). Use `mpm start`
+instances; existing redaction/read-only behavior is unchanged; automatic
+desktop notifications are preserved when a user session/notify-send is
+available and degrade gracefully on headless hosts). Use `mpm start`
 and `mpm status [--json]` for a simple recovery/readiness view; optional
 telemetry is started only when its unit is installed, and monitor readiness is
 reported in `mpm status` and `mpm gateway status`. If the helper directory
