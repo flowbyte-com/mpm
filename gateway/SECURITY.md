@@ -105,13 +105,24 @@ auto-retried.
   read it, and `history_dir` must not overlap `worker_helper`.
 - Execution requires an operator-provisioned privileged host-identity helper
   (`mpm-gateway _remote-bash-helper`) serving `remote_bash.worker_helper/helper.sock`.
-  The operator runs it as an enabled root systemd service; the rendered unit's
-  `RuntimeDirectory`/`StateDirectory` recreate the root-owned volatile helper
-  directory (`0755`, cleared from tmpfs `/run` on reboot) and durable history
-  directory (`0700`) at boot. If the helper directory or socket is missing,
-  gateway preflight fails closed with an actionable diagnostic; nothing is
-  recreated or authorized automatically, and volatile state remains default
-  off after reboot. `SO_PEERCRED` authenticates only the gateway-service transport; the helper
+  The operator provisions/refreshes it explicitly as root from a verified
+  release rooted in an independent trust root: the release/staging tree, the
+  invoking entrypoint and every asset must be root-owned and not
+  group/other-writable, and the release manifest digests must match. A
+  user-writable release tree (for example `~/.mpm`) is refused even if the
+  binary and `trusted/gateway-release.json` were rewritten together for the
+  same user; stage the verified release in a root-owned path and invoke its
+  staged `mpm` entrypoint with `sudo ... gateway remote-bash
+  provision|refresh --config PATH`. Provisioning verifies the release manifest, preserves any existing
+  root policy, installs the root-owned binary/unit and enables/restarts the
+  existing systemd unit (no privilege escalation, no new supervisor); the rendered
+  unit's `RuntimeDirectory`/`StateDirectory` recreate the root-owned volatile
+  helper directory (`0755`, cleared from tmpfs `/run` on reboot) and durable
+  history directory (`0700`) at boot. Missing/stale helper binary, missing or
+  disabled unit and unit/path mismatch are actionable diagnostics; if the
+  helper directory or socket is missing, gateway preflight fails closed with
+  an actionable diagnostic; nothing is recreated or authorized automatically,
+  and volatile state remains default off after reboot. `SO_PEERCRED` authenticates only the gateway-service transport; the helper
   itself independently enforces root-owned operator enablement and mandatory
   private redacted history even for a same-UID peer outside normal gateway
   flow. It validates root ownership and safe modes/parents of its config,

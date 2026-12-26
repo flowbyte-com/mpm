@@ -357,6 +357,26 @@ func printStatusDashboard(dm *mpminternal.DatabaseManager, startTime time.Time) 
 	render.KeyValue(os.Stdout, "Decisions", fmt.Sprintf("%d total", d.decisions))
 	render.KeyValue(os.Stdout, "Synthesis", fmt.Sprintf("%d merged | last: %s", d.synthMerged, d.synthLast))
 
+	// Services / recovery readiness (read-only; existing systemd units).
+	services := collectServices(defaultServiceContext())
+	render.Divider(os.Stdout)
+	render.Section(os.Stdout, "Services")
+	render.KeyValue(os.Stdout, "Scheduler", serviceStateLabel(services.Scheduler)+serviceHintSuffix(services.Scheduler.Hint))
+	render.KeyValue(os.Stdout, "Gateway", serviceStateLabel(services.Gateway.serviceState)+serviceHintSuffix(services.Gateway.Hint))
+	render.KeyValue(os.Stdout, "Telemetry", serviceStateLabel(services.Telemetry)+serviceHintSuffix(services.Telemetry.Hint))
+	render.KeyValue(os.Stdout, "Activation monitor", serviceStateLabel(services.ActivationMonitor)+serviceHintSuffix(services.ActivationMonitor.Hint))
+	if services.RemoteBashHelper != nil && services.RemoteBashHelper.Configured {
+		render.KeyValue(os.Stdout, "Remote Bash", remoteBashHelperLabel(services.RemoteBashHelper))
+		for _, issue := range services.RemoteBashHelper.Issues {
+			render.Plain(os.Stdout, "    issue: "+issue)
+		}
+		for _, hint := range services.RemoteBashHelper.Actionable {
+			render.Plain(os.Stdout, "    fix:   "+hint)
+		}
+	} else {
+		render.KeyValue(os.Stdout, "Remote Bash", "optional, not configured")
+	}
+
 	// Operator-attention block. Its own section rather than one more
 	// counter row: a pending lesson proposal is a decision the operator
 	// owes the substrate, and mixing it into Theories/Decisions made it
@@ -456,6 +476,7 @@ func printStatusJSON(dm *mpminternal.DatabaseManager, startTime time.Time) int {
 		// above by name and are unaffected by a new sibling key.
 		LessonProposals pendingLessonProposalsJSON `json:"lesson_proposals"`
 		RecentEvents    []jsonEvent                `json:"recent_events,omitempty"`
+		Services        servicesReport             `json:"services"`
 	}{
 		Uptime:          d.uptime,
 		Mode:            modeStateJSON{State: d.modeState, Values: d.modeValues, Source: trimBrackets(d.modeSource)},
@@ -466,6 +487,7 @@ func printStatusJSON(dm *mpminternal.DatabaseManager, startTime time.Time) int {
 		Decisions:       d.decisions,
 		Synthesis:       synthCounts{Merged: d.synthMerged, Last: d.synthLast},
 		LessonProposals: newPendingLessonProposalsJSON(d.pendingLessonProposals),
+		Services:        collectServices(defaultServiceContext()),
 	}
 	for _, e := range d.recentEvents {
 		out.RecentEvents = append(out.RecentEvents, jsonEvent{Op: e.op, Detail: e.detail})

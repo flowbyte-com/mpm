@@ -453,6 +453,81 @@ Two failure classes are distinguished, and the distinction is load-bearing:
 So: an install whose output ends without `INSTALL COMPLETE` did not complete.
 Read the error immediately above the end of the output — it is there.
 
+### 1h. Startup recovery and operator reboot verification
+
+Configured MPM services recover after reboot/login through the **existing**
+systemd units — there is no new supervisor daemon. A simple recovery and
+readiness surface is available:
+
+```sh
+mpm start [--json]      # enable/start installed scheduler/optional telemetry
+                        # user units; start or recover the configured gateway
+mpm status [--json]     # substrate dashboard + per-service readiness/hints
+```
+
+`mpm gateway start` writes the user gateway unit (with a bounded
+`_wait-helper` `ExecStartPre` step when remote Bash is configured) and the
+background read-only activation monitor user unit
+`mpm-activation-monitor.service` (running `mpm activation monitor --background
+--notify`, auto-started with the gateway via Wants/PartOf, no terminal
+dashboard, no duplicate instances because systemd singleton plus the monitor
+observer lock refuse duplicates; existing read-only/redaction behavior is
+preserved, automatic desktop notifications are delivered only when a graphical
+display session and user bus are available and degrade gracefully on headless
+hosts, and monitor readiness is reported in `mpm status`/`mpm gateway status`;
+a healthy active monitor is not restarted). It enables both units for
+boot/login recovery; `mpm start` preserves that behavior, treats the
+non-optional scheduler as required for overall readiness, and restarts a
+gateway that is active but not ready. Optional telemetry is started
+only when its user unit is installed; an absent telemetry unit is reported as
+optional, not an error. `mpm start` never invokes sudo or escalates privilege.
+
+If the gateway config includes `remote_bash`, the privileged root helper is
+provisioned/refreshed **explicitly** from a verified release staged behind an
+independent root-owned, non-writable trust root (a user-writable release such
+as `~/.mpm` is refused even if its binary and `trusted/gateway-release.json`
+were rewritten together; the entrypoint and release/staging tree must be
+root-owned and not group/other-writable, and the manifest must bind the
+release asset digests):
+
+```sh
+sudo /opt/mpm/release/<rev>/bin/mpm gateway remote-bash provision --config "$HOME/.config/mpm/gateway/gateway.json"
+# refresh after an approved release installation/update
+sudo /opt/mpm/release/<rev>/bin/mpm gateway remote-bash refresh   --config "$HOME/.config/mpm/gateway/gateway.json"
+```
+
+`provision`/`refresh` installs the root-owned helper binary at
+`/usr/local/libexec/mpm/mpm-gateway`, creates the root-owned policy copy at
+`/etc/mpm-gateway/remote-bash-helper.json` only when absent (an existing root
+policy is preserved), renders the root unit with the actual installed paths,
+and runs `systemctl daemon-reload`/`enable`/`restart`. Missing/stale helper
+binary, missing/disabled unit and unit/path mismatch are reported with
+actionable diagnostics by `mpm gateway doctor`, `mpm gateway status`,
+`mpm gateway remote-bash status` and `mpm status`; preflight fails closed until
+corrected. Gateway start/status check the root helper across the system/user
+systemd boundary via the gateway unit `ExecStartPre` wait and the gateway's
+request-time probe.
+
+Operator reboot verification (disposable fixtures are used in tests; perform
+live steps only when authorised):
+
+1. `mpm status --json` shows scheduler/gateway readiness and any helper
+   diagnostics; every configured/installed required service reports `ready`.
+2. `mpm start --json` exits 0 for configured services and leaves optional
+   uninstalled telemetry skipped, not failed.
+3. For remote Bash, `mpm gateway doctor` reports both
+   `remote_bash.prerequisites` and `remote_bash.helper_lifecycle` PASS and
+   `sudo mpm gateway remote-bash status --json` reports `helper_lifecycle.ready`
+   true; remote Bash remains default-off after reboot/missing state while
+   durable `history_dir` history survives.
+4. Reboot/login and run `mpm status`, `mpm gateway status --json`,
+   `systemctl --user is-active mpm-scheduler.service mpm-gateway.service mpm-activation-monitor.service`
+   and `systemctl is-active mpm-remote-bash-helper.service` — configured
+   services, the background activation monitor and (when configured) the root
+   helper must be active/ready with no manual start commands, no duplicate
+   monitor instances, and remote Bash still disabled until the root operator
+   explicitly re-enables it.
+
 ## 2. Agentic Cron (recurring tasks, optional)
 
 > **Skip this subsection if:** self-scheduled one-off wakes via `schedule_wake`

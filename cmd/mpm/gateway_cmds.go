@@ -34,6 +34,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/flowbyte-com/mpm-core/usererror"
 )
@@ -55,8 +56,11 @@ var gatewayFlags = map[string]bool{
 	"unit": true, "runtime-dir": true, "log-path": true,
 	"audit-path": true, "audit-root": true,
 	"adopt-from": true, "adopt-release": true, "allowed-recipients": true,
+	"allowed-uid": true, "allowed-gid": true,
 	"help": true,
 }
+
+var gatewayEffectiveUID = os.Geteuid
 
 func handleGatewayCommand(args []string) int {
 	exe, err := os.Executable()
@@ -81,12 +85,89 @@ func gatewayCommand(exe string, args []string) int {
 		usererror.Error("gateway: %v", err)
 		return 2
 	}
+	if verb == "remote-bash" && gatewayIsRootProvision(args[1:]) {
+		if err := validateRootProvisioningEntrypoint(exe, gatewayEffectiveUID(), 0); err != nil {
+			usererror.Error("gateway: root helper provisioning requires a root-owned non-writable release/staging entrypoint: %v; stage the verified release root-owned and invoke its staged mpm entrypoint under sudo", err)
+			return 1
+		}
+	}
 	path, err := resolveGatewayExecutable(exe, args)
 	if err != nil {
 		usererror.Error("gateway: %v", err)
 		return 1
 	}
 	return runSibling(path, append([]string{verb}, args[1:]...))
+}
+
+func gatewayIsRootProvision(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	_, positionals, err := parseGatewayFlagsWithPositionals(args)
+	if err != nil || len(positionals) == 0 {
+		return false
+	}
+	return positionals[0] == "provision" || positionals[0] == "refresh"
+}
+
+func gatewayEntryOwnerUID(info os.FileInfo) (int, bool) {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, false
+	}
+	return int(st.Uid), true
+}
+
+// validateRootProvisioningEntrypoint refuses to run root-sensitive helper
+// provisioning from an executable or ancestor directory that a non-root user
+// can rewrite. This is the elevated-entrypoint half of the independent trust
+// root: a root-owned, non-writable staged release is required.
+func validateRootProvisioningEntrypoint(exe string, euid, trustedUID int) error {
+	if euid != 0 {
+		return nil
+	}
+	real, err := filepath.EvalSymlinks(exe)
+	if err != nil {
+		return fmt.Errorf("resolve entrypoint %s: %w", exe, err)
+	}
+	trusted := func(uid int) bool {
+		return uid == trustedUID || uid == 0 || (trustedUID != 0 && uid == 65534)
+	}
+	info, err := os.Lstat(real)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return fmt.Errorf("entrypoint %s is not a regular non-symlink file", real)
+	}
+	uid, ok := gatewayEntryOwnerUID(info)
+	if !ok || !trusted(uid) {
+		return fmt.Errorf("entrypoint %s is owned by uid %d, not trusted uid %d", real, uid, trustedUID)
+	}
+	if perm := info.Mode().Perm(); perm&0o022 != 0 {
+		return fmt.Errorf("entrypoint %s has unsafe writable mode %04o", real, perm)
+	}
+	for p := filepath.Dir(real); ; p = filepath.Dir(p) {
+		di, err := os.Lstat(p)
+		if err != nil {
+			return fmt.Errorf("entrypoint parent %s unavailable: %w", p, err)
+		}
+		if di.Mode()&os.ModeSymlink != 0 || !di.IsDir() {
+			return fmt.Errorf("entrypoint parent %s must be a real non-symlink directory", p)
+		}
+		duid, ok := gatewayEntryOwnerUID(di)
+		if !ok || !trusted(duid) {
+			return fmt.Errorf("entrypoint parent %s is owned by uid %d, not trusted uid %d", p, duid, trustedUID)
+		}
+		rootLike := duid == 0 || (trustedUID != 0 && duid == 65534)
+		if perm := di.Mode().Perm(); perm&0o022 != 0 && !(rootLike && di.Mode()&os.ModeSticky != 0) {
+			return fmt.Errorf("entrypoint parent %s has unsafe writable mode %04o", p, perm)
+		}
+		if p == "/" || p == "." {
+			break
+		}
+	}
+	return nil
 }
 
 var gatewayBoolFlags = map[string]bool{
@@ -198,7 +279,7 @@ func parseGatewayFlagsForVerb(verb string, args []string) (map[string]string, er
 	}
 	if len(positionals) == 1 {
 		switch positionals[0] {
-		case "on", "off", "status", "history", "help", "-h", "--help":
+		case "on", "off", "status", "history", "provision", "refresh", "help", "-h", "--help":
 		default:
 			return nil, fmt.Errorf("unknown remote-bash subcommand %q", positionals[0])
 		}

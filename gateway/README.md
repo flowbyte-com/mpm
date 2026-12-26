@@ -228,10 +228,28 @@ For an installed, approved gateway the whole local preparation is:
 ```sh
 mpm gateway setup          # discovers approved components; never starts the gateway
 mpm gateway doctor
-mpm gateway start          # explicit operator action
+mpm gateway start          # explicit operator action; writes+enables the user unit
 mpm gateway status
 mpm gateway stop
+mpm start                  # recover all configured MPM services after reboot/login
+mpm status [--json]        # substrate + service readiness (scheduler/gateway/telemetry/helper)
 ```
+
+`mpm gateway start` writes the user units (including a bounded `_wait-helper`
+`ExecStartPre` step when remote Bash is configured and the background
+read-only activation monitor unit `mpm-activation-monitor.service` running
+`mpm activation monitor --background --notify` with Wants/PartOf lifecycle, no
+terminal dashboard, automatic desktop notifications when a user session is
+available with graceful headless fallback, and the observer lock refusing
+duplicate instances) and **enables**
+them so configured services recover after reboot/login without manual
+commands; the existing systemd units remain the only supervisor (no new
+daemon). The top-level `mpm start` starts/enables installed scheduler/optional
+telemetry units, starts or recovers the configured gateway via `mpm gateway
+start` (restarting only when it is active but not ready), and reports blocked
+root helper provisioning with explicit sudo remediation without escalating
+privileges. Activation monitor readiness is reported by `mpm status` and
+`mpm gateway status`.
 
 Every management verb uses the stable per-user default
 `<user-config-dir>/mpm/gateway/gateway.json` when `--config` is omitted; help
@@ -448,13 +466,31 @@ never claimed from skipped checks.
 **Operator exposure step:** existing `permitted_operations` allowlists do not
 gain `omega_bash_run` automatically; after an approved installation the
 operator adds it, configures `remote_bash`, runs `mpm gateway doctor` and
-restarts the gateway. The privileged helper is installed as an enabled root
-systemd service whose `RuntimeDirectory`/`StateDirectory` recreate the
-root-owned `/run` helper directory (`0755`) after reboot and preserve durable
-history (`0700`); if it is not ready, gateway preflight fails closed with an
-actionable diagnostic, and `CONFIGURATION.md` carries the helper unit runbook.
-No live enablement, account, config or service change is performed by this
-source change.
+restarts the gateway. The privileged helper lifecycle is an explicit root
+provisioning/refresh step from a verified release staged under a root-owned,
+non-writable tree (a user-writable release such as `~/.mpm` is refused even
+if its binary and manifest were rewritten together):
+
+```sh
+sudo /opt/mpm/release/<rev>/bin/mpm gateway remote-bash provision --config "$HOME/.config/mpm/gateway/gateway.json"
+# or refresh after an approved release update
+sudo /opt/mpm/release/<rev>/bin/mpm gateway remote-bash refresh   --config "$HOME/.config/mpm/gateway/gateway.json"
+```
+
+It verifies the trusted release tree and `trusted/gateway-release.json`,
+installs the root-owned helper binary, preserves any existing root policy
+copy, writes the root unit with the real installed paths, and
+reloads/enables/restarts the root systemd service whose
+`RuntimeDirectory`/`StateDirectory` recreate the root-owned `/run` helper
+directory (`0755`) after reboot and preserve durable history (`0700`). It
+never escalates privileges itself. Missing/stale helper binary,
+missing/disabled unit and unit/path mismatch are actionable diagnostics in
+`mpm gateway doctor`, `mpm gateway status`, `mpm gateway remote-bash status`
+and `mpm status`; if the helper is not ready, gateway preflight fails closed
+and the gateway user unit's `_wait-helper` `ExecStartPre` handles the cross
+system/user systemd boundary at boot. `CONFIGURATION.md` carries the full
+runbook. No live enablement, account, config or service change is performed
+by this source change.
 
 ## Durable Omega working-context continuity — issue #336 `[IMPLEMENTED]`
 
