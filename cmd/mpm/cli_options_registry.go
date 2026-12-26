@@ -94,9 +94,10 @@ func init() {
 		// contract both assumed it worked. The machine-readable status
 		// was unreachable from the CLI. Declared rather than removed
 		// because the JSON surface is the one this change extends.
-		"status": {"json", "j"},
-		"info":   {"user", "value"},
-		"wake":   {"compact", "strict", "json", "j", "pigeonhole-project", "pigeonhole-address"},
+		"status":    {"json", "j"},
+		"dashboard": {"once", "json", "j"},
+		"info":      {"user", "value"},
+		"wake":      {"compact", "strict", "json", "j", "pigeonhole-project", "pigeonhole-address"},
 		// The engineering queue's read-only door and the operator's
 		// publication door. `engineering` dispatches its leaves below
 		// the router, so its entry names the LEAF's vocabulary.

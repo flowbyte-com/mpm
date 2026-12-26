@@ -159,6 +159,7 @@ func NewRouter() *CommandRouter {
 		"directives":  {Name: "directives", Description: "Show behavioral directives"},
 		"lifecycle":   {Name: "lifecycle", Description: "Lifecycle asymmetry notes for artifact families", MinArgs: 0, MaxArgs: 1},
 		"status":      {Name: "status", Description: "Show system status (incl. lesson proposals awaiting operator review)", MinArgs: 0},
+		"dashboard":   {Name: "dashboard", Description: "Live read-only runtime dashboard (gateway, scheduler, activation monitor, agents, budget, correspondence; --once, --json)", MinArgs: 0, Help: printDashboardHelp},
 		"update":      {Name: "update", Description: "Update the runtime to a newer release (check, apply, rollback)", MinArgs: 0},
 		"persona":     {Name: "persona", Description: "Manage personas"},
 		"ops":         {Name: "ops", Description: "Engine-room operations (maintenance, diagnostics)"},
@@ -481,6 +482,8 @@ func (r *CommandRouter) Execute(args []string) int {
 		return handleLifecycleHelp(args[1:])
 	case "status":
 		return handleStatus(args[1:])
+	case "dashboard":
+		return handleDashboard(args[1:])
 	case "update":
 		return handleUpdate(args[1:])
 	case "memory":
