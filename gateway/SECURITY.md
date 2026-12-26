@@ -91,18 +91,41 @@ auto-retried.
 ## Restricted remote Bash (issue #327, hardened by #330)
 
 - `omega_bash_run` is a fixed-identity, operator-enabled gateway-local path; it
-  never calls the backend `mpm-mcp` child and has no remote enable/disable,
-  policy, permissions, limits or identity control.
-- The local operator switch (`sudo mpm gateway remote-bash on|off`) is separate
-  from local `mpm bash on|off`; operator-only means root/sudo in helper-managed
-  mode. Volatile authorization state is root-owned under
-  `worker_helper/state` (0700/0600); missing, corrupt or insecure state is
-  disabled/fail-closed, default off including after restart and after host
-  reboot or loss of the `/run` runtime directory. Durable redacted history is
-  separate under root-owned `history_dir` (default
-  `/var/lib/mpm-remote-bash-helper`, 0700/0600) and survives gateway/helper
-  restarts and host reboots; only root (helper and root/sudo operator CLI) can
-  read it, and `history_dir` must not overlap `worker_helper`.
+  never calls the backend `mpm-mcp` child and has no remote enable/disable/
+  mode, policy, permissions, limits or identity control.
+- The local operator switches (`sudo mpm gateway remote-bash on|off` and
+  independent `mode sandbox|home`) are separate from local `mpm bash on|off`;
+  operator-only means root/sudo in helper-managed mode, invoked from a verified
+  root-owned non-writable staged executable/release (never a user-writable
+  release or PATH entry). Volatile authorization and mode state are root-owned
+  under `worker_helper/state` (0700/0600; missing state = off, missing mode =
+  sandbox); missing, corrupt or insecure state/mode is fail-closed, default
+  off+sandbox including after restart and after host reboot or loss of the
+  `/run` runtime directory. Switching mode cancels active work with reason
+  `mode_changed`; switching back restores the restricted sandbox argv/identity
+  with no home bind. Durable redacted history is separate under root-owned
+  `history_dir` (default `/var/lib/mpm-remote-bash-helper`, 0700/0600) and
+  survives gateway/helper restarts and host reboots; only root (helper and
+  root/sudo operator CLI) can read it, and `history_dir` must not overlap
+  `worker_helper`. History records and gateway audit carry a bounded `mode`
+  where known.
+- Home mode (`mode home`) adds the validated operator home directory (derived
+  only from root helper `--allowed-uid/--allowed-gid` + root-owned
+  `/etc/passwd`) read-write under the operator UID/GID, while keeping the
+  dedicated restricted identity config, kernel `/proc` identity/ownership
+  proof, `--unshare-all --clearenv`, read-only system paths, no network, no
+  `/run`/privileged IPC, no inherited credentials, `no_new_privs`, zero
+  capabilities and no root/setuid elevation. Status/doctor always run the
+  mode-appropriate real probe even while disabled. **Exposure/limits:** home
+  mode grants Omega read/write access to all operator-user readable/writable
+  home files (configuration, credentials, keys, shell history, gateway
+  config/tunnel credential, MPM DB/repo/releases, logs/audit) and can modify
+  user-level files that take effect later as the operator; direct sandbox
+  escalation is prevented by kernel credentials/userns/no_new_privs, but
+  indirect elevation via a later operator action running a user-writable file
+  as root cannot be structurally guaranteed, so privileged commands must use a
+  verified root-owned staged executable under sudo. Full details in SPEC
+  §6.25 and `CONFIGURATION.md`.
 - Execution requires an operator-provisioned privileged host-identity helper
   (`mpm-gateway _remote-bash-helper`) serving `remote_bash.worker_helper/helper.sock`.
   The operator provisions/refreshes it explicitly as root from a verified

@@ -34,6 +34,9 @@ type HostHelperOptions struct {
 	// trustedUID is a package-test seam for disposable non-root unit fixtures.
 	// The production helper always treats root (uid 0) as the operator owner.
 	trustedUID int
+	// passwdPath is a package-test seam for the root-owned passwd database.
+	// The production helper always uses /etc/passwd.
+	passwdPath string
 }
 
 func (o HostHelperOptions) operatorUID() int {
@@ -75,16 +78,57 @@ type helperContext struct {
 	historyDir string
 	store      *Manager
 	lim        config.RemoteBashLimits
+	mode       ModeState
+	modeErr    error
+	homeTarget HomeTarget
+	homeErr    error
+	passwdPath string
 	// probeFn is a package-test seam for deterministic unit fixtures. The
 	// production helper always runs the real host-identity/isolation probe.
 	probeFn func(context.Context, *config.RemoteBash, string, config.RemoteBashLimits) helperResponse
 }
 
-func (h *helperContext) runProbe(ctx context.Context, rb *config.RemoteBash, workspacePath string, lim config.RemoteBashLimits) helperResponse {
-	if h != nil && h.probeFn != nil {
-		return h.probeFn(ctx, rb, workspacePath, lim)
+func applyModeFields(resp *helperResponse, hctx *helperContext) {
+	if resp == nil || hctx == nil {
+		return
 	}
-	return runHelperProbe(ctx, rb, workspacePath, lim)
+	if hctx.modeErr != nil {
+		resp.ModeValid = false
+		resp.ModeError = boundedHelperError(hctx.modeErr)
+		return
+	}
+	resp.Mode = hctx.mode.Mode
+	resp.ModeValid = true
+	resp.ModeUpdatedAt = hctx.mode.UpdatedAt
+	resp.ModeUpdatedAtRFC3339 = hctx.mode.UpdatedAtRFC3339
+	resp.HomeName = hctx.homeTarget.Name
+	resp.HomeUID = hctx.homeTarget.UID
+	resp.HomeGID = hctx.homeTarget.GID
+	resp.HomePath = hctx.homeTarget.Path
+	if hctx.homeErr != nil {
+		resp.HomeValid = false
+		resp.HomeError = boundedHelperError(hctx.homeErr)
+	} else {
+		resp.HomeValid = hctx.homeTarget.Valid
+		resp.HomeError = hctx.homeTarget.Error
+	}
+}
+
+func (h *helperContext) runProbe(ctx context.Context, rb *config.RemoteBash, workspacePath string, lim config.RemoteBashLimits) helperResponse {
+	var resp helperResponse
+	if h != nil && h.probeFn != nil {
+		resp = h.probeFn(ctx, rb, workspacePath, lim)
+	} else {
+		mode := ModeSandbox
+		var home HomeTarget
+		if h != nil && h.modeErr == nil {
+			mode = h.mode.Mode
+			home = h.homeTarget
+		}
+		resp = runHelperProbe(ctx, rb, mode, home, workspacePath, lim)
+	}
+	applyModeFields(&resp, h)
+	return resp
 }
 
 func loadHelperContext(opts HostHelperOptions) (*helperContext, error) {
@@ -106,7 +150,11 @@ func loadHelperContext(opts HostHelperOptions) (*helperContext, error) {
 	if _, err := validateHelperExecutableTrust(uid); err != nil {
 		return nil, helperPrereq("trust", "%v", err)
 	}
-	if err := verifyDedicatedIdentity(rb.Identity, opts.AllowedUID, opts.AllowedGID, "/etc/passwd"); err != nil {
+	passwdPath := opts.passwdPath
+	if passwdPath == "" {
+		passwdPath = "/etc/passwd"
+	}
+	if err := verifyDedicatedIdentity(rb.Identity, opts.AllowedUID, opts.AllowedGID, passwdPath); err != nil {
 		return nil, helperPrereq("identity", "remote-bash helper identity: %v", err)
 	}
 	stateDir := filepath.Join(rb.WorkerHelper, "state")
@@ -121,9 +169,12 @@ func loadHelperContext(opts HostHelperOptions) (*helperContext, error) {
 	store.stateDir = stateDir
 	store.historyDir = historyDir
 	store.Config = rb
+	ms, modeErr := store.Mode()
+	homeTarget, homeErr := resolveHomeTarget(opts.AllowedUID, opts.AllowedGID, passwdPath, rb)
 	return &helperContext{
 		opts: opts, uid: uid, cfg: cfg, rb: rb, dir: rb.WorkerHelper,
 		stateDir: stateDir, historyDir: historyDir, store: store, lim: effectiveLimits(rb.Limits),
+		mode: ms, modeErr: modeErr, homeTarget: homeTarget, homeErr: homeErr, passwdPath: passwdPath,
 	}, nil
 }
 
@@ -352,10 +403,16 @@ func helperResponseForRefusal(req helperRequest, resp helperResponse, reason, ki
 	return resp
 }
 
-func helperRefuse(hctx *helperContext, req helperRequest, sanitized string, redacted, truncated bool, reason, kind, msg string) helperResponse {
+func helperRefuse(hctx *helperContext, req helperRequest, sanitized string, redacted, truncated bool, mode, reason, kind, msg string) helperResponse {
 	ws := boundedWorkspaceLabel(req.Workspace)
 	resp := helperResponseForRefusal(req, helperResponse{Version: helperProtocolVersion, Kind: "run"}, reason, kind, msg)
-	if err := hctx.store.recordRefusal(ws, sanitized, redacted, truncated, reason); err != nil {
+	resp.Mode = mode
+	if hctx != nil && hctx.modeErr == nil {
+		resp.ModeValid = true
+	} else {
+		applyModeFields(&resp, hctx)
+	}
+	if err := hctx.store.recordRefusal(mode, ws, sanitized, redacted, truncated, reason); err != nil {
 		resp.Reason = ReasonAuditAvailable
 		resp.ErrorKind = "audit"
 		resp.Error = boundedHelperError(fmt.Errorf("protected history unavailable while recording refusal: %w", err))
@@ -363,13 +420,25 @@ func helperRefuse(hctx *helperContext, req helperRequest, sanitized string, reda
 	return resp
 }
 
-func helperAuditError(req helperRequest, err error) helperResponse {
-	return helperResponseForRefusal(req, helperResponse{Version: helperProtocolVersion, Kind: "run"}, ReasonAuditAvailable, "audit",
+func helperAuditError(hctx *helperContext, req helperRequest, err error) helperResponse {
+	resp := helperResponseForRefusal(req, helperResponse{Version: helperProtocolVersion, Kind: "run"}, ReasonAuditAvailable, "audit",
 		"protected remote-bash history unavailable or corrupt: "+err.Error())
+	if hctx != nil && hctx.modeErr == nil {
+		resp.Mode = hctx.mode.Mode
+		resp.ModeValid = true
+	}
+	return resp
 }
 
 func helperValidate(ctx context.Context, hctx *helperContext, req helperRequest) helperResponse {
 	base := helperResponse{Version: helperProtocolVersion, Kind: "probe"}
+	applyModeFields(&base, hctx)
+	if hctx.modeErr != nil {
+		base.OK = false
+		base.Reason, base.ErrorKind, base.Error = ReasonStateInvalid, "state",
+			boundedHelperError(fmt.Errorf("remote bash mode state unavailable or invalid: %w", hctx.modeErr))
+		return base
+	}
 	_, wsPath, reason, kind, msg := resolveHelperWorkspace(hctx, req.Workspace)
 	if reason != "" {
 		base.OK = false
@@ -380,6 +449,12 @@ func helperValidate(ctx context.Context, hctx *helperContext, req helperRequest)
 	if err != nil {
 		base.OK = false
 		base.Reason, base.ErrorKind, base.Error = ReasonStateInvalid, "state", boundedHelperError(fmt.Errorf("remote bash state unavailable or invalid: %w", err))
+		return base
+	}
+	if hctx.mode.Mode == ModeHome && hctx.homeErr != nil {
+		base.OK = false
+		base.Reason, base.ErrorKind, base.Error = ReasonHomeAccessUnavailable, "home",
+			boundedHelperError(fmt.Errorf("operator home access unavailable: %w", hctx.homeErr))
 		return base
 	}
 	if _, err := hctx.store.readHistory(); err != nil {
@@ -397,6 +472,7 @@ func helperValidate(ctx context.Context, hctx *helperContext, req helperRequest)
 	if !probe.OK {
 		probe.Version = helperProtocolVersion
 		probe.Kind = "probe"
+		applyModeFields(&probe, hctx)
 		return probe
 	}
 	base.OK = true
@@ -404,11 +480,19 @@ func helperValidate(ctx context.Context, hctx *helperContext, req helperRequest)
 	base.ProbeVerified = probe.ProbeVerified
 	base.HostUID, base.HostGID = probe.HostUID, probe.HostGID
 	base.FileUID, base.FileGID = probe.FileUID, probe.FileGID
+	applyModeFields(&base, hctx)
 	return base
 }
 
 func helperProbe(ctx context.Context, hctx *helperContext, req helperRequest) helperResponse {
 	base := helperResponse{Version: helperProtocolVersion, Kind: "probe"}
+	applyModeFields(&base, hctx)
+	if hctx.modeErr != nil {
+		base.OK = false
+		base.Reason, base.ErrorKind, base.Error = ReasonStateInvalid, "state",
+			boundedHelperError(fmt.Errorf("remote bash mode state unavailable or invalid: %w", hctx.modeErr))
+		return base
+	}
 	_, _, reason, kind, msg := resolveHelperWorkspace(hctx, req.Workspace)
 	if reason != "" {
 		base.OK = false
@@ -426,8 +510,14 @@ func helperProbe(ctx context.Context, hctx *helperContext, req helperRequest) he
 		base.Reason, base.ErrorKind, base.Error = ReasonDisabled, "disabled", "remote bash is disabled by operator state"
 		return base
 	}
+	if hctx.mode.Mode == ModeHome && hctx.homeErr != nil {
+		base.OK = false
+		base.Reason, base.ErrorKind, base.Error = ReasonHomeAccessUnavailable, "home",
+			boundedHelperError(fmt.Errorf("operator home access unavailable: %w", hctx.homeErr))
+		return base
+	}
 	if _, err := hctx.store.readHistory(); err != nil {
-		return helperAuditError(req, err)
+		return helperAuditError(hctx, req, err)
 	}
 	// Revalidate trusted prerequisites immediately before any sandbox execution.
 	recheck, err := loadHelperContext(hctx.opts)
@@ -435,6 +525,17 @@ func helperProbe(ctx context.Context, hctx *helperContext, req helperRequest) he
 		base.OK = false
 		base.ErrorKind, base.Error = helperPrereqKind(err), boundedHelperError(err)
 		base.Reason = helperReasonForErrorKind(base.ErrorKind)
+		return base
+	}
+	if recheck.modeErr != nil || recheck.mode.Mode != hctx.mode.Mode {
+		base.OK = false
+		base.Reason, base.ErrorKind, base.Error = ReasonModeChanged, "mode", "remote bash mode changed before probe"
+		return base
+	}
+	if recheck.mode.Mode == ModeHome && recheck.homeErr != nil {
+		base.OK = false
+		base.Reason, base.ErrorKind, base.Error = ReasonHomeAccessUnavailable, "home",
+			boundedHelperError(fmt.Errorf("operator home access unavailable: %w", recheck.homeErr))
 		return base
 	}
 	st2, err := recheck.store.State()
@@ -451,54 +552,72 @@ func helperProbe(ctx context.Context, hctx *helperContext, req helperRequest) he
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, DefaultProbeTimeout)
 	defer cancel()
-	probe := hctx.runProbe(probeCtx, recheck.rb, freshPath, recheck.lim)
+	probe := recheck.runProbe(probeCtx, recheck.rb, freshPath, recheck.lim)
 	if !probe.OK {
 		probe.Version = helperProtocolVersion
 		probe.Kind = "probe"
+		applyModeFields(&probe, recheck)
 		return probe
 	}
 	probe.Version = helperProtocolVersion
 	probe.Kind = "probe"
 	probe.Enabled = true
 	probe.ProbeVerified = true
+	applyModeFields(&probe, recheck)
 	return probe
 }
 
 func helperRun(ctx context.Context, hctx *helperContext, req helperRequest) helperResponse {
 	sanitized, redacted, cmdTruncated := SanitizeCommand(req.Command)
 	lim := hctx.lim
+	modeLabel := ""
+	if hctx.modeErr == nil {
+		modeLabel = hctx.mode.Mode
+	}
 
 	st, stateErr := hctx.store.State()
 	if stateErr != nil {
-		return helperRefuse(hctx, req, sanitized, redacted, cmdTruncated, ReasonStateInvalid, "state",
+		return helperRefuse(hctx, req, sanitized, redacted, cmdTruncated, modeLabel, ReasonStateInvalid, "state",
 			"remote bash state unavailable or invalid: "+stateErr.Error())
 	}
+	if hctx.modeErr != nil {
+		return helperRefuse(hctx, req, sanitized, redacted, cmdTruncated, "", ReasonStateInvalid, "state",
+			"remote bash mode state unavailable or invalid: "+hctx.modeErr.Error())
+	}
+	modeLabel = hctx.mode.Mode
 	if !st.Enabled {
-		return helperRefuse(hctx, req, sanitized, redacted, cmdTruncated, ReasonDisabled, "disabled", "remote bash is disabled by operator state")
+		return helperRefuse(hctx, req, sanitized, redacted, cmdTruncated, modeLabel, ReasonDisabled, "disabled", "remote bash is disabled by operator state")
+	}
+	if hctx.mode.Mode == ModeHome && hctx.homeErr != nil {
+		return helperRefuse(hctx, req, sanitized, redacted, cmdTruncated, modeLabel, ReasonHomeAccessUnavailable, "home",
+			"operator home access unavailable: "+hctx.homeErr.Error())
 	}
 	wsLabel, _, reason, kind, msg := resolveHelperWorkspace(hctx, req.Workspace)
 	if reason != "" {
-		return helperRefuse(hctx, req, sanitized, redacted, cmdTruncated, reason, kind, msg)
+		return helperRefuse(hctx, req, sanitized, redacted, cmdTruncated, modeLabel, reason, kind, msg)
 	}
 	if len(req.Command) == 0 || trimSpace(req.Command) == "" {
-		return helperRefuse(hctx, req, "", false, false, ReasonEmptyCommand, "command", "remote bash command is empty")
+		return helperRefuse(hctx, req, "", false, false, modeLabel, ReasonEmptyCommand, "command", "remote bash command is empty")
 	}
 	if len(req.Command) > lim.MaxCommandBytes {
-		return helperRefuse(hctx, req, sanitized, redacted, cmdTruncated, ReasonCommandTooLong, "command",
+		return helperRefuse(hctx, req, sanitized, redacted, cmdTruncated, modeLabel, ReasonCommandTooLong, "command",
 			fmt.Sprintf("remote bash command exceeds %d bytes", lim.MaxCommandBytes))
 	}
 	if strings.ContainsRune(req.Command, '\x00') {
-		return helperRefuse(hctx, req, sanitized, redacted, cmdTruncated, ReasonCommandTooLong, "command", "remote bash command contains NUL")
+		return helperRefuse(hctx, req, sanitized, redacted, cmdTruncated, modeLabel, ReasonCommandTooLong, "command", "remote bash command contains NUL")
 	}
 	if _, err := hctx.store.readHistory(); err != nil {
-		return helperAuditError(req, err)
+		return helperAuditError(hctx, req, err)
 	}
 
 	started := hctx.store.now()
-	entry, err := hctx.store.beginAttempt(wsLabel, sanitized, redacted, cmdTruncated, started)
+	entry, err := hctx.store.beginAttempt(modeLabel, wsLabel, sanitized, redacted, cmdTruncated, started)
 	if err != nil {
-		return helperResponseForRefusal(req, helperResponse{Version: helperProtocolVersion, Kind: "run"}, ReasonAuditAvailable, "audit",
+		resp := helperResponseForRefusal(req, helperResponse{Version: helperProtocolVersion, Kind: "run"}, ReasonAuditAvailable, "audit",
 			"protected audit preflight failed; command was not executed: "+err.Error())
+		resp.Mode = modeLabel
+		resp.ModeValid = true
+		return resp
 	}
 
 	timeout := time.Duration(lim.DefaultTimeoutSeconds) * time.Second
@@ -530,6 +649,11 @@ func helperRun(ctx context.Context, hctx *helperContext, req helperRequest) help
 					cancelCause(errRemoteBashDisabled)
 					return
 				}
+				ms, merr := hctx.store.Mode()
+				if merr != nil || ms.Mode != modeLabel {
+					cancelCause(errRemoteBashModeChanged)
+					return
+				}
 			}
 		}
 	}()
@@ -554,6 +678,7 @@ func helperRun(ctx context.Context, hctx *helperContext, req helperRequest) help
 		now, d := completedAt()
 		return helperResponse{
 			Version: helperProtocolVersion, OK: true, Kind: "run", Enabled: true,
+			Mode: modeLabel, ModeValid: true,
 			AttemptID: entry.ID, Workspace: entry.Workspace,
 			Outcome: outcome, Reason: reason,
 			StartedAt: started.Unix(), StartedAtRFC3339: started.UTC().Format(time.RFC3339),
@@ -569,8 +694,11 @@ func helperRun(ctx context.Context, hctx *helperContext, req helperRequest) help
 	finishAndRespondRefused := func(outcome, reason, kind, msg string, exitCode *int, exited bool, cleaned bool, seen int64, output string, truncated bool) helperResponse {
 		stopWatcher()
 		if ferr := finishExisting(outcome, exitCode, reason, cleaned, seen, truncated); ferr != nil {
-			return helperResponseForRefusal(req, helperResponse{Version: helperProtocolVersion, Kind: "run"}, ReasonAuditAvailable, "audit",
+			resp := helperResponseForRefusal(req, helperResponse{Version: helperProtocolVersion, Kind: "run"}, ReasonAuditAvailable, "audit",
 				"protected audit update failed: "+ferr.Error())
+			resp.Mode = modeLabel
+			resp.ModeValid = true
+			return resp
 		}
 		if outcome == OutcomeCancelled || outcome == OutcomeTimeout {
 			return responseForAttempt(outcome, reason, exitCode, exited, cleaned, seen, output, truncated)
@@ -580,6 +708,8 @@ func helperRun(ctx context.Context, hctx *helperContext, req helperRequest) help
 		resp.Outcome = outcome
 		resp.ErrorKind = kind
 		resp.Error = boundedHelperError(errors.New(msg))
+		resp.Mode = modeLabel
+		resp.ModeValid = true
 		return resp
 	}
 
@@ -587,6 +717,13 @@ func helperRun(ctx context.Context, hctx *helperContext, req helperRequest) help
 	recheck, err := loadHelperContext(hctx.opts)
 	if err != nil {
 		return finishAndRespondRefused(OutcomeRefused, ReasonConfigInvalid, helperPrereqKind(err), err.Error(), nil, false, true, 0, "", false)
+	}
+	if recheck.modeErr != nil || recheck.mode.Mode != modeLabel {
+		return finishAndRespondRefused(OutcomeCancelled, ReasonModeChanged, "mode", "remote bash mode changed before execution", nil, false, true, 0, "", false)
+	}
+	if modeLabel == ModeHome && recheck.homeErr != nil {
+		return finishAndRespondRefused(OutcomeRefused, ReasonHomeAccessUnavailable, "home",
+			"operator home access unavailable: "+recheck.homeErr.Error(), nil, false, true, 0, "", false)
 	}
 	st2, err := recheck.store.State()
 	if err != nil || !st2.Enabled {
@@ -603,8 +740,8 @@ func helperRun(ctx context.Context, hctx *helperContext, req helperRequest) help
 	}
 
 	// Runtime host-identity/ownership probe now runs under the same audited
-	// attempt context and is cancelled by disable.
-	probe := hctx.runProbe(runCtx, recheck.rb, freshPath, freshLim)
+	// attempt context and is cancelled by disable or a mode switch.
+	probe := recheck.runProbe(runCtx, recheck.rb, freshPath, freshLim)
 	if !probe.OK {
 		cause := context.Cause(runCtx)
 		outcome := OutcomeRefused
@@ -618,6 +755,8 @@ func helperRun(ctx context.Context, hctx *helperContext, req helperRequest) help
 		}
 		if errors.Is(cause, errRemoteBashDisabled) {
 			outcome, reason = OutcomeCancelled, ReasonDisabledRun
+		} else if errors.Is(cause, errRemoteBashModeChanged) {
+			outcome, reason = OutcomeCancelled, ReasonModeChanged
 		} else if errors.Is(baseCtx.Err(), context.DeadlineExceeded) {
 			outcome, reason = OutcomeTimeout, ReasonTimeoutExpired
 		} else if ctx.Err() != nil || errors.Is(cause, errHelperClientClosed) {
@@ -627,6 +766,9 @@ func helperRun(ctx context.Context, hctx *helperContext, req helperRequest) help
 	}
 	if errors.Is(context.Cause(runCtx), errRemoteBashDisabled) {
 		return finishAndRespondRefused(OutcomeCancelled, ReasonDisabledRun, "disabled", "remote bash disabled before execution", nil, false, true, 0, "", false)
+	}
+	if errors.Is(context.Cause(runCtx), errRemoteBashModeChanged) {
+		return finishAndRespondRefused(OutcomeCancelled, ReasonModeChanged, "mode", "remote bash mode changed before execution", nil, false, true, 0, "", false)
 	}
 
 	// Synchronous authorization and trusted-prerequisite recheck immediately
@@ -638,6 +780,13 @@ func helperRun(ctx context.Context, hctx *helperContext, req helperRequest) help
 	finalCtx, ferr := loadHelperContext(hctx.opts)
 	if ferr != nil {
 		return finishAndRespondRefused(OutcomeRefused, ReasonConfigInvalid, helperPrereqKind(ferr), ferr.Error(), nil, false, true, 0, "", false)
+	}
+	if finalCtx.modeErr != nil || finalCtx.mode.Mode != modeLabel {
+		return finishAndRespondRefused(OutcomeCancelled, ReasonModeChanged, "mode", "remote bash mode changed before execution", nil, false, true, 0, "", false)
+	}
+	if modeLabel == ModeHome && finalCtx.homeErr != nil {
+		return finishAndRespondRefused(OutcomeRefused, ReasonHomeAccessUnavailable, "home",
+			"operator home access unavailable: "+finalCtx.homeErr.Error(), nil, false, true, 0, "", false)
 	}
 	st4, err := finalCtx.store.State()
 	if err != nil || !st4.Enabled {
@@ -653,11 +802,19 @@ func helperRun(ctx context.Context, hctx *helperContext, req helperRequest) help
 			fmt.Sprintf("remote bash command exceeds %d bytes", finalLim.MaxCommandBytes), nil, false, true, 0, "", false)
 	}
 
-	argv, err := buildBwrapArgv(defaultBwrapPath, defaultBashPath, finalCtx.rb.Identity, finalPath, finalLim, commandArgv(defaultBashPath, finalLim, req.Command))
+	var argv []string
+	execIdentity := finalCtx.rb.Identity
+	if finalCtx.mode.Mode == ModeHome {
+		execIdentity = config.RemoteBashIdentity{Name: finalCtx.homeTarget.Name, UID: finalCtx.homeTarget.UID, GID: finalCtx.homeTarget.GID}
+		argv, err = buildHomeBwrapArgv(defaultBwrapPath, defaultBashPath, execIdentity, finalPath, finalCtx.homeTarget.Path, finalLim,
+			commandArgv(defaultBashPath, finalLim, req.Command))
+	} else {
+		argv, err = buildBwrapArgv(defaultBwrapPath, defaultBashPath, execIdentity, finalPath, finalLim, commandArgv(defaultBashPath, finalLim, req.Command))
+	}
 	if err != nil {
 		return finishAndRespondRefused(OutcomeRefused, ReasonIsolation, "isolation", err.Error(), nil, false, true, 0, "", false)
 	}
-	res, execErr := executeSandboxed(runCtx, finalCtx.rb.Identity, argv, finalLim)
+	res, execErr := executeSandboxed(runCtx, execIdentity, argv, finalLim)
 	cause := context.Cause(runCtx)
 	timeoutHit := errors.Is(baseCtx.Err(), context.DeadlineExceeded) || res.timedOut
 	stopWatcher()
@@ -675,9 +832,11 @@ func helperRun(ctx context.Context, hctx *helperContext, req helperRequest) help
 	switch {
 	case errors.Is(cause, errRemoteBashDisabled):
 		outcome, reason = OutcomeCancelled, ReasonDisabledRun
+	case errors.Is(cause, errRemoteBashModeChanged):
+		outcome, reason = OutcomeCancelled, ReasonModeChanged
 	case timeoutHit:
 		outcome, reason = OutcomeTimeout, ReasonTimeoutExpired
-	case ctx.Err() != nil || errors.Is(cause, errHelperClientClosed) || (res.cancelled && !timeoutHit && !errors.Is(cause, errRemoteBashDisabled)):
+	case ctx.Err() != nil || errors.Is(cause, errHelperClientClosed) || (res.cancelled && !timeoutHit && !errors.Is(cause, errRemoteBashDisabled) && !errors.Is(cause, errRemoteBashModeChanged)):
 		outcome, reason = OutcomeCancelled, ReasonCancelRequested
 	case execErr == nil && res.exited && res.exitCode == 0:
 		outcome = OutcomeSuccess
@@ -693,11 +852,15 @@ func helperRun(ctx context.Context, hctx *helperContext, req helperRequest) help
 	}
 	now, d := completedAt()
 	if finishErr := hctx.store.finishAttempt(entry.ID, outcome, exitPtr, reason, now, d, res.groupClean, res.seen, res.truncated); finishErr != nil {
-		return helperResponseForRefusal(req, helperResponse{Version: helperProtocolVersion, Kind: "run"}, ReasonAuditWrite, "audit",
+		resp := helperResponseForRefusal(req, helperResponse{Version: helperProtocolVersion, Kind: "run"}, ReasonAuditWrite, "audit",
 			"protected audit update failed after execution: "+finishErr.Error())
+		resp.Mode = modeLabel
+		resp.ModeValid = true
+		return resp
 	}
 	resp := helperResponse{
 		Version: helperProtocolVersion, OK: true, Kind: "run", Enabled: true,
+		Mode: modeLabel, ModeValid: true,
 		AttemptID: entry.ID, Workspace: entry.Workspace,
 		Outcome: outcome, Reason: reason,
 		StartedAt: started.Unix(), StartedAtRFC3339: started.UTC().Format(time.RFC3339),
@@ -723,20 +886,39 @@ func exitCodeValue(code *int) int {
 	return *code
 }
 
-func runHelperProbe(ctx context.Context, rb *config.RemoteBash, workspacePath string, lim config.RemoteBashLimits) helperResponse {
-	base := helperResponse{Version: helperProtocolVersion, Kind: "probe"}
+func runHelperProbe(ctx context.Context, rb *config.RemoteBash, mode string, home HomeTarget, workspacePath string, lim config.RemoteBashLimits) helperResponse {
+	base := helperResponse{Version: helperProtocolVersion, Kind: "probe", Mode: mode, ModeValid: true}
 	name := ".mpm-remote-bash-probe-" + randomHex(16)
 	hostProbePath := filepath.Join(workspacePath, name)
 	defer func() { _ = os.Remove(hostProbePath) }()
-	script := fmt.Sprintf("umask 077; set -C; : > /workspace/%s; /usr/bin/id -u; /usr/bin/id -g", name)
+	probeHomePath := ""
+	var id config.RemoteBashIdentity
+	var script string
+	var argv []string
+	var err error
 	bashPath := defaultBashPath
-	argv, err := buildBwrapArgv(defaultBwrapPath, bashPath, rb.Identity, workspacePath, lim, []string{bashPath, "--noprofile", "--norc", "-c", script})
+	if mode == ModeHome {
+		if !home.Valid || home.Path == "" || home.UID <= 0 || home.GID <= 0 {
+			base.ErrorKind, base.Error = "home", "operator home target is invalid or unavailable"
+			base.Reason = ReasonHomeAccessUnavailable
+			return base
+		}
+		id = config.RemoteBashIdentity{Name: home.Name, UID: home.UID, GID: home.GID}
+		probeHomePath = filepath.Join(home.Path, name)
+		defer func() { _ = os.Remove(probeHomePath) }()
+		script = fmt.Sprintf("umask 077; set -C; : > /workspace/%s; : > \"$HOME/%s\"; /usr/bin/id -u; /usr/bin/id -g", name, name)
+		argv, err = buildHomeBwrapArgv(defaultBwrapPath, bashPath, id, workspacePath, home.Path, lim, []string{bashPath, "--noprofile", "--norc", "-c", script})
+	} else {
+		id = rb.Identity
+		script = fmt.Sprintf("umask 077; set -C; : > /workspace/%s; /usr/bin/id -u; /usr/bin/id -g", name)
+		argv, err = buildBwrapArgv(defaultBwrapPath, bashPath, id, workspacePath, lim, []string{bashPath, "--noprofile", "--norc", "-c", script})
+	}
 	if err != nil {
 		base.ErrorKind, base.Error = "isolation", boundedHelperError(err)
 		base.Reason = ReasonIsolation
 		return base
 	}
-	res, err := executeSandboxed(ctx, rb.Identity, argv, lim)
+	res, err := executeSandboxed(ctx, id, argv, lim)
 	if err != nil {
 		if errors.Is(err, ErrHostIdentityUnavailable) {
 			base.ErrorKind, base.Error = "identity", boundedHelperError(err)
@@ -753,10 +935,36 @@ func runHelperProbe(ctx context.Context, rb *config.RemoteBash, workspacePath st
 		return base
 	}
 	fields := strings.Fields(res.output)
-	if len(fields) < 2 || fields[0] != strconv.Itoa(rb.Identity.UID) || fields[1] != strconv.Itoa(rb.Identity.GID) {
+	if len(fields) < 2 || fields[0] != strconv.Itoa(id.UID) || fields[1] != strconv.Itoa(id.GID) {
 		base.ErrorKind, base.Error = "identity", "nested sandbox identity mismatch"
 		base.Reason = ReasonIdentity
 		return base
+	}
+	verifyProbeFile := func(path string) error {
+		info, err := os.Lstat(path)
+		if err != nil {
+			return fmt.Errorf("host probe ownership file unavailable")
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return fmt.Errorf("host probe ownership file is not a regular file")
+		}
+		fileUID, fileGID, ok := fileOwnerGID(info)
+		if !ok || fileUID != id.UID || fileGID != id.GID {
+			return fmt.Errorf("host probe file owner %d:%d does not match target identity %d:%d", fileUID, fileGID, id.UID, id.GID)
+		}
+		return nil
+	}
+	if err := verifyProbeFile(hostProbePath); err != nil {
+		base.ErrorKind, base.Error = "identity", err.Error()
+		base.Reason = ReasonIdentity
+		return base
+	}
+	if probeHomePath != "" {
+		if err := verifyProbeFile(probeHomePath); err != nil {
+			base.ErrorKind, base.Error = "home", "home "+err.Error()
+			base.Reason = ReasonHomeAccessUnavailable
+			return base
+		}
 	}
 	info, err := os.Lstat(hostProbePath)
 	if err != nil {
@@ -764,17 +972,7 @@ func runHelperProbe(ctx context.Context, rb *config.RemoteBash, workspacePath st
 		base.Reason = ReasonIdentity
 		return base
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		base.ErrorKind, base.Error = "identity", "host probe ownership file is not a regular file"
-		base.Reason = ReasonIdentity
-		return base
-	}
-	fileUID, fileGID, ok := fileOwnerGID(info)
-	if !ok || fileUID != rb.Identity.UID || fileGID != rb.Identity.GID {
-		base.ErrorKind, base.Error = "identity", fmt.Sprintf("host probe file owner %d:%d does not match dedicated identity %d:%d", fileUID, fileGID, rb.Identity.UID, rb.Identity.GID)
-		base.Reason = ReasonIdentity
-		return base
-	}
+	fileUID, fileGID, _ := fileOwnerGID(info)
 	base.OK = true
 	base.Enabled = true
 	base.ProbeVerified = true

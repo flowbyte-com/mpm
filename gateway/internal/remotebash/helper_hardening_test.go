@@ -44,6 +44,7 @@ func newHelperRefusalContext(t *testing.T, enabled bool) (*helperContext, string
 	hctx := &helperContext{
 		uid: os.Geteuid(), rb: rb, dir: helperDir, stateDir: stateDir, historyDir: historyDir,
 		store: store, lim: effectiveLimits(rb.Limits),
+		mode: ModeState{Version: ModeVersion, Mode: ModeSandbox}, homeErr: ErrHomeAccessUnavailable,
 	}
 	if enabled {
 		if err := os.MkdirAll(stateDir, 0700); err != nil {
@@ -109,7 +110,7 @@ func TestHelperValidateDisabledRunsProbeReadOnly(t *testing.T) {
 		probeCalls++
 		return helperResponse{
 			Version: helperProtocolVersion, OK: true, Kind: "probe", Enabled: true, ProbeVerified: true,
-			HostUID: 4242, HostGID: 4242, FileUID: 4242, FileGID: 4242,
+			HostUID: 4242, HostGID: 4242, FileUID: 4242, FileGID: 4242, Mode: ModeSandbox, ModeValid: true,
 		}
 	}
 	resp := helperValidate(context.Background(), hctx, helperRequest{
@@ -550,7 +551,7 @@ func TestHelperProbeResponseMismatchStillRefusedWhenEnabled(t *testing.T) {
 			_, _ = bufio.NewReader(c).ReadBytes('\n')
 			resp := helperResponse{
 				Version: helperProtocolVersion, OK: true, Kind: "probe", Enabled: true, ProbeVerified: true,
-				HostUID: 4242, HostGID: 4242, FileUID: 1000, FileGID: 4242,
+				HostUID: 4242, HostGID: 4242, FileUID: 1000, FileGID: 4242, Mode: ModeSandbox, ModeValid: true,
 			}
 			raw, _ := json.Marshal(resp)
 			raw = append(raw, '\n')
@@ -559,7 +560,7 @@ func TestHelperProbeResponseMismatchStillRefusedWhenEnabled(t *testing.T) {
 		}
 	}()
 	m.Config.WorkerHelper = dir
-	err = m.runner.Probe(context.Background(), m, m.Config.Identity, "proj", "/workspace", effectiveLimits(m.Config.Limits))
+	_, err = m.runner.Probe(context.Background(), m, m.Config.Identity, "proj", "/workspace", effectiveLimits(m.Config.Limits))
 	if !errors.Is(err, ErrHostIdentityUnavailable) {
 		t.Fatalf("mismatched enabled probe evidence not refused: %v", err)
 	}
@@ -598,26 +599,26 @@ func TestHelperProbeRejectsDisabledUnverifiedResponse(t *testing.T) {
 	}
 
 	m, _ := start(t, helperResponse{
-		Version: helperProtocolVersion, OK: true, Kind: "probe", Enabled: false,
+		Version: helperProtocolVersion, OK: true, Kind: "probe", Enabled: false, Mode: ModeSandbox, ModeValid: true,
 	})
-	err := m.runner.Probe(context.Background(), m, m.Config.Identity, "proj", "/workspace", effectiveLimits(m.Config.Limits))
+	_, err := m.runner.Probe(context.Background(), m, m.Config.Identity, "proj", "/workspace", effectiveLimits(m.Config.Limits))
 	if !errors.Is(err, ErrHostIdentityUnavailable) {
 		t.Fatalf("disabled unverified probe accepted: %v", err)
 	}
 
 	m, _ = start(t, helperResponse{
 		Version: helperProtocolVersion, OK: true, Kind: "probe", Enabled: false, ProbeVerified: true,
-		HostUID: 4242, HostGID: 4242, FileUID: 4242, FileGID: 4242,
+		HostUID: 4242, HostGID: 4242, FileUID: 4242, FileGID: 4242, Mode: ModeSandbox, ModeValid: true,
 	})
-	if err := m.runner.Probe(context.Background(), m, m.Config.Identity, "proj", "/workspace", effectiveLimits(m.Config.Limits)); err != nil {
+	if _, err := m.runner.Probe(context.Background(), m, m.Config.Identity, "proj", "/workspace", effectiveLimits(m.Config.Limits)); err != nil {
 		t.Fatalf("verified disabled probe refused: %v", err)
 	}
 
 	m, _ = start(t, helperResponse{
 		Version: helperProtocolVersion, OK: true, Kind: "probe", Enabled: false, ProbeVerified: true,
-		HostUID: 4242, HostGID: 4242, FileUID: 1000, FileGID: 4242,
+		HostUID: 4242, HostGID: 4242, FileUID: 1000, FileGID: 4242, Mode: ModeSandbox, ModeValid: true,
 	})
-	err = m.runner.Probe(context.Background(), m, m.Config.Identity, "proj", "/workspace", effectiveLimits(m.Config.Limits))
+	_, err = m.runner.Probe(context.Background(), m, m.Config.Identity, "proj", "/workspace", effectiveLimits(m.Config.Limits))
 	if !errors.Is(err, ErrHostIdentityUnavailable) {
 		t.Fatalf("disabled mismatched ownership probe accepted: %v", err)
 	}

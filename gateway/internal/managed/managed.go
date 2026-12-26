@@ -292,13 +292,39 @@ func Doctor(cfg *config.Config) []Check {
 	if cfg.RemoteBash != nil {
 		m := remotebash.New(cfg.Backend.Workspace, cfg.RemoteBash)
 		report := m.PrerequisiteReport()
-		if len(report.Blockers) > 0 {
-			add("remote_bash.prerequisites", "FAIL", strings.Join(report.Blockers, "; "))
-		} else if !report.ProbeVerified {
-			add("remote_bash.prerequisites", "FAIL", "runtime host-identity/isolation/ownership probe was not verified")
-		} else {
-			add("remote_bash.prerequisites", "PASS", "privileged host-identity helper, root-owned trusted paths/state/durable history, dedicated host uid/gid ownership, approved workspaces and isolation probe verified (enablement is operator-controlled separately)")
+		modeDetail := fmt.Sprintf("mode=%s mode_valid=%v effective=%s", report.Mode, report.ModeValid, report.Effective)
+		if report.ModeUpdatedAtRFC3339 != "" {
+			modeDetail += " updated=" + report.ModeUpdatedAtRFC3339
 		}
+		if report.ModeError != "" {
+			modeDetail += " mode_error=" + report.ModeError
+		}
+		if report.HomeTarget != nil {
+			ht := report.HomeTarget
+			modeDetail += fmt.Sprintf(" home_target=%s(%d:%d) path=%s valid=%v", ht.Name, ht.UID, ht.GID, ht.Path, ht.Valid)
+			if ht.Error != "" {
+				modeDetail += " home_error=" + ht.Error
+			}
+		}
+		if report.Mode == remotebash.ModeHome && report.ModeValid {
+			modeDetail += " exposure_warning=" + remotebash.HomeExposureWarning
+		}
+		if len(report.Blockers) > 0 {
+			add("remote_bash.prerequisites", "FAIL", strings.Join(report.Blockers, "; ")+" | "+modeDetail)
+		} else if !report.ProbeVerified {
+			add("remote_bash.prerequisites", "FAIL", "runtime host-identity/isolation/ownership probe was not verified | "+modeDetail)
+		} else {
+			add("remote_bash.prerequisites", "PASS", "privileged host-identity helper, root-owned trusted paths/state/durable history, dedicated host uid/gid ownership, approved workspaces and isolation probe verified (enablement is operator-controlled separately); "+modeDetail)
+		}
+		modeStatus := "PASS"
+		modeCheckDetail := modeDetail
+		if !report.ModeValid || len(report.ModeBlockers) > 0 {
+			modeStatus = "FAIL"
+			if len(report.ModeBlockers) > 0 {
+				modeCheckDetail = strings.Join(report.ModeBlockers, "; ") + " | " + modeDetail
+			}
+		}
+		add("remote_bash.mode", modeStatus, modeCheckDetail)
 		helper := InspectRemoteBashHelper(cfg)
 		if helper.Ready {
 			add("remote_bash.helper_lifecycle", "PASS", "root helper unit, enabled service, verified binary, root policy copy and helper socket present")

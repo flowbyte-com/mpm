@@ -4665,19 +4665,22 @@ lives in the root-owned helper directory `<worker_helper>/state`, while the
 single authoritative redacted history lives in the separate durable
 root-protected `remote_bash.history_dir` (default
 `/var/lib/mpm-remote-bash-helper`): both are `0700` root-owned directories
-with `0600` root-owned files (`state.json`/`.lock` and `history.json`/`.lock`)
-under owner/mode/symlink/parent checks, and `history_dir` must not overlap
-`worker_helper`. Missing state is default-off; corrupt/insecure state or
-history fails closed. Only the root local operator CLI can toggle enablement;
-no remote operation or socket peer can enable/disable or change policy,
-permissions, limits or identity. Because authorization is volatile under the
+with `0600` root-owned files (`state.json`/`mode.json`/`.lock` and
+`history.json`/`.lock`) under owner/mode/symlink/parent checks, and
+`history_dir` must not overlap `worker_helper`. Missing state is default-off
+and missing mode state is default `sandbox`; corrupt/insecure state, mode or
+history fails closed. Only the root local operator CLI can toggle
+enablement/mode; no remote operation or socket peer can enable/disable/change
+mode or change policy, permissions, limits or identity. Privileged local
+remote-bash commands must be invoked from a root-owned staged executable,
+never a user-writable release tree. Because authorization is volatile under the
 operator's `worker_helper` path (conventionally `/run`) while history is
 separate under `/var/lib`, authorization defaults off after reboot or loss of
 runtime state while redacted history survives gateway/helper restarts and
 host reboots.
 
 ```sh
-sudo mpm gateway remote-bash on|off|status|history [--config PATH] [--json] [--limit N]
+sudo mpm gateway remote-bash on|off|mode sandbox|home|status|history [--config PATH] [--json] [--limit N]
 ```
 
 The operator owns a strict optional gateway config block
@@ -4812,12 +4815,15 @@ same-UID socket peers can execute only through the same enabled state and
 mandatory audited path, cannot issue operator control operations, and are
 cancelled on disable just like gateway calls.
 
-**Isolation and bounds.** The nested sandbox runs as the dedicated host
-identity and uses `bwrap --unshare-all --die-with-parent --clearenv
---new-session` with minimal read-only `/usr`, `/lib`, `/lib64`, `/etc`, `/bin`,
-`/sbin`, only the selected workspace at `/workspace`, tmpfs `/tmp`, `/proc`,
-`/dev`, explicit uid/gid and a minimal PATH/HOME/TMPDIR/LANG environment (no
-host credentials, control plane, network or unapproved paths). Fixed operator limits bound wall-clock
+**Isolation and bounds.** In the default sandbox the nested sandbox runs as
+the dedicated host identity and uses `bwrap --unshare-all --die-with-parent
+--clearenv --new-session` with minimal read-only `/usr`, `/lib`, `/lib64`,
+`/etc`, `/bin`, `/sbin`, only the selected workspace at `/workspace`, tmpfs
+`/tmp`, `/proc`, `/dev`, explicit uid/gid and a minimal PATH/HOME/TMPDIR/LANG
+environment (no host credentials, control plane, network or unapproved paths).
+Home mode adds only the validated operator home (read-write) and operator
+UID/GID as described above while keeping the same unshared/cleared/capability-
+free boundary. Fixed operator limits bound wall-clock
 timeout (default 30s, hard max 3600s), combined stdout+stderr output
 (default 4096 bytes, validated against the gateway response cap so worst-case
 JSON escaping cannot exceed it), command size, CPU seconds, virtual memory,
@@ -4865,6 +4871,60 @@ operator configuration and the remote command cannot see the gateway state,
 database, audit log or other workspaces. A same-UID gateway peer has no
 history read path and cannot read or modify the root-owned history directory
 or files.
+
+**Operator-only sandbox|home mode switch (issue #377).** Two independent
+root-operator controls gate execution: existing `remote-bash on|off`
+(`state.json`, default off) and `remote-bash mode sandbox|home`
+(`mode.json`, default sandbox when absent, strict decode/version/owner/mode/
+parent checks, atomic write under the state lock, volatile under
+`worker_helper/state`). Clean stop/reboot clears `/run` so both reset to
+off+sandbox; helper/gateway restarts preserve them; durable history survives.
+Invalid/unknown/corrupt/unsafe/version-mismatched mode state fails closed for
+run/status/doctor (`state_invalid`), never falling back to sandbox. Switching
+mode cancels active probes/commands and descendants (SIGTERM then SIGKILL,
+history reason `mode_changed`); switching back to `sandbox` restores the exact
+restricted argv/identity/behavior with no home bind. The remote
+`omega_bash_run` schema is unchanged (no remote mode/identity/path/enable
+control).
+
+`mode home` preflights and later revalidates the sole home target derived
+only from the root helper's `--allowed-uid/--allowed-gid` and root-owned
+`/etc/passwd`: matching non-root/non-nobody login account and gid, real
+non-symlink home directory owned by that uid:gid, clean absolute path not
+`/`/`/nonexistent`, and not overlapping trusted/system/state/history/helper
+paths. Any failure refuses with `home_access_unavailable` and status/doctor
+blockers; it never executes. Home mode retains the dedicated restricted
+identity config (for sandbox/reversibility), host-kernel `/proc` identity and
+probe-file ownership checks, and nested bubblewrap isolation: same
+`--unshare-all --die-with-parent --clearenv --new-session`, read-only
+`/usr`,`/lib`,`/lib64`,`/etc`,`/bin`,`/sbin`, selected workspace at
+`/workspace`, plus the validated operator home bound read-write at the same
+path, running under the validated operator UID/GID (empty supplementary
+groups, no network, no `/run`/privileged IPC, no inherited credentials,
+`no_new_privs`, zero capabilities, no root/setuid elevation), with unchanged
+time/output/memory/file/open bounds and mandatory root-owned redacted history.
+Each history record and gateway audit carries a bounded `mode`
+(`sandbox|home`) where known (old history without mode remains readable);
+status/doctor report `enabled`, `mode`, `mode_valid`, `effective`
+(`disabled|sandbox|home`), `mode_updated_at[_rfc3339]`, current mode blockers
+and home target identity, and always run the mode-appropriate real probe even
+while disabled.
+
+**HOME exposure and indirect-elevation limits.** Home mode intentionally
+grants the remote command read/write access to all operator-user
+readable/writable home files, including configuration, credentials, keys,
+shell history/rc, `.ssh`/`.gnupg`, gateway config/tunnel runtime key, the MPM
+repository/database/releases and audit/log files; the earlier "no credentials/
+gateway DB/audit" containment claim does not hold in home mode. Omega can also
+modify operator-writable startup/config/user-unit files that take effect later
+as the operator. Kernel credentials/no_new_privs/userns prevent direct
+privileged escalation inside the sandbox, but indirect elevation cannot be
+structurally guaranteed: any later operator action that executes a
+user-writable file as root (for example `sudo` on a user-writable release,
+script, binary or PATH-resolved `mpm`) could execute Omega-influenced code.
+Privileged commands therefore require a verified root-owned, non-writable
+staged executable/release under sudo; never run a user-writable release or
+PATH entry as root.
 
 **Exposure gate.** Existing gateway configs with explicit
 `permitted_operations` lists do not gain `omega_bash_run` automatically;

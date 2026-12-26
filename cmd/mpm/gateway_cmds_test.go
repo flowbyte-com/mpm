@@ -156,7 +156,7 @@ func TestGatewaySiblingMissingFailsClosed(t *testing.T) {
 
 func TestGatewayRemoteBashDelegationSurface(t *testing.T) {
 	for _, args := range [][]string{
-		{"on"}, {"off"}, {"status", "--json"}, {"history", "--limit", "5"},
+		{"on"}, {"off"}, {"mode", "sandbox"}, {"mode", "home", "--json"}, {"status", "--json"}, {"history", "--limit", "5"},
 		{"--config", "/x", "status", "--json"}, {"help"},
 		{"provision", "--config", "/x/gateway.json", "--allowed-uid", "1000", "--allowed-gid", "1000", "--json"},
 		{"refresh", "--config", "/x/gateway.json"},
@@ -166,7 +166,7 @@ func TestGatewayRemoteBashDelegationSurface(t *testing.T) {
 		}
 	}
 	for _, args := range [][]string{
-		{"enable"}, {"on", "extra"}, {"on", "--bogus"}, {"--config"},
+		{"enable"}, {"on", "extra"}, {"mode"}, {"mode", "root"}, {"mode", "home", "extra"}, {"on", "--bogus"}, {"--config"},
 	} {
 		if err := validateGatewayArgs("remote-bash", args); err == nil {
 			t.Errorf("invalid remote-bash args %v accepted", args)
@@ -257,11 +257,17 @@ func TestGatewayRefusesElevatedProvisioningFromUntrustedEntrypoint(t *testing.T)
 	old := gatewayEffectiveUID
 	gatewayEffectiveUID = func() int { return 0 }
 	defer func() { gatewayEffectiveUID = old }()
-	code := gatewayCommand(exe, []string{"remote-bash", "provision", "--config", "/x/gateway.json"})
-	if code == 0 {
-		t.Fatal("root provisioning from an untrusted user-writable entrypoint was accepted")
-	}
-	if _, err := os.Stat(record); !os.IsNotExist(err) {
-		t.Fatal("untrusted elevated provisioning launched the gateway sibling")
+	for _, args := range [][]string{
+		{"remote-bash", "provision", "--config", "/x/gateway.json"},
+		{"remote-bash", "mode", "home", "--config", "/x/gateway.json"},
+		{"remote-bash", "on", "--config", "/x/gateway.json"},
+	} {
+		code := gatewayCommand(exe, args)
+		if code == 0 {
+			t.Fatalf("root privileged command %v from an untrusted user-writable entrypoint was accepted", args)
+		}
+		if _, err := os.Stat(record); !os.IsNotExist(err) {
+			t.Fatalf("untrusted elevated command %v launched the gateway sibling", args)
+		}
 	}
 }

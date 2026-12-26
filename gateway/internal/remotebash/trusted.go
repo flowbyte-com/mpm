@@ -287,7 +287,7 @@ func validateStateStoreTrust(stateDir string, trustedUID int) error {
 	if err := validatePrivateStoreDir(stateDir, trustedUID); err != nil {
 		return err
 	}
-	return validateStoreEntries(stateDir, trustedUID, "state.json", ".lock")
+	return validateStoreEntries(stateDir, trustedUID, "state.json", "mode.json", ".lock")
 }
 
 // validateHistoryStoreTrust validates the separate durable root-owned

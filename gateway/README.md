@@ -446,10 +446,27 @@ off` blocks new runs and cancels active commands so the helper terminates
 their process group/descendants. See MPM SPEC §6.25 and `CONFIGURATION.md`
 for operator prerequisites, helper service invocation and configuration.
 
+Operator-only execution mode is independent of `on|off`: `mode sandbox|home`
+(default sandbox; volatile root-owned `state/mode.json` reset with off on
+reboot/clean stop; invalid/insecure mode fails closed). `mode home` validates
+the operator home target derived from the root helper's allowed uid/gid and
+`/etc/passwd` and adds that home directory read-write under the operator
+UID/GID plus the approved workspace while keeping the nested no-network/
+`--clearenv`/`no_new_privs`/zero-capability isolation, limits, audit and
+history (with bounded `mode` stamp). Switching mode cancels active work
+(`mode_changed`); switching back restores canonical sandbox argv. Home mode
+grants access to all operator-user readable/writable home files (config,
+credentials, keys, MPM DB/repository, gateway config, logs/audit); direct
+elevation remains kernel-blocked but indirect elevation via later root actions
+on user-writable files cannot be structurally guaranteed, so privileged
+commands require a root-owned staged executable under sudo. Status/doctor show
+enabled, mode, mode_valid, effective, mode timestamps, blockers and home
+target.
+
 Local operator-only control is separate from the local Bash switch:
 
 ```sh
-sudo mpm gateway remote-bash on|off|status|history [--config PATH] [--json] [--limit N]
+sudo mpm gateway remote-bash on|off|mode sandbox|home|status|history [--config PATH] [--json] [--limit N]
 ```
 
 In helper-managed mode volatile operator state is root-owned under

@@ -32,6 +32,7 @@ type RunResult struct {
 	ExitCode            *int   `json:"exit_code,omitempty"`
 	Reason              string `json:"reason,omitempty"`
 	Workspace           string `json:"workspace,omitempty"`
+	Mode                string `json:"mode,omitempty"`
 	StartedAt           int64  `json:"started_at,omitempty"`
 	StartedAtRFC3339    string `json:"started_at_rfc3339,omitempty"`
 	CompletedAt         int64  `json:"completed_at,omitempty"`
@@ -97,12 +98,14 @@ func (w *outputCapture) noteSeen(total int64, truncated bool) {
 
 var errRemoteBashDisabled = errors.New("remote bash disabled")
 
-func (m *Manager) refuse(workspace, sanitized string, redacted, truncated bool, reason string, cause error) (RunResult, error) {
+var errRemoteBashModeChanged = errors.New("remote bash mode changed")
+
+func (m *Manager) refuse(mode, workspace, sanitized string, redacted, truncated bool, reason string, cause error) (RunResult, error) {
 	res := RunResult{
-		Outcome: OutcomeRefused, Reason: reason, Workspace: workspace,
+		Outcome: OutcomeRefused, Reason: reason, Workspace: workspace, Mode: mode,
 		CommandRedacted: redacted, CommandTruncated: truncated,
 	}
-	if rerr := m.recordRefusal(workspace, sanitized, redacted, truncated, reason); rerr != nil {
+	if rerr := m.recordRefusal(mode, workspace, sanitized, redacted, truncated, reason); rerr != nil {
 		if cause != nil {
 			return res, fmt.Errorf("%v; audit failure while recording refusal: %w", cause, rerr)
 		}
@@ -138,25 +141,39 @@ func (m *Manager) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 
 	state, err := m.State()
 	if err != nil {
-		_ = m.recordRefusal(workspaceLabel, sanitized, redacted, cmdTruncated, ReasonStateInvalid)
+		_ = m.recordRefusal("", workspaceLabel, sanitized, redacted, cmdTruncated, ReasonStateInvalid)
 		return RunResult{
 			Outcome: OutcomeRefused, Reason: ReasonStateInvalid, Workspace: workspaceLabel,
 			CommandRedacted: redacted, CommandTruncated: cmdTruncated,
 		}, fmt.Errorf("remote bash state unavailable or invalid: %w", err)
 	}
+	modeState, modeErr := m.Mode()
+	if modeErr != nil {
+		_ = m.recordRefusal("", workspaceLabel, sanitized, redacted, cmdTruncated, ReasonStateInvalid)
+		return RunResult{
+			Outcome: OutcomeRefused, Reason: ReasonStateInvalid, Workspace: workspaceLabel,
+			CommandRedacted: redacted, CommandTruncated: cmdTruncated,
+		}, fmt.Errorf("remote bash mode state unavailable or invalid: %w", modeErr)
+	}
+	mode := modeState.Mode
 	if !state.Enabled {
-		res, rerr := m.refuse(workspaceLabel, sanitized, redacted, cmdTruncated, ReasonDisabled, nil)
+		res, rerr := m.refuse(mode, workspaceLabel, sanitized, redacted, cmdTruncated, ReasonDisabled, nil)
+		return res, rerr
+	}
+	if mode == ModeHome {
+		res, rerr := m.refuse(mode, workspaceLabel, sanitized, redacted, cmdTruncated, ReasonHomeAccessUnavailable,
+			fmt.Errorf("home mode requires the privileged remote-bash helper"))
 		return res, rerr
 	}
 
 	cfg := m.Config
 	if cfg == nil {
-		res, rerr := m.refuse(workspaceLabel, sanitized, redacted, cmdTruncated, ReasonUnconfigured,
+		res, rerr := m.refuse(mode, workspaceLabel, sanitized, redacted, cmdTruncated, ReasonUnconfigured,
 			fmt.Errorf("remote bash is not configured by the operator"))
 		return res, rerr
 	}
 	if !remoteBashLabel(workspaceLabel) {
-		res, rerr := m.refuse(workspaceLabel, sanitized, redacted, cmdTruncated, ReasonInvalidWorkspace,
+		res, rerr := m.refuse(mode, workspaceLabel, sanitized, redacted, cmdTruncated, ReasonInvalidWorkspace,
 			fmt.Errorf("workspace must be an operator-approved workspace label"))
 		return res, rerr
 	}
@@ -168,52 +185,52 @@ func (m *Manager) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 		}
 	}
 	if workspacePath == "" {
-		res, rerr := m.refuse(workspaceLabel, sanitized, redacted, cmdTruncated, ReasonWorkspace,
+		res, rerr := m.refuse(mode, workspaceLabel, sanitized, redacted, cmdTruncated, ReasonWorkspace,
 			fmt.Errorf("workspace %q is not in the operator-approved remote-bash workspace list", workspaceLabel))
 		return res, rerr
 	}
 	lim := effectiveLimits(cfg.Limits)
 	if len(req.Command) == 0 || trimSpace(req.Command) == "" {
-		res, rerr := m.refuse(workspaceLabel, "", false, false, ReasonEmptyCommand, fmt.Errorf("remote bash command is empty"))
+		res, rerr := m.refuse(mode, workspaceLabel, "", false, false, ReasonEmptyCommand, fmt.Errorf("remote bash command is empty"))
 		return res, rerr
 	}
 	if len(req.Command) > lim.MaxCommandBytes {
-		res, rerr := m.refuse(workspaceLabel, sanitized, redacted, cmdTruncated, ReasonCommandTooLong,
+		res, rerr := m.refuse(mode, workspaceLabel, sanitized, redacted, cmdTruncated, ReasonCommandTooLong,
 			fmt.Errorf("remote bash command exceeds %d bytes", lim.MaxCommandBytes))
 		return res, rerr
 	}
 	selfUID, selfGID := m.selfIDs()
 	if err := verifyDedicatedIdentity(cfg.Identity, selfUID, selfGID, m.PasswdPath); err != nil {
-		res, rerr := m.refuse(workspaceLabel, sanitized, redacted, cmdTruncated, ReasonIdentity, err)
+		res, rerr := m.refuse(mode, workspaceLabel, sanitized, redacted, cmdTruncated, ReasonIdentity, err)
 		return res, rerr
 	}
 	if err := verifyWorkspacePath(workspacePath); err != nil {
-		res, rerr := m.refuse(workspaceLabel, sanitized, redacted, cmdTruncated, ReasonWorkspace, err)
+		res, rerr := m.refuse(mode, workspaceLabel, sanitized, redacted, cmdTruncated, ReasonWorkspace, err)
 		return res, rerr
 	}
 	if m.runner == nil {
-		res, rerr := m.refuse(workspaceLabel, sanitized, redacted, cmdTruncated, ReasonIsolation,
+		res, rerr := m.refuse(mode, workspaceLabel, sanitized, redacted, cmdTruncated, ReasonIsolation,
 			fmt.Errorf("remote bash isolation runner is unavailable"))
 		return res, rerr
 	}
 	probeCtx, probeCancel := context.WithTimeout(ctx, DefaultProbeTimeout)
-	probeErr := m.runner.Probe(probeCtx, m, cfg.Identity, workspaceLabel, workspacePath, lim)
+	_, probeErr := m.runner.Probe(probeCtx, m, cfg.Identity, workspaceLabel, workspacePath, lim)
 	probeCancel()
 	if probeErr != nil {
 		reason := ReasonIsolation
 		if errors.Is(probeErr, ErrHostIdentityUnavailable) {
 			reason = ReasonIdentity
 		}
-		res, rerr := m.refuse(workspaceLabel, sanitized, redacted, cmdTruncated, reason, probeErr)
+		res, rerr := m.refuse(mode, workspaceLabel, sanitized, redacted, cmdTruncated, reason, probeErr)
 		return res, rerr
 	}
 
 	started := m.now()
-	entry, err := m.beginAttempt(workspaceLabel, sanitized, redacted, cmdTruncated, started)
+	entry, err := m.beginAttempt(mode, workspaceLabel, sanitized, redacted, cmdTruncated, started)
 	if err != nil {
 		// FAIL CLOSED: no audit record means no execution.
 		return RunResult{
-			Outcome: OutcomeRefused, Reason: ReasonAuditAvailable, Workspace: workspaceLabel,
+			Outcome: OutcomeRefused, Reason: ReasonAuditAvailable, Workspace: workspaceLabel, Mode: mode,
 			CommandRedacted: redacted, CommandTruncated: cmdTruncated,
 		}, fmt.Errorf("remote bash audit preflight failed; command was not executed: %w", err)
 	}
@@ -312,7 +329,7 @@ func (m *Manager) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 	}
 	output, seen, truncated := out.snapshot()
 	res := RunResult{
-		Outcome: outcome, ExitCode: recordedExit, Reason: reason, Workspace: workspaceLabel,
+		Outcome: outcome, ExitCode: recordedExit, Reason: reason, Workspace: workspaceLabel, Mode: mode,
 		StartedAt: started.Unix(), StartedAtRFC3339: started.UTC().Format(time.RFC3339),
 		CompletedAt: completed.Unix(), CompletedAtRFC3339: completed.UTC().Format(time.RFC3339),
 		DurationMs: duration.Milliseconds(),

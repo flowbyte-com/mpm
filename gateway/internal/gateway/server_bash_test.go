@@ -104,7 +104,7 @@ func TestRemoteBashDefaultOffRefusedAndAuditedMetadataOnly(t *testing.T) {
 	if err := json.Unmarshal([]byte(line), &entry); err != nil {
 		t.Fatal(err)
 	}
-	if entry.Operation != "omega_bash_run" || entry.OK || entry.Error != audit.CategoryRefused {
+	if entry.Operation != "omega_bash_run" || entry.OK || entry.Error != audit.CategoryRefused || entry.Mode != "sandbox" {
 		t.Fatalf("unexpected audit entry: %+v", entry)
 	}
 	// Refusal is recorded in the private redacted history; child output is not

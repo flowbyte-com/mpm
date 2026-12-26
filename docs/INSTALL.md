@@ -515,11 +515,15 @@ live steps only when authorised):
    diagnostics; every configured/installed required service reports `ready`.
 2. `mpm start --json` exits 0 for configured services and leaves optional
    uninstalled telemetry skipped, not failed.
-3. For remote Bash, `mpm gateway doctor` reports both
-   `remote_bash.prerequisites` and `remote_bash.helper_lifecycle` PASS and
-   `sudo mpm gateway remote-bash status --json` reports `helper_lifecycle.ready`
-   true; remote Bash remains default-off after reboot/missing state while
-   durable `history_dir` history survives.
+3. For remote Bash, `mpm gateway doctor` reports
+   `remote_bash.prerequisites`, `remote_bash.mode` and
+   `remote_bash.helper_lifecycle` PASS and
+   `sudo mpm gateway remote-bash status --json` reports
+   `helper_lifecycle.ready` true, `mode` `sandbox` (or the explicitly selected
+   mode), `mode_valid` true and `effective` `disabled`; remote Bash remains
+   default-off + sandbox after reboot/missing state while durable `history_dir`
+   history survives. Privileged remote-bash commands require a verified
+   root-owned non-writable staged executable under sudo.
 4. Reboot/login and run `mpm status`, `mpm gateway status --json`,
    `systemctl --user is-active mpm-scheduler.service mpm-gateway.service mpm-activation-monitor.service`
    and `systemctl is-active mpm-remote-bash-helper.service` — configured

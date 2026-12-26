@@ -47,9 +47,9 @@ type fakeRunner struct {
 	calls      int
 }
 
-func (f *fakeRunner) Probe(ctx context.Context, m *Manager, id config.RemoteBashIdentity, workspaceLabel, workspacePath string, lim config.RemoteBashLimits) error {
+func (f *fakeRunner) Probe(ctx context.Context, m *Manager, id config.RemoteBashIdentity, workspaceLabel, workspacePath string, lim config.RemoteBashLimits) (ProbeInfo, error) {
 	f.calls++
-	return f.probeErr
+	return ProbeInfo{Mode: ModeSandbox, ModeValid: true, ModeKnown: true}, f.probeErr
 }
 
 func (f *fakeRunner) Execute(ctx context.Context, m *Manager, id config.RemoteBashIdentity, workspaceLabel, workspacePath, command string, lim config.RemoteBashLimits, out *outputCapture) (sandboxExecResult, error) {
@@ -423,7 +423,7 @@ func TestHistoryRetainsLatestThousand(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 2; i++ {
-		if err := m.recordRefusal("proj", "echo "+itoa(i), false, false, ReasonDisabled); err != nil {
+		if err := m.recordRefusal(ModeSandbox, "proj", "echo "+itoa(i), false, false, ReasonDisabled); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -565,7 +565,7 @@ func TestHostIdentityHelperRejectsMismatchedHostEvidence(t *testing.T) {
 				}
 				_ = json.NewEncoder(c).Encode(helperResponse{
 					Version: helperProtocolVersion, OK: true, Kind: "probe", Enabled: true, ProbeVerified: true,
-					HostUID: 4242, HostGID: 4242, FileUID: 1000, FileGID: 4242,
+					HostUID: 4242, HostGID: 4242, FileUID: 1000, FileGID: 4242, Mode: ModeSandbox, ModeValid: true,
 				})
 			}(c)
 		}
@@ -574,7 +574,7 @@ func TestHostIdentityHelperRejectsMismatchedHostEvidence(t *testing.T) {
 	m.runner = helperRunner{}
 	m.Config.WorkerHelper = dir
 	lim := effectiveLimits(m.Config.Limits)
-	err = m.runner.Probe(context.Background(), m, m.Config.Identity, "proj", "/workspace", lim)
+	_, err = m.runner.Probe(context.Background(), m, m.Config.Identity, "proj", "/workspace", lim)
 	if !errors.Is(err, ErrHostIdentityUnavailable) {
 		t.Fatalf("mismatched helper ownership not refused: %v", err)
 	}
