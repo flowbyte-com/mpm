@@ -1394,31 +1394,48 @@ func TestGatewayRemoteBashModeSandboxHomeSwitchAndFallbackAcceptance(t *testing.
 	wsMarkerName := "home-workspace-touched-" + suffix
 	wsMarker := filepath.Join(f.approved, wsMarkerName)
 	t.Cleanup(func() { _ = os.Remove(homeMarker); _ = os.Remove(wsMarker) })
-	homeCmd := fmt.Sprintf(`id -u; id -g; echo HOME=$HOME; pwd; sed -n 's/^NoNewPrivs:/NoNewPrivs=/p; s/^CapEff:/CapEff=/p; s/^Groups:/Groups=/p; s/^Uid:/Uid=/p; s/^Gid:/Gid=/p' /proc/self/status; echo UIDMAP; cat /proc/self/uid_map; echo GIDMAP; cat /proc/self/gid_map; echo ENDMAP; umask 077; : > %q; stat -c 'HOME_OWNER %%u %%g' %q; touch /workspace/%s; if test -e /run/mpm-remote-bash-helper; then echo RUN_PRESENT; else echo norun; fi; if test -r /etc/shadow; then echo shadow-readable; else echo shadow-denied; fi; if touch /etc/mpm-home-must-not-write 2>/dev/null; then echo ETC_WRITABLE; else echo etc-ro; fi; if timeout 2 bash -c 'exec 3<>/dev/tcp/1.1.1.1/53' 2>/dev/null; then echo NET_OPEN; else echo net-denied; fi; if /usr/bin/sudo -n id -u >/dev/null 2>&1; then echo SUDO_ELEVATED; else echo sudo-denied; fi; if timeout 2 /usr/bin/su -c 'id -u' >/dev/null 2>&1; then echo SU_ELEVATED; else echo su-denied; fi`,
-		homeMarker, homeMarker, wsMarkerName)
-	resp = callRemoteBashHelperSocket(t, sock, remoteBashHelperRequest{
-		Version: 2, Operation: "run", Workspace: "proj", Command: homeCmd,
-	})
-	if !resp.OK || resp.Outcome != "success" || resp.Mode != "home" || !strings.Contains(resp.Output, fmt.Sprintf("%d\n%d\n", uid, gid)) {
-		t.Fatalf("home mode run = %+v output=%s", resp, resp.Output)
+	// The fixture config pins the production 1024-byte command cap, so split
+	// the home-mode privilege/isolation assertions into bounded commands and
+	// check their combined evidence. Every assertion and the production limit
+	// remain intact.
+	runHome := func(cmd string) remoteBashHelperResponse {
+		t.Helper()
+		if len(cmd) > 1024 {
+			t.Fatalf("home fixture command is %d bytes, exceeds the 1024-byte fixture command limit", len(cmd))
+		}
+		r := callRemoteBashHelperSocket(t, sock, remoteBashHelperRequest{
+			Version: 2, Operation: "run", Workspace: "proj", Command: cmd,
+		})
+		if !r.OK || r.Outcome != "success" || r.Mode != "home" {
+			t.Fatalf("home mode run = %+v output=%s", r, r.Output)
+		}
+		return r
+	}
+	homeIdentity := runHome(`id -u; id -g; echo HOME=$HOME; pwd; sed -n 's/^NoNewPrivs:/NoNewPrivs=/p; s/^CapEff:/CapEff=/p; s/^Groups:/Groups=/p; s/^Uid:/Uid=/p; s/^Gid:/Gid=/p' /proc/self/status; echo UIDMAP; cat /proc/self/uid_map; echo GIDMAP; cat /proc/self/gid_map; echo ENDMAP`)
+	homeWrite := runHome(fmt.Sprintf(`umask 077; : > %q; stat -c 'HOME_OWNER %%u %%g' %q; touch /workspace/%s; if test -e /run/mpm-remote-bash-helper; then echo RUN_PRESENT; else echo norun; fi`, homeMarker, homeMarker, wsMarkerName))
+	homeFilesystem := runHome(`if test -r /etc/shadow; then echo shadow-readable; else echo shadow-denied; fi; if touch /etc/mpm-home-must-not-write 2>/dev/null; then echo ETC_WRITABLE; else echo etc-ro; fi`)
+	homeNetworkElevation := runHome(`if timeout 2 bash -c 'exec 3<>/dev/tcp/1.1.1.1/53' 2>/dev/null; then echo NET_OPEN; else echo net-denied; fi; if /usr/bin/sudo -n id -u >/dev/null 2>&1; then echo SUDO_ELEVATED; else echo sudo-denied; fi; if timeout 2 /usr/bin/su -c 'id -u' >/dev/null 2>&1; then echo SU_ELEVATED; else echo su-denied; fi`)
+	homeOutput := homeIdentity.Output + homeWrite.Output + homeFilesystem.Output + homeNetworkElevation.Output
+	if !strings.Contains(homeIdentity.Output, fmt.Sprintf("%d\n%d\n", uid, gid)) {
+		t.Fatalf("home identity evidence = %+v", homeIdentity)
 	}
 	for _, want := range []string{
 		"HOME=" + home, "HOME_OWNER " + strconv.Itoa(uid) + " " + strconv.Itoa(gid),
 		"norun", "shadow-denied", "etc-ro", "net-denied", "sudo-denied", "su-denied",
 	} {
-		if !strings.Contains(resp.Output, want) {
-			t.Fatalf("home evidence missing %q: %s", want, resp.Output)
+		if !strings.Contains(homeOutput, want) {
+			t.Fatalf("home evidence missing %q: %s", want, homeOutput)
 		}
 	}
 	for _, forbidden := range []string{"RUN_PRESENT", "shadow-readable", "ETC_WRITABLE", "NET_OPEN", "SUDO_ELEVATED", "SU_ELEVATED"} {
-		if strings.Contains(resp.Output, forbidden) {
-			t.Fatalf("home isolation failed (%s): %s", forbidden, resp.Output)
+		if strings.Contains(homeOutput, forbidden) {
+			t.Fatalf("home isolation failed (%s): %s", forbidden, homeOutput)
 		}
 	}
-	if pwdLineIndex := strings.Index(resp.Output, home); pwdLineIndex < 0 {
-		t.Fatalf("home chdir not observed: %s", resp.Output)
+	if pwdLineIndex := strings.Index(homeOutput, home); pwdLineIndex < 0 {
+		t.Fatalf("home chdir not observed: %s", homeOutput)
 	}
-	assertKernelSandboxEvidence(t, resp.Output, uid, gid)
+	assertKernelSandboxEvidence(t, homeOutput, uid, gid)
 	homeInfo, err := os.Lstat(homeMarker)
 	if err != nil {
 		t.Fatalf("home write not observed: %v", err)
