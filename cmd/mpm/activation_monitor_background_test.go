@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/flowbyte-com/mpm/internal/testenv"
 )
 
 func TestActivationMonitorBackgroundServiceNonInteractiveSingleInstanceReadOnly(t *testing.T) {
@@ -20,11 +22,6 @@ func TestActivationMonitorBackgroundServiceNonInteractiveSingleInstanceReadOnly(
 	monitorSeedAttempt(t, db, monitorTestProject, "alpha", "running", "running",
 		"ses_350_background_baseline", "provider/base", "default", now-30)
 	runDir := t.TempDir()
-	env := monitorOrientEnv(t, ws, "/usr/bin:/bin:/usr/local/go/bin",
-		"XDG_RUNTIME_DIR="+runDir,
-		"TERM=xterm-256color",
-		"NO_COLOR=1",
-	)
 
 	// Background mode rejects interactive/notification combinations.
 	for _, args := range [][]string{
@@ -32,7 +29,12 @@ func TestActivationMonitorBackgroundServiceNonInteractiveSingleInstanceReadOnly(
 		{"activation", "monitor", "--background", "--notify"},
 	} {
 		cmd := exec.Command(mpmBin, args...)
-		cmd.Env = env
+		cmd.Env = testenv.WithExtra(t,
+			"MPM_WORKSPACE="+ws, "MPM_SCHEDULER_DISABLED=1", "MPM_LOG=error",
+			"PATH=/usr/bin:/bin:/usr/local/go/bin",
+			"MPM_OPENCODE_BIN=/nonexistent-opencode-binary-for-tests",
+			"XDG_RUNTIME_DIR="+runDir, "TERM=xterm-256color", "NO_COLOR=1",
+		)
 		out, err := cmd.CombinedOutput()
 		if err == nil {
 			t.Fatalf("%v unexpectedly succeeded: %s", args, out)
@@ -44,7 +46,12 @@ func TestActivationMonitorBackgroundServiceNonInteractiveSingleInstanceReadOnly(
 
 	before := monitorDBDigest(t, ws)
 	cmd := exec.Command(mpmBin, "activation", "monitor", "--background")
-	cmd.Env = env
+	cmd.Env = testenv.WithExtra(t,
+		"MPM_WORKSPACE="+ws, "MPM_SCHEDULER_DISABLED=1", "MPM_LOG=error",
+		"PATH=/usr/bin:/bin:/usr/local/go/bin",
+		"MPM_OPENCODE_BIN=/nonexistent-opencode-binary-for-tests",
+		"XDG_RUNTIME_DIR="+runDir, "TERM=xterm-256color", "NO_COLOR=1",
+	)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -83,7 +90,12 @@ func TestActivationMonitorBackgroundServiceNonInteractiveSingleInstanceReadOnly(
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	second := exec.CommandContext(ctx, mpmBin, "activation", "monitor", "--background")
-	second.Env = env
+	second.Env = testenv.WithExtra(t,
+		"MPM_WORKSPACE="+ws, "MPM_SCHEDULER_DISABLED=1", "MPM_LOG=error",
+		"PATH=/usr/bin:/bin:/usr/local/go/bin",
+		"MPM_OPENCODE_BIN=/nonexistent-opencode-binary-for-tests",
+		"XDG_RUNTIME_DIR="+runDir, "TERM=xterm-256color", "NO_COLOR=1",
+	)
 	secondOut, secondErr := second.CombinedOutput()
 	if secondErr == nil {
 		t.Fatalf("duplicate background monitor unexpectedly succeeded:\n%s", secondOut)
