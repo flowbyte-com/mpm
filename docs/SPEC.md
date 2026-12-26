@@ -3949,6 +3949,47 @@ is explicitly upgraded; the §6.18 cursor upgrade contract (versioned
 `check:v2` cursors and fail-closed rejection of legacy unversioned check
 cursors) applies when that backend is replaced.
 
+**Startup recovery and privileged helper lifecycle (issue #373).** Configured
+MPM services recover after reboot/login through the existing systemd units
+(no new supervisor): `mpm gateway start` writes the user gateway unit
+(including `RequiresMountsFor=%h` and a bounded `ExecStartPre` `_wait-helper`
+step for the cross system/user manager boundary when remote Bash is
+configured) and enables it; the installed scheduler/optional telemetry units
+remain managed by `mpm start [--json]` and `mpm status [--json]` reports
+per-service readiness. `mpm start` enables/starts installed scheduler and
+optional telemetry units (absent telemetry is skipped, not failed), starts or
+recovers the configured gateway through `mpm gateway start`, restarts only an
+active-but-unready gateway, and never invokes sudo or escalates privilege.
+`mpm gateway start` also installs/enables the background read-only
+activation monitor user unit (`mpm-activation-monitor.service`, running
+`mpm activation monitor --background --notify` non-interactively with
+Wants/PartOf gateway lifecycle, no TTY dashboard, automatic desktop
+notifications only when a graphical display session and user bus are
+available with graceful headless fallback, and the monitor observer lock plus
+systemd singleton refusing duplicate instances; existing
+read-only/redaction behavior is preserved). A healthy already-active monitor
+is not restarted; it is restarted only when its unit changed or it is not
+active. Monitor readiness is reported in `mpm status` and `mpm gateway
+status`. `mpm status`/`mpm start` treat the non-optional scheduler as required
+for overall readiness. The privileged remote-bash helper lifecycle is an
+explicit root provisioning/refresh (`sudo mpm gateway remote-bash
+provision|refresh --config PATH [--allowed-uid UID --allowed-gid GID]`,
+defaulting allowed ids from SUDO_UID/SUDO_GID) with an independent trust root:
+the invoking entrypoint and release/staging tree must be root-owned and not
+group/other-writable (a user-writable release is refused even when its binary
+and `trusted/gateway-release.json` are rewritten together), and the running
+gateway is verified against that release `trusted/gateway-release.json`. It
+installs/refreshes the root-owned helper binary
+(`/usr/local/libexec/mpm/mpm-gateway`), creates the root policy copy
+(`/etc/mpm-gateway/remote-bash-helper.json`, 0600) only when absent while
+preserving an existing root policy, renders the root unit with the actual
+installed paths, and reloads/enables/restarts `mpm-remote-bash-helper.service`
+through systemd. Missing/stale helper binary, missing/disabled unit and
+unit/path mismatch are actionable diagnostics in `mpm gateway doctor`,
+`mpm gateway status`, `mpm gateway remote-bash status` and `mpm status`, and
+preflight fails closed until corrected. This preserves root policy, restricted
+identity, default-off remote Bash after reboot and durable history.
+
 Monotonic regression: the previous core-only update could leave
 the gateway executable absent from the active release. That is now handled by the
 manifest fallback above, while combined releases ship the sibling and trusted
@@ -4200,7 +4241,22 @@ mutates request/attempt state, or consumes correspondence (no `read_at` /
 mpm activation monitor [--once] [--history] [--json|-j]
 mpm activation monitor --notify [--history] [--json|-j] \
     [--long-run <duration>] [--inactivity <duration>] [--reply-grace <duration>]
+mpm activation monitor --background [--notify] [--history] [--json|-j] \
+    [--long-run <duration>] [--inactivity <duration>] [--reply-grace <duration>]
 ```
+
+`--background` is the non-interactive read-only service observer used by the
+enabled background user unit `mpm-activation-monitor.service` started with the
+gateway (`PartOf=`/`WantedBy=mpm-gateway.service`): it never enters the TTY
+dashboard, acquires the existing observer single-instance lock so duplicate
+background instances fail closed, and keeps the existing read-only/redaction
+behavior. `--background --notify` preserves automatic desktop notifications
+only when a graphical display session (DISPLAY/WAYLAND_DISPLAY) and a reachable
+user bus are available and degrades gracefully on headless hosts (a
+bus-only headless user session skips notifications without failing the
+observer). Monitor readiness is part of `mpm status`/`mpm gateway status` and
+gateway startup; a healthy active monitor is not restarted on an idempotent
+gateway start.
 
 Watchdog settings are positive Go durations with documented defaults:
 `--long-run` 1h, `--inactivity` 15m, `--reply-grace` 5m. They may be combined
@@ -4659,17 +4715,33 @@ provision a dedicated restricted non-root, non-login OS identity distinct from
 the invoking host user (for example a system account with shell
 `/usr/sbin/nologin`), install bubblewrap with user namespaces enabled, list
 only approved real non-symlink workspace directories writable by that dedicated
-identity, install a **root-owned** helper executable from the installed
-release in a root-owned non-substitutable path, copy the strict gateway policy
-to a **root-owned** config file outside operator-writable directories (mode
-`0600`/`0644`, no group/other write, root-owned non-symlink parent chain; e.g.
-`/etc/mpm-gateway/remote-bash-helper.json`), and run the privileged helper as
-root:
+identity, install a **root-owned** helper executable from a verified
+release staged under a root-owned non-writable tree (the entrypoint and
+release/staging tree must be root-owned and not group/other-writable; a
+user-writable release is refused even if its binary and manifest are rewritten
+together) in a root-owned non-substitutable path, keep the strict gateway
+policy in a **root-owned** config file outside operator-writable directories
+(mode `0600`/`0644`, no group/other write, root-owned non-symlink parent
+chain; e.g. `/etc/mpm-gateway/remote-bash-helper.json`), and run the
+privileged helper as root. The supported explicit root lifecycle verifies the
+trusted release tree and manifest, installs/refreshes the canonical
+root-owned binary (`/usr/local/libexec/mpm/mpm-gateway`), creates a root
+policy copy only when absent (preserving an existing valid root policy),
+renders the root systemd unit with actual paths, enables/restarts the unit
+and reports diagnostics; it never auto-elevates privileges:
 
 ```sh
-mpm-gateway _remote-bash-helper --config <root-owned-host-gateway.json> \
-  --allowed-uid <gateway-service-uid> --allowed-gid <gateway-service-gid>
+sudo /opt/mpm/release/<rev>/bin/mpm gateway remote-bash provision --config <gateway.json> \
+  [--allowed-uid <gateway-service-uid> --allowed-gid <gateway-service-gid>] [--json]
+sudo /opt/mpm/release/<rev>/bin/mpm gateway remote-bash refresh --config <gateway.json>
 ```
+
+Missing/stale helper binary, missing/disabled root unit and unit/path mismatch
+are detected with actionable remediation in `mpm gateway doctor`, status and
+`mpm status`; after a release update, rerun `refresh`. The helper itself runs
+as root (manual fallback: `mpm-gateway _remote-bash-helper --config
+<root-owned-host-gateway.json> --allowed-uid <gateway-service-uid>
+--allowed-gid <gateway-service-gid>`).
 
 `remote_bash.worker_helper` names the helper's dedicated volatile directory
 (for example `/run/mpm-remote-bash-helper`): it must be a real non-symlink
@@ -6110,6 +6182,7 @@ Top-level commands registered in `cmd/mpm/router.go`. Subcommand surfaces (e.g. 
 - **`shred`** — Remove memory from active state (hard delete + cascades; not byte erasure)
 - **`skill`** — Skill CRUD, workshop, package import/export and the read-only package surface
 - **`snooze`** — Suppress from recall (temporary)
+- **`start`** — Recover/start configured MPM services via existing systemd units (--json)
 - **`stats`** — Show memory statistics
 - **`status`** — Show system status (incl. lesson proposals awaiting operator review)
 - **`switch`** — Switch persona/mode interactively

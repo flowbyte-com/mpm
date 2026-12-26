@@ -13,9 +13,23 @@ const (
 	// privileged remote-bash helper at boot.
 	RemoteBashHelperUnitName = "mpm-remote-bash-helper.service"
 
-	remoteBashHelperExecutable = "/usr/local/libexec/mpm-gateway-helper"
-	remoteBashHelperConfigPath = "/etc/mpm-gateway/remote-bash-helper.json"
+	// DefaultRemoteBashHelperExecutable is the canonical root-owned helper
+	// binary installed by explicit provisioning from a verified release.
+	DefaultRemoteBashHelperExecutable = "/usr/local/libexec/mpm/mpm-gateway"
+	// DefaultRemoteBashHelperConfigPath is the root-owned helper policy copy.
+	DefaultRemoteBashHelperConfigPath = "/etc/mpm-gateway/remote-bash-helper.json"
+	// DefaultRemoteBashHelperUnitPath is the installed root systemd unit.
+	DefaultRemoteBashHelperUnitPath = "/etc/systemd/system/" + RemoteBashHelperUnitName
+	// DefaultRemoteBashHelperWantsDir is where systemd records enablement.
+	DefaultRemoteBashHelperWantsDir = "/etc/systemd/system/multi-user.target.wants"
 )
+
+// RemoteBashHelperUnitOptions selects the helper executable and root policy
+// path rendered into ExecStart. Empty fields use the canonical defaults.
+type RemoteBashHelperUnitOptions struct {
+	Executable string
+	ConfigPath string
+}
 
 // hasASCIIControl reports whether s contains an ASCII control character
 // (0x00-0x1f or 0x7f) that could inject unit directives through comments.
@@ -67,6 +81,13 @@ func systemdManagedDirectoryName(dir, base string) string {
 // called out in comments. Rendering the unit performs no installation or
 // service change.
 func RemoteBashHelperUnitText(cfg *config.Config, allowedUID, allowedGID int) (string, error) {
+	return RemoteBashHelperUnitTextWith(cfg, allowedUID, allowedGID, RemoteBashHelperUnitOptions{})
+}
+
+// RemoteBashHelperUnitTextWith renders the helper unit with explicit
+// executable/config paths so provisioning and diagnostics agree on the exact
+// installed path instead of a hardcoded default.
+func RemoteBashHelperUnitTextWith(cfg *config.Config, allowedUID, allowedGID int, opts RemoteBashHelperUnitOptions) (string, error) {
 	if cfg == nil || cfg.RemoteBash == nil {
 		return "", fmt.Errorf("remote_bash is not configured")
 	}
@@ -93,11 +114,32 @@ func RemoteBashHelperUnitText(cfg *config.Config, allowedUID, allowedGID int) (s
 	if hasASCIIControl(historyDir) {
 		return "", fmt.Errorf("remote_bash.history_dir must not contain ASCII control characters")
 	}
+	helperExe := strings.TrimSpace(opts.Executable)
+	if helperExe == "" {
+		helperExe = DefaultRemoteBashHelperExecutable
+	}
+	if !filepath.IsAbs(helperExe) || filepath.Clean(helperExe) != helperExe {
+		return "", fmt.Errorf("helper executable must be an absolute clean file path")
+	}
+	if hasASCIIControl(helperExe) {
+		return "", fmt.Errorf("helper executable must not contain ASCII control characters")
+	}
+	helperCfg := strings.TrimSpace(opts.ConfigPath)
+	if helperCfg == "" {
+		helperCfg = DefaultRemoteBashHelperConfigPath
+	}
+	if !filepath.IsAbs(helperCfg) || filepath.Clean(helperCfg) != helperCfg {
+		return "", fmt.Errorf("helper config must be an absolute clean file path")
+	}
+	if hasASCIIControl(helperCfg) {
+		return "", fmt.Errorf("helper config must not contain ASCII control characters")
+	}
 
 	var b strings.Builder
 	b.WriteString("# Root-owned mpm-gateway privileged remote-bash helper.\n")
-	b.WriteString("# Install as /etc/systemd/system/" + RemoteBashHelperUnitName + " (root-owned mode 0644),\n")
+	b.WriteString("# Install as " + DefaultRemoteBashHelperUnitPath + " (root-owned mode 0644),\n")
 	b.WriteString("# then: systemctl daemon-reload && systemctl enable --now " + RemoteBashHelperUnitName + "\n")
+	b.WriteString("# Preferred: sudo mpm gateway remote-bash provision --config <gateway.json>\n")
 	b.WriteString("# Runs as root by default; do not add User=. Volatile state under /run is\n")
 	b.WriteString("# recreated at boot and defaults off; durable history survives reboot.\n")
 	b.WriteString("[Unit]\n")
@@ -107,7 +149,7 @@ func RemoteBashHelperUnitText(cfg *config.Config, allowedUID, allowedGID int) (s
 	b.WriteString("\n[Service]\n")
 	b.WriteString("Type=simple\n")
 	fmt.Fprintf(&b, "ExecStart=%s _remote-bash-helper --config %s --allowed-uid %d --allowed-gid %d\n",
-		shellQuote(remoteBashHelperExecutable), shellQuote(remoteBashHelperConfigPath), allowedUID, allowedGID)
+		shellQuote(helperExe), shellQuote(helperCfg), allowedUID, allowedGID)
 	b.WriteString("Restart=always\n")
 	b.WriteString("RestartSec=2\n")
 	if name := systemdManagedDirectoryName(rb.WorkerHelper, "/run"); name != "" {

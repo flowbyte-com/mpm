@@ -57,6 +57,7 @@ var cognitiveHelpSections = []cogHelpSection{
 			{"work", "Working Context — show the ephemeral execution state", true},
 			{"call", "Universal MCP-tool boundary (use for everything not yet aliased)", false},
 			{"status", "System status dashboard (--json for machine output)", false},
+			{"start", "Recover/start configured MPM services via systemd (--json)", false},
 			{"why", "Why does this artifact exist? — provenance flagship", false},
 			{"provenance", "Artifact creation metadata — inspect, model-yield", false},
 			{"doctor", "Trust-signal flagship — db / embeddings / scheduler / review", false},

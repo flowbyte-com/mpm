@@ -299,6 +299,16 @@ func Doctor(cfg *config.Config) []Check {
 		} else {
 			add("remote_bash.prerequisites", "PASS", "privileged host-identity helper, root-owned trusted paths/state/durable history, dedicated host uid/gid ownership, approved workspaces and isolation probe verified (enablement is operator-controlled separately)")
 		}
+		helper := InspectRemoteBashHelper(cfg)
+		if helper.Ready {
+			add("remote_bash.helper_lifecycle", "PASS", "root helper unit, enabled service, verified binary, root policy copy and helper socket present")
+		} else {
+			detail := strings.Join(helper.Issues, "; ")
+			if len(helper.Actionable) > 0 {
+				detail += " | remediation: " + strings.Join(helper.Actionable, "; ")
+			}
+			add("remote_bash.helper_lifecycle", "FAIL", detail)
+		}
 	}
 	return out
 }
@@ -338,9 +348,12 @@ func UnitText(cfg *config.Config) string {
 Description=MPM Gateway (OpenAI tunnel, fixed Omega identity)
 After=network-online.target
 Wants=network-online.target
+RequiresMountsFor=%%h
+Wants=mpm-activation-monitor.service
 
 [Service]
 Type=simple
+ExecStartPre=%s _wait-helper --config %s --timeout 30s
 ExecStart=%s _tunnel-run --config %s
 Restart=always
 RestartSec=2
@@ -350,7 +363,7 @@ NoNewPrivileges=true
 
 [Install]
 WantedBy=default.target
-`, shellQuote(exe), shellQuote(configPathOf(cfg)), timeout, timeout)
+`, shellQuote(exe), shellQuote(configPathOf(cfg)), shellQuote(exe), shellQuote(configPathOf(cfg)), timeout, timeout)
 }
 
 func configPathOf(cfg *config.Config) string {
@@ -693,22 +706,27 @@ func Smoke(cfg *config.Config) error {
 	return nil
 }
 
-// serviceCommand runs a bounded systemctl --user command.
-func serviceCommand(cfg *config.Config, args ...string) (string, error) {
-	if cfg == nil || cfg.Managed.UnitName == "" {
-		return "", fmt.Errorf("service: missing unit")
-	}
-	sec := cfg.Managed.ServiceSec
-	if sec <= 0 {
-		sec = 30
+// systemctlUserRawCommand runs a bounded systemctl --user command without an
+// implicit trailing unit name (for example daemon-reload or monitor control).
+func systemctlUserRawCommand(cfg *config.Config, args ...string) (string, error) {
+	sec := 30
+	if cfg != nil && cfg.Managed.ServiceSec > 0 {
+		sec = cfg.Managed.ServiceSec
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(sec)*time.Second)
 	defer cancel()
 	full := append([]string{"--user"}, args...)
-	full = append(full, cfg.Managed.UnitName)
 	cmd := exec.CommandContext(ctx, "systemctl", full...)
 	out, err := cmd.CombinedOutput()
 	return strings.TrimSpace(string(out)), err
+}
+
+// serviceCommand runs a bounded systemctl --user command for the gateway unit.
+func serviceCommand(cfg *config.Config, args ...string) (string, error) {
+	if cfg == nil || cfg.Managed.UnitName == "" {
+		return "", fmt.Errorf("service: missing unit")
+	}
+	return systemctlUserRawCommand(cfg, append(args, cfg.Managed.UnitName)...)
 }
 
 func serviceMainPID(cfg *config.Config) int {
@@ -797,18 +815,52 @@ func killDescendants(pid int) {
 }
 
 func startLocked(cfg *config.Config, announce bool) error {
+	// On a boot/login race the root helper system service and this user
+	// service start concurrently across separate systemd managers. When the
+	// helper unit is installed, wait a bounded grace before preflight so
+	// an enabled helper has time to create its socket; preflight still
+	// fails closed with actionable diagnostics if it never becomes ready.
+	if cfg.RemoteBash != nil {
+		if _, err := os.Lstat(DefaultRemoteBashHelperUnitPath); err == nil {
+			grace := serviceWait(cfg)
+			if grace > 15*time.Second {
+				grace = 15 * time.Second
+			}
+			_ = WaitForRemoteBashHelper(cfg, grace)
+		}
+	}
 	if err := Preflight(cfg); err != nil {
 		return err
-	}
-	active, err := serviceCommand(cfg, "is-active")
-	if err == nil && strings.TrimSpace(active) == "active" {
-		return fmt.Errorf("start: service already active")
 	}
 	if _, err := WriteProfile(cfg); err != nil {
 		return err
 	}
 	if err := WriteUnit(cfg); err != nil {
 		return err
+	}
+	monitorUnitChanged, err := writeActivationMonitorUnitForStart(cfg)
+	if err != nil {
+		return fmt.Errorf("start: activation monitor unit: %w", err)
+	}
+	if out, err := systemctlUserRawCommand(cfg, "daemon-reload"); err != nil {
+		return fmt.Errorf("start: daemon-reload: %v: %s", err, out)
+	}
+	// Enabling the user units makes the configured gateway and its read-only
+	// background activation monitor recover after reboot/login without another
+	// manual start. The monitor is tied to the gateway lifecycle and uses its
+	// observer lock plus systemd singleton semantics to refuse duplicates.
+	if out, err := serviceCommand(cfg, "enable"); err != nil {
+		return fmt.Errorf("start: enable: %v: %s", err, out)
+	}
+	if err := ensureActivationMonitorRunning(cfg, monitorUnitChanged); err != nil {
+		return err
+	}
+	active, err := serviceCommand(cfg, "is-active")
+	if err == nil && strings.TrimSpace(active) == "active" {
+		if readinessValid(cfg) {
+			return nil
+		}
+		return fmt.Errorf("start: service already active but its readiness record is missing or stale; run `mpm gateway restart`")
 	}
 	if out, err := serviceCommand(cfg, "start"); err != nil {
 		return fmt.Errorf("start: %v: %s", err, out)
@@ -946,6 +998,8 @@ func Status(cfg *config.Config) (map[string]interface{}, error) {
 		"unit_active": nil, "process_pid": nil, "mcp_ready": nil,
 		"tunnel_connected": nil, "health_observation": "unverified",
 		"last_audit_category": nil,
+		"helper":              InspectRemoteBashHelper(cfg),
+		"activation_monitor":  InspectActivationMonitor(cfg),
 	}
 	if strings.TrimSpace(active) != "" {
 		// systemctl is-active exits 3 for "inactive" and 4 for "unknown";

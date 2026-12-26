@@ -274,37 +274,64 @@ and an operator-provisioned privileged host-identity helper service run as
 root. Because the helper runs as root with operator trust, its config,
 executable, helper/socket directory and parent chain must be **root-owned
 non-substitutable paths** (no symlinks, no group/other write; directories
-world-traversable for the gateway peer, e.g. `0755`/`0711`). Install a
-root-owned copy of the installed `mpm-gateway` binary in a root-owned path and
-place the strict policy in a root-owned config file outside operator-writable
-directories (for example `/etc/mpm-gateway/remote-bash-helper.json`, mode
-`0600`/`0644`); the helper re-reads and revalidates that file on every request
-and also validates `bwrap`, `bash`, `id`, `/etc/passwd` and its own executable:
+world-traversable for the gateway peer, e.g. `0755`/`0711`). The supported
+lifecycle is explicit privileged provisioning/refresh from a **verified
+release behind an independent root-owned trust root**: the release/staging
+tree, the invoking entrypoint and every asset must be root-owned and not
+group/other-writable, and the versioned release's
+`trusted/gateway-release.json` must bind the gateway/backend/tunnel
+client/launcher digests. A user-writable release tree (for example `~/.mpm`)
+is refused even if its binary and manifest are internally consistent; stage
+the verified release under a root-owned path (for example
+`/opt/mpm/release/<rev>`) and invoke that staged release's `mpm` entrypoint.
+Run it explicitly under sudo; it never escalates privileges itself and never
+invokes sudo:
 
 ```sh
-sudo install -o root -g root -m 0755 <release>/bin/mpm-gateway /usr/local/libexec/mpm-gateway-helper
-sudo install -o root -g root -m 0644 <root-policy-copy.json> /etc/mpm-gateway/remote-bash-helper.json
+sudo /opt/mpm/release/<rev>/bin/mpm gateway remote-bash provision --config "$HOME/.config/mpm/gateway/gateway.json"
+# flags --allowed-uid UID --allowed-gid GID default to SUDO_UID/SUDO_GID under sudo
 ```
 
-Run the privileged helper as an enabled root systemd service. Render its unit
-from the root-owned helper config (this only prints the unit; it performs no
-installation or service change by itself):
+`provision` (also accepted as `refresh`) verifies the running release
+manifest, installs/refreshes the root-owned helper binary at
+`/usr/local/libexec/mpm/mpm-gateway` (mode `0755`), creates the root-owned
+policy copy at `/etc/mpm-gateway/remote-bash-helper.json` (mode `0600`) only
+when absent, and **preserves an existing valid root policy untouched** (a
+drift notice is reported when it differs from the operator gateway config;
+sync it explicitly if intentional). It renders the root unit with the real
+installed paths (no hardcoded executable/config mismatch), then runs
+`systemctl daemon-reload`, `systemctl enable` and `systemctl restart` for
+`mpm-remote-bash-helper.service`, and reports bounded socket readiness with
+`--json` for machine-readable output:
 
 ```sh
-sudo /usr/local/libexec/mpm-gateway-helper _remote-bash-helper \
+sudo mpm gateway remote-bash provision --config <gateway.json> --json
+sudo mpm gateway remote-bash refresh   --config <gateway.json>
+```
+
+After an approved release installation/update, rerun `provision`/`refresh` to
+update the root-owned helper binary and unit together. Missing/stale helper
+binary, missing unit, disabled unit, and unit/path mismatch are detected with
+actionable diagnostics in `mpm gateway doctor`, `mpm gateway status`,
+`mpm gateway remote-bash status`, and `mpm status`; `mpm gateway doctor` and
+preflight fail closed until the helper lifecycle is consistent. The helper
+re-reads and revalidates the root policy on every request and also validates
+`bwrap`, `bash`, `id`, `/etc/passwd` and its own executable.
+
+The manual/print fallback remains available (it only prints a unit; it
+performs no installation or service change by itself). It renders the
+canonical helper executable `/usr/local/libexec/mpm/mpm-gateway` and root
+policy `/etc/mpm-gateway/remote-bash-helper.json`; install only with those
+canonical paths in place or let `provision` render the actual paths:
+
+```sh
+sudo /usr/local/libexec/mpm/mpm-gateway _remote-bash-helper \
   --config /etc/mpm-gateway/remote-bash-helper.json \
   --allowed-uid <gateway-service-uid> --allowed-gid <gateway-service-gid> \
   --print-systemd-unit | sudo tee /etc/systemd/system/mpm-remote-bash-helper.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now mpm-remote-bash-helper.service
 ```
-
-`--print-systemd-unit` reads policy from the supplied `--config PATH` but
-always renders `ExecStart` with the canonical helper config path
-`/etc/mpm-gateway/remote-bash-helper.json`; install the unit only with that
-canonical config path in place (or adjust the rendered `ExecStart` manually if
-the host intentionally uses another path). The canonical helper config must
-remain the root-owned copy kept in sync by the operator.
 
 For the documented paths the rendered unit declares `RuntimeDirectory=mpm-remote-bash-helper`
 (`0755`), `RuntimeDirectoryPreserve=restart`, and `StateDirectory=mpm-remote-bash-helper`
@@ -314,17 +341,32 @@ restarts, including `Restart=always` crash restarts. A clean stop
 (`systemctl stop`) or host reboot still clears `/run`, so authorization state
 resets to default off; after reboot systemd recreates the root-owned `0755`
 directory and starts the enabled helper, which recreates `helper.sock`, while
-durable `history_dir` history survives reboot. Start or restart the helper before `mpm gateway start`
-(`systemctl status mpm-remote-bash-helper.service`). If the helper directory
+durable `history_dir` history survives reboot. The gateway user unit runs a
+bounded `ExecStartPre=... _wait-helper --config ... --timeout 30s` step that
+waits for the root helper socket/readiness across the system/user systemd
+manager boundary, and `mpm gateway start` enables the user unit so configured
+services recover after reboot/login without manual commands. `mpm gateway
+start` also installs/enables the background read-only activation monitor user
+unit (`mpm-activation-monitor.service`, running `mpm activation monitor
+--background --notify` non-interactively with the gateway, `Wants`/`PartOf`
+lifecycle, systemd singleton plus the monitor observer lock refusing duplicate
+instances; existing redaction/read-only behavior is unchanged; automatic
+desktop notifications are preserved only when a graphical display session and
+user bus are available and degrade gracefully on headless hosts, and a
+healthy active monitor is restarted only when its unit changed or it is not
+active). Use `mpm start`
+and `mpm status [--json]` for a simple recovery/readiness view; optional
+telemetry is started only when its unit is installed, and monitor readiness is
+reported in `mpm status` and `mpm gateway status`. If the helper directory
 or socket is absent, gateway preflight fails closed and `mpm gateway doctor`
-reports an actionable diagnostic naming the missing directory/socket and this
-helper service. For custom `worker_helper`/`history_dir` paths outside `/run`
-and `/var/lib`, the rendered unit emits a comment instead of a systemd
-directory directive; provision those root-owned directories (`0755` for
-`worker_helper`, `0700` for `history_dir`) and start the helper before starting
-the gateway. The unit must run as root; do not add `User=`. Without systemd,
-recreate `/run/mpm-remote-bash-helper` root-owned `0755` after every reboot
-(`sudo install -d -o root -g root -m 0755 /run/mpm-remote-bash-helper`),
+reports an actionable diagnostic naming the missing directory/socket and the
+explicit root provisioning command. For custom `worker_helper`/`history_dir`
+paths outside `/run` and `/var/lib`, the rendered unit emits a comment instead
+of a systemd directory directive; provision those root-owned directories
+(`0755` for `worker_helper`, `0700` for `history_dir`) and run `provision`
+before starting the gateway. The unit must run as root; do not add `User=`.
+Without systemd, recreate `/run/mpm-remote-bash-helper` root-owned `0755`
+after every reboot (`sudo install -d -o root -g root -m 0755 /run/mpm-remote-bash-helper`),
 provision `/var/lib/mpm-remote-bash-helper` root-owned `0700`, and invoke the
 helper command shown above before starting the gateway.
 

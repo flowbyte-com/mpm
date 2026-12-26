@@ -17,7 +17,7 @@ func TestRemoteBashHelperUnitTextDefaultRuntimeAndStateDirectories(t *testing.T)
 		t.Fatalf("render unit: %v", err)
 	}
 	for _, want := range []string{
-		"ExecStart='/usr/local/libexec/mpm-gateway-helper' _remote-bash-helper --config '/etc/mpm-gateway/remote-bash-helper.json' --allowed-uid 1000 --allowed-gid 1001",
+		"ExecStart='/usr/local/libexec/mpm/mpm-gateway' _remote-bash-helper --config '/etc/mpm-gateway/remote-bash-helper.json' --allowed-uid 1000 --allowed-gid 1001",
 		"RuntimeDirectory=mpm-remote-bash-helper",
 		"RuntimeDirectoryMode=0755",
 		"RuntimeDirectoryPreserve=restart",
