@@ -3746,7 +3746,15 @@ The launch environment is a **process-level** fact. A server that serves
 several clients shares one process environment, so the environment fallback
 describes that process, not the connected client. Where per-client context
 matters, the caller passes the agent explicitly, or the process is launched
-with the correct variables for that one logical agent.
+with the correct variables for that one logical agent. A scheduler-launched
+activation process is one such single-logical-agent process: the production
+activation launcher stamps the exact operator-verified target, project and
+address (`MPM_AGENT_ID`, `MPM_AGENT_PROJECT`, `MPM_AGENT_ADDRESS`) into the
+OpenCode child's launch environment, replacing any inherited variable of the
+same name, so its wake-context orientation resolves without an operator
+prompt. The identity comes from the already-verified launch request and
+registered orientation, never from prompt, model, correspondence or message
+content.
 
 The operator's chosen workflow is the simple **opt-in** form and needs no
 environment variables: at session start the operator says "You are
@@ -4123,7 +4131,11 @@ prevents new admission but does not mark the already-admitted last permitted
 launch dispatch-blocked, while queued `budget_exhausted` is reported once
 `launches_performed >= max_total_launches` or `requests_admitted >
 max_total_launches`. There is no automatic retry, release or
-reconcile path beyond the existing fenced scheduler semantics.
+reconcile path beyond the existing fenced scheduler semantics. The child
+launch environment receives only the exact verified target/project/address
+orientation identity (`MPM_AGENT_ID`, `MPM_AGENT_PROJECT`,
+`MPM_AGENT_ADDRESS`) for the single logical agent being launched; no
+arbitrary environment override or prompt-derived identity is exposed.
 
 #### Per-request model + native-variant selection and migration
 

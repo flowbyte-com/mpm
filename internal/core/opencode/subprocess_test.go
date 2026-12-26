@@ -408,6 +408,96 @@ exit 2
 	}
 }
 
+// TestLaunchAppliesExactEnvOverlay proves a launch identity overlay reaches
+// the framework child exactly once and replaces any inherited value.
+func TestLaunchAppliesExactEnvOverlay(t *testing.T) {
+	workspace := t.TempDir()
+	envFile := filepath.Join(t.TempDir(), "env.txt")
+	bin := filepath.Join(t.TempDir(), "fake-opencode")
+	script := `#!/bin/sh
+case "$*" in
+  *"debug agents"*)
+    echo '[{"id":"mpm-worker","mode":"primary","permissions":[]}]'; exit 0;;
+  *"session.list"*)
+    echo '{"data":[{"id":"ses_env_overlay","agent":"mpm-worker","model":{"id":"test-model","providerID":"provider"},"outcome":"succeeded","location":{"directory":"` + workspace + `"},"permissions":[]}]}'
+    exit 0;;
+  *"run"*)
+    env | grep -E '^MPM_AGENT_(ID|PROJECT|ADDRESS)=' | sort > "` + envFile + `"
+    exit 0;;
+esac
+exit 2
+`
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MPM_AGENT_ID", "inherited-wrong")
+	t.Setenv("MPM_AGENT_PROJECT", "cpj-ffffffffffffffff")
+	t.Setenv("MPM_AGENT_ADDRESS", "inherited-address")
+	rt, err := NewRuntime(Config{
+		Root:          t.TempDir(),
+		OpenCodeBin:   bin,
+		AllowedAgents: []string{"mpm-worker"},
+		Timeout:       time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, launchErr := rt.Launch(context.Background(), LaunchRequest{
+		SessionID: "ses_env_overlay",
+		Agent:     "mpm-worker",
+		Workspace: workspace,
+		Title:     "env",
+		Prompt:    "work",
+		Identity: LaunchIdentity{
+			AgentID:   "exact-value",
+			ProjectID: "cpj-1111111111111111",
+			Address:   "fixed",
+		},
+	})
+	if launchErr != nil {
+		t.Fatalf("Launch: %v", launchErr)
+	}
+	if !res.InferredOK || res.State == nil || res.State.Outcome != "succeeded" {
+		t.Fatalf("launch result = %+v", res)
+	}
+	got, err := os.ReadFile(envFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "MPM_AGENT_ADDRESS=fixed\nMPM_AGENT_ID=exact-value\nMPM_AGENT_PROJECT=cpj-1111111111111111\n"
+	if string(got) != want {
+		t.Fatalf("child launch identity env = %q, want %q", got, want)
+	}
+}
+
+func TestLaunchRejectsInvalidIdentity(t *testing.T) {
+	rt := &Runtime{cfg: Config{
+		Root:          t.TempDir(),
+		OpenCodeBin:   "/nonexistent/opencode",
+		AllowedAgents: []string{"mpm-worker"},
+		Timeout:       time.Minute,
+	}}
+	base := LaunchRequest{
+		SessionID: "ses_env_invalid",
+		Agent:     "mpm-worker",
+		Workspace: t.TempDir(),
+		Title:     "env",
+		Prompt:    "work",
+	}
+	for _, identity := range []LaunchIdentity{
+		{AgentID: "alpha"},
+		{AgentID: "alpha", ProjectID: "cpj-1111111111111111"},
+		{AgentID: "alpha", ProjectID: "cpj-1111111111111111", Address: "bad\nvalue"},
+		{AgentID: "al\x00pha", ProjectID: "cpj-1111111111111111", Address: "alpha"},
+	} {
+		req := base
+		req.Identity = identity
+		if _, err := rt.Launch(context.Background(), req); err == nil {
+			t.Fatalf("invalid launch identity %#v was accepted", identity)
+		}
+	}
+}
+
 // mustGitRepo creates a disposable one-commit repository.
 func mustGitRepo(t *testing.T) string {
 	t.Helper()

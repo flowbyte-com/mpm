@@ -30,6 +30,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
+	"strings"
 	"time"
 )
 
@@ -112,6 +114,62 @@ type childConfig struct {
 	args    []string
 	dir     string
 	timeout time.Duration
+	// env is an optional exact environment overlay; keys replace inherited
+	// variables of the same name.
+	env map[string]string
+}
+
+// launchEnvForIdentity maps the exact typed launch identity to the three
+// fixed MPM orientation variables. The zero value stamps nothing; a partial
+// identity or a control character in a value fails closed before spawn.
+func launchEnvForIdentity(id LaunchIdentity) (map[string]string, error) {
+	if id == (LaunchIdentity{}) {
+		return nil, nil
+	}
+	if id.AgentID == "" || id.ProjectID == "" || id.Address == "" {
+		return nil, errors.New("opencode: launch identity requires agent id, project id and address together")
+	}
+	env := map[string]string{
+		"MPM_AGENT_ID":      id.AgentID,
+		"MPM_AGENT_PROJECT": id.ProjectID,
+		"MPM_AGENT_ADDRESS": id.Address,
+	}
+	for k, v := range env {
+		for _, r := range v {
+			if r < 0x20 || r == 0x7f {
+				return nil, fmt.Errorf("opencode: launch identity value for %s contains a control character", k)
+			}
+		}
+	}
+	return env, nil
+}
+
+// mergeEnv returns base with the overlay applied: an inherited variable whose
+// name is in the overlay is replaced rather than duplicated.
+func mergeEnv(base []string, overlay map[string]string) []string {
+	if len(overlay) == 0 {
+		return base
+	}
+	out := make([]string, 0, len(base)+len(overlay))
+	for _, kv := range base {
+		name := kv
+		if i := strings.IndexByte(kv, '='); i >= 0 {
+			name = kv[:i]
+		}
+		if _, replaced := overlay[name]; replaced {
+			continue
+		}
+		out = append(out, kv)
+	}
+	keys := make([]string, 0, len(overlay))
+	for k := range overlay {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		out = append(out, k+"="+overlay[k])
+	}
+	return out
 }
 
 // runChild starts the child in its own process group (where supported),
@@ -145,7 +203,7 @@ func runChild(ctx context.Context, cfg childConfig) (*childResult, error) {
 	// WaitDelay bounds that copy so Wait cannot block on it.
 	cmd.WaitDelay = childWaitDelay
 
-	cmd.Env = os.Environ()
+	cmd.Env = mergeEnv(os.Environ(), cfg.env)
 	cmd.Dir = cfg.dir
 
 	var out, errBuf boundedBuffer
