@@ -213,7 +213,7 @@ func handleActivationMonitor(args []string) int {
 				// Automatic monitor startup must remain useful on headless
 				// hosts: keep the read-only observer running without desktop
 				// notifications instead of crash-looping the systemd unit.
-				fmt.Fprintf(os.Stderr, "activation monitor: %v; continuing read-only background observer without desktop notifications\n", err)
+				usererror.Warn("activation monitor: %v; continuing read-only background observer without desktop notifications", err)
 				notifyActive = false
 			} else {
 				usererror.Error("mpm activation monitor: %v", err)
@@ -221,7 +221,7 @@ func handleActivationMonitor(args []string) int {
 			}
 		} else if f.background {
 			if !activationmonitor.DesktopSessionAvailable() {
-				fmt.Fprintln(os.Stderr, "activation monitor: no active user desktop session; continuing read-only background observer and skipping notifications until a session is available")
+				usererror.Warn("activation monitor: no active user desktop session; continuing read-only background observer and skipping notifications until a session is available")
 			}
 			notifier = activationmonitor.SessionAwareNotifier{Inner: n}
 		} else {

@@ -7,11 +7,29 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/flowbyte-com/mpm/internal/testenv"
 )
+
+type lockedTestBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *lockedTestBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedTestBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
 
 func TestActivationMonitorBackgroundServiceNonInteractiveSingleInstanceReadOnly(t *testing.T) {
 	if mpmBin == "" {
@@ -55,7 +73,7 @@ func TestActivationMonitorBackgroundServiceNonInteractiveSingleInstanceReadOnly(
 	if err != nil {
 		t.Fatal(err)
 	}
-	var stderr strings.Builder
+	var stderr lockedTestBuffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -156,7 +174,7 @@ func TestActivationMonitorBackgroundNotifyDeliversWhenSessionAvailable(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	var stderr strings.Builder
+	var stderr lockedTestBuffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
