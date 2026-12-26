@@ -4453,6 +4453,58 @@ the live monitor waits for authoritative reappearance rather than reading a
 stale inode. It is local-operator-only CLI and is not registered as an MCP
 tool or remote gateway operation.
 
+#### Unified read-only live dashboard — `mpm dashboard` (issue #375)
+
+`mpm dashboard` is a single read-only entry point composing the existing
+activation monitor, gateway status provider, scheduler heartbeat and
+activation ledger/budget status. It adds no daemon, database, table, MCP tool,
+monitoring backend or write path, and it never manages service lifecycles
+(including the startup/helper lifecycle owned by issue #373).
+
+```sh
+mpm dashboard            # live read-only TUI on a TTY; one bounded frame on non-TTY
+mpm dashboard --once     # one bounded human-readable snapshot and exit
+mpm dashboard --json     # one JSON snapshot per update (live stream)
+mpm dashboard --once --json
+```
+
+The snapshot covers: gateway service state, tunnel connectivity and MCP
+readiness (`gateway`); scheduler daemon health from the canonical heartbeat
+file (`scheduler`); activation monitor snapshot health and background-observer
+lock state (`activation_monitor`); active attempts with agent, model/variant,
+elapsed, session and assignment/commission identity (`running_agents`); live
+durable assignments (`current_assignments`); queued activation requests
+(`queued_activations`); armed pilot limits, lifetime budget, remaining
+launches and concurrency utilisation (`activation_budget`); recent terminal
+sessions with only available structured failure reasons such as
+`terminal_class`, `timeout_status` and `timeout_evidence`
+(`recent_sessions`); and outstanding messages involving `omega` in either
+direction (`omega_correspondence`).
+
+Components report explicit states — `healthy`, `degraded`, `unhealthy`,
+`inactive`, `unknown`, `unavailable`, and `exhausted` for an armed lifetime
+budget — so an absent service, an unreadable heartbeat, a stopped component
+and an unhealthy component are never conflated. Provider failures degrade
+only the affected section.
+
+The live loop reuses the existing activation monitor event source (inotify on
+the database directory plus watchdog deadlines) and refreshes derived
+sections on every reconcile, including changes that do not alter the
+activation snapshot itself (queued requests, budget, assignments,
+correspondence). Service-level state not represented in the database
+(gateway status, scheduler heartbeat) refreshes on a bounded slow cadence
+(default 10s) and on every event refresh. Active elapsed display advances
+locally once per second while active agents exist. Terminal resizing,
+`q`/Esc/Ctrl-C/SIGINT/SIGTERM and channel closure exit cleanly.
+
+The dashboard is strictly read-only. It reads only metadata for Omega
+correspondence (sender, recipient, project, timestamps, read state) and never
+selects subjects, bodies or references; it never marks messages read or
+acknowledged and never mutates activation state. All dynamic values pass
+through the shared `safetext` credential/escape sanitizer; output is bounded
+in width, height and bytes and carries no ANSI sequences from data. The
+scheduler/observer probe never creates lock or state files.
+
 ### 6.24 Local-only mpm bash runner and bounded history (issue #325)
 
 `mpm bash` is a local operator-only CLI family, disabled by default and not
@@ -5072,6 +5124,7 @@ mpm rm <id>        # Soft delete
 mpm wake           # Last session context (mode, persona, topics, recent memories)
 mpm call <tool>    # Universal machine interface (JSON payload)
 mpm status         # System status dashboard
+mpm dashboard      # Read-only live runtime dashboard (--once, --json)
 mpm version        # Version info
 mpm help           # Progressive-disclosure help (~22 primary commands; --all for full catalogue)
 
@@ -5985,6 +6038,7 @@ Top-level commands registered in `cmd/mpm/router.go`. Subcommand surfaces (e.g. 
 - **`config`** — Configure LLM and embedding profiles manually (wizard | show | get | set | profile | component | capability)
 - **`continue`** — Resume previous session — composes working context, wake context, decisions, skills, theories
 - **`critic`** — Audit runner — 'critic run [--telemetry-hunt]' audits, 'critic version' reports; never audits on its own
+- **`dashboard`** — Live read-only runtime dashboard (gateway, scheduler, activation monitor, agents, budget, correspondence; --once, --json)
 - **`debug`** — Low-level debugging tools
 - **`decide`** — Record decision (cognitive verb for 'record_decision')
 - **`decision`** — Decision CRUD

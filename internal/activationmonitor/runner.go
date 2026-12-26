@@ -22,6 +22,16 @@ type RunOptions struct {
 	// uses time.NewTimer (one bounded wake per pending watchdog deadline; no
 	// polling loop).
 	After func(time.Duration) <-chan time.Time
+	// OnEveryRefresh, when set, is invoked after every successful reconcile
+	// (including the startup baseline), even when the activation snapshot is
+	// unchanged. Composite dashboards use it to refresh derived state that is
+	// not part of this monitor's own change signature (queued requests,
+	// budget, assignments, correspondence). Nil preserves existing behaviour.
+	OnEveryRefresh func(Update) error
+	// OnUnavailable, when set, is invoked when the authoritative database is
+	// transiently unavailable and deadlines are suspended. Nil keeps only
+	// the stderr warning behaviour.
+	OnUnavailable func(error)
 }
 
 // waitForChange blocks on the event source until an event, the next watchdog
@@ -151,6 +161,11 @@ func (m *Monitor) RunLoop(ctx context.Context, source EventSource, opts RunOptio
 			return err
 		}
 	}
+	if opts.OnEveryRefresh != nil {
+		if err := opts.OnEveryRefresh(update); err != nil {
+			return err
+		}
+	}
 	unavailableWarned := false
 	deadlineSuspended := false
 	for {
@@ -180,6 +195,9 @@ func (m *Monitor) RunLoop(ctx context.Context, source EventSource, opts RunOptio
 					unavailableWarned = true
 				}
 				deadlineSuspended = true
+				if opts.OnUnavailable != nil {
+					opts.OnUnavailable(err)
+				}
 				continue
 			}
 			return fmt.Errorf("activation monitor: reconcile: %w", err)
@@ -201,6 +219,11 @@ func (m *Monitor) RunLoop(ctx context.Context, source EventSource, opts RunOptio
 				if err := onUpdate(update); err != nil {
 					return err
 				}
+			}
+		}
+		if opts.OnEveryRefresh != nil {
+			if err := opts.OnEveryRefresh(update); err != nil {
+				return err
 			}
 		}
 	}

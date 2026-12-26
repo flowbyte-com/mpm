@@ -67,6 +67,34 @@ func AcquireObserverLock(dbPath string) (*ObserverLock, error) {
 	return &ObserverLock{file: file}, nil
 }
 
+// ObserverLockActive probes whether a notification observer currently holds
+// the single-instance lock for the database scope. It is deliberately
+// read-only: it never creates the lock file, takes only a non-blocking
+// shared lock on an existing file, and releases it immediately. A missing
+// lock file means no observer is running.
+func ObserverLockActive(dbPath string) (bool, error) {
+	if strings.TrimSpace(dbPath) == "" {
+		return false, errors.New("activation monitor: observer lock probe requires a database path")
+	}
+	path := observerLockPath(dbPath)
+	file, err := os.OpenFile(path, os.O_RDONLY, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("activation monitor: observer lock probe open: %w", err)
+	}
+	defer file.Close()
+	if err := unix.Flock(int(file.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
+		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
+			return true, nil
+		}
+		return false, fmt.Errorf("activation monitor: observer lock probe flock: %w", err)
+	}
+	_ = unix.Flock(int(file.Fd()), unix.LOCK_UN)
+	return false, nil
+}
+
 func openObserverLockFile(path string) (*os.File, error) {
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
