@@ -22,3 +22,9 @@ func AcquireObserverLock(dbPath string) (*ObserverLock, error) {
 
 // Release releases the no-op lock.
 func (l *ObserverLock) Release() error { return nil }
+
+// ObserverLockActive reports that the observer lock probe is unavailable on
+// platforms without the Linux advisory-lock implementation.
+func ObserverLockActive(string) (bool, error) {
+	return false, errors.New("activation monitor: observer lock probe is unavailable on this platform")
+}
