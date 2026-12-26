@@ -106,10 +106,16 @@ auto-retried.
 - Execution requires an operator-provisioned privileged host-identity helper
   (`mpm-gateway _remote-bash-helper`) serving `remote_bash.worker_helper/helper.sock`.
   The operator provisions/refreshes it explicitly as root from a verified
-  release (`sudo mpm gateway remote-bash provision|refresh --config PATH`),
-  which verifies the release manifest, preserves any existing root policy,
-  installs the root-owned binary/unit and enables/restarts the existing
-  systemd unit (no privilege escalation, no new supervisor); the rendered
+  release rooted in an independent trust root: the release/staging tree, the
+  invoking entrypoint and every asset must be root-owned and not
+  group/other-writable, and the release manifest digests must match. A
+  user-writable release tree (for example `~/.mpm`) is refused even if the
+  binary and `trusted/gateway-release.json` were rewritten together for the
+  same user; stage the verified release in a root-owned path and invoke its
+  staged `mpm` entrypoint with `sudo ... gateway remote-bash
+  provision|refresh --config PATH`. Provisioning verifies the release manifest, preserves any existing
+  root policy, installs the root-owned binary/unit and enables/restarts the
+  existing systemd unit (no privilege escalation, no new supervisor); the rendered
   unit's `RuntimeDirectory`/`StateDirectory` recreate the root-owned volatile
   helper directory (`0755`, cleared from tmpfs `/run` on reboot) and durable
   history directory (`0700`) at boot. Missing/stale helper binary, missing or

@@ -472,23 +472,28 @@ background read-only activation monitor user unit
 --notify`, auto-started with the gateway via Wants/PartOf, no terminal
 dashboard, no duplicate instances because systemd singleton plus the monitor
 observer lock refuse duplicates; existing read-only/redaction behavior is
-preserved, automatic desktop notifications are delivered when a user session
-is available and degrade gracefully on headless hosts, and monitor readiness is
-reported in `mpm status`/`mpm gateway status`). It enables
-both units for boot/login recovery; `mpm start` preserves that behavior and
-restarts a gateway that is active but not ready. Optional telemetry is started
+preserved, automatic desktop notifications are delivered only when a graphical
+display session and user bus are available and degrade gracefully on headless
+hosts, and monitor readiness is reported in `mpm status`/`mpm gateway status`;
+a healthy active monitor is not restarted). It enables both units for
+boot/login recovery; `mpm start` preserves that behavior, treats the
+non-optional scheduler as required for overall readiness, and restarts a
+gateway that is active but not ready. Optional telemetry is started
 only when its user unit is installed; an absent telemetry unit is reported as
 optional, not an error. `mpm start` never invokes sudo or escalates privilege.
 
 If the gateway config includes `remote_bash`, the privileged root helper is
-provisioned/refreshed **explicitly** from the verified active release (the
-gateway binary must belong to a versioned release whose
-`trusted/gateway-release.json` binds the release asset digests):
+provisioned/refreshed **explicitly** from a verified release staged behind an
+independent root-owned, non-writable trust root (a user-writable release such
+as `~/.mpm` is refused even if its binary and `trusted/gateway-release.json`
+were rewritten together; the entrypoint and release/staging tree must be
+root-owned and not group/other-writable, and the manifest must bind the
+release asset digests):
 
 ```sh
-sudo mpm gateway remote-bash provision --config "$HOME/.config/mpm/gateway/gateway.json"
+sudo /opt/mpm/release/<rev>/bin/mpm gateway remote-bash provision --config "$HOME/.config/mpm/gateway/gateway.json"
 # refresh after an approved release installation/update
-sudo mpm gateway remote-bash refresh   --config "$HOME/.config/mpm/gateway/gateway.json"
+sudo /opt/mpm/release/<rev>/bin/mpm gateway remote-bash refresh   --config "$HOME/.config/mpm/gateway/gateway.json"
 ```
 
 `provision`/`refresh` installs the root-owned helper binary at

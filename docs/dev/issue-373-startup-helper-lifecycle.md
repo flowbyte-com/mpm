@@ -27,12 +27,17 @@ After the 2026-12-26 host reboot on the installed `ad98e1ee` release:
 - **Explicit privileged provisioning/refresh (no auto-elevation).**
   `sudo mpm gateway remote-bash provision|refresh --config PATH [--allowed-uid
   UID --allowed-gid GID] [--json]` (allowed ids default to `SUDO_UID`/`SUDO_GID`
-  under sudo) verifies the running gateway executable against its versioned
-  release manifest `trusted/gateway-release.json` (gateway, backend, tunnel
-  client and launcher digests/paths), installs or refreshes the root-owned
-  helper binary at `/usr/local/libexec/mpm/mpm-gateway` (`0755`), creates the
-  root-owned policy copy at `/etc/mpm-gateway/remote-bash-helper.json` (`0600`)
-  only when absent while preserving an existing valid root policy untouched,
+  under sudo) requires an independent trust root: the elevated entrypoint and
+  release/staging tree must be root-owned and not group/other-writable, and
+  verifies the running gateway executable against its versioned release
+  manifest `trusted/gateway-release.json` (gateway, backend, tunnel client and
+  launcher digests/paths). A user-writable release tree is refused even when
+  binary and manifest are rewritten together for the same user; operators
+  stage the verified release root-owned and invoke its staged `mpm` entrypoint. It installs
+  or refreshes the root-owned helper binary at
+  `/usr/local/libexec/mpm/mpm-gateway` (`0755`), creates the root-owned policy
+  copy at `/etc/mpm-gateway/remote-bash-helper.json` (`0600`) only when absent
+  while preserving an existing valid root policy untouched,
   renders `/etc/systemd/system/mpm-remote-bash-helper.service` with the actual
   installed executable/config paths, then runs `systemctl daemon-reload`,
   `systemctl enable` and `systemctl restart` for the existing root unit and
@@ -61,20 +66,27 @@ After the 2026-12-26 host reboot on the installed `ad98e1ee` release:
   activation monitor as the background user unit
   `mpm-activation-monitor.service` (`mpm activation monitor --background
   --notify`, no terminal/dashboard, existing redaction/read-only preserved).
-  Automatic `--notify` desktop notifications are preserved when a user desktop
-  session/notify-send is available and degrade gracefully on headless hosts
-  (observer continues without notifications). The unit uses
+  Automatic `--notify` desktop notifications are preserved only when a
+  graphical display session (DISPLAY/WAYLAND_DISPLAY) and a reachable user bus
+  are available; a headless systemd user session with only a bus is detected
+  and skips notifications gracefully (observer continues). The unit uses
   `PartOf=`/`WantedBy=mpm-gateway.service` and the gateway unit
   `Wants=mpm-activation-monitor.service`; the monitor's new `--background` mode
   acquires the existing observer lock so duplicate instances fail closed (plus
-  systemd singleton). Monitor readiness is included in `mpm status --json`/text
-  services and `mpm gateway status`.
+  systemd singleton). Monitor inspection interprets real non-zero systemctl
+  states (inactive/failed/disabled) as authoritative rather than reporting
+  systemd unavailable, and `mpm gateway start` restarts the monitor only when
+  its unit changed or it is not active (a healthy `mpm start` is idempotent).
+  Monitor readiness is included in `mpm status --json`/text services and
+  `mpm gateway status`.
 - **Simple `mpm start` / `mpm status [--json]` recovery view.** `mpm start`
   enables/starts installed scheduler and optional telemetry user units (absent
-  telemetry is skipped, not failed), starts or recovers the configured gateway
+  telemetry is skipped, not failed), treats the non-optional scheduler as
+  required for overall readiness, starts or recovers the configured gateway
   through `mpm gateway start` (restarting only when active but unready), and
-  reports blocked root helper provisioning with explicit sudo remediation. It
-  never escalates privilege or introduces a new supervisor. `mpm status` gains
+  rejects unknown arguments/flags before any side effect. It reports blocked
+  root helper provisioning with explicit sudo remediation. It never escalates
+  privilege or introduces a new supervisor. `mpm status` gains
   an additive `services` section/JSON object (scheduler, gateway, optional
   telemetry, remote-bash helper readiness) while preserving existing fields.
 - **Docs/runbook.** Updated `gateway/CONFIGURATION.md`, `gateway/README.md`,
@@ -88,8 +100,9 @@ After the 2026-12-26 host reboot on the installed `ad98e1ee` release:
    readiness with actionable hints.
 2. `mpm start --json` enables and starts configured services (scheduler,
    optional telemetry only when installed, configured gateway); no sudo.
-3. If `remote_bash` is configured, explicitly run as root:
-   `sudo mpm gateway remote-bash provision --config "$HOME/.config/mpm/gateway/gateway.json"`
+3. If `remote_bash` is configured, stage the verified release in a
+   root-owned non-writable path and explicitly run its entrypoint as root:
+   `sudo /opt/mpm/release/<rev>/bin/mpm gateway remote-bash provision --config "$HOME/.config/mpm/gateway/gateway.json"`
    (or `refresh` after an approved release update). Existing root policy copy
    is preserved; explicit flags are available when SUDO_UID/SUDO_GID are not
    present.
@@ -100,11 +113,13 @@ After the 2026-12-26 host reboot on the installed `ad98e1ee` release:
 
 ## Verification (isolated/disposable only)
 
-- Gateway package tests: release manifest verification/tamper refusal, root
-  refusal/no-escalation, provisioning and refresh (root binary digest/mode,
-  policy create/preserve, unit paths, systemd reload/enable/restart call
-  order), missing/stale/path-mismatch diagnostics and `_wait-helper` timeout
-  behavior.
+- Gateway package tests: trusted root-owned non-writable release tree and
+  co-tampered binary+manifest refusal, release manifest verification/tamper
+  refusal, root refusal/no-escalation, provisioning and refresh (root binary
+  digest/mode, policy create/preserve, unit paths, systemd reload/enable/
+  restart call order), monitor non-zero state parsing (inactive/failed/
+  disabled), healthy-start monitor no-restart idempotence, missing/stale/path-
+  mismatch diagnostics and `_wait-helper` timeout behavior.
 - Core CLI tests: disposable service fixtures for `mpm start`/services readiness
   (scheduler/optional telemetry enable+start, configured gateway start or
   active-unready restart, activation monitor auto-start/readiness and blocked

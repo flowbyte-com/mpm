@@ -2,6 +2,7 @@ package activationmonitor
 
 import (
 	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,6 +26,50 @@ func TestNewNotifySendUnavailableIsClear(t *testing.T) {
 		t.Fatalf("missing notify-send error = %v", err)
 	}
 }
+
+func TestDesktopSessionAvailableRejectsHeadlessUserBus(t *testing.T) {
+	runDir := t.TempDir()
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(runDir, "bus"), Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	t.Setenv("DISPLAY", "")
+	t.Setenv("WAYLAND_DISPLAY", "")
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+filepath.Join(runDir, "bus"))
+	t.Setenv("XDG_RUNTIME_DIR", runDir)
+	if DesktopSessionAvailable() {
+		t.Fatal("headless user session with only a session bus was treated as a desktop session")
+	}
+
+	t.Setenv("DISPLAY", ":99")
+	if !DesktopSessionAvailable() {
+		t.Fatal("graphical session with session bus was not treated as available")
+	}
+	t.Setenv("DISPLAY", "")
+	t.Setenv("WAYLAND_DISPLAY", "wayland-0")
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	if DesktopSessionAvailable() {
+		t.Fatal("WAYLAND_DISPLAY without a reachable session bus was treated as available")
+	}
+
+	var called int
+	n := SessionAwareNotifier{Inner: notifierFunc(func(context.Context, Event) error {
+		called++
+		return nil
+	})}
+	if err := n.Notify(context.Background(), Event{Kind: "report"}); err != nil {
+		t.Fatal(err)
+	}
+	if called != 0 {
+		t.Fatalf("headless SessionAwareNotifier invoked inner notifier %d times", called)
+	}
+}
+
+type notifierFunc func(context.Context, Event) error
+
+func (f notifierFunc) Notify(ctx context.Context, ev Event) error { return f(ctx, ev) }
 
 func TestNotifySendSanitizesAndBounds(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "notify.log")

@@ -103,7 +103,7 @@ type servicesReport struct {
 
 func (r *servicesReport) computeReady() {
 	ready := true
-	if r.Scheduler.Installed && !r.Scheduler.Ready {
+	if !r.Scheduler.Installed || !r.Scheduler.Ready {
 		ready = false
 	}
 	if r.Telemetry.Installed && !r.Telemetry.Ready {
@@ -492,7 +492,19 @@ func handleStart(args []string) int {
 			return printStartHelp()
 		}
 	}
-	jsonOut, _ := ExtractJSONFlag(args)
+	jsonOut := false
+	for _, a := range args {
+		switch a {
+		case "--json", "-j":
+			jsonOut = true
+		case "--":
+			// no positional arguments are accepted
+			continue
+		default:
+			usererror.Error("mpm start: unknown argument %q (usage: mpm start [--json|-j])", a)
+			return 1
+		}
+	}
 	ctx := defaultServiceContext()
 	res := startConfiguredServices(ctx)
 	if jsonOut {

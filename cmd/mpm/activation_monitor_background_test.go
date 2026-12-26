@@ -167,6 +167,7 @@ func TestActivationMonitorBackgroundNotifyDeliversWhenSessionAvailable(t *testin
 		"PATH="+fakePath+":/usr/bin:/bin:/usr/local/go/bin",
 		"MPM_OPENCODE_BIN=/nonexistent-opencode-binary-for-tests",
 		"XDG_RUNTIME_DIR="+runDir, "TERM=xterm-256color", "NO_COLOR=1",
+		"DISPLAY=:99",
 		"DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/fake-session-bus",
 		"MPM_TEST_NOTIFY_LOG="+notifyLog,
 	)

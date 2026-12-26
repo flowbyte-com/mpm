@@ -276,13 +276,19 @@ executable, helper/socket directory and parent chain must be **root-owned
 non-substitutable paths** (no symlinks, no group/other write; directories
 world-traversable for the gateway peer, e.g. `0755`/`0711`). The supported
 lifecycle is explicit privileged provisioning/refresh from a **verified
-release** (the installed `mpm-gateway` must sit in a versioned release whose
-`trusted/gateway-release.json` manifests bind the gateway/backend/tunnel
-client/launcher digests). Run it explicitly under sudo; it never escalates
-privileges itself and never invokes sudo:
+release behind an independent root-owned trust root**: the release/staging
+tree, the invoking entrypoint and every asset must be root-owned and not
+group/other-writable, and the versioned release's
+`trusted/gateway-release.json` must bind the gateway/backend/tunnel
+client/launcher digests. A user-writable release tree (for example `~/.mpm`)
+is refused even if its binary and manifest are internally consistent; stage
+the verified release under a root-owned path (for example
+`/opt/mpm/release/<rev>`) and invoke that staged release's `mpm` entrypoint.
+Run it explicitly under sudo; it never escalates privileges itself and never
+invokes sudo:
 
 ```sh
-sudo mpm gateway remote-bash provision --config "$HOME/.config/mpm/gateway/gateway.json"
+sudo /opt/mpm/release/<rev>/bin/mpm gateway remote-bash provision --config "$HOME/.config/mpm/gateway/gateway.json"
 # flags --allowed-uid UID --allowed-gid GID default to SUDO_UID/SUDO_GID under sudo
 ```
 
@@ -340,13 +346,15 @@ bounded `ExecStartPre=... _wait-helper --config ... --timeout 30s` step that
 waits for the root helper socket/readiness across the system/user systemd
 manager boundary, and `mpm gateway start` enables the user unit so configured
 services recover after reboot/login without manual commands. `mpm gateway
-start` also installs/enables/restarts the background read-only activation
-monitor user unit (`mpm-activation-monitor.service`, running `mpm activation
-monitor --background --notify` non-interactively with the gateway, `Wants`/`PartOf`
+start` also installs/enables the background read-only activation monitor user
+unit (`mpm-activation-monitor.service`, running `mpm activation monitor
+--background --notify` non-interactively with the gateway, `Wants`/`PartOf`
 lifecycle, systemd singleton plus the monitor observer lock refusing duplicate
 instances; existing redaction/read-only behavior is unchanged; automatic
-desktop notifications are preserved when a user session/notify-send is
-available and degrade gracefully on headless hosts). Use `mpm start`
+desktop notifications are preserved only when a graphical display session and
+user bus are available and degrade gracefully on headless hosts, and a
+healthy active monitor is restarted only when its unit changed or it is not
+active). Use `mpm start`
 and `mpm status [--json]` for a simple recovery/readiness view; optional
 telemetry is started only when its unit is installed, and monitor readiness is
 reported in `mpm status` and `mpm gateway status`. If the helper directory

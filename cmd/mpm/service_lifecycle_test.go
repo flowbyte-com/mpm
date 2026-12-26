@@ -289,6 +289,7 @@ func TestStartConfiguredServicesStartsInstalledActivationMonitorWithoutGateway(t
 	if err := os.Remove(filepath.Join(h.configDir, "mpm", "gateway", "gateway.json")); err != nil {
 		t.Fatal(err)
 	}
+	h.installUnit(schedulerServiceUnit)
 	h.installUnit(activationMonitorServiceUnit)
 	res := startConfiguredServices(h.context())
 	if !res.Success {
@@ -305,6 +306,28 @@ func TestStartConfiguredServicesStartsInstalledActivationMonitorWithoutGateway(t
 	}
 	if !res.Services.ActivationMonitor.Ready {
 		t.Fatalf("monitor not ready: %+v", res.Services.ActivationMonitor)
+	}
+}
+
+func TestCollectServicesRequiresMandatoryScheduler(t *testing.T) {
+	h := newFakeServiceHost(t)
+	h.installUnit(activationMonitorServiceUnit)
+	h.active[activationMonitorServiceUnit] = true
+	h.gatewayOK = true
+	report := collectServices(h.context())
+	if report.Ready {
+		t.Fatalf("services without the non-optional scheduler must not be ready: %+v", report)
+	}
+	if report.Scheduler.Installed || report.Scheduler.Status != "not_installed" {
+		t.Fatalf("scheduler fixture = %+v", report.Scheduler)
+	}
+}
+
+func TestHandleStartRejectsUnknownArgumentsBeforeSideEffects(t *testing.T) {
+	for _, args := range [][]string{{"--typo"}, {"bogus"}, {"--json", "extra"}} {
+		if code := handleStart(args); code == 0 {
+			t.Fatalf("handleStart(%v) accepted an unknown argument", args)
+		}
 	}
 }
 

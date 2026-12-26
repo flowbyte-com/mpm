@@ -3952,20 +3952,27 @@ per-service readiness. `mpm start` enables/starts installed scheduler and
 optional telemetry units (absent telemetry is skipped, not failed), starts or
 recovers the configured gateway through `mpm gateway start`, restarts only an
 active-but-unready gateway, and never invokes sudo or escalates privilege.
-`mpm gateway start` also installs/enables/restarts the background read-only
+`mpm gateway start` also installs/enables the background read-only
 activation monitor user unit (`mpm-activation-monitor.service`, running
 `mpm activation monitor --background --notify` non-interactively with
 Wants/PartOf gateway lifecycle, no TTY dashboard, automatic desktop
-notifications when a user session is available with graceful headless
-fallback, and the monitor observer lock plus systemd singleton refusing
-duplicate instances; existing read-only/redaction behavior is preserved). Monitor readiness is reported in `mpm status` and
-`mpm gateway status`.
-The privileged remote-bash helper lifecycle is an explicit root
-provisioning/refresh (`sudo mpm gateway remote-bash provision|refresh
---config PATH [--allowed-uid UID --allowed-gid GID]`, defaulting allowed ids
-from SUDO_UID/SUDO_GID): it verifies the running gateway against the release
-`trusted/gateway-release.json`, installs/refreshes the root-owned helper
-binary (`/usr/local/libexec/mpm/mpm-gateway`), creates the root policy copy
+notifications only when a graphical display session and user bus are
+available with graceful headless fallback, and the monitor observer lock plus
+systemd singleton refusing duplicate instances; existing
+read-only/redaction behavior is preserved). A healthy already-active monitor
+is not restarted; it is restarted only when its unit changed or it is not
+active. Monitor readiness is reported in `mpm status` and `mpm gateway
+status`. `mpm status`/`mpm start` treat the non-optional scheduler as required
+for overall readiness. The privileged remote-bash helper lifecycle is an
+explicit root provisioning/refresh (`sudo mpm gateway remote-bash
+provision|refresh --config PATH [--allowed-uid UID --allowed-gid GID]`,
+defaulting allowed ids from SUDO_UID/SUDO_GID) with an independent trust root:
+the invoking entrypoint and release/staging tree must be root-owned and not
+group/other-writable (a user-writable release is refused even when its binary
+and `trusted/gateway-release.json` are rewritten together), and the running
+gateway is verified against that release `trusted/gateway-release.json`. It
+installs/refreshes the root-owned helper binary
+(`/usr/local/libexec/mpm/mpm-gateway`), creates the root policy copy
 (`/etc/mpm-gateway/remote-bash-helper.json`, 0600) only when absent while
 preserving an existing root policy, renders the root unit with the actual
 installed paths, and reloads/enables/restarts `mpm-remote-bash-helper.service`
@@ -4232,10 +4239,12 @@ gateway (`PartOf=`/`WantedBy=mpm-gateway.service`): it never enters the TTY
 dashboard, acquires the existing observer single-instance lock so duplicate
 background instances fail closed, and keeps the existing read-only/redaction
 behavior. `--background --notify` preserves automatic desktop notifications
-when a user desktop session/notify-send is available and degrades gracefully
-on headless hosts (skipping notifications without failing the observer).
-Monitor readiness is part of `mpm status`/`mpm gateway status` and gateway
-startup.
+only when a graphical display session (DISPLAY/WAYLAND_DISPLAY) and a reachable
+user bus are available and degrades gracefully on headless hosts (a
+bus-only headless user session skips notifications without failing the
+observer). Monitor readiness is part of `mpm status`/`mpm gateway status` and
+gateway startup; a healthy active monitor is not restarted on an idempotent
+gateway start.
 
 Watchdog settings are positive Go durations with documented defaults:
 `--long-run` 1h, `--inactivity` 15m, `--reply-grace` 5m. They may be combined
@@ -4642,22 +4651,25 @@ provision a dedicated restricted non-root, non-login OS identity distinct from
 the invoking host user (for example a system account with shell
 `/usr/sbin/nologin`), install bubblewrap with user namespaces enabled, list
 only approved real non-symlink workspace directories writable by that dedicated
-identity, install a **root-owned** helper executable from the verified
-installed release in a root-owned non-substitutable path, keep the strict
-gateway policy in a **root-owned** config file outside operator-writable
-directories (mode `0600`/`0644`, no group/other write, root-owned non-symlink
-parent chain; e.g. `/etc/mpm-gateway/remote-bash-helper.json`), and run the
+identity, install a **root-owned** helper executable from a verified
+release staged under a root-owned non-writable tree (the entrypoint and
+release/staging tree must be root-owned and not group/other-writable; a
+user-writable release is refused even if its binary and manifest are rewritten
+together) in a root-owned non-substitutable path, keep the strict gateway
+policy in a **root-owned** config file outside operator-writable directories
+(mode `0600`/`0644`, no group/other write, root-owned non-symlink parent
+chain; e.g. `/etc/mpm-gateway/remote-bash-helper.json`), and run the
 privileged helper as root. The supported explicit root lifecycle verifies the
-release manifest, installs/refreshes the canonical root-owned binary
-(`/usr/local/libexec/mpm/mpm-gateway`), creates a root policy copy only when
-absent (preserving an existing valid root policy), renders the root systemd
-unit with actual paths, enables/restarts the unit and reports diagnostics; it
-never auto-elevates privileges:
+trusted release tree and manifest, installs/refreshes the canonical
+root-owned binary (`/usr/local/libexec/mpm/mpm-gateway`), creates a root
+policy copy only when absent (preserving an existing valid root policy),
+renders the root systemd unit with actual paths, enables/restarts the unit
+and reports diagnostics; it never auto-elevates privileges:
 
 ```sh
-sudo mpm gateway remote-bash provision --config <gateway.json> \
+sudo /opt/mpm/release/<rev>/bin/mpm gateway remote-bash provision --config <gateway.json> \
   [--allowed-uid <gateway-service-uid> --allowed-gid <gateway-service-gid>] [--json]
-sudo mpm gateway remote-bash refresh --config <gateway.json>
+sudo /opt/mpm/release/<rev>/bin/mpm gateway remote-bash refresh --config <gateway.json>
 ```
 
 Missing/stale helper binary, missing/disabled root unit and unit/path mismatch

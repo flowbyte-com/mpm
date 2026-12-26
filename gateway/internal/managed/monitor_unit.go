@@ -48,6 +48,10 @@ func systemdEnvironmentLine(key, value string) (string, error) {
 	return fmt.Sprintf("Environment=\"%s=%s\"\n", key, escaped), nil
 }
 
+// activationMonitorMPMPath is a disposable-test seam for the sibling mpm
+// executable lookup. Production always resolves the real sibling.
+var activationMonitorMPMPath = activationMonitorMPMExecutable
+
 func activationMonitorMPMExecutable() (string, error) {
 	exe, err := os.Executable()
 	if err != nil {
@@ -133,31 +137,69 @@ func ActivationMonitorUnitText(cfg *config.Config, mpmExecutable string) (string
 // unit beside the gateway user unit. It resolves the sibling mpm executable
 // from the same verified release bundle; installation does not start it.
 func WriteActivationMonitorUnit(cfg *config.Config) error {
-	mpmExe, err := activationMonitorMPMExecutable()
+	_, err := writeActivationMonitorUnitForStart(cfg)
+	return err
+}
+
+func writeActivationMonitorUnitForStart(cfg *config.Config) (bool, error) {
+	mpmExe, err := activationMonitorMPMPath()
 	if err != nil {
-		return err
+		return false, err
 	}
-	return writeActivationMonitorUnit(cfg, mpmExe)
+	return writeActivationMonitorUnitIfChanged(cfg, mpmExe)
 }
 
 func writeActivationMonitorUnit(cfg *config.Config, mpmExe string) error {
+	_, err := writeActivationMonitorUnitIfChanged(cfg, mpmExe)
+	return err
+}
+
+func writeActivationMonitorUnitIfChanged(cfg *config.Config, mpmExe string) (bool, error) {
 	base, err := os.UserConfigDir()
 	if err != nil {
-		return err
+		return false, err
 	}
 	text, err := ActivationMonitorUnitText(cfg, mpmExe)
 	if err != nil {
-		return err
+		return false, err
 	}
 	dir := filepath.Join(base, "systemd", "user")
 	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
+		return false, err
 	}
 	p := filepath.Join(dir, ActivationMonitorUnitName)
-	if err := os.WriteFile(p, []byte(text), 0600); err != nil {
-		return err
+	if existing, err := os.ReadFile(p); err == nil && string(existing) == text {
+		if info, statErr := os.Stat(p); statErr == nil && info.Mode().Perm() == 0600 {
+			return false, nil
+		}
 	}
-	return os.Chmod(p, 0600)
+	if err := os.WriteFile(p, []byte(text), 0600); err != nil {
+		return false, err
+	}
+	if err := os.Chmod(p, 0600); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// ensureActivationMonitorRunning enables the monitor unit and restarts it
+// only when its unit changed or it is not currently active. A no-op gateway
+// start on a healthy host therefore leaves the observer running.
+func ensureActivationMonitorRunning(cfg *config.Config, unitChanged bool) error {
+	if out, err := systemctlUserRawCommand(cfg, "enable", ActivationMonitorUnitName); err != nil {
+		return fmt.Errorf("start: enable activation monitor: %v: %s", err, out)
+	}
+	current := InspectActivationMonitor(cfg)
+	if unitChanged || !current.Active {
+		if out, err := systemctlUserRawCommand(cfg, "restart", ActivationMonitorUnitName); err != nil {
+			return fmt.Errorf("start: activation monitor: %v: %s", err, out)
+		}
+	}
+	monitor := InspectActivationMonitor(cfg)
+	if !monitor.Ready {
+		return fmt.Errorf("start: activation monitor not ready: %s (%s)", monitor.Detail, monitor.Hint)
+	}
+	return nil
 }
 
 // InspectActivationMonitor returns the read-only systemd state of the
@@ -182,20 +224,30 @@ func InspectActivationMonitor(cfg *config.Config) ActivationMonitorStatus {
 	st.Installed = true
 	activeOut, activeErr := systemctlUserRawCommand(cfg, "is-active", ActivationMonitorUnitName)
 	enabledOut, enabledErr := systemctlUserRawCommand(cfg, "is-enabled", ActivationMonitorUnitName)
-	if activeErr != nil || enabledErr != nil {
+	activeState := strings.TrimSpace(activeOut)
+	enabledState := strings.TrimSpace(enabledOut)
+	// systemctl is-active/is-enabled exit non-zero for ordinary states such
+	// as inactive/failed/disabled, while still printing the authoritative
+	// state. Recognise those states even with a non-zero exit; anything else
+	// (including a bus error on stderr with no valid state token) means the
+	// user manager itself is unavailable.
+	activeKnown := isSystemdActiveState(activeState)
+	enabledKnown := isSystemdEnablementState(enabledState)
+	if (!activeKnown && (activeState != "" || activeErr != nil)) ||
+		(!enabledKnown && (enabledState != "" || enabledErr != nil)) {
 		st.State = "unavailable"
 		st.Detail = "systemd user manager unavailable: " + firstNonEmptyText(activeOut, enabledOut, activeErr, enabledErr)
 		st.Hint = "check the systemd user session"
 		return st
 	}
-	st.Active = strings.TrimSpace(activeOut) == "active"
-	st.Enabled = strings.HasPrefix(strings.TrimSpace(enabledOut), "enabled")
+	st.Active = activeState == "active"
+	st.Enabled = strings.HasPrefix(enabledState, "enabled")
 	st.Ready = st.Active
 	if st.Active {
 		st.State = "ready"
 		st.Detail = "active (read-only background observer)"
 	} else {
-		st.State = strings.TrimSpace(activeOut)
+		st.State = activeState
 		if st.State == "" {
 			st.State = "inactive"
 		}
@@ -203,6 +255,23 @@ func InspectActivationMonitor(cfg *config.Config) ActivationMonitorStatus {
 		st.Hint = "run `mpm start` or `mpm gateway start`"
 	}
 	return st
+}
+
+func isSystemdActiveState(s string) bool {
+	switch s {
+	case "active", "inactive", "failed", "activating", "deactivating", "reloading", "refreshing", "maintenance":
+		return true
+	}
+	return false
+}
+
+func isSystemdEnablementState(s string) bool {
+	switch s {
+	case "enabled", "enabled-runtime", "linked", "linked-runtime", "masked", "masked-runtime",
+		"static", "disabled", "indirect", "generated", "transient", "alias", "bad", "not-found":
+		return true
+	}
+	return false
 }
 
 func firstNonEmptyText(out string, out2 string, err1, err2 error) string {

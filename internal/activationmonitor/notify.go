@@ -25,14 +25,19 @@ type NotifySend struct {
 }
 
 // DesktopSessionAvailable reports whether a user desktop notification session
-// appears available: a session bus address/display variable is set, or the
-// per-user systemd/DBus session socket exists. Headless services degrade
-// gracefully by skipping notifications rather than failing.
+// appears available: a graphical display session (DISPLAY or WAYLAND_DISPLAY)
+// plus a reachable session bus. A headless systemd user session commonly has
+// a per-user bus but no display, so the bus alone is not sufficient; headless
+// services degrade gracefully by skipping notifications rather than invoking
+// notify-send on every event and logging failures.
 func DesktopSessionAvailable() bool {
-	for _, key := range []string{"DBUS_SESSION_BUS_ADDRESS", "DISPLAY", "WAYLAND_DISPLAY"} {
-		if strings.TrimSpace(os.Getenv(key)) != "" {
-			return true
-		}
+	display := strings.TrimSpace(os.Getenv("DISPLAY")) != "" ||
+		strings.TrimSpace(os.Getenv("WAYLAND_DISPLAY")) != ""
+	if !display {
+		return false
+	}
+	if strings.TrimSpace(os.Getenv("DBUS_SESSION_BUS_ADDRESS")) != "" {
+		return true
 	}
 	if dir := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")); dir != "" {
 		if st, err := os.Stat(filepath.Join(dir, "bus")); err == nil && st.Mode()&os.ModeSocket != 0 {

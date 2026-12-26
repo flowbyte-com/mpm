@@ -168,7 +168,8 @@ func TestRemoteBashHelperUnitTextExplicitPathsAndWaitStep(t *testing.T) {
 
 func TestVerifyGatewayReleaseChecksManifestAndDigests(t *testing.T) {
 	_, exe, sum := releaseFixture(t)
-	rel, err := verifyGatewayRelease(exe)
+	trustedUID := os.Getuid()
+	rel, err := verifyGatewayRelease(exe, trustedUID)
 	if err != nil {
 		t.Fatalf("valid release fixture refused: %v", err)
 	}
@@ -180,11 +181,88 @@ func TestVerifyGatewayReleaseChecksManifestAndDigests(t *testing.T) {
 	if err := os.WriteFile(backend, []byte("tampered"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := verifyGatewayRelease(exe); err == nil || !strings.Contains(err.Error(), "mpm-mcp") {
+	if _, err := verifyGatewayRelease(exe, trustedUID); err == nil || !strings.Contains(err.Error(), "mpm-mcp") {
 		t.Fatalf("tampered release accepted: %v", err)
 	}
-	if _, err := verifyGatewayRelease("/bin/true"); err == nil {
+	if _, err := verifyGatewayRelease("/bin/true", trustedUID); err == nil {
 		t.Fatal("non-release executable accepted")
+	}
+}
+
+func TestVerifyGatewayReleaseRefusesCoTamperedBinaryAndManifestInUntrustedTree(t *testing.T) {
+	release, exe, _ := releaseFixture(t)
+	// Rewrite the gateway binary and its manifest together so both remain
+	// internally consistent. A user-writable release tree must still be
+	// refused because the trust root is independent of that tree.
+	newBody := []byte("co-tampered gateway binary")
+	if err := os.WriteFile(exe, newBody, 0755); err != nil {
+		t.Fatal(err)
+	}
+	manifestPath := filepath.Join(release, "trusted", "gateway-release.json")
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]interface{}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	h := sha256.Sum256(newBody)
+	gw := doc["gateway"].(map[string]interface{})
+	gw["sha256"] = hex.EncodeToString(h[:])
+	rewritten, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(manifestPath, append(rewritten, '\n'), 0644); err != nil {
+		t.Fatal(err)
+	}
+	untrustedUID := os.Getuid() + 1
+	if untrustedUID == 65534 {
+		untrustedUID++
+	}
+	if _, err := verifyGatewayRelease(exe, untrustedUID); err == nil ||
+		!strings.Contains(err.Error(), "not trusted") {
+		t.Fatalf("co-tampered untrusted release accepted: %v", err)
+	}
+	// Write permissions in the trusted tree are also refused.
+	if err := os.Chmod(filepath.Dir(filepath.Dir(exe)), 0777); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := verifyGatewayRelease(exe, os.Getuid()); err == nil ||
+		!strings.Contains(err.Error(), "writable mode") {
+		t.Fatalf("writable release tree accepted: %v", err)
+	}
+}
+
+func TestProvisionRemoteBashHelperRefusesUntrustedReleaseBeforeRootInstall(t *testing.T) {
+	base := t.TempDir()
+	_, exe, _ := releaseFixture(t)
+	worker, err := os.MkdirTemp("", "mpmh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(worker) })
+	cfgPath, _ := helperPolicyConfig(t, worker, filepath.Join(base, "var", "lib", "mpm-remote-bash-helper"))
+	trustedUID := os.Getuid() + 1
+	if trustedUID == 65534 {
+		trustedUID++
+	}
+	destExe := filepath.Join(base, "usr", "local", "libexec", "mpm", "mpm-gateway")
+	_, err = provisionRemoteBashHelper(HelperProvisionOptions{
+		ConfigPath: cfgPath, AllowedUID: 1000, AllowedGID: 1000,
+		HelperExecutablePath: destExe,
+		HelperConfigPath:     filepath.Join(base, "etc", "mpm-gateway", "remote-bash-helper.json"),
+		UnitPath:             filepath.Join(base, "etc", "systemd", "system", RemoteBashHelperUnitName),
+		WantsDir:             filepath.Join(base, "etc", "systemd", "system", "multi-user.target.wants"),
+		ExecutablePath:       exe, trustedUID: trustedUID, trustedGID: os.Getegid(),
+		skipReadiness: true,
+	}, 0)
+	if err == nil || !strings.Contains(err.Error(), "not trusted") {
+		t.Fatalf("untrusted provisioning source accepted: %v", err)
+	}
+	if _, statErr := os.Lstat(destExe); !os.IsNotExist(statErr) {
+		t.Fatalf("untrusted provisioning wrote destination %s", destExe)
 	}
 }
 

@@ -838,7 +838,8 @@ func startLocked(cfg *config.Config, announce bool) error {
 	if err := WriteUnit(cfg); err != nil {
 		return err
 	}
-	if err := WriteActivationMonitorUnit(cfg); err != nil {
+	monitorUnitChanged, err := writeActivationMonitorUnitForStart(cfg)
+	if err != nil {
 		return fmt.Errorf("start: activation monitor unit: %w", err)
 	}
 	if out, err := systemctlUserRawCommand(cfg, "daemon-reload"); err != nil {
@@ -851,14 +852,8 @@ func startLocked(cfg *config.Config, announce bool) error {
 	if out, err := serviceCommand(cfg, "enable"); err != nil {
 		return fmt.Errorf("start: enable: %v: %s", err, out)
 	}
-	if out, err := systemctlUserRawCommand(cfg, "enable", ActivationMonitorUnitName); err != nil {
-		return fmt.Errorf("start: enable activation monitor: %v: %s", err, out)
-	}
-	if out, err := systemctlUserRawCommand(cfg, "restart", ActivationMonitorUnitName); err != nil {
-		return fmt.Errorf("start: activation monitor: %v: %s", err, out)
-	}
-	if monitor := InspectActivationMonitor(cfg); !monitor.Ready {
-		return fmt.Errorf("start: activation monitor not ready: %s (%s)", monitor.Detail, monitor.Hint)
+	if err := ensureActivationMonitorRunning(cfg, monitorUnitChanged); err != nil {
+		return err
 	}
 	active, err := serviceCommand(cfg, "is-active")
 	if err == nil && strings.TrimSpace(active) == "active" {

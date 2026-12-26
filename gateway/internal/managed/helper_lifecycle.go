@@ -363,10 +363,54 @@ func validSHA256Hex(s string) bool {
 	return true
 }
 
+// trustedProvisioningOwner reports whether uid is acceptable as the owner of
+// root-provisioning source material. Root-owned staging is always trusted; the
+// non-zero trustedUID seam exists only for disposable test fixtures.
+func trustedProvisioningOwner(uid, trustedUID int) bool {
+	return uid == trustedUID || uid == 0 || (trustedUID != 0 && uid == 65534)
+}
+
+// verifyTrustedProvisioningTree refuses a source release whose directory chain
+// is writable by a non-trusted user. This is the independent trust root for
+// root provisioning: a same-user attacker who rewrites the release binary and
+// its manifest together still cannot make a user-writable tree trusted.
+func verifyTrustedProvisioningTree(releaseDir string, trustedUID int) error {
+	if err := validateTrustedParentChain(filepath.Join(releaseDir, ".probe"), trustedUID); err != nil {
+		return fmt.Errorf("release source tree is not trusted (root-owned non-writable release/staging required): %w", err)
+	}
+	return nil
+}
+
+func verifyTrustedProvisioningFile(path string, trustedUID int) error {
+	if err := validateTrustedParentChain(path, trustedUID); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular non-symlink file", path)
+	}
+	uid, _, ok := ownerIDs(info)
+	if !ok || !trustedProvisioningOwner(uid, trustedUID) {
+		return fmt.Errorf("%s is owned by uid %d, not root or trusted uid %d", path, uid, trustedUID)
+	}
+	if info.Mode()&(os.ModeSetuid|os.ModeSetgid) != 0 {
+		return fmt.Errorf("%s has forbidden setuid/setgid mode", path)
+	}
+	if perm := info.Mode().Perm(); perm&0o022 != 0 {
+		return fmt.Errorf("%s has unsafe writable mode %04o", path, perm)
+	}
+	return nil
+}
+
 // verifyGatewayRelease verifies that exe is a regular non-symlink file inside
-// a versioned release whose trusted/gateway-release.json binds every release
-// asset digest. It never treats a hash of arbitrary bytes as approval.
-func verifyGatewayRelease(exe string) (*VerifiedReleaseIdentity, error) {
+// a trusted root-owned, non-writable versioned release whose
+// trusted/gateway-release.json binds every release asset digest. It never
+// treats a hash of arbitrary bytes, or a manifest co-located with a
+// same-user-writable binary, as approval.
+func verifyGatewayRelease(exe string, trustedUID int) (*VerifiedReleaseIdentity, error) {
 	if strings.TrimSpace(exe) == "" {
 		return nil, fmt.Errorf("gateway executable path is empty")
 	}
@@ -378,10 +422,19 @@ func verifyGatewayRelease(exe string) (*VerifiedReleaseIdentity, error) {
 		return nil, fmt.Errorf("gateway executable %s is not a versioned release bin/mpm-gateway", real)
 	}
 	releaseDir := filepath.Dir(filepath.Dir(real))
+	if err := verifyTrustedProvisioningTree(releaseDir, trustedUID); err != nil {
+		return nil, err
+	}
+	if err := verifyTrustedProvisioningFile(real, trustedUID); err != nil {
+		return nil, fmt.Errorf("gateway executable %s: %w", real, err)
+	}
 	if err := install.VerifyComponent(real, releaseDir); err != nil {
 		return nil, fmt.Errorf("gateway executable identity: %w", err)
 	}
 	manifestPath := filepath.Join(releaseDir, "trusted", "gateway-release.json")
+	if err := verifyTrustedProvisioningFile(manifestPath, trustedUID); err != nil {
+		return nil, fmt.Errorf("release manifest trusted/gateway-release.json: %w", err)
+	}
 	if err := install.VerifyComponent(manifestPath, releaseDir); err != nil {
 		return nil, fmt.Errorf("release manifest trusted/gateway-release.json: %w", err)
 	}
@@ -410,6 +463,9 @@ func verifyGatewayRelease(exe string) (*VerifiedReleaseIdentity, error) {
 			return fmt.Errorf("release manifest section %q is missing commit", section)
 		}
 		full := filepath.Join(releaseDir, filepath.FromSlash(wantPath))
+		if err := verifyTrustedProvisioningFile(full, trustedUID); err != nil {
+			return fmt.Errorf("release asset %s: %w", wantPath, err)
+		}
 		if err := install.VerifyComponent(full, releaseDir); err != nil {
 			return fmt.Errorf("release asset %s: %w", wantPath, err)
 		}
@@ -542,7 +598,7 @@ func provisionRemoteBashHelper(o HelperProvisionOptions, euid int) (*HelperProvi
 	}
 
 	// Explicitly verify the source release before touching root paths.
-	release, err := verifyGatewayRelease(o.ExecutablePath)
+	release, err := verifyGatewayRelease(o.ExecutablePath, trustedUID)
 	if err != nil {
 		return nil, fmt.Errorf("verified release required: %w", err)
 	}

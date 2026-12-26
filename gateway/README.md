@@ -467,20 +467,23 @@ never claimed from skipped checks.
 gain `omega_bash_run` automatically; after an approved installation the
 operator adds it, configures `remote_bash`, runs `mpm gateway doctor` and
 restarts the gateway. The privileged helper lifecycle is an explicit root
-provisioning/refresh step from the verified release:
+provisioning/refresh step from a verified release staged under a root-owned,
+non-writable tree (a user-writable release such as `~/.mpm` is refused even
+if its binary and manifest were rewritten together):
 
 ```sh
-sudo mpm gateway remote-bash provision --config "$HOME/.config/mpm/gateway/gateway.json"
+sudo /opt/mpm/release/<rev>/bin/mpm gateway remote-bash provision --config "$HOME/.config/mpm/gateway/gateway.json"
 # or refresh after an approved release update
-sudo mpm gateway remote-bash refresh   --config "$HOME/.config/mpm/gateway/gateway.json"
+sudo /opt/mpm/release/<rev>/bin/mpm gateway remote-bash refresh   --config "$HOME/.config/mpm/gateway/gateway.json"
 ```
 
-It verifies `trusted/gateway-release.json`, installs the root-owned helper
-binary, preserves any existing root policy copy, writes the root unit with
-the real installed paths, and reloads/enables/restarts the root systemd
-service whose `RuntimeDirectory`/`StateDirectory` recreate the root-owned
-`/run` helper directory (`0755`) after reboot and preserve durable history
-(`0700`). It never escalates privileges itself. Missing/stale helper binary,
+It verifies the trusted release tree and `trusted/gateway-release.json`,
+installs the root-owned helper binary, preserves any existing root policy
+copy, writes the root unit with the real installed paths, and
+reloads/enables/restarts the root systemd service whose
+`RuntimeDirectory`/`StateDirectory` recreate the root-owned `/run` helper
+directory (`0755`) after reboot and preserve durable history (`0700`). It
+never escalates privileges itself. Missing/stale helper binary,
 missing/disabled unit and unit/path mismatch are actionable diagnostics in
 `mpm gateway doctor`, `mpm gateway status`, `mpm gateway remote-bash status`
 and `mpm status`; if the helper is not ready, gateway preflight fails closed
