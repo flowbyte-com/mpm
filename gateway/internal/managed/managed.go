@@ -349,6 +349,7 @@ Description=MPM Gateway (OpenAI tunnel, fixed Omega identity)
 After=network-online.target
 Wants=network-online.target
 RequiresMountsFor=%%h
+Wants=mpm-activation-monitor.service
 
 [Service]
 Type=simple
@@ -705,22 +706,27 @@ func Smoke(cfg *config.Config) error {
 	return nil
 }
 
-// serviceCommand runs a bounded systemctl --user command.
-func serviceCommand(cfg *config.Config, args ...string) (string, error) {
-	if cfg == nil || cfg.Managed.UnitName == "" {
-		return "", fmt.Errorf("service: missing unit")
-	}
-	sec := cfg.Managed.ServiceSec
-	if sec <= 0 {
-		sec = 30
+// systemctlUserRawCommand runs a bounded systemctl --user command without an
+// implicit trailing unit name (for example daemon-reload or monitor control).
+func systemctlUserRawCommand(cfg *config.Config, args ...string) (string, error) {
+	sec := 30
+	if cfg != nil && cfg.Managed.ServiceSec > 0 {
+		sec = cfg.Managed.ServiceSec
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(sec)*time.Second)
 	defer cancel()
 	full := append([]string{"--user"}, args...)
-	full = append(full, cfg.Managed.UnitName)
 	cmd := exec.CommandContext(ctx, "systemctl", full...)
 	out, err := cmd.CombinedOutput()
 	return strings.TrimSpace(string(out)), err
+}
+
+// serviceCommand runs a bounded systemctl --user command for the gateway unit.
+func serviceCommand(cfg *config.Config, args ...string) (string, error) {
+	if cfg == nil || cfg.Managed.UnitName == "" {
+		return "", fmt.Errorf("service: missing unit")
+	}
+	return systemctlUserRawCommand(cfg, append(args, cfg.Managed.UnitName)...)
 }
 
 func serviceMainPID(cfg *config.Config) int {
@@ -832,10 +838,27 @@ func startLocked(cfg *config.Config, announce bool) error {
 	if err := WriteUnit(cfg); err != nil {
 		return err
 	}
-	// Enabling the user unit makes the configured gateway recover after
-	// reboot/login without another manual start.
+	if err := WriteActivationMonitorUnit(cfg); err != nil {
+		return fmt.Errorf("start: activation monitor unit: %w", err)
+	}
+	if out, err := systemctlUserRawCommand(cfg, "daemon-reload"); err != nil {
+		return fmt.Errorf("start: daemon-reload: %v: %s", err, out)
+	}
+	// Enabling the user units makes the configured gateway and its read-only
+	// background activation monitor recover after reboot/login without another
+	// manual start. The monitor is tied to the gateway lifecycle and uses its
+	// observer lock plus systemd singleton semantics to refuse duplicates.
 	if out, err := serviceCommand(cfg, "enable"); err != nil {
 		return fmt.Errorf("start: enable: %v: %s", err, out)
+	}
+	if out, err := systemctlUserRawCommand(cfg, "enable", ActivationMonitorUnitName); err != nil {
+		return fmt.Errorf("start: enable activation monitor: %v: %s", err, out)
+	}
+	if out, err := systemctlUserRawCommand(cfg, "restart", ActivationMonitorUnitName); err != nil {
+		return fmt.Errorf("start: activation monitor: %v: %s", err, out)
+	}
+	if monitor := InspectActivationMonitor(cfg); !monitor.Ready {
+		return fmt.Errorf("start: activation monitor not ready: %s (%s)", monitor.Detail, monitor.Hint)
 	}
 	active, err := serviceCommand(cfg, "is-active")
 	if err == nil && strings.TrimSpace(active) == "active" {
@@ -981,6 +1004,7 @@ func Status(cfg *config.Config) (map[string]interface{}, error) {
 		"tunnel_connected": nil, "health_observation": "unverified",
 		"last_audit_category": nil,
 		"helper":              InspectRemoteBashHelper(cfg),
+		"activation_monitor":  InspectActivationMonitor(cfg),
 	}
 	if strings.TrimSpace(active) != "" {
 		// systemctl is-active exits 3 for "inactive" and 4 for "unknown";

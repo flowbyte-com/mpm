@@ -15,9 +15,10 @@ import (
 )
 
 const (
-	schedulerServiceUnit = "mpm-scheduler.service"
-	telemetryServiceUnit = "mpm-telemetry.service"
-	gatewayServiceUnit   = "mpm-gateway.service"
+	schedulerServiceUnit         = "mpm-scheduler.service"
+	telemetryServiceUnit         = "mpm-telemetry.service"
+	gatewayServiceUnit           = "mpm-gateway.service"
+	activationMonitorServiceUnit = "mpm-activation-monitor.service"
 )
 
 // serviceContext isolates the host paths and command runner so tests can use
@@ -92,11 +93,12 @@ type remoteBashHelperService struct {
 }
 
 type servicesReport struct {
-	Ready            bool                     `json:"ready"`
-	Scheduler        serviceState             `json:"scheduler"`
-	Gateway          gatewayServiceState      `json:"gateway"`
-	Telemetry        serviceState             `json:"telemetry"`
-	RemoteBashHelper *remoteBashHelperService `json:"remote_bash_helper,omitempty"`
+	Ready             bool                     `json:"ready"`
+	Scheduler         serviceState             `json:"scheduler"`
+	Gateway           gatewayServiceState      `json:"gateway"`
+	Telemetry         serviceState             `json:"telemetry"`
+	ActivationMonitor serviceState             `json:"activation_monitor"`
+	RemoteBashHelper  *remoteBashHelperService `json:"remote_bash_helper,omitempty"`
 }
 
 func (r *servicesReport) computeReady() {
@@ -108,6 +110,12 @@ func (r *servicesReport) computeReady() {
 		ready = false
 	}
 	if r.Gateway.Configured && !r.Gateway.Ready {
+		ready = false
+	}
+	if r.ActivationMonitor.Installed && !r.ActivationMonitor.Ready {
+		ready = false
+	}
+	if r.Gateway.Configured && (!r.ActivationMonitor.Installed || !r.ActivationMonitor.Ready) {
 		ready = false
 	}
 	if r.RemoteBashHelper != nil && r.RemoteBashHelper.Configured && !r.RemoteBashHelper.Ready {
@@ -305,6 +313,23 @@ func collectServices(ctx serviceContext) servicesReport {
 	gateway, helper := inspectGatewayService(ctx)
 	report.Gateway = gateway
 	report.RemoteBashHelper = helper
+	monitor := inspectUserUnitService(ctx, "activation monitor", activationMonitorServiceUnit, !gateway.Configured)
+	switch monitor.Status {
+	case "not_installed":
+		if gateway.Configured {
+			monitor.Optional = false
+			monitor.Hint = "auto-starts with the gateway; run `mpm start` or `mpm gateway start`"
+		} else {
+			monitor.Hint = "auto-starts with the gateway; not configured yet"
+		}
+	case "inactive", "active_not_ready", "unavailable":
+		if gateway.Configured {
+			monitor.Hint = "run `mpm start` or `mpm gateway start` to start/restart it with the gateway"
+		} else {
+			monitor.Hint = "run `mpm start`"
+		}
+	}
+	report.ActivationMonitor = monitor
 	report.computeReady()
 	return report
 }
@@ -341,6 +366,9 @@ func startConfiguredServices(ctx serviceContext) startServiceResult {
 	if initial.Telemetry.Installed {
 		runUnitEnableStart(ctx, telemetryServiceUnit, &res.Actions, &res.Errors)
 	}
+	if initial.ActivationMonitor.Installed && !initial.Gateway.Configured {
+		runUnitEnableStart(ctx, activationMonitorServiceUnit, &res.Actions, &res.Errors)
+	}
 	if initial.Gateway.Configured {
 		if gw, err := ctx.gatewayBinary(); err != nil {
 			res.Errors = append(res.Errors, "gateway: "+err.Error())
@@ -363,6 +391,14 @@ func startConfiguredServices(ctx serviceContext) startServiceResult {
 	}
 	final := collectServices(ctx)
 	res.Services = final
+	if (final.Gateway.Configured || final.ActivationMonitor.Installed) && !final.ActivationMonitor.Ready {
+		detail := final.ActivationMonitor.Detail
+		if detail == "" {
+			detail = final.ActivationMonitor.Status
+		}
+		hint := final.ActivationMonitor.Hint
+		res.Errors = append(res.Errors, fmt.Sprintf("activation monitor not ready: %s%s", detail, serviceHintSuffix(hint)))
+	}
 	if final.RemoteBashHelper != nil && final.RemoteBashHelper.Configured && !final.RemoteBashHelper.Ready {
 		detail := strings.Join(final.RemoteBashHelper.Issues, "; ")
 		hint := strings.Join(final.RemoteBashHelper.Actionable, "; ")
@@ -412,6 +448,7 @@ func writeServicesText(out *os.File, report servicesReport, actions, errs []stri
 	fmt.Fprintf(out, "  scheduler    %s%s\n", serviceStateLabel(report.Scheduler), serviceHintSuffix(report.Scheduler.Hint))
 	fmt.Fprintf(out, "  gateway      %s%s\n", serviceStateLabel(report.Gateway.serviceState), serviceHintSuffix(report.Gateway.Hint))
 	fmt.Fprintf(out, "  telemetry    %s%s\n", serviceStateLabel(report.Telemetry), serviceHintSuffix(report.Telemetry.Hint))
+	fmt.Fprintf(out, "  monitor      %s%s\n", serviceStateLabel(report.ActivationMonitor), serviceHintSuffix(report.ActivationMonitor.Hint))
 	if report.RemoteBashHelper != nil && report.RemoteBashHelper.Configured {
 		fmt.Fprintf(out, "  remote-bash  %s\n", remoteBashHelperLabel(report.RemoteBashHelper))
 		for _, issue := range report.RemoteBashHelper.Issues {
@@ -443,6 +480,7 @@ func printStartHelp() int {
 	fmt.Println("Recover/start configured MPM services using existing systemd units (no new supervisor).")
 	fmt.Println("  - ensures installed mpm-scheduler/mpm-telemetry user units are enabled and started")
 	fmt.Println("  - starts/recovers the configured gateway through `mpm gateway start` (or restart when active but not ready)")
+	fmt.Println("  - includes the read-only background activation monitor auto-started/controlled with the gateway")
 	fmt.Println("  - reports missing/stale privileged remote-bash helper diagnostics with explicit root remediation; never escalates privilege")
 	fmt.Println("  - leaves optional telemetry absent if not installed")
 	return 0

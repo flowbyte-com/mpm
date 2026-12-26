@@ -600,6 +600,7 @@ func printGatewayActionResult(cmd string, cfg *config.Config, action, detail str
 	_ = enc.Encode(map[string]interface{}{
 		"success": true, "command": cmd, "action": action,
 		"unit": cfg.Managed.UnitName, "detail": detail,
+		"activation_monitor": managed.InspectActivationMonitor(cfg),
 	})
 }
 

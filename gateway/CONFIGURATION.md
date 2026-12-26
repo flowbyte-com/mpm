@@ -339,9 +339,15 @@ durable `history_dir` history survives reboot. The gateway user unit runs a
 bounded `ExecStartPre=... _wait-helper --config ... --timeout 30s` step that
 waits for the root helper socket/readiness across the system/user systemd
 manager boundary, and `mpm gateway start` enables the user unit so configured
-services recover after reboot/login without manual commands (use `mpm start`
+services recover after reboot/login without manual commands. `mpm gateway
+start` also installs/enables/restarts the background read-only activation
+monitor user unit (`mpm-activation-monitor.service`, running `mpm activation
+monitor --background` non-interactively with the gateway, `Wants`/`PartOf`
+lifecycle, systemd singleton plus the monitor observer lock refusing duplicate
+instances; existing redaction/read-only behavior is unchanged). Use `mpm start`
 and `mpm status [--json]` for a simple recovery/readiness view; optional
-telemetry is started only when its unit is installed). If the helper directory
+telemetry is started only when its unit is installed, and monitor readiness is
+reported in `mpm status` and `mpm gateway status`. If the helper directory
 or socket is absent, gateway preflight fails closed and `mpm gateway doctor`
 reports an actionable diagnostic naming the missing directory/socket and the
 explicit root provisioning command. For custom `worker_helper`/`history_dir`

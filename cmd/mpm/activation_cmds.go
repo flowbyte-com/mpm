@@ -389,6 +389,10 @@ there is no remote enable/disable/config/budget-reset operation.
              excerpts on demand, q = quit); pipes/JSON append concise real
              transitions only instead of replaying full historical snapshots.
              With --notify it remains the read-only background observer on a TTY.
+               [--background] non-interactive single-instance read-only service
+                            observer for the systemd user unit started with the
+                            gateway (never enters the TTY dashboard; no desktop
+                            notifications; refuses duplicate instances)
                [--notify]   single-instance read-only background observer:
                             desktop notifications via notify-send on launch,
                             completion, failure and incoming agent reports

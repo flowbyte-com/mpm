@@ -21,6 +21,7 @@ import (
 
 type activationMonitorFlags struct {
 	notify     bool
+	background bool
 	once       bool
 	json       bool
 	history    bool
@@ -56,13 +57,15 @@ func parseActivationMonitorFlags(args []string) (*activationMonitorFlags, error)
 			return d, nil
 		}
 		switch name {
-		case "--notify", "--once", "--json", "-j", "--history":
+		case "--notify", "--background", "--once", "--json", "-j", "--history":
 			if hasInline {
 				return nil, fmt.Errorf("%s does not take a value", name)
 			}
 			switch name {
 			case "--notify":
 				f.notify = true
+			case "--background":
+				f.background = true
 			case "--once":
 				f.once = true
 			case "--json", "-j":
@@ -115,6 +118,10 @@ func handleActivationMonitor(args []string) int {
 	}
 	if f.notify && f.once {
 		usererror.Error("mpm activation monitor: --notify enables live desktop notifications; omit --once")
+		return 1
+	}
+	if f.background && (f.once || f.notify) {
+		usererror.Error("mpm activation monitor: --background runs the non-interactive read-only service observer; omit --once and --notify")
 		return 1
 	}
 	ro, err := getDBReadOnly()
@@ -180,13 +187,18 @@ func handleActivationMonitor(args []string) int {
 	defer mon.Close()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	// A notification observer is a single-instance scope per database path;
-	// duplicate observers would duplicate desktop notifications. The live
-	// dashboard without --notify never acquires this lock and never sends
-	// notifications, so dashboard reopen cannot replay or duplicate them.
-	if f.notify {
+	// A background/notification observer is a single-instance scope per
+	// database path; duplicate observers would duplicate desktop
+	// notifications or journal streams. The live dashboard without --notify
+	// or --background never acquires this lock and never sends notifications,
+	// so dashboard reopen cannot replay or duplicate them.
+	if f.notify || f.background {
 		lock, lockErr := activationmonitor.AcquireObserverLock(ro.DBPath())
 		if lockErr != nil {
+			if f.background && errors.Is(lockErr, activationmonitor.ErrObserverAlreadyRunning) {
+				usererror.Error("mpm activation monitor: another activation monitor instance is already running for this database")
+				return 1
+			}
 			usererror.Error("mpm activation monitor: %v", lockErr)
 			return 1
 		}
@@ -215,9 +227,10 @@ func handleActivationMonitor(args []string) int {
 		}
 		initialHistory = &history
 	}
-	// --notify is always the independent background observer, even on a TTY;
-	// only the notification-free dashboard path may enter the live dashboard.
-	if !f.json && !f.notify && isatty(os.Stdout) && isatty(os.Stdin) {
+	// --notify and --background are always independent non-interactive
+	// observers, even on a TTY; only the notification-free foreground path
+	// may enter the live dashboard.
+	if !f.json && !f.notify && !f.background && isatty(os.Stdout) && isatty(os.Stdin) {
 		return runActivationDashboard(ctx, mon, watcher, initialHistory)
 	}
 	err = mon.Run(ctx, watcher, activationmonitor.RunOptions{

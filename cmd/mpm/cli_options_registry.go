@@ -173,7 +173,7 @@ func init() {
 		"orientation": {"json", "j", "agent", "project", "address", "session-id",
 			"current", "limit", "project-dir"},
 		// Issue #317 local operator activation arming/status/disarm.
-		"activation": {"config", "max-launches", "max-inflight", "min-interval-seconds", "max-queue", "json", "j", "notify", "once", "history", "long-run", "inactivity", "reply-grace"},
+		"activation": {"config", "max-launches", "max-inflight", "min-interval-seconds", "max-queue", "json", "j", "notify", "background", "once", "history", "long-run", "inactivity", "reply-grace"},
 		// Issue #325 local operator-only bash runner and bounded history.
 		"bash": {"timeout", "max-output", "cwd", "json", "j", "limit", "l"},
 		// Continuity 001 PR 2. The vocabulary is the flag registrations

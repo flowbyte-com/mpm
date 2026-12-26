@@ -466,8 +466,14 @@ mpm status [--json]     # substrate dashboard + per-service readiness/hints
 ```
 
 `mpm gateway start` writes the user gateway unit (with a bounded
-`_wait-helper` `ExecStartPre` step when remote Bash is configured) and
-enables it for boot/login recovery; `mpm start` preserves that behavior and
+`_wait-helper` `ExecStartPre` step when remote Bash is configured) and the
+background read-only activation monitor user unit
+`mpm-activation-monitor.service` (running `mpm activation monitor --background`,
+auto-started with the gateway via Wants/PartOf, no terminal dashboard, no
+duplicate instances because systemd singleton plus the monitor observer lock
+refuse duplicates; existing read-only/redaction behavior is preserved and
+monitor readiness is reported in `mpm status`/`mpm gateway status`). It enables
+both units for boot/login recovery; `mpm start` preserves that behavior and
 restarts a gateway that is active but not ready. Optional telemetry is started
 only when its user unit is installed; an absent telemetry unit is reported as
 optional, not an error. `mpm start` never invokes sudo or escalates privilege.
@@ -508,10 +514,12 @@ live steps only when authorised):
    true; remote Bash remains default-off after reboot/missing state while
    durable `history_dir` history survives.
 4. Reboot/login and run `mpm status`, `mpm gateway status --json`,
-   `systemctl --user is-active mpm-scheduler.service mpm-gateway.service` and
-   `systemctl is-active mpm-remote-bash-helper.service` — configured services
-   must be active/ready with no manual start commands and remote Bash still
-   disabled until the root operator explicitly re-enables it.
+   `systemctl --user is-active mpm-scheduler.service mpm-gateway.service mpm-activation-monitor.service`
+   and `systemctl is-active mpm-remote-bash-helper.service` — configured
+   services, the background activation monitor and (when configured) the root
+   helper must be active/ready with no manual start commands, no duplicate
+   monitor instances, and remote Bash still disabled until the root operator
+   explicitly re-enables it.
 
 ## 2. Agentic Cron (recurring tasks, optional)
 

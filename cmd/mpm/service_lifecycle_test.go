@@ -119,6 +119,7 @@ func (h *fakeServiceHost) context() serviceContext {
 				return h.gatewayStatusJSON(), 0, nil
 			case "start", "restart":
 				h.gatewayOK = true
+				h.active[activationMonitorServiceUnit] = true
 				return `{"success":true,"command":"` + verb + `"}`, 0, nil
 			}
 		}
@@ -130,7 +131,9 @@ func (h *fakeServiceHost) context() serviceContext {
 func TestCollectServicesReadsDisposableUnitsAndGatewayReadiness(t *testing.T) {
 	h := newFakeServiceHost(t)
 	h.installUnit(schedulerServiceUnit)
+	h.installUnit(activationMonitorServiceUnit)
 	h.active[schedulerServiceUnit] = true
+	h.active[activationMonitorServiceUnit] = true
 	h.gatewayOK = true
 	report := collectServices(h.context())
 	if !report.Ready {
@@ -145,6 +148,9 @@ func TestCollectServicesReadsDisposableUnitsAndGatewayReadiness(t *testing.T) {
 	if !report.Gateway.Configured || !report.Gateway.Ready || report.Gateway.Status != "ready" {
 		t.Fatalf("gateway = %+v", report.Gateway)
 	}
+	if !report.ActivationMonitor.Installed || !report.ActivationMonitor.Ready {
+		t.Fatalf("activation monitor = %+v", report.ActivationMonitor)
+	}
 	if report.RemoteBashHelper == nil || !report.RemoteBashHelper.Ready {
 		t.Fatalf("helper = %+v", report.RemoteBashHelper)
 	}
@@ -154,6 +160,7 @@ func TestStartConfiguredServicesEnablesStartsAndNeverEscalates(t *testing.T) {
 	h := newFakeServiceHost(t)
 	h.installUnit(schedulerServiceUnit)
 	h.installUnit(telemetryServiceUnit)
+	h.installUnit(activationMonitorServiceUnit)
 	res := startConfiguredServices(h.context())
 	if !res.Success {
 		t.Fatalf("start fixture should succeed: %+v", res)
@@ -175,7 +182,7 @@ func TestStartConfiguredServicesEnablesStartsAndNeverEscalates(t *testing.T) {
 			t.Fatalf("mpm start attempted privilege escalation: %s", line)
 		}
 	}
-	if !res.Services.Ready || res.Services.Scheduler.Status != "ready" || res.Services.Gateway.Status != "ready" {
+	if !res.Services.Ready || res.Services.Scheduler.Status != "ready" || res.Services.Gateway.Status != "ready" || !res.Services.ActivationMonitor.Ready {
 		t.Fatalf("final services not ready: %+v", res.Services)
 	}
 }
@@ -183,7 +190,9 @@ func TestStartConfiguredServicesEnablesStartsAndNeverEscalates(t *testing.T) {
 func TestStartConfiguredServicesRestartsActiveUnreadyGatewayAndReportsBlockedHelper(t *testing.T) {
 	h := newFakeServiceHost(t)
 	h.installUnit(schedulerServiceUnit)
+	h.installUnit(activationMonitorServiceUnit)
 	h.active[schedulerServiceUnit] = true
+	h.active[activationMonitorServiceUnit] = true
 	h.gatewayOK = true
 	h.helperReady = false
 	// Gateway reports active but not ready on the initial inspection.
@@ -201,6 +210,7 @@ func TestStartConfiguredServicesRestartsActiveUnreadyGatewayAndReportsBlockedHel
 		if name == h.gatewayExe && len(args) > 0 && args[0] == "restart" {
 			h.calls = append(h.calls, name+" "+strings.Join(args, " "))
 			h.gatewayOK = true
+			h.active[activationMonitorServiceUnit] = true
 			return `{"success":true}`, 0, nil
 		}
 		if name == h.gatewayExe && len(args) > 0 && args[0] == "status" {
@@ -242,9 +252,10 @@ func TestWriteServicesTextRendersReadinessAndHints(t *testing.T) {
 	defer os.Remove(tmp.Name())
 	defer tmp.Close()
 	report := servicesReport{
-		Scheduler: serviceState{Installed: true, Configured: true, Status: "ready", Ready: true},
-		Gateway:   gatewayServiceState{serviceState: serviceState{Configured: true, Status: "inactive", Hint: "run `mpm start`"}},
-		Telemetry: serviceState{Optional: true, Status: "not_installed"},
+		Scheduler:         serviceState{Installed: true, Configured: true, Status: "ready", Ready: true},
+		Gateway:           gatewayServiceState{serviceState: serviceState{Configured: true, Status: "inactive", Hint: "run `mpm start`"}},
+		Telemetry:         serviceState{Optional: true, Status: "not_installed"},
+		ActivationMonitor: serviceState{Installed: true, Configured: true, Ready: true, Status: "ready"},
 		RemoteBashHelper: &remoteBashHelperService{
 			Configured: true, Ready: false,
 			Issues:     []string{"helper binary is stale"},
@@ -263,11 +274,51 @@ func TestWriteServicesTextRendersReadinessAndHints(t *testing.T) {
 		"scheduler", "ready (active)",
 		"gateway", "inactive", "run `mpm start`",
 		"telemetry", "optional, not installed",
+		"monitor", "ready (active)",
 		"remote-bash", "blocked", "helper binary is stale", "sudo mpm gateway remote-bash provision",
 		"action: enabled mpm-scheduler.service", "error:  gateway start failed",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("service text missing %q:\n%s", want, text)
 		}
+	}
+}
+
+func TestStartConfiguredServicesStartsInstalledActivationMonitorWithoutGateway(t *testing.T) {
+	h := newFakeServiceHost(t)
+	if err := os.Remove(filepath.Join(h.configDir, "mpm", "gateway", "gateway.json")); err != nil {
+		t.Fatal(err)
+	}
+	h.installUnit(activationMonitorServiceUnit)
+	res := startConfiguredServices(h.context())
+	if !res.Success {
+		t.Fatalf("monitor-only start fixture should succeed: %+v", res)
+	}
+	joined := strings.Join(h.calls, "\n")
+	for _, want := range []string{
+		"systemctl --user enable mpm-activation-monitor.service",
+		"systemctl --user start mpm-activation-monitor.service",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("monitor start calls missing %q:\n%s", want, joined)
+		}
+	}
+	if !res.Services.ActivationMonitor.Ready {
+		t.Fatalf("monitor not ready: %+v", res.Services.ActivationMonitor)
+	}
+}
+
+func TestCollectServicesReportsMonitorNotReadyWhenGatewayConfigured(t *testing.T) {
+	h := newFakeServiceHost(t)
+	h.gatewayOK = true
+	report := collectServices(h.context())
+	if report.Ready {
+		t.Fatalf("gateway configured without activation monitor should not report overall ready: %+v", report)
+	}
+	if report.ActivationMonitor.Installed || report.ActivationMonitor.Ready {
+		t.Fatalf("monitor should be reported missing: %+v", report.ActivationMonitor)
+	}
+	if !strings.Contains(report.ActivationMonitor.Hint, "auto-starts with the gateway") {
+		t.Fatalf("monitor hint missing gateway lifecycle guidance: %+v", report.ActivationMonitor)
 	}
 }

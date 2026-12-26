@@ -364,6 +364,7 @@ func printStatusDashboard(dm *mpminternal.DatabaseManager, startTime time.Time) 
 	render.KeyValue(os.Stdout, "Scheduler", serviceStateLabel(services.Scheduler)+serviceHintSuffix(services.Scheduler.Hint))
 	render.KeyValue(os.Stdout, "Gateway", serviceStateLabel(services.Gateway.serviceState)+serviceHintSuffix(services.Gateway.Hint))
 	render.KeyValue(os.Stdout, "Telemetry", serviceStateLabel(services.Telemetry)+serviceHintSuffix(services.Telemetry.Hint))
+	render.KeyValue(os.Stdout, "Activation monitor", serviceStateLabel(services.ActivationMonitor)+serviceHintSuffix(services.ActivationMonitor.Hint))
 	if services.RemoteBashHelper != nil && services.RemoteBashHelper.Configured {
 		render.KeyValue(os.Stdout, "Remote Bash", remoteBashHelperLabel(services.RemoteBashHelper))
 		for _, issue := range services.RemoteBashHelper.Issues {

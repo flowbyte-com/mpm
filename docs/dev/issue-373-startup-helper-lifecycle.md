@@ -56,6 +56,16 @@ After the 2026-12-26 host reboot on the installed `ad98e1ee` release:
   existing `RuntimeDirectory=`/`StateDirectory=` recreate `/run` (`0755`) and
   preserve durable history (`0700`); remote Bash stays default-off after reboot
   and history survives.
+- **Activation monitor auto-start with gateway (operator clarification).**
+  `mpm gateway start` also writes/enables/restarts the existing read-only
+  activation monitor as the background user unit
+  `mpm-activation-monitor.service` (`mpm activation monitor --background`,
+  no terminal/dashboard, no desktop notifications, existing redaction/read-only
+  preserved). The unit uses `PartOf=`/`WantedBy=mpm-gateway.service` and the
+  gateway unit `Wants=mpm-activation-monitor.service`; the monitor's new
+  `--background` mode acquires the existing observer lock so duplicate
+  instances fail closed (plus systemd singleton). Monitor readiness is included
+  in `mpm status --json`/text services and `mpm gateway status`.
 - **Simple `mpm start` / `mpm status [--json]` recovery view.** `mpm start`
   enables/starts installed scheduler and optional telemetry user units (absent
   telemetry is skipped, not failed), starts or recovers the configured gateway
@@ -94,8 +104,13 @@ After the 2026-12-26 host reboot on the installed `ad98e1ee` release:
   behavior.
 - Core CLI tests: disposable service fixtures for `mpm start`/services readiness
   (scheduler/optional telemetry enable+start, configured gateway start or
-  active-unready restart, blocked helper reporting without sudo, `--json`
-  shape/text rendering) and existing help/option/registry contracts.
+  active-unready restart, activation monitor auto-start/readiness and blocked
+  helper reporting without sudo, `--json` shape/text rendering), background
+  monitor non-interactive single-instance read-only integration test, and
+  existing help/option/registry contracts.
+- Gateway monitor unit rendering/write/inspection tests (non-interactive
+  `--background`, gateway lifecycle Wants/PartOf, escaped env, 0600 unit,
+  readiness from systemd).
 - Local package tests, `make docs-check`, build and exact-head CI validate the
   source change; no live helper/service/Bash/config/activation operation is
   performed.

@@ -235,15 +235,19 @@ mpm start                  # recover all configured MPM services after reboot/lo
 mpm status [--json]        # substrate + service readiness (scheduler/gateway/telemetry/helper)
 ```
 
-`mpm gateway start` writes the user unit (including a bounded `_wait-helper`
-`ExecStartPre` step when remote Bash is configured) and **enables** it so
-configured services recover after reboot/login without manual commands; the
-existing systemd units remain the only supervisor (no new daemon). The
-top-level `mpm start` starts/enables installed scheduler/optional telemetry
-units, starts or recovers the configured gateway via `mpm gateway start`
-(restarting only when it is active but not ready), and reports blocked root
-helper provisioning with explicit sudo remediation without escalating
-privileges.
+`mpm gateway start` writes the user units (including a bounded `_wait-helper`
+`ExecStartPre` step when remote Bash is configured and the background
+read-only activation monitor unit `mpm-activation-monitor.service` running
+`mpm activation monitor --background` with Wants/PartOf lifecycle, no terminal
+dashboard, and the observer lock refusing duplicate instances) and **enables**
+them so configured services recover after reboot/login without manual
+commands; the existing systemd units remain the only supervisor (no new
+daemon). The top-level `mpm start` starts/enables installed scheduler/optional
+telemetry units, starts or recovers the configured gateway via `mpm gateway
+start` (restarting only when it is active but not ready), and reports blocked
+root helper provisioning with explicit sudo remediation without escalating
+privileges. Activation monitor readiness is reported by `mpm status` and
+`mpm gateway status`.
 
 Every management verb uses the stable per-user default
 `<user-config-dir>/mpm/gateway/gateway.json` when `--config` is omitted; help
