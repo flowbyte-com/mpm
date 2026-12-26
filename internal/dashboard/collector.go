@@ -171,9 +171,9 @@ func (c *Collector) Build(ctx context.Context, input MonitorInput) Snapshot {
 	}
 
 	snap.CurrentAssignments = c.assignments(db, now)
-	snap.QueuedActivations = c.queuedActivations(db, now)
+	snap.QueuedActivations = c.queuedActivations(ctx, db, now)
 	snap.ActivationBudget = c.budget(db, input)
-	snap.OmegaCorrespondence = c.omegaCorrespondence(db, now)
+	snap.OmegaCorrespondence = c.omegaCorrespondence(ctx, db, now)
 	return snap
 }
 
@@ -488,10 +488,16 @@ func (c *Collector) assignments(db core.CoreDB, now time.Time) CurrentAssignment
 	return out
 }
 
-func (c *Collector) queuedActivations(db core.CoreDB, now time.Time) QueuedActivationsView {
+func (c *Collector) queuedActivations(ctx context.Context, db core.CoreDB, now time.Time) QueuedActivationsView {
 	out := QueuedActivationsView{Status: StateHealthy, Items: []QueuedActivationView{}}
 	limit := c.opts.MaxList
-	rows, err := db.QueryTracked(
+	sqlDB := db.SQLDB()
+	if sqlDB == nil {
+		out.Status = StateUnavailable
+		out.Detail = "read-only database handle is unavailable"
+		return out
+	}
+	rows, err := sqlDB.QueryContext(ctx,
 		`SELECT id, project_id, target, message_id, created_at,
 		        COALESCE(NULLIF(selected_model, ''), requested_model),
 		        COALESCE(NULLIF(selected_variant, ''), requested_variant)
@@ -506,7 +512,7 @@ func (c *Collector) queuedActivations(db core.CoreDB, now time.Time) QueuedActiv
 	}
 	defer rows.Close()
 	total := 0
-	if err := db.QueryRowTracked(`SELECT COUNT(*) FROM activation_requests WHERE state = 'queued'`).Scan(&total); err != nil {
+	if err := sqlDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM activation_requests WHERE state = 'queued'`).Scan(&total); err != nil {
 		out.Status = StateUnavailable
 		out.Detail = safeDetail(fmt.Errorf("queued activation count: %w", err))
 		return out
@@ -608,19 +614,24 @@ func (c *Collector) budget(db core.CoreDB, input MonitorInput) ActivationBudgetV
 	return out
 }
 
-func (c *Collector) omegaCorrespondence(db core.CoreDB, now time.Time) OmegaCorrespondenceView {
+func (c *Collector) omegaCorrespondence(ctx context.Context, db core.CoreDB, now time.Time) OmegaCorrespondenceView {
 	out := OmegaCorrespondenceView{Status: StateHealthy, Items: []OmegaMessageView{}}
 	limit := c.opts.MaxList
+	sqlDB := db.SQLDB()
+	if sqlDB == nil {
+		out.Status = StateUnavailable
+		out.Detail = "read-only database handle is unavailable"
+		return out
+	}
 	total := 0
-	if err := db.QueryRowTracked(
-		`SELECT COUNT(*) FROM pigeonhole_messages
+	if err := sqlDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM pigeonhole_messages
 		  WHERE (lower(sender) = 'omega' OR lower(recipient) = 'omega')
 		    AND acknowledged_at IS NULL`).Scan(&total); err != nil {
 		out.Status = StateUnavailable
 		out.Detail = safeDetail(fmt.Errorf("omega correspondence count: %w", err))
 		return out
 	}
-	rows, err := db.QueryTracked(
+	rows, err := sqlDB.QueryContext(ctx,
 		`SELECT id, project_id, sender, recipient, created_at, read_at
 		   FROM pigeonhole_messages
 		  WHERE (lower(sender) = 'omega' OR lower(recipient) = 'omega')

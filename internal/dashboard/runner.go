@@ -45,18 +45,11 @@ func (r *Runner) Run(ctx context.Context, emit func(Snapshot) error) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	var (
-		actMu      sync.Mutex
-		lastUpdate *activationmonitor.Update
-		monitorErr = r.MonitorErr
-		emitMu     sync.Mutex
-	)
+	state := runnerState{err: r.MonitorErr}
+	var emitMu sync.Mutex
 
 	build := func() Snapshot {
-		actMu.Lock()
-		u := lastUpdate
-		merr := monitorErr
-		actMu.Unlock()
+		u, merr := state.snapshot()
 		return r.Collector.Build(runCtx, MonitorInput{Update: u, Err: merr})
 	}
 	emitSnapshot := func() error {
@@ -75,14 +68,11 @@ func (r *Runner) Run(ctx context.Context, emit func(Snapshot) error) error {
 	// the other components live.
 	if monitor != nil && source == nil {
 		u, err := monitor.Refresh(runCtx)
-		actMu.Lock()
 		if err != nil {
-			monitorErr = err
+			state.setError(err)
 		} else {
-			copyU := u
-			lastUpdate = &copyU
+			state.setUpdate(u)
 		}
-		actMu.Unlock()
 		monitor = nil
 	}
 
@@ -93,17 +83,11 @@ func (r *Runner) Run(ctx context.Context, emit func(Snapshot) error) error {
 			monitorDone <- monitor.RunLoop(runCtx, source, activationmonitor.RunOptions{
 				ErrOut: r.ErrOut,
 				OnEveryRefresh: func(u activationmonitor.Update) error {
-					copyU := u
-					actMu.Lock()
-					lastUpdate = &copyU
-					monitorErr = nil
-					actMu.Unlock()
+					state.setHealthyUpdate(u)
 					return emitSnapshot()
 				},
 				OnUnavailable: func(err error) {
-					actMu.Lock()
-					monitorErr = err
-					actMu.Unlock()
+					state.setError(err)
 					_ = emitSnapshot()
 				},
 			}, nil)
@@ -130,9 +114,7 @@ func (r *Runner) Run(ctx context.Context, emit func(Snapshot) error) error {
 		case err := <-monitorDone:
 			monitorDone = nil
 			if err != nil && ctx.Err() == nil && runCtx.Err() == nil {
-				actMu.Lock()
-				monitorErr = err
-				actMu.Unlock()
+				state.setError(err)
 				if emitErr := emitSnapshot(); emitErr != nil {
 					return emitErr
 				}
@@ -143,4 +125,41 @@ func (r *Runner) Run(ctx context.Context, emit func(Snapshot) error) error {
 			}
 		}
 	}
+}
+
+// runnerState holds the latest activation-monitor observation shared between
+// the monitor loop callbacks and snapshot builds. Every critical section is a
+// deferred-unlock helper so the live loop cannot leak the lock on an early
+// return.
+type runnerState struct {
+	mu     sync.Mutex
+	update *activationmonitor.Update
+	err    error
+}
+
+func (s *runnerState) snapshot() (*activationmonitor.Update, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.update, s.err
+}
+
+func (s *runnerState) setUpdate(u activationmonitor.Update) {
+	copyU := u
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.update = &copyU
+}
+
+func (s *runnerState) setHealthyUpdate(u activationmonitor.Update) {
+	copyU := u
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.update = &copyU
+	s.err = nil
+}
+
+func (s *runnerState) setError(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.err = err
 }
