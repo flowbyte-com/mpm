@@ -95,6 +95,7 @@ func init() {
 		// was unreachable from the CLI. Declared rather than removed
 		// because the JSON surface is the one this change extends.
 		"status": {"json", "j"},
+		"start":  {"json", "j"},
 		"info":   {"user", "value"},
 		"wake":   {"compact", "strict", "json", "j", "pigeonhole-project", "pigeonhole-address"},
 		// The engineering queue's read-only door and the operator's

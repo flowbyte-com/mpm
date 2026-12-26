@@ -158,6 +158,8 @@ func TestGatewayRemoteBashDelegationSurface(t *testing.T) {
 	for _, args := range [][]string{
 		{"on"}, {"off"}, {"status", "--json"}, {"history", "--limit", "5"},
 		{"--config", "/x", "status", "--json"}, {"help"},
+		{"provision", "--config", "/x/gateway.json", "--allowed-uid", "1000", "--allowed-gid", "1000", "--json"},
+		{"refresh", "--config", "/x/gateway.json"},
 	} {
 		if err := validateGatewayArgs("remote-bash", args); err != nil {
 			t.Errorf("valid remote-bash args %v refused: %v", args, err)
@@ -192,6 +194,11 @@ func TestGatewayContractSurface(t *testing.T) {
 	}
 	if !gatewayFlags["adopt-from"] || !gatewayFlags["allowed-recipients"] {
 		t.Fatal("guided setup flags must be delegated")
+	}
+	for _, flag := range []string{"allowed-uid", "allowed-gid"} {
+		if !gatewayFlags[flag] {
+			t.Fatalf("helper provisioning flag %q must be delegated", flag)
+		}
 	}
 	for _, verb := range want {
 		if err := validateGatewayArgs(verb, nil); err != nil {

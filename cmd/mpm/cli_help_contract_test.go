@@ -77,6 +77,7 @@ var cliContractMatrix = []cliContractCommand{
 	{Args: []string{"help"}},
 	{Args: []string{"doctor"}},
 	{Args: []string{"status"}},
+	{Args: []string{"start"}, MutatesOnHelp: true},
 	{Args: []string{"info"}},
 
 	// Knowledge — read and write.

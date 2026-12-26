@@ -55,6 +55,7 @@ var gatewayFlags = map[string]bool{
 	"unit": true, "runtime-dir": true, "log-path": true,
 	"audit-path": true, "audit-root": true,
 	"adopt-from": true, "adopt-release": true, "allowed-recipients": true,
+	"allowed-uid": true, "allowed-gid": true,
 	"help": true,
 }
 
@@ -198,7 +199,7 @@ func parseGatewayFlagsForVerb(verb string, args []string) (map[string]string, er
 	}
 	if len(positionals) == 1 {
 		switch positionals[0] {
-		case "on", "off", "status", "history", "help", "-h", "--help":
+		case "on", "off", "status", "history", "provision", "refresh", "help", "-h", "--help":
 		default:
 			return nil, fmt.Errorf("unknown remote-bash subcommand %q", positionals[0])
 		}

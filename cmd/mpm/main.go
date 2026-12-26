@@ -2611,7 +2611,7 @@ func printGatewayHelp() int {
 		{"restart", "Restart the service with a single-instance gap", false},
 		{"status", "Show service, MCP and tunnel readiness", false},
 		{"logs", "Show a bounded, redacted journal tail", false},
-		{"remote-bash", "Local operator-only remote Bash control (on|off|status|history)", false},
+		{"remote-bash", "Local operator-only remote Bash control (on|off|status|history|provision|refresh)", false},
 	}
 	for _, c := range gatewayCmds {
 		render.Label(os.Stdout, c.name, c.desc)

@@ -21,6 +21,8 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"os/user"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -76,6 +78,8 @@ func main() {
 		os.Exit(cmdRemoteBashHelper(os.Args[2:]))
 	case "_remote-bash-worker":
 		os.Exit(remotebash.RunHostWorker(os.Args[2:]))
+	case "_wait-helper":
+		cmdWaitHelper(os.Args[2:])
 	case "_frameguard":
 		cmdFrameGuard(os.Args[2:])
 	case "_tunnel-run":
@@ -106,12 +110,17 @@ Commands (all use the per-user default config unless --config PATH is given):
   start|stop|restart        manage the operator-installed user service
   status                    sanitised service/health view [--json]
   logs                      bounded, redacted journal tail [--limit N]
-  remote-bash on|off|status|history
+  remote-bash on|off|status|history|provision|refresh
                             local root-operator-only control for restricted
                             remote Bash (separate from local mpm bash);
                             default off; volatile state under
                             worker_helper/state and durable redacted history
-                            under history_dir (default /var/lib/mpm-remote-bash-helper)
+                            under history_dir (default /var/lib/mpm-remote-bash-helper).
+                            provision|refresh explicitly (as root/sudo, never
+                            auto-elevated) installs/refreshes the verified
+                            release helper binary, preserves existing root
+                            policy, renders the root systemd unit and enables
+                            the helper service
   version                   build + backend identity
   serve --config PATH       sealed-token stdio worker (explicit config only)
 
@@ -128,7 +137,8 @@ func flagSet(cmd string) *flag.FlagSet {
 	if cmd == "serve" {
 		fs.String("transport", "stdio", "transport to serve: stdio (only supported transport)")
 	}
-	if cmd == "config" || cmd == "status" || cmd == "doctor" || cmd == "version" {
+	if cmd == "config" || cmd == "status" || cmd == "doctor" || cmd == "version" ||
+		cmd == "start" || cmd == "stop" || cmd == "restart" {
 		fs.Bool("json", false, "emit JSON")
 	}
 	if cmd == "logs" {
@@ -580,28 +590,44 @@ func cmdManagedDoctor(fs *flag.FlagSet) {
 	printChecks(managed.Doctor(cfg), lookupBool(fs, "json"))
 }
 
+func printGatewayActionResult(cmd string, cfg *config.Config, action, detail string, asJSON bool) {
+	if !asJSON {
+		fmt.Printf("%s: %s\n", cmd, detail)
+		return
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(map[string]interface{}{
+		"success": true, "command": cmd, "action": action,
+		"unit": cfg.Managed.UnitName, "detail": detail,
+	})
+}
+
 func cmdStart(fs *flag.FlagSet) {
-	if err := managed.Start(loadConfig(fs)); err != nil {
+	cfg := loadConfig(fs)
+	if err := managed.Start(cfg); err != nil {
 		fmt.Fprintf(os.Stderr, "start: %v\n", err)
 		os.Exit(1)
 	}
-	fmt.Println("start: service active and end-to-end retrieval smoke passed")
+	printGatewayActionResult("start", cfg, "started", "service active and end-to-end retrieval smoke passed", lookupBool(fs, "json"))
 }
 
 func cmdStop(fs *flag.FlagSet) {
-	if err := managed.Stop(loadConfig(fs)); err != nil {
+	cfg := loadConfig(fs)
+	if err := managed.Stop(cfg); err != nil {
 		fmt.Fprintf(os.Stderr, "stop: %v\n", err)
 		os.Exit(1)
 	}
-	fmt.Println("stop: service stopped; runtime files removed")
+	printGatewayActionResult("stop", cfg, "stopped", "service stopped; runtime files removed", lookupBool(fs, "json"))
 }
 
 func cmdRestart(fs *flag.FlagSet) {
-	if err := managed.Restart(loadConfig(fs)); err != nil {
+	cfg := loadConfig(fs)
+	if err := managed.Restart(cfg); err != nil {
 		fmt.Fprintf(os.Stderr, "restart: %v\n", err)
 		os.Exit(1)
 	}
-	fmt.Println("restart: service active and end-to-end retrieval smoke passed")
+	printGatewayActionResult("restart", cfg, "restarted", "service active and end-to-end retrieval smoke passed", lookupBool(fs, "json"))
 }
 
 func cmdStatus(fs *flag.FlagSet) {
@@ -627,6 +653,49 @@ func cmdLogs(fs *flag.FlagSet) {
 	if err := managed.Logs(loadConfig(fs), limit, follow); err != nil {
 		fmt.Fprintf(os.Stderr, "logs: %v\n", err)
 		os.Exit(1)
+	}
+}
+
+func cmdWaitHelper(args []string) {
+	fs := flag.NewFlagSet("_wait-helper", flag.ContinueOnError)
+	cfgPath := fs.String("config", defaultConfig, "path to gateway config JSON")
+	timeoutRaw := fs.String("timeout", "30s", "bounded wait duration")
+	if err := fs.Parse(args); err != nil {
+		os.Exit(2)
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintln(os.Stderr, "_wait-helper: unexpected arguments")
+		os.Exit(2)
+	}
+	timeout, err := time.ParseDuration(*timeoutRaw)
+	if err != nil || timeout <= 0 || timeout > 5*time.Minute {
+		fmt.Fprintln(os.Stderr, "_wait-helper: --timeout must be a positive duration up to 5m")
+		os.Exit(2)
+	}
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "_wait-helper: config error: %v\n", err)
+		os.Exit(1)
+	}
+	if err := managed.WaitForRemoteBashHelper(cfg, timeout); err != nil {
+		fmt.Fprintf(os.Stderr, "_wait-helper: %v\n", err)
+		os.Exit(1)
+	}
+	if cfg.RemoteBash != nil {
+		// The cross-boundary wait also fails closed when the installed helper
+		// lifecycle is missing/stale/mismatched after a release update, so a
+		// reboot cannot silently start the gateway against an old helper.
+		st := managed.InspectRemoteBashHelper(cfg)
+		if !st.Ready {
+			fmt.Fprintln(os.Stderr, "_wait-helper: remote-bash helper lifecycle not ready:")
+			for _, issue := range st.Issues {
+				fmt.Fprintf(os.Stderr, "  issue: %s\n", issue)
+			}
+			for _, hint := range st.Actionable {
+				fmt.Fprintf(os.Stderr, "  fix:   %s\n", hint)
+			}
+			os.Exit(1)
+		}
 	}
 }
 
@@ -781,12 +850,52 @@ func cmdRemoteBashHelper(args []string) int {
 	return 0
 }
 
+func resolveProvisionConfigPath(cfgPath string) string {
+	if cfgPath != defaultConfig {
+		return cfgPath
+	}
+	if _, err := os.Stat(cfgPath); err == nil {
+		return cfgPath
+	}
+	// Under sudo, HOME usually points at the target account's home. If the
+	// stable per-user config is not there, look for the invoking operator's
+	// stable config using SUDO_USER so the simple provisioning command does
+	// not select /root/.config by accident.
+	sudoUser := strings.TrimSpace(os.Getenv("SUDO_USER"))
+	if sudoUser == "" {
+		return cfgPath
+	}
+	u, err := user.Lookup(sudoUser)
+	if err != nil || u.HomeDir == "" {
+		return cfgPath
+	}
+	candidate := filepath.Join(u.HomeDir, ".config", "mpm", "gateway", "gateway.json")
+	if _, err := os.Stat(candidate); err == nil {
+		return candidate
+	}
+	return cfgPath
+}
+
+func envPositiveID(name string) int {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
+}
+
 func cmdRemoteBash(args []string) int {
 	cfgPath := defaultConfig
 	jsonOut := false
 	limit := remotebash.DefaultHistoryLimit
+	allowedUID := 0
+	allowedGID := 0
 	verb := ""
-	usage := `Usage: sudo mpm-gateway remote-bash [--config PATH] <on|off|status|history> [--json|-j] [--limit N]
+	usage := `Usage: sudo mpm-gateway remote-bash [--config PATH] <on|off|status|history|provision|refresh> [--json|-j] [--limit N] [--allowed-uid UID --allowed-gid GID]
 
 Local root-operator-only control for restricted remote Bash. Default is off.
 In helper-managed mode volatile authorization state lives root-owned under
@@ -799,7 +908,15 @@ request. Remote callers and socket peers cannot enable/disable, change policy,
 permissions, limits or identity, and only root can read the history. The
 policy (dedicated identity, approved workspaces and limits) is operator-owned
 gateway configuration; this command only controls the local enablement state
-and reads the private redacted history.`
+and reads the private redacted history.
+
+provision|refresh explicitly installs/refreshes the root-owned helper binary
+from the verified running release, preserves an existing root policy copy
+(creating it only when absent), renders the root systemd unit with the real
+installed paths, and enables/restarts the helper service through systemd. It
+must be invoked explicitly as root/sudo (no automatic privilege escalation).
+The gateway service identity defaults to SUDO_UID/SUDO_GID for --allowed-uid/
+--allowed-gid when those flags are omitted; pass them explicitly if absent.`
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		name, inline, hasInline := strings.Cut(a, "=")
@@ -826,6 +943,30 @@ and reads the private redacted history.`
 				return 2
 			}
 			cfgPath = v
+		case name == "--allowed-uid":
+			v, ok := take()
+			if !ok {
+				fmt.Fprintln(os.Stderr, "remote-bash: --allowed-uid requires a value")
+				return 2
+			}
+			n, err := strconv.Atoi(v)
+			if err != nil || n <= 0 {
+				fmt.Fprintln(os.Stderr, "remote-bash: --allowed-uid must be a positive uid")
+				return 2
+			}
+			allowedUID = n
+		case name == "--allowed-gid":
+			v, ok := take()
+			if !ok {
+				fmt.Fprintln(os.Stderr, "remote-bash: --allowed-gid requires a value")
+				return 2
+			}
+			n, err := strconv.Atoi(v)
+			if err != nil || n <= 0 {
+				fmt.Fprintln(os.Stderr, "remote-bash: --allowed-gid must be a positive gid")
+				return 2
+			}
+			allowedGID = n
 		case name == "--limit":
 			v, ok := take()
 			if !ok {
@@ -853,9 +994,59 @@ and reads the private redacted history.`
 		fmt.Fprintln(os.Stderr, usage)
 		return 2
 	}
-	if verb != "on" && verb != "off" && verb != "status" && verb != "history" {
-		fmt.Fprintf(os.Stderr, "remote-bash: unknown verb %q (available: on, off, status, history)\n", verb)
+	if verb != "on" && verb != "off" && verb != "status" && verb != "history" && verb != "provision" && verb != "refresh" {
+		fmt.Fprintf(os.Stderr, "remote-bash: unknown verb %q (available: on, off, status, history, provision, refresh)\n", verb)
 		return 2
+	}
+	if verb == "provision" || verb == "refresh" {
+		cfgPath = resolveProvisionConfigPath(cfgPath)
+		if allowedUID == 0 {
+			allowedUID = envPositiveID("SUDO_UID")
+		}
+		if allowedGID == 0 {
+			allowedGID = envPositiveID("SUDO_GID")
+		}
+		if allowedUID <= 0 || allowedGID <= 0 {
+			msg := "remote-bash provision requires positive --allowed-uid and --allowed-gid for the gateway service identity (or SUDO_UID/SUDO_GID when run via sudo)"
+			if jsonOut {
+				_ = json.NewEncoder(os.Stdout).Encode(map[string]interface{}{"success": false, "command": "provision", "error": msg})
+			} else {
+				fmt.Fprintln(os.Stderr, "remote-bash: "+msg)
+			}
+			return 2
+		}
+		res, err := managed.ProvisionRemoteBashHelper(managed.HelperProvisionOptions{
+			ConfigPath: cfgPath, AllowedUID: allowedUID, AllowedGID: allowedGID,
+		})
+		if err != nil {
+			if jsonOut {
+				_ = json.NewEncoder(os.Stdout).Encode(map[string]interface{}{
+					"success": false, "command": "provision", "error": err.Error(), "result": res,
+				})
+			} else {
+				fmt.Fprintf(os.Stderr, "remote-bash %s: %v\n", verb, err)
+			}
+			return 1
+		}
+		if jsonOut {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			if err := enc.Encode(res); err != nil {
+				fmt.Fprintf(os.Stderr, "remote-bash provision: json encode failed: %v\n", err)
+				return 1
+			}
+			return 0
+		}
+		fmt.Println("MPM · Remote Bash · helper provisioned")
+		fmt.Printf("  release      commit %s version %s\n", res.ReleaseCommit, res.ReleaseVersion)
+		fmt.Printf("  binary       %s sha256=%s action=%s\n", res.HelperExecutable, res.ExecutableSHA256, res.BinaryAction)
+		fmt.Printf("  root policy  %s action=%s preserved=%v\n", res.PolicyPath, res.PolicyAction, res.PolicyPreserved)
+		fmt.Printf("  unit         %s action=%s enabled=%v service_restarted=%v socket_ready=%v\n",
+			res.UnitPath, res.UnitAction, res.UnitEnabled, res.ServiceRestarted, res.SocketReady)
+		for _, d := range res.Diagnostics {
+			fmt.Printf("  diagnostic   %s\n", d)
+		}
+		return 0
 	}
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
@@ -902,6 +1093,7 @@ and reads the private redacted history.`
 		}
 		return 0
 	case "status":
+		helperLifecycle := managed.InspectRemoteBashHelper(cfg)
 		st, err := mgr.Status()
 		if err != nil {
 			if jsonOut {
@@ -939,6 +1131,7 @@ and reads the private redacted history.`
 				"max_command_bytes":        st.MaxCommandBytes,
 				"history_protection":       st.HistoryProtection,
 				"isolation_policy":         st.IsolationPolicy,
+				"helper_lifecycle":         helperLifecycle,
 			}
 			enc := json.NewEncoder(os.Stdout)
 			enc.SetIndent("", "  ")
@@ -964,6 +1157,15 @@ and reads the private redacted history.`
 			st.HistoryCount, st.HistoryLimit, st.HistoryRedactedCount)
 		fmt.Printf("  timeout      default %ds · max %ds\n", st.DefaultTimeoutSeconds, st.MaxTimeoutSeconds)
 		fmt.Printf("  output       %d bytes (stdout+stderr combined; never retained)\n", st.DefaultMaxOutputBytes)
+		fmt.Printf("  helper unit  present=%v enabled=%v executable=%s stale=%v policy=%v socket=%v ready=%v\n",
+			helperLifecycle.UnitPresent, helperLifecycle.UnitEnabled, helperLifecycle.ExecutablePath,
+			helperLifecycle.ExecutableStale, helperLifecycle.PolicyPresent, helperLifecycle.SocketPresent, helperLifecycle.Ready)
+		for _, issue := range helperLifecycle.Issues {
+			fmt.Printf("    issue: %s\n", issue)
+		}
+		for _, hint := range helperLifecycle.Actionable {
+			fmt.Printf("    fix: %s\n", hint)
+		}
 		fmt.Printf("  control      local operator only; remote cannot enable/change policy/limits/identity\n")
 		return 0
 	case "history":
