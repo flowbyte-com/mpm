@@ -152,11 +152,21 @@ func fetchInvocations(ctx context.Context, st *queryState) fetchResult {
 		args = append(args, st.req.Session, st.req.Session, st.req.Session)
 	}
 	if st.opts.GatewayScope {
-		q += ` AND (session_id = ? OR framework_session_id IN (
+		q += ` AND (session_id = ? OR mpm_session_id = ? OR framework_session_id = ?
+		          OR session_id IN (
+			SELECT a.native_session_id FROM activation_attempts a
+			JOIN activation_requests r ON r.id = a.request_id
+			WHERE r.project_id = ?)
+		          OR mpm_session_id IN (
+			SELECT a.native_session_id FROM activation_attempts a
+			JOIN activation_requests r ON r.id = a.request_id
+			WHERE r.project_id = ?)
+		          OR framework_session_id IN (
 			SELECT a.native_session_id FROM activation_attempts a
 			JOIN activation_requests r ON r.id = a.request_id
 			WHERE r.project_id = ?))`
-		args = append(args, st.opts.GatewaySessionID, st.opts.FixedProjectID)
+		args = append(args, st.opts.GatewaySessionID, st.opts.GatewaySessionID, st.opts.GatewaySessionID,
+			st.opts.FixedProjectID, st.opts.FixedProjectID, st.opts.FixedProjectID)
 	}
 	q += sqlCursorClause(SourceInvocations, st.cursor, "started_at", "id", &args)
 	q += " ORDER BY started_at DESC, id DESC LIMIT ?"
@@ -296,11 +306,18 @@ func fetchActivation(ctx context.Context, st *queryState) fetchResult {
 				if messageID != "" {
 					refs["message_id"] = cleanToken(messageID, MaxFieldBytes)
 				}
+				sessionID := ""
+				if st.req.Session != "" {
+					// The query's EXISTS clause proved this request has an
+					// attempt for the requested session; surface that exact
+					// session so the central session filter stays truthful.
+					sessionID = st.req.Session
+				}
 				entries = append(entries, Entry{
 					TS: ts, Source: SourceActivation, ID: id, Severity: sev,
 					Event:     "activation.request",
 					Message:   fmt.Sprintf("state=%s target=%s", cleanToken(state, 32), cleanToken(target, 64)),
-					ProjectID: pid, Agent: cleanToken(requester, 64), Scope: "project",
+					SessionID: sessionID, ProjectID: pid, Agent: cleanToken(requester, 64), Scope: "project",
 					Refs: refs, Metadata: meta,
 				})
 			}
