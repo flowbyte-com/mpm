@@ -71,12 +71,9 @@ func fetchCoordination(ctx context.Context, st *queryState) fetchResult {
 		}
 		return unavailable(SourceCoordination, "read_failed")
 	}
+	defer f.Close()
 	raw, rerr := io.ReadAll(io.LimitReader(f, maxCoordinationFileBytes+1))
-	cerr := f.Close()
 	if rerr != nil {
-		return unavailable(SourceCoordination, "read_failed")
-	}
-	if cerr != nil {
 		return unavailable(SourceCoordination, "read_failed")
 	}
 	if len(raw) > maxCoordinationFileBytes {
