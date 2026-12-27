@@ -315,9 +315,13 @@ func fetchWatchdog(ctx context.Context, st *queryState) fetchResult {
 		switch strings.ToLower(level) {
 		case "warn", "warning":
 			sev = SeverityWarn
-		case "error", "fatal", "critical":
+		case "error":
 			sev = SeverityError
-		case "debug", "info", "":
+		case "fatal", "critical":
+			sev = SeverityCritical
+		case "debug":
+			sev = SeverityDebug
+		case "info", "":
 			sev = SeverityInfo
 		}
 		if severityRank(sev) < st.minRank {

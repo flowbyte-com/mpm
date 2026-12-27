@@ -42,13 +42,15 @@ func fetchAudit(ctx context.Context, st *queryState) fetchResult {
 	      WHERE CAST(created_at AS INTEGER) >= ? AND CAST(created_at AS INTEGER) <= ?`
 	minLevelClause := ""
 	switch st.minRank {
-	case 0, 1:
+	case 0:
+	case 1:
+		minLevelClause = " AND LOWER(level) NOT IN ('debug','trace')"
 	case 2:
-		minLevelClause = " AND level IN ('warn','error','fatal','critical')"
+		minLevelClause = " AND LOWER(level) IN ('warn','warning','error','fatal','critical')"
 	case 3:
-		minLevelClause = " AND level IN ('error','fatal','critical')"
+		minLevelClause = " AND LOWER(level) IN ('error','fatal','critical')"
 	case 4:
-		minLevelClause = " AND level IN ('fatal','critical')"
+		minLevelClause = " AND LOWER(level) IN ('fatal','critical')"
 	}
 	q += minLevelClause
 	if st.req.Session != "" {
@@ -116,6 +118,8 @@ func fetchAudit(ctx context.Context, st *queryState) fetchResult {
 
 func auditSeverity(level string) string {
 	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "debug", "trace":
+		return SeverityDebug
 	case "info":
 		return SeverityInfo
 	case "warn", "warning":

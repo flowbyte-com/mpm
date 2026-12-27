@@ -593,3 +593,52 @@ func TestCoordinationOversizeFileFailsClosedWithoutRead(t *testing.T) {
 		t.Fatalf("oversize coordination status = %+v", resp.Sources)
 	}
 }
+
+func TestSeverityThresholdFiltersAuditLevelsTruthfully(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "mpm.db")
+	db, err := sql.Open("sqlite3", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testSchema(t, db)
+	now := time.Now().UTC().Truncate(time.Second)
+	base := now.Add(-time.Minute).Unix()
+	for i, level := range []string{"debug", "info", "warning", "error", "fatal"} {
+		if _, err := db.Exec(`INSERT INTO system_audit_log (id,level,component,message,created_at) VALUES (?,?,?,?,?)`,
+			fmt.Sprintf("sev-%d", i), level, "test", "msg-"+level, base+int64(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+	ro, err := sql.Open("sqlite3", "file:"+dbPath+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	opts := Options{DB: ro, Now: func() time.Time { return now }}
+	cases := []struct {
+		sev     string
+		wantLen int
+	}{
+		{"debug", 5},
+		{"info", 4},
+		{"warn", 3},
+		{"error", 2},
+		{"critical", 1},
+	}
+	for _, tc := range cases {
+		resp, err := Query(context.Background(), opts, Request{Sources: []string{"audit"}, Severity: tc.sev, Limit: 20})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(resp.Entries) != tc.wantLen {
+			t.Fatalf("severity=%s entries=%d want=%d: %+v", tc.sev, len(resp.Entries), tc.wantLen, resp.Entries)
+		}
+		for _, e := range resp.Entries {
+			if severityRank(e.Severity) < severityRank(tc.sev) {
+				t.Fatalf("severity=%s returned %s entry: %+v", tc.sev, e.Severity, e)
+			}
+		}
+	}
+}
