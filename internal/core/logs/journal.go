@@ -3,6 +3,7 @@ package logs
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"os/exec"
 	"strconv"
@@ -37,11 +38,20 @@ func defaultJournalRunner(ctx context.Context, unit string, lines int) (string, 
 	if err := cmd.Start(); err != nil {
 		return "", err
 	}
-	data, rerr := io.ReadAll(io.LimitReader(stdout, maxJournalBytes))
-	waitErr := cmd.Wait()
+	data, rerr := io.ReadAll(io.LimitReader(stdout, maxJournalBytes+1))
 	if rerr != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
 		return "", rerr
 	}
+	if len(data) > maxJournalBytes {
+		// Do not leave journalctl blocked on a full pipe after we stop
+		// reading; kill it before waiting so the work stays bounded.
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return "", fmt.Errorf("journal output exceeded %d bytes", maxJournalBytes)
+	}
+	waitErr := cmd.Wait()
 	if waitErr != nil && len(bytes.TrimSpace(data)) == 0 {
 		return "", waitErr
 	}
@@ -78,7 +88,9 @@ func fetchJournal(ctx context.Context, st *queryState, source string) fetchResul
 	if st.opts.JournalRunner != nil {
 		runner = st.opts.JournalRunner
 	}
-	out, err := runner(ctx, unit, lines)
+	runCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	out, err := runner(runCtx, unit, lines)
 	if err != nil {
 		return unavailable(source, "journal_unavailable")
 	}

@@ -1,7 +1,7 @@
 package main
 
 // cmd/mpm/logs_cmds.go — issue #381 read-only unified diagnostic log view.
-// This is a thin CLI over internal/logs; it never writes, rotates or purges.
+// This is a thin CLI over internal/core/logs; it never writes, rotates or purges.
 
 import (
 	"context"

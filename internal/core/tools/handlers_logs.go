@@ -35,8 +35,12 @@ func logsWorkspaceForDB(dbPath string) string {
 }
 
 func logsOptionsForTool(dm mpminternal.CoreDB, ac mpminternal.ActiveContext) logs.Options {
+	dbPath := ""
+	if dm != nil {
+		dbPath = dm.DBPath()
+	}
 	opts := logs.Options{
-		Workspace:      logsWorkspaceForDB(dm.DBPath()),
+		Workspace:      logsWorkspaceForDB(dbPath),
 		OperatorLocal:  ac.FrameworkName != "mpm-gateway",
 		AllowJournals:  false, // local CLI only; backend never shells to journalctl
 		GatewayScope:   ac.FrameworkName == "mpm-gateway",
