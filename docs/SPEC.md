@@ -5194,7 +5194,7 @@ returning a partial window. Responses carry `has_more`, `next_cursor`,
 ```bash
 mpm logs [--source <name|all>]... [--severity <min>]
          [--since <rfc3339|epoch>] [--until <rfc3339|epoch>]
-         [--session <exact-id>] [--limit N] [--cursor <opaque>] [--json]
+         [--session <exact-id>] [--limit N] [--cursor <opaque>] [--json|-j]
 mpm logs --sources
 ```
 
@@ -5240,7 +5240,7 @@ is no partial entry and no recursive spill. Existing explicit
 bounded workspace file `$MPM_WORKSPACE/coordination/history.json` (directory
 0700, file 0600, symlink/wide-permission/corrupt/oversize fail closed as
 `unavailable`). Records are metadata-only: `id`, `ts`, `project_id`, `agent`,
-`wake_id`/`trigger`, closed `outcome` enum, allowlisted evidence refs,
+`wake_id`/`trigger`, bounded `outcome` token, allowlisted evidence refs,
 sanitized bounded summary/blocker and optional durable timeout/terminal fields;
 no command/output/mail/checkpoint content. The file retains at most the newest
 1,000 records; writing uses the same bounded private atomic/flock replacement
@@ -5986,7 +5986,7 @@ Read-only unified view over the fixed source registry described in §6.28:
 ```bash
 mpm logs [--source <name|all>]... [--severity <min>]
          [--since <rfc3339|epoch>] [--until <rfc3339|epoch>]
-         [--session <exact-id>] [--limit N] [--cursor <opaque>] [--json]
+         [--session <exact-id>] [--limit N] [--cursor <opaque>] [--json|-j]
 mpm logs --sources
 ```
 
