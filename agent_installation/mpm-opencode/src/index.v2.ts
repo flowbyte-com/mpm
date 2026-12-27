@@ -600,6 +600,7 @@ To record a URL for later WITHOUT fetching it, use mpm_evidence action=add with 
   health_check — SQLite integrity + domain counts. No params.
   migrate — Import from markdown/JSON. Required params.from_path. Optional: params.format, params.label, params.dry_run, params.commit, params.commit_batch, params.undo_batch.
   query_audit_log — Query anomaly ledger. Optional: params.level, params.component, params.days (default 7), params.limit (default 20).
+  logs — Read-only unified diagnostic logs over fixed MPM sources (audit, watchdog, invocations, activation, gateway, coordination; local-only mirror/update metadata and fixed journal tails are CLI-only). Optional: params.source/params.sources, params.severity, params.since, params.until, params.session, params.limit (default 25, max 100), params.cursor. Results are redacted, bounded, newest-first with per-source statuses and an opaque cursor.
   list_clusters — List active audit clusters. No params.
   snooze_cluster — Temporarily hide a cluster. Required params.cluster_key, params.snooze_until. Optional: params.reason.
   resolve_cluster — Permanently dismiss a cluster. Required params.cluster_key. Optional: params.reason.

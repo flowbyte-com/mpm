@@ -497,6 +497,11 @@ func TestCoordinationPermissionFailClosed(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`[]`), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// Make the wide mode explicit so the fixture does not depend on the
+	// caller's umask (a private umask otherwise masks the 0644 write).
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	opts := Options{CoordinationPath: path, OperatorLocal: true, Now: time.Now}
 	resp, err := Query(context.Background(), opts, Request{Sources: []string{"coordination"}})
 	if err != nil {
