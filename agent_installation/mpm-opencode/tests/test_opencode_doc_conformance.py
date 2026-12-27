@@ -400,7 +400,7 @@ class DocumentationAgreesWithSource(unittest.TestCase):
     def test_supported_hosts_are_marked_supported(self) -> None:
         # The bundle README's "Supported hosts" table is the place the
         # supported-host claim is made, so it is the place that must be
-        # unambiguous: exactly OpenCode and Claude Code may claim support.
+        # unambiguous: exactly OpenCode, Claude Code and Hermes may claim support.
         section = _section(self.bundle_readme, "Supported hosts")
         rows = [line for line in section.splitlines() if line.startswith("|")]
         # skip the header and the separator row
@@ -418,8 +418,8 @@ class DocumentationAgreesWithSource(unittest.TestCase):
                 supported.append(host)
         self.assertEqual(
             supported,
-            ["OpenCode", "Claude Code"],
-            f"the supported hosts must be OpenCode and Claude Code; found {supported}",
+            ["OpenCode", "Claude Code", "Hermes"],
+            f"the supported hosts must be OpenCode, Claude Code and Hermes; found {supported}",
         )
 
     def test_bundle_readme_entry_point_is_the_installer(self) -> None:

@@ -417,6 +417,7 @@ def _snippet_name_for(adapter_name: str) -> str:
     return {
         "mpm-opencode": "AGENTS.md.snippet",
         "mpm-claude-code": "CLAUDE.md.snippet",
+        "mpm-hermes": "HERMES.md.snippet",
     }[adapter_name]
 
 
@@ -534,8 +535,8 @@ class ReferenceGuidanceSurvivesInstallation(unittest.TestCase):
     right text and shipping the wrong text are different failures, and
     only the second one bites an operator.
 
-    OpenCode and Claude Code are the supported hosts, so this class
-    exercises the real installation path for both. The retired hosts took
+    OpenCode, Claude Code and Hermes are the supported hosts, so this class
+    exercises the real installation path for them. The retired hosts took
     their own cases with them.
     """
 
@@ -570,6 +571,7 @@ class ReferenceGuidanceSurvivesInstallation(unittest.TestCase):
                 argv.append(raw)
 
         env = {**os.environ, "HOME": str(self.home)}
+        env.pop("HERMES_HOME", None)
         proc = subprocess.run(
             argv, capture_output=True, text=True, env=env, timeout=120,
         )
@@ -584,6 +586,8 @@ class ReferenceGuidanceSurvivesInstallation(unittest.TestCase):
     def _installed_path_for(self, adapter_name: str) -> Path:
         return {
             "mpm-opencode": self.home / ".config" / "opencode" / "AGENTS.md",
+            "mpm-claude-code": self.home / ".claude" / "CLAUDE.md",
+            "mpm-hermes": self.home / ".mpm" / ".hermes.md",
         }[adapter_name]
 
     # ---------- property 6: reaches every host ----------
@@ -593,7 +597,7 @@ class ReferenceGuidanceSurvivesInstallation(unittest.TestCase):
         manifest arguments, must land the guidance in the file that
         host actually reads.
         """
-        for adapter_name in ("mpm-opencode",):
+        for adapter_name in ("mpm-opencode", "mpm-hermes"):
             with self.subTest(adapter=adapter_name):
                 self._install(adapter_name)
                 installed = self._installed_path_for(adapter_name)

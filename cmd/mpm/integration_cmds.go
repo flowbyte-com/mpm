@@ -135,6 +135,22 @@ func emitterClaudeCode(mpmBin, mpmWorkspace string, env []string) ([]byte, error
 // this implementation; if their config schema changes, this emitter
 // is the single place to update.
 func emitterHermes(mpmBin, mpmWorkspace string, env []string) ([]byte, error) {
+	// Hermes filters stdio MCP child environments to a safe-key whitelist
+	// plus the server entry's own `env` map. Explicit identity/address
+	// therefore has to be carried in mcp_servers.mpm.env, not inherited
+	// from the launch shell. The framework default is the `hermes`
+	// logical identity/address (independent of the model); an operator
+	// using a different logical agent can edit these values.
+	env = append(env,
+		"MPM_PROVENANCE_FRAMEWORK=hermes",
+		"MPM_AGENT_ID=hermes",
+		"MPM_AGENT_ADDRESS=hermes",
+	)
+	if project := os.Getenv("MPM_AGENT_PROJECT"); strings.TrimSpace(project) != "" {
+		// Optional assertion when the agent has several live projects or
+		// no configured current orientation. Not emitted when unset.
+		env = append(env, "MPM_AGENT_PROJECT="+project)
+	}
 	servers := buildServersObject(mpmBin, mpmWorkspace, env)
 	return json.MarshalIndent(map[string]interface{}{
 		"mcp_servers": servers,
@@ -282,7 +298,7 @@ func init() {
 		},
 		{
 			name:        "hermes",
-			description: "Hermes ~/.hermes/mcp.json (mcp_servers, snake_case at top level)",
+			description: "Hermes ~/.hermes/config.yaml (mcp_servers map at top level)",
 			emit:        emitterHermes,
 		},
 		{
@@ -324,7 +340,7 @@ func printIntegrationHelp() int {
 	fmt.Println()
 	fmt.Println("Examples:")
 	fmt.Println("  mpm integration export-mcp                       # Claude Code (default)")
-	fmt.Println("  mpm integration export-mcp --framework hermes   # Hermes mcp.json")
+	fmt.Println("  mpm integration export-mcp --framework hermes   # Hermes config.yaml mcp_servers")
 	fmt.Println("  mpm integration export-mcp --framework opencl  # OpenClaw — diff against your config")
 	fmt.Println("  mpm integration export-mcp | pbcopy             # copy to clipboard")
 	return 0

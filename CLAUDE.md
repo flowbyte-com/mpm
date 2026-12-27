@@ -390,8 +390,8 @@ Do not:
 * add persistence because it is convenient;
 * add background services for read-time problems;
 * invent compatibility requirements from old projects.
-* re-introduce a retired agent adapter. OpenCode and Claude Code are the
-  supported hosts; the Pi, Hermes and OpenClaw adapters were retired on
+* re-introduce a retired agent adapter. OpenCode, Claude Code and Hermes are
+  the supported hosts; the Pi and OpenClaw adapters were retired on
   2026-10-27 and their directories are gone. A retired adapter is not a
   compatibility requirement — restoring one is a new product decision, not a
   documentation fix.

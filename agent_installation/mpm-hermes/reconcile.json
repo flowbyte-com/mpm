@@ -1,0 +1,54 @@
+{
+  "host_label": "hermes",
+  "description": "Hermes profile hook/config installer honoring HERMES_HOME; MPM workspace-scope .hermes.md block (loaded only inside ~/.mpm, not a global context file). Project-scope blocks are installed per project.",
+  "installer": "scripts/install_hermes_instructions.py",
+  "installer_type": "python",
+  "args": [
+    "--scope", "user",
+    "--home", "~/",
+    "--target", "~/.mpm/.hermes.md",
+    "--snippet", "@/templates/HERMES.md.snippet",
+    "--install-hook"
+  ],
+  "opt_in": false,
+  "reconcile_if": {
+    "any_of": [
+      {
+        "comment": "Existing managed block: .hermes.md already names MPM.",
+        "path": "~/.mpm/.hermes.md",
+        "kind": "file",
+        "contains": ["MPM", "mpm-hermes"]
+      },
+      {
+        "comment": "Existing pre_llm_call hook registration for the MPM hook in HERMES_HOME (or ~/.hermes).",
+        "path_from": {"env": "HERMES_HOME", "fallback": "~/.hermes"},
+        "suffix": "config.yaml",
+        "kind": "file",
+        "contains": "mpm-pre-llm-call"
+      },
+      {
+        "comment": "Existing user-scope MCP server registration for MPM in HERMES_HOME (or ~/.hermes).",
+        "all_of": [
+          {
+            "path_from": {"env": "HERMES_HOME", "fallback": "~/.hermes"},
+            "suffix": "config.yaml",
+            "kind": "file",
+            "contains": "mcp_servers"
+          },
+          {
+            "path_from": {"env": "HERMES_HOME", "fallback": "~/.hermes"},
+            "suffix": "config.yaml",
+            "kind": "file",
+            "contains": ["mpm-mcp", "mpm:"]
+          }
+        ]
+      },
+      {
+        "comment": "Existing MPM Hermes hook script on disk in HERMES_HOME (or ~/.hermes).",
+        "path_from": {"env": "HERMES_HOME", "fallback": "~/.hermes"},
+        "suffix": "agent-hooks/mpm-pre-llm-call",
+        "kind": "file"
+      }
+    ]
+  }
+}

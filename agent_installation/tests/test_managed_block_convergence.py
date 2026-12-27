@@ -17,10 +17,10 @@ No test touches a real installed file. Every one builds its own fixture.
 HOST SCOPE
 ----------
 
-OpenCode and Claude Code are the supported hosts, so the *subject* of
+OpenCode, Claude Code and Hermes are the supported hosts, so the *subject* of
 these tests is their marker forms/installers.
 
-The RETIRED host marker forms (pi, hermes, openclaw) stay in the
+The RETIRED host marker forms (pi, openclaw) stay in the
 fixtures, and must: a machine that ran an older MPM still carries those
 blocks on disk, and the convergence engine has to recognise every marker
 form MPM has ever written — otherwise it cannot converge them. Those ids

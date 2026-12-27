@@ -25,7 +25,7 @@ acceptance state; that encoded the superseded assumption that an
 installed OpenClaw with no managed block was healthy, and it made
 the suite fail on any machine whose real state legitimately changed.
 
-OpenCode and Claude Code are the supported hosts, so the scenarios
+OpenCode, Claude Code and Hermes are the supported hosts, so the scenarios
 below are driven against the supported install targets; retired hosts
 are still not reported.
 """
@@ -234,7 +234,7 @@ class RetiredHostsAreNotReported(unittest.TestCase):
         payload = json.loads(proc.stdout)
         hosts = sorted(row["host"] for row in payload)
         self.assertEqual(
-            hosts, ["claude_code", "opencode"],
+            hosts, ["claude_code", "hermes", "opencode"],
             "the diagnostic must report exactly the supported hosts",
         )
         self.assertEqual(

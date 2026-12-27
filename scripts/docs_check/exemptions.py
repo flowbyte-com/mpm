@@ -170,7 +170,6 @@ RENDERER_REL = "agent_installation/scripts/render_managed_blocks.py"
 # is what the error-level check looks for; brand mentions are a review prompt.
 RETIRED_HOST_BRANDS: tuple[str, ...] = (
     "openclaw",
-    "hermes",
     "pi-mpm",
     "pi adapter",
 )

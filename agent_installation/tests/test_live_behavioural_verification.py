@@ -187,7 +187,7 @@ AGENT_INSTALLATION = Path(__file__).resolve().parent.parent
 OPENCODE_SNIPPET = AGENT_INSTALLATION / "mpm-opencode" / "templates" / "AGENTS.md.snippet"
 
 
-# OpenCode and Claude Code are the supported hosts; their rendered
+# OpenCode, Claude Code and Hermes are the supported hosts; their rendered
 # snippets (and an existing OpenCode installed file) are the surfaces
 # under audit. A retired host's installed file is not MPM's business
 # any more.

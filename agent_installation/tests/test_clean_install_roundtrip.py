@@ -2,7 +2,7 @@
 test_clean_install_roundtrip.py — Verify clean install/uninstall
 round-trips for each host adapter using the regenerated snippets.
 
-For each of the file-based adapters (OpenCode and Claude Code), this test:
+For each of the file-based adapters (OpenCode, Claude Code and Hermes), this test:
 
   1. Creates a fresh empty target file (or a target with pre-existing
      user content).
@@ -68,6 +68,13 @@ INSTALLERS = {
         "snippet": AGENT_INSTALLATION / "mpm-claude-code/templates/CLAUDE.md.snippet",
         "managed_begin": "<!-- BEGIN MPM-MANAGED SECTION:claude-code-instructions -->",
         "managed_end": "<!-- END MPM-MANAGED SECTION:claude-code-instructions -->",
+        "extra_args": ["--scope", "user"],
+    },
+    "mpm-hermes": {
+        "installer": AGENT_INSTALLATION / "mpm-hermes/scripts/install_hermes_instructions.py",
+        "snippet": AGENT_INSTALLATION / "mpm-hermes/templates/HERMES.md.snippet",
+        "managed_begin": "<!-- BEGIN MPM-MANAGED SECTION:hermes-instructions -->",
+        "managed_end": "<!-- END MPM-MANAGED SECTION:hermes-instructions -->",
         "extra_args": ["--scope", "user"],
     },
 }

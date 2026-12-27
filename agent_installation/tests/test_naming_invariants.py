@@ -24,9 +24,9 @@ This test pins the canonical invariant:
        snapshots (VALIDATION-*.md, FEATURE_DRIVEN_AUDIT_*.md,
        changelog.md). Those intentionally document the old state.
 
-OpenCode and Claude Code are the supported hosts, so mpm-opencode and
-mpm-claude-code are the canonical adapter directories. The adapter
-RETIREMENT of Pi/Hermes/OpenClaw is not the same as the NAMESPACE
+OpenCode, Claude Code and Hermes are the supported hosts, so mpm-opencode,
+mpm-claude-code and mpm-hermes are the canonical adapter directories. The adapter
+RETIREMENT of Pi/OpenClaw is not the same as the NAMESPACE
 migration: the obsolete-name invariant below still holds, and the
 historical allowlist still names the retired adapters' own documents
 where they survive.
@@ -52,17 +52,17 @@ AGENT_INSTALLATION = Path(__file__).resolve().parent.parent
 REPO_ROOT = AGENT_INSTALLATION.parent
 
 # Canonical adapter directory names (the post-2026-09-17 convention).
-# OpenCode and Claude Code are the supported hosts.
+# OpenCode, Claude Code and Hermes are the supported hosts.
 CANONICAL_ADAPTERS = {
     "mpm-opencode",
     "mpm-claude-code",
+    "mpm-hermes",
 }
 
 # Adapter directories retired on 2026-10-27 (Session A's adjudication on
 # PR #126). They are recorded here so the retirement is pinned rather
 # than merely implied by their absence.
 RETIRED_ADAPTERS = {
-    "mpm-hermes",
     "mpm-pi",
     "mpm-memory-openclaw",
     "mpm-auto-mode-persona-openclaw",
@@ -178,6 +178,12 @@ MIGRATION_AWARE_FILES = {
     # documentation must enumerate the old names. Excluding it would
     # be self-defeating (the test would ban itself).
     "agent_installation/tests/test_naming_invariants.py",
+    # The Hermes adapter installer recognises the pre-2026-09-17
+    # `hermes-mpm` anchor so an existing Hermes block is migrated in
+    # place rather than duplicated. The legacy name is a migration
+    # input, not an active identifier.
+    "agent_installation/mpm-hermes/scripts/install_hermes_instructions.py",
+    "agent_installation/mpm-hermes/tests/test_hermes_adapter.py",
 }
 
 
@@ -304,7 +310,7 @@ class TestNamingInvariants(unittest.TestCase):
     def test_retired_adapter_directories_are_absent(self) -> None:
         """The adapters retired on 2026-10-27 must not come back.
 
-        Pi, Hermes and the two OpenClaw integrations are no longer
+        Pi and the two OpenClaw integrations are no longer
         supported hosts. Their directories are gone from the repository;
         this pins that, so a stray copy (or a re-added package) cannot
         quietly become a second source of truth for the shared registries.
