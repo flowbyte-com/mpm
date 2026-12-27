@@ -36,7 +36,7 @@ func printLogsHelp() int {
 Usage:
   mpm logs [--source <name|all>]... [--severity <debug|info|warn|error|critical>]
            [--since <rfc3339|epoch>] [--until <rfc3339|epoch>]
-           [--session <exact-id>] [--limit N] [--cursor <opaque>] [--json]
+           [--session <exact-id>] [--limit N] [--cursor <opaque>] [--json|-j]
   mpm logs --sources
   mpm logs --help
 
@@ -157,7 +157,9 @@ func handleLogs(args []string) int {
 	session := fs.String("session", "", "Exact session identifier filter")
 	limit := fs.Int("limit", 0, "Maximum entries (1..500; default 50)")
 	cursor := fs.String("cursor", "", "Opaque pagination cursor from next_cursor")
-	jsonOut := fs.Bool("json", false, "Emit machine-readable JSON")
+	var jsonOut bool
+	fs.BoolVar(&jsonOut, "json", false, "Emit machine-readable JSON")
+	fs.BoolVar(&jsonOut, "j", false, "Alias for --json")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -194,7 +196,7 @@ func handleLogs(args []string) int {
 		usererror.Error("logs: %v", err)
 		return 1
 	}
-	if *jsonOut {
+	if jsonOut {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetEscapeHTML(false)
 		if err := enc.Encode(resp); err != nil {

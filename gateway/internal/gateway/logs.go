@@ -188,6 +188,8 @@ func sanitizeGWLogEntry(e gwLogEntry) gwLogEntry {
 		return text
 	}
 	e.ID = clean(e.ID, 160)
+	e.Severity = clean(e.Severity, 16)
+	e.Scope = clean(e.Scope, 16)
 	e.Event = clean(e.Event, 128)
 	e.Message = clean(e.Message, 512)
 	e.SessionID = clean(e.SessionID, 128)
