@@ -41,7 +41,7 @@ func logsOptionsForTool(dm mpminternal.CoreDB, ac mpminternal.ActiveContext) log
 	}
 	opts := logs.Options{
 		Workspace:      logsWorkspaceForDB(dbPath),
-		OperatorLocal:  ac.FrameworkName != "mpm-gateway",
+		OperatorLocal:  false, // operator-only mirror/update metadata is local CLI only
 		AllowJournals:  false, // local CLI only; backend never shells to journalctl
 		GatewayScope:   ac.FrameworkName == "mpm-gateway",
 		FixedProjectID: logs.FixedOmegaProjectID,
