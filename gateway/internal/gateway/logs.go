@@ -575,6 +575,7 @@ func (s *Server) handleLogs(ctx context.Context, transport, reqID, op string, ca
 
 	// Defensive gateway scope filter over backend-projected entries.
 	kept := make([]gwLogEntry, 0, len(resp.Entries))
+	keptBySource := map[string]int{}
 	foreignDropped := map[string]bool{}
 	backendAllowed := map[string]bool{
 		"audit": true, "watchdog": true, "invocations": true, "activation": true, "coordination": true,
@@ -598,6 +599,7 @@ func (s *Server) handleLogs(ctx context.Context, transport, reqID, op string, ca
 			continue
 		}
 		kept = append(kept, e)
+		keptBySource[e.Source]++
 	}
 	resp.Entries = kept
 	for i := range resp.Sources {
@@ -611,8 +613,10 @@ func (s *Server) handleLogs(ctx context.Context, transport, reqID, op string, ca
 			if st.Reason == "" {
 				st.Reason = "foreign_scope_omitted"
 			}
-			if st.Status == "ok" && len(resp.Entries) == 0 {
+			if keptBySource[st.Name] == 0 {
 				st.Status = "denied"
+			} else {
+				st.Truncated = true
 			}
 		}
 	}
