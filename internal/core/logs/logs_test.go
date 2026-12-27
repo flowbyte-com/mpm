@@ -336,6 +336,10 @@ func TestGatewayScopePrivacyAndTimeoutTruthfulness(t *testing.T) {
 		(id,session_id,tool_name,action,invocation_id,actor_kind,framework_name,payload_hash,result_status,started_at,mpm_session_id,framework_session_id)
 		VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
 		"inv-act-sess", "some-other", "mpm_activation", "status", "i3", "agent", "mcp", "h", "success", ts+2, "", "native-fixed")
+	exec(`INSERT INTO tool_invocations
+		(id,session_id,tool_name,action,invocation_id,actor_kind,framework_name,payload_hash,result_status,started_at,mpm_session_id,framework_session_id)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+		"inv-act-sid", "native-fixed", "mpm_activation", "status", "i4", "agent", "mcp", "h", "success", ts+3, "", "")
 	db.Close()
 	coordDir := filepath.Join(ws, "coordination")
 	os.MkdirAll(coordDir, 0o700)
@@ -364,7 +368,7 @@ func TestGatewayScopePrivacyAndTimeoutTruthfulness(t *testing.T) {
 		t.Fatal(err)
 	}
 	j, _ := json.Marshal(resp)
-	for _, forbidden := range []string{"FOREIGN_SUMMARY", "cpj-9999999999999999", "native-foreign", "inv-foreign", "req-0000000000000002"} {
+	for _, forbidden := range []string{"FOREIGN_SUMMARY", "cpj-9999999999999999", "native-foreign", "inv-foreign", "req-0000000000000002", "some-other"} {
 		if strings.Contains(string(j), forbidden) {
 			t.Errorf("gateway response leaked foreign/denied content %q: %s", forbidden, j)
 		}

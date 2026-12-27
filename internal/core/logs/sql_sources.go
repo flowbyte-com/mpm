@@ -129,12 +129,53 @@ func auditSeverity(level string) string {
 	}
 }
 
+func gatewayAllowedSessions(ctx context.Context, st *queryState) (map[string]bool, error) {
+	allowed := map[string]bool{}
+	if st.opts.GatewaySessionID != "" {
+		allowed[st.opts.GatewaySessionID] = true
+	}
+	if st.opts.DB == nil {
+		return allowed, nil
+	}
+	rows, err := st.opts.DB.QueryContext(ctx, `
+		SELECT DISTINCT a.native_session_id
+		FROM activation_attempts a
+		JOIN activation_requests r ON r.id = a.request_id
+		WHERE r.project_id = ? AND a.native_session_id IS NOT NULL AND a.native_session_id <> ''`,
+		st.opts.FixedProjectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			return nil, err
+		}
+		if len(allowed) < 10000 {
+			allowed[s] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return allowed, nil
+}
+
 func fetchInvocations(ctx context.Context, st *queryState) fetchResult {
 	if st.minRank > severityRank(SeverityError) {
 		return okOrEmpty(SourceInvocations, nil, false)
 	}
 	if res, ok := dbUnavailable(st, SourceInvocations); ok {
 		return res
+	}
+	var allowedSessions map[string]bool
+	if st.opts.GatewayScope {
+		var err error
+		allowedSessions, err = gatewayAllowedSessions(ctx, st)
+		if err != nil {
+			return unavailable(SourceInvocations, "query_failed")
+		}
 	}
 	args := []interface{}{st.since, st.until}
 	q := `SELECT id, COALESCE(session_id,''), COALESCE(tool_name,''), COALESCE(action,''),
@@ -232,6 +273,25 @@ func fetchInvocations(ctx context.Context, st *queryState) fetchResult {
 		}
 		if st.req.Session != "" && (sessionID == st.req.Session || mpmSession == st.req.Session || fwSession == st.req.Session) {
 			session = st.req.Session
+		}
+		if st.opts.GatewayScope {
+			// Never surface an out-of-scope session id merely because a row
+			// matched the allowed scope through a different identity column.
+			projected := ""
+			for _, cand := range []string{sessionID, mpmSession, fwSession} {
+				if cand != "" && allowedSessions[cand] {
+					projected = cand
+					break
+				}
+			}
+			if st.req.Session != "" && allowedSessions[st.req.Session] &&
+				(sessionID == st.req.Session || mpmSession == st.req.Session || fwSession == st.req.Session) {
+				projected = st.req.Session
+			}
+			if projected == "" {
+				continue
+			}
+			session = projected
 		}
 		refs := map[string]string{}
 		if invID != "" {
