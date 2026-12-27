@@ -125,9 +125,15 @@ func readLinesNewest(f jsonlFile) ([]string, bool, error) {
 		if _, err := fh.Seek(start, io.SeekStart); err != nil {
 			return nil, false, err
 		}
-		data, err = io.ReadAll(fh)
+		data, err = io.ReadAll(io.LimitReader(fh, maxJSONLReadBytes+1))
 		if err != nil {
 			return nil, false, err
+		}
+		if len(data) > maxJSONLReadBytes {
+			// The file grew past the read window during this read; keep the
+			// newest bounded tail and drop the partial leading line.
+			data = data[len(data)-maxJSONLReadBytes:]
+			clipped = true
 		}
 		if clipped {
 			// Drop a partial leading line after seeking into the file.

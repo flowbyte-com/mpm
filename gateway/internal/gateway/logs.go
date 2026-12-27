@@ -348,9 +348,13 @@ func readGatewayAuditSource(path string, f gwLogsFilters, limit int) ([]gwLogEnt
 	if _, err := fh.Seek(start, io.SeekStart); err != nil {
 		return nil, 0, false, "read_failed"
 	}
-	raw, err := io.ReadAll(fh)
+	raw, err := io.ReadAll(io.LimitReader(fh, maxGatewayAuditRead+1))
 	if err != nil {
 		return nil, 0, false, "read_failed"
+	}
+	if len(raw) > maxGatewayAuditRead {
+		raw = raw[len(raw)-maxGatewayAuditRead:]
+		clipped = true
 	}
 	if clipped {
 		if i := bytes.IndexByte(raw, '\n'); i >= 0 {

@@ -564,3 +564,32 @@ func TestCoordinationRollingReaderCapsNewestThousand(t *testing.T) {
 		t.Fatal("reader exposed the trimmed 1001st coordination record")
 	}
 }
+
+func TestCoordinationOversizeFileFailsClosedWithoutRead(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "coordination")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "history.json")
+	if err := os.WriteFile(path, []byte(`[]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(maxCoordinationFileBytes + 1); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := Query(context.Background(), Options{CoordinationPath: path, OperatorLocal: true}, Request{Sources: []string{"coordination"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Sources) != 1 || resp.Sources[0].Status != StatusUnavailable || resp.Sources[0].Reason != "file_too_large" {
+		t.Fatalf("oversize coordination status = %+v", resp.Sources)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -55,11 +56,27 @@ func fetchCoordination(ctx context.Context, st *queryState) fetchResult {
 		}
 		return unavailable(SourceCoordination, "unsafe_or_insecure_path")
 	}
-	raw, err := os.ReadFile(path)
+	if st, err := os.Lstat(path); err != nil {
+		if os.IsNotExist(err) {
+			return okOrEmpty(SourceCoordination, nil, false)
+		}
+		return unavailable(SourceCoordination, "read_failed")
+	} else if st.Size() > maxCoordinationFileBytes {
+		return unavailable(SourceCoordination, "file_too_large")
+	}
+	f, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return okOrEmpty(SourceCoordination, nil, false)
 		}
+		return unavailable(SourceCoordination, "read_failed")
+	}
+	raw, rerr := io.ReadAll(io.LimitReader(f, maxCoordinationFileBytes+1))
+	cerr := f.Close()
+	if rerr != nil {
+		return unavailable(SourceCoordination, "read_failed")
+	}
+	if cerr != nil {
 		return unavailable(SourceCoordination, "read_failed")
 	}
 	if len(raw) > maxCoordinationFileBytes {
