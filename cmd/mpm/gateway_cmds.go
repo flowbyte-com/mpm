@@ -85,9 +85,9 @@ func gatewayCommand(exe string, args []string) int {
 		usererror.Error("gateway: %v", err)
 		return 2
 	}
-	if verb == "remote-bash" && gatewayIsRootProvision(args[1:]) {
+	if verb == "remote-bash" && gatewayIsPrivilegedRemoteBash(args[1:]) {
 		if err := validateRootProvisioningEntrypoint(exe, gatewayEffectiveUID(), 0); err != nil {
-			usererror.Error("gateway: root helper provisioning requires a root-owned non-writable release/staging entrypoint: %v; stage the verified release root-owned and invoke its staged mpm entrypoint under sudo", err)
+			usererror.Error("gateway: privileged remote-bash commands require a root-owned non-writable release/staging entrypoint: %v; stage the verified release root-owned and invoke its staged mpm entrypoint under sudo", err)
 			return 1
 		}
 	}
@@ -99,7 +99,7 @@ func gatewayCommand(exe string, args []string) int {
 	return runSibling(path, append([]string{verb}, args[1:]...))
 }
 
-func gatewayIsRootProvision(args []string) bool {
+func gatewayIsPrivilegedRemoteBash(args []string) bool {
 	if len(args) == 0 {
 		return false
 	}
@@ -107,7 +107,12 @@ func gatewayIsRootProvision(args []string) bool {
 	if err != nil || len(positionals) == 0 {
 		return false
 	}
-	return positionals[0] == "provision" || positionals[0] == "refresh"
+	switch positionals[0] {
+	case "on", "off", "mode", "status", "history", "provision", "refresh":
+		return true
+	default:
+		return false
+	}
 }
 
 func gatewayEntryOwnerUID(info os.FileInfo) (int, bool) {
@@ -264,8 +269,8 @@ func parseGatewayFlagsWithPositionals(args []string) (map[string]string, []strin
 }
 
 // parseGatewayFlagsForVerb keeps the strict no-positional contract for every
-// gateway verb except remote-bash, which accepts exactly one local control
-// subverb (on|off|status|history|help).
+// gateway verb except remote-bash, which accepts one local control subverb
+// (on|off|mode sandbox|home|status|history|provision|refresh|help).
 func parseGatewayFlagsForVerb(verb string, args []string) (map[string]string, error) {
 	if verb != "remote-bash" {
 		return parseGatewayFlags(args)
@@ -274,14 +279,24 @@ func parseGatewayFlagsForVerb(verb string, args []string) (map[string]string, er
 	if err != nil {
 		return nil, err
 	}
-	if len(positionals) > 1 {
-		return nil, fmt.Errorf("unexpected positional argument %q", positionals[1])
+	if len(positionals) > 2 {
+		return nil, fmt.Errorf("unexpected positional argument %q", positionals[2])
 	}
 	if len(positionals) == 1 {
 		switch positionals[0] {
 		case "on", "off", "status", "history", "provision", "refresh", "help", "-h", "--help":
+		case "mode":
+			return nil, fmt.Errorf("remote-bash mode requires sandbox or home")
 		default:
 			return nil, fmt.Errorf("unknown remote-bash subcommand %q", positionals[0])
+		}
+	}
+	if len(positionals) == 2 {
+		if positionals[0] != "mode" {
+			return nil, fmt.Errorf("unexpected positional argument %q", positionals[1])
+		}
+		if positionals[1] != "sandbox" && positionals[1] != "home" {
+			return nil, fmt.Errorf("remote-bash mode must be sandbox or home (got %q)", positionals[1])
 		}
 	}
 	return values, nil

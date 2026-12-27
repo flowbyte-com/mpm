@@ -110,12 +110,13 @@ Commands (all use the per-user default config unless --config PATH is given):
   start|stop|restart        manage the operator-installed user service
   status                    sanitised service/health view [--json]
   logs                      bounded, redacted journal tail [--limit N]
-  remote-bash on|off|status|history|provision|refresh
+  remote-bash on|off|mode|status|history|provision|refresh
                             local root-operator-only control for restricted
                             remote Bash (separate from local mpm bash);
-                            default off; volatile state under
-                            worker_helper/state and durable redacted history
-                            under history_dir (default /var/lib/mpm-remote-bash-helper).
+                            default off and sandbox mode; volatile state and
+                            mode under worker_helper/state and durable redacted
+                            history under history_dir (default
+                            /var/lib/mpm-remote-bash-helper).
                             provision|refresh explicitly (as root/sudo, never
                             auto-elevated) installs/refreshes the verified
                             release helper binary, preserves existing root
@@ -889,6 +890,58 @@ func envPositiveID(name string) int {
 	return n
 }
 
+func validatePrivilegedEntrypoint() error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	real, err := filepath.EvalSymlinks(exe)
+	if err != nil {
+		return fmt.Errorf("resolve entrypoint %s: %w", exe, err)
+	}
+	info, err := os.Lstat(real)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return fmt.Errorf("entrypoint %s is not a regular non-symlink file", real)
+	}
+	ownerAt := func(fi os.FileInfo) (int, bool) {
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		if !ok {
+			return 0, false
+		}
+		return int(st.Uid), true
+	}
+	uid, ok := ownerAt(info)
+	if !ok || uid != 0 {
+		return fmt.Errorf("entrypoint %s is owned by uid %d, not root", real, uid)
+	}
+	if perm := info.Mode().Perm(); perm&0o022 != 0 {
+		return fmt.Errorf("entrypoint %s has unsafe writable mode %04o", real, perm)
+	}
+	for p := filepath.Dir(real); ; p = filepath.Dir(p) {
+		di, err := os.Lstat(p)
+		if err != nil {
+			return fmt.Errorf("entrypoint parent %s unavailable: %w", p, err)
+		}
+		if di.Mode()&os.ModeSymlink != 0 || !di.IsDir() {
+			return fmt.Errorf("entrypoint parent %s must be a real non-symlink directory", p)
+		}
+		duid, ok := ownerAt(di)
+		if !ok || duid != 0 {
+			return fmt.Errorf("entrypoint parent %s is owned by uid %d, not root", p, duid)
+		}
+		if perm := di.Mode().Perm(); perm&0o022 != 0 && di.Mode()&os.ModeSticky == 0 {
+			return fmt.Errorf("entrypoint parent %s has unsafe writable mode %04o", p, perm)
+		}
+		if p == "/" || p == "." {
+			break
+		}
+	}
+	return nil
+}
+
 func cmdRemoteBash(args []string) int {
 	cfgPath := defaultConfig
 	jsonOut := false
@@ -896,20 +949,32 @@ func cmdRemoteBash(args []string) int {
 	allowedUID := 0
 	allowedGID := 0
 	verb := ""
-	usage := `Usage: sudo mpm-gateway remote-bash [--config PATH] <on|off|status|history|provision|refresh> [--json|-j] [--limit N] [--allowed-uid UID --allowed-gid GID]
+	modeArg := ""
+	usage := `Usage: sudo mpm-gateway remote-bash [--config PATH] <on|off|mode sandbox|home|status|history|provision|refresh> [--json|-j] [--limit N] [--allowed-uid UID --allowed-gid GID]
 
-Local root-operator-only control for restricted remote Bash. Default is off.
-In helper-managed mode volatile authorization state lives root-owned under
-<worker_helper>/state (0700/0600, e.g. under /run, default off after reboot
-or missing/invalid state) and durable redacted history lives root-owned under
-history_dir (0700/0600, default /var/lib/mpm-remote-bash-helper, newest 1000
-attempts across restarts and reboots). The privileged helper independently
-enforces enablement, protected pre-execution audit and trusted paths for every
-request. Remote callers and socket peers cannot enable/disable, change policy,
+Local root-operator-only control for restricted remote Bash. Default is off
+and mode sandbox. In helper-managed mode volatile authorization state lives
+root-owned under <worker_helper>/state (0700/0600, e.g. under /run, default
+off and sandbox after reboot or missing/invalid state) and durable redacted
+history lives root-owned under history_dir (0700/0600, default
+/var/lib/mpm-remote-bash-helper, newest 1000 attempts across restarts and
+reboots). The privileged helper independently enforces enablement, mode,
+protected pre-execution audit and trusted paths for every request. Remote
+callers and socket peers cannot enable/disable/change mode, change policy,
 permissions, limits or identity, and only root can read the history. The
 policy (dedicated identity, approved workspaces and limits) is operator-owned
-gateway configuration; this command only controls the local enablement state
-and reads the private redacted history.
+gateway configuration; this command only controls the local enablement/mode
+state and reads the private redacted history.
+
+mode sandbox|home selects the execution mode independent of on|off: sandbox
+is the restricted dedicated-identity default; home runs under the validated
+operator UID/GID with the operator home directory mounted read-write plus the
+approved workspace, retaining no-network/no-privileged-IPC/no-elevation
+isolation. WARNING: home mode grants the remote command read/write access to
+all operator-user readable/writable home files, including configuration,
+credentials, keys, shell history, gateway config, the MPM repository/database
+and audit logs. Privileged remote-bash commands must be invoked from a
+root-owned staged executable under sudo (never a user-writable release).
 
 provision|refresh explicitly installs/refreshes the root-owned helper binary
 from the verified running release, preserves an existing root policy copy
@@ -984,20 +1049,36 @@ The gateway service identity defaults to SUDO_UID/SUDO_GID for --allowed-uid/
 			fmt.Fprintf(os.Stderr, "remote-bash: unknown option %q\n", a)
 			return 2
 		default:
-			if verb != "" {
+			if verb == "" {
+				verb = a
+			} else if verb == "mode" && modeArg == "" && (a == "sandbox" || a == "home") {
+				modeArg = a
+			} else if verb == "mode" && modeArg == "" {
+				fmt.Fprintf(os.Stderr, "remote-bash: mode must be sandbox or home (got %q)\n", a)
+				return 2
+			} else {
 				fmt.Fprintf(os.Stderr, "remote-bash: unexpected argument %q\n", a)
 				return 2
 			}
-			verb = a
 		}
 	}
 	if verb == "" {
 		fmt.Fprintln(os.Stderr, usage)
 		return 2
 	}
-	if verb != "on" && verb != "off" && verb != "status" && verb != "history" && verb != "provision" && verb != "refresh" {
-		fmt.Fprintf(os.Stderr, "remote-bash: unknown verb %q (available: on, off, status, history, provision, refresh)\n", verb)
+	if verb != "on" && verb != "off" && verb != "mode" && verb != "status" && verb != "history" && verb != "provision" && verb != "refresh" {
+		fmt.Fprintf(os.Stderr, "remote-bash: unknown verb %q (available: on, off, mode, status, history, provision, refresh)\n", verb)
 		return 2
+	}
+	if verb == "mode" && modeArg == "" {
+		fmt.Fprintln(os.Stderr, "remote-bash: mode requires sandbox or home")
+		return 2
+	}
+	if os.Geteuid() == 0 {
+		if err := validatePrivilegedEntrypoint(); err != nil {
+			fmt.Fprintf(os.Stderr, "remote-bash: privileged commands require a root-owned non-writable staged executable: %v; stage the verified release root-owned and invoke its staged entrypoint under sudo\n", err)
+			return 1
+		}
 	}
 	if verb == "provision" || verb == "refresh" {
 		cfgPath = resolveProvisionConfigPath(cfgPath)
@@ -1069,9 +1150,21 @@ The gateway service identity defaults to SUDO_UID/SUDO_GID for --allowed-uid/
 				"default_enabled": false, "local_operator_control_only": true,
 				"remote_surface": true, "updated_at": st.UpdatedAt,
 				"updated_at_rfc3339":       st.UpdatedAtRFC3339,
+				"mode":                     status.Mode,
+				"mode_valid":               status.ModeValid,
+				"mode_updated_at":          status.ModeUpdatedAt,
+				"mode_updated_at_rfc3339":  status.ModeUpdatedAtRFC3339,
+				"effective":                status.Effective,
+				"mode_blockers":            status.ModeBlockers,
 				"prerequisites_valid":      status.PrerequisitesValid,
 				"prerequisite_blockers":    status.PrerequisiteBlockers,
 				"isolation_probe_verified": status.IsolationProbeVerified,
+			}
+			if status.HomeTarget != nil {
+				doc["home_target"] = status.HomeTarget
+			}
+			if status.HomeExposureWarning != "" {
+				doc["home_exposure_warning"] = status.HomeExposureWarning
 			}
 			enc := json.NewEncoder(os.Stdout)
 			enc.SetIndent("", "  ")
@@ -1093,6 +1186,52 @@ The gateway service identity defaults to SUDO_UID/SUDO_GID for --allowed-uid/
 			}
 		}
 		return 0
+	case "mode":
+		ms, err := mgr.SetMode(modeArg)
+		if err != nil {
+			if jsonOut {
+				_ = json.NewEncoder(os.Stdout).Encode(map[string]interface{}{"success": false, "command": "mode", "mode": modeArg, "error": err.Error()})
+			} else {
+				fmt.Fprintf(os.Stderr, "remote-bash mode: %v\n", err)
+			}
+			return 1
+		}
+		status, _ := mgr.Status()
+		if jsonOut {
+			doc := map[string]interface{}{
+				"success": true, "command": "mode", "mode": ms.Mode, "mode_valid": true,
+				"updated_at": ms.UpdatedAt, "updated_at_rfc3339": ms.UpdatedAtRFC3339,
+				"enabled": status.Enabled, "effective": status.Effective,
+				"prerequisites_valid":      status.PrerequisitesValid,
+				"prerequisite_blockers":    status.PrerequisiteBlockers,
+				"mode_blockers":            status.ModeBlockers,
+				"isolation_probe_verified": status.IsolationProbeVerified,
+			}
+			if status.HomeTarget != nil {
+				doc["home_target"] = status.HomeTarget
+			}
+			if status.HomeExposureWarning != "" {
+				doc["home_exposure_warning"] = status.HomeExposureWarning
+			}
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			if err := enc.Encode(doc); err != nil {
+				fmt.Fprintf(os.Stderr, "remote-bash mode: json encode failed: %v\n", err)
+				return 1
+			}
+			return 0
+		}
+		fmt.Printf("remote bash mode set to %s (local operator-only; effective %s).\n", ms.Mode, status.Effective)
+		if ms.Mode == remotebash.ModeHome {
+			fmt.Println("WARNING: " + remotebash.HomeExposureWarning)
+		}
+		if len(status.PrerequisiteBlockers) > 0 {
+			fmt.Println("prerequisites incomplete (execution will fail closed):")
+			for _, b := range status.PrerequisiteBlockers {
+				fmt.Printf("  - %s\n", b)
+			}
+		}
+		return 0
 	case "status":
 		helperLifecycle := managed.InspectRemoteBashHelper(cfg)
 		st, err := mgr.Status()
@@ -1100,13 +1239,28 @@ The gateway service identity defaults to SUDO_UID/SUDO_GID for --allowed-uid/
 			if jsonOut {
 				doc := map[string]interface{}{
 					"success": false, "command": "status",
-					"state_valid": st.StateValid, "enabled": st.Enabled, "error": err.Error(),
+					"state_valid": st.StateValid, "enabled": st.Enabled,
+					"mode": st.Mode, "mode_valid": st.ModeValid, "effective": st.Effective,
+					"mode_blockers":         st.ModeBlockers,
+					"prerequisite_blockers": st.PrerequisiteBlockers,
+					"error":                 err.Error(),
+				}
+				if st.ModeUpdatedAtRFC3339 != "" {
+					doc["mode_updated_at"] = st.ModeUpdatedAt
+					doc["mode_updated_at_rfc3339"] = st.ModeUpdatedAtRFC3339
+				}
+				if st.HomeTarget != nil {
+					doc["home_target"] = st.HomeTarget
+				}
+				if st.HomeExposureWarning != "" {
+					doc["home_exposure_warning"] = st.HomeExposureWarning
 				}
 				enc := json.NewEncoder(os.Stdout)
 				enc.SetIndent("", "  ")
 				_ = enc.Encode(doc)
+			} else {
+				fmt.Fprintf(os.Stderr, "remote-bash status: %v\n", err)
 			}
-			fmt.Fprintf(os.Stderr, "remote-bash status: %v\n", err)
 			return 1
 		}
 		if jsonOut {
@@ -1132,7 +1286,17 @@ The gateway service identity defaults to SUDO_UID/SUDO_GID for --allowed-uid/
 				"max_command_bytes":        st.MaxCommandBytes,
 				"history_protection":       st.HistoryProtection,
 				"isolation_policy":         st.IsolationPolicy,
+				"mode":                     st.Mode,
+				"mode_valid":               st.ModeValid,
+				"mode_updated_at":          st.ModeUpdatedAt,
+				"mode_updated_at_rfc3339":  st.ModeUpdatedAtRFC3339,
+				"effective":                st.Effective,
+				"mode_blockers":            st.ModeBlockers,
+				"home_exposure_warning":    st.HomeExposureWarning,
 				"helper_lifecycle":         helperLifecycle,
+			}
+			if st.HomeTarget != nil {
+				doc["home_target"] = st.HomeTarget
 			}
 			enc := json.NewEncoder(os.Stdout)
 			enc.SetIndent("", "  ")
@@ -1148,6 +1312,16 @@ The gateway service identity defaults to SUDO_UID/SUDO_GID for --allowed-uid/
 		}
 		fmt.Println("MPM · Remote Bash")
 		fmt.Printf("  state        %s\n", stateLine)
+		fmt.Printf("  mode         %s (valid=%v effective=%s updated=%s)\n", st.Mode, st.ModeValid, st.Effective, st.ModeUpdatedAtRFC3339)
+		if st.HomeTarget != nil {
+			fmt.Printf("  home target  %s(%d:%d) path=%s valid=%v\n", st.HomeTarget.Name, st.HomeTarget.UID, st.HomeTarget.GID, st.HomeTarget.Path, st.HomeTarget.Valid)
+		}
+		if st.HomeExposureWarning != "" {
+			fmt.Printf("  WARNING      %s\n", st.HomeExposureWarning)
+		}
+		for _, b := range st.ModeBlockers {
+			fmt.Printf("  mode blocker %s\n", b)
+		}
 		fmt.Printf("  policy       configured=%v workspaces=%v identity=%s(%d:%d) helper=%s history_dir=%s\n",
 			st.Configured, st.ApprovedWorkspaces, st.IdentityName, st.IdentityUID, st.IdentityGID, st.WorkerHelper, st.HistoryDir)
 		fmt.Printf("  prerequisites valid=%v isolation_probe_verified=%v\n", st.PrerequisitesValid, st.IsolationProbeVerified)

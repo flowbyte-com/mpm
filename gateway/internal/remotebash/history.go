@@ -84,7 +84,7 @@ func (m *Manager) recordAttempt(a Attempt) error {
 // beginAttempt persists a running placeholder before any child process is
 // started. Returned errors mean the audit record could not be written, which
 // callers must treat as a fail-closed refusal to execute.
-func (m *Manager) beginAttempt(workspace, command string, redacted, truncated bool, started time.Time) (Attempt, error) {
+func (m *Manager) beginAttempt(mode, workspace, command string, redacted, truncated bool, started time.Time) (Attempt, error) {
 	a := Attempt{
 		ID:               fmt.Sprintf("rbash-%d-%s", started.UnixNano(), randomHex(8)),
 		StartedAt:        started.Unix(),
@@ -95,6 +95,7 @@ func (m *Manager) beginAttempt(workspace, command string, redacted, truncated bo
 		Command:          command,
 		CommandRedacted:  redacted,
 		CommandTruncated: truncated,
+		Mode:             mode,
 	}
 	err := m.withHistoryLock(func() error {
 		entries, err := m.readHistory()
@@ -139,7 +140,7 @@ func (m *Manager) finishAttempt(id, outcome string, exitCode *int, reason string
 }
 
 // recordRefusal persists one complete refused attempt without executing.
-func (m *Manager) recordRefusal(workspace, sanitized string, redacted, truncated bool, reason string) error {
+func (m *Manager) recordRefusal(mode, workspace, sanitized string, redacted, truncated bool, reason string) error {
 	now := m.now()
 	return m.recordAttempt(Attempt{
 		ID:                 fmt.Sprintf("rbash-%d-%s", now.UnixNano(), randomHex(8)),
@@ -153,6 +154,7 @@ func (m *Manager) recordRefusal(workspace, sanitized string, redacted, truncated
 		Command:            sanitized,
 		CommandRedacted:    redacted,
 		CommandTruncated:   truncated,
+		Mode:               mode,
 	})
 }
 

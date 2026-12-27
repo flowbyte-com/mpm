@@ -12,8 +12,11 @@
 package remotebash
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -34,6 +37,7 @@ const (
 	MaxHistoryEntries   = 1000
 	DefaultHistoryLimit = 50
 	StateVersion        = 1
+	ModeVersion         = 1
 	DefaultDisablePoll  = 100 * time.Millisecond
 	DefaultKillGrace    = 500 * time.Millisecond
 	DefaultProbeTimeout = 10 * time.Second
@@ -49,25 +53,32 @@ const (
 	OutcomeCancelled = "cancelled"
 	OutcomeRefused   = "refused"
 
-	ReasonDisabled           = "disabled"
-	ReasonStateInvalid       = "state_invalid"
-	ReasonConfigInvalid      = "config_invalid"
-	ReasonUnconfigured       = "remote_bash_unconfigured"
-	ReasonWorkspace          = "workspace_not_approved"
-	ReasonIdentity           = "identity_unavailable"
-	ReasonIsolation          = "isolation_unavailable"
-	ReasonAuditAvailable     = "audit_unavailable"
-	ReasonAuditWrite         = "audit_write_failed"
-	ReasonEmptyCommand       = "empty_command"
-	ReasonCommandTooLong     = "command_too_long"
-	ReasonInvalidWorkspace   = "invalid_workspace"
-	ReasonStartFailed        = "start_failed"
-	ReasonShellUnavailable   = "shell_unavailable"
-	ReasonLocalAuthority     = "local_authority_required"
-	ReasonTimeoutExpired     = "timeout"
-	ReasonCancelRequested    = "cancelled"
-	ReasonDisabledRun        = "disabled"
-	ReasonHistoryUnavailable = "history_unavailable"
+	ReasonDisabled              = "disabled"
+	ReasonStateInvalid          = "state_invalid"
+	ReasonConfigInvalid         = "config_invalid"
+	ReasonUnconfigured          = "remote_bash_unconfigured"
+	ReasonWorkspace             = "workspace_not_approved"
+	ReasonIdentity              = "identity_unavailable"
+	ReasonIsolation             = "isolation_unavailable"
+	ReasonAuditAvailable        = "audit_unavailable"
+	ReasonAuditWrite            = "audit_write_failed"
+	ReasonEmptyCommand          = "empty_command"
+	ReasonCommandTooLong        = "command_too_long"
+	ReasonInvalidWorkspace      = "invalid_workspace"
+	ReasonStartFailed           = "start_failed"
+	ReasonShellUnavailable      = "shell_unavailable"
+	ReasonLocalAuthority        = "local_authority_required"
+	ReasonTimeoutExpired        = "timeout"
+	ReasonCancelRequested       = "cancelled"
+	ReasonDisabledRun           = "disabled"
+	ReasonHistoryUnavailable    = "history_unavailable"
+	ReasonModeChanged           = "mode_changed"
+	ReasonHomeAccessUnavailable = "home_access_unavailable"
+
+	ModeSandbox = "sandbox"
+	ModeHome    = "home"
+
+	HomeExposureWarning = "home mode grants the remote command read/write access to all operator-user readable/writable home files, including configuration, credentials, keys, shell history, gateway config, the MPM repository/database and audit logs"
 )
 
 // State is the local operator enablement state. Missing state means disabled.
@@ -76,6 +87,26 @@ type State struct {
 	Enabled          bool   `json:"enabled"`
 	UpdatedAt        int64  `json:"updated_at,omitempty"`
 	UpdatedAtRFC3339 string `json:"updated_at_rfc3339,omitempty"`
+}
+
+// ModeState is the local operator execution mode. Missing mode state means
+// sandbox, the restricted default.
+type ModeState struct {
+	Version          int    `json:"version"`
+	Mode             string `json:"mode"`
+	UpdatedAt        int64  `json:"updated_at,omitempty"`
+	UpdatedAtRFC3339 string `json:"updated_at_rfc3339,omitempty"`
+}
+
+// HomeTarget is the validated operator home identity/path used only in home
+// mode. It is derived from the root helper's allowed uid/gid and /etc/passwd.
+type HomeTarget struct {
+	Name  string `json:"name,omitempty"`
+	UID   int    `json:"uid,omitempty"`
+	GID   int    `json:"gid,omitempty"`
+	Path  string `json:"path,omitempty"`
+	Valid bool   `json:"valid"`
+	Error string `json:"error,omitempty"`
 }
 
 // Attempt is one bounded private history record. It deliberately carries no
@@ -97,35 +128,44 @@ type Attempt struct {
 	OutputBytes         int64  `json:"output_bytes,omitempty"`
 	OutputTruncated     bool   `json:"output_truncated,omitempty"`
 	ProcessGroupCleaned bool   `json:"process_group_cleaned,omitempty"`
+	Mode                string `json:"mode,omitempty"`
 }
 
 // Status is the read-only projection returned by the local operator CLI.
 type Status struct {
-	Enabled                  bool     `json:"enabled"`
-	DefaultEnabled           bool     `json:"default_enabled"`
-	LocalOperatorControlOnly bool     `json:"local_operator_control_only"`
-	RemoteSurface            bool     `json:"remote_surface"`
-	StateValid               bool     `json:"state_valid"`
-	Configured               bool     `json:"configured"`
-	ApprovedWorkspaces       []string `json:"approved_workspaces"`
-	IdentityName             string   `json:"identity_name,omitempty"`
-	IdentityUID              int      `json:"identity_uid,omitempty"`
-	IdentityGID              int      `json:"identity_gid,omitempty"`
-	WorkerHelper             string   `json:"worker_helper,omitempty"`
-	HistoryDir               string   `json:"history_dir,omitempty"`
-	PrerequisitesValid       bool     `json:"prerequisites_valid"`
-	PrerequisiteBlockers     []string `json:"prerequisite_blockers"`
-	IsolationProbeVerified   bool     `json:"isolation_probe_verified"`
-	HistoryCount             int      `json:"history_count"`
-	HistoryLimit             int      `json:"history_limit"`
-	HistoryRedactedCount     int      `json:"history_redacted_count"`
-	DefaultTimeoutSeconds    int64    `json:"default_timeout_seconds"`
-	MaxTimeoutSeconds        int64    `json:"max_timeout_seconds"`
-	DefaultMaxOutputBytes    int      `json:"default_max_output_bytes"`
-	MaxOutputBytesLimit      int      `json:"max_output_bytes_limit"`
-	MaxCommandBytes          int      `json:"max_command_bytes"`
-	HistoryProtection        string   `json:"history_protection"`
-	IsolationPolicy          string   `json:"isolation_policy"`
+	Enabled                  bool        `json:"enabled"`
+	DefaultEnabled           bool        `json:"default_enabled"`
+	LocalOperatorControlOnly bool        `json:"local_operator_control_only"`
+	RemoteSurface            bool        `json:"remote_surface"`
+	StateValid               bool        `json:"state_valid"`
+	Configured               bool        `json:"configured"`
+	ApprovedWorkspaces       []string    `json:"approved_workspaces"`
+	IdentityName             string      `json:"identity_name,omitempty"`
+	IdentityUID              int         `json:"identity_uid,omitempty"`
+	IdentityGID              int         `json:"identity_gid,omitempty"`
+	WorkerHelper             string      `json:"worker_helper,omitempty"`
+	HistoryDir               string      `json:"history_dir,omitempty"`
+	PrerequisitesValid       bool        `json:"prerequisites_valid"`
+	PrerequisiteBlockers     []string    `json:"prerequisite_blockers"`
+	IsolationProbeVerified   bool        `json:"isolation_probe_verified"`
+	HistoryCount             int         `json:"history_count"`
+	HistoryLimit             int         `json:"history_limit"`
+	HistoryRedactedCount     int         `json:"history_redacted_count"`
+	DefaultTimeoutSeconds    int64       `json:"default_timeout_seconds"`
+	MaxTimeoutSeconds        int64       `json:"max_timeout_seconds"`
+	DefaultMaxOutputBytes    int         `json:"default_max_output_bytes"`
+	MaxOutputBytesLimit      int         `json:"max_output_bytes_limit"`
+	MaxCommandBytes          int         `json:"max_command_bytes"`
+	HistoryProtection        string      `json:"history_protection"`
+	IsolationPolicy          string      `json:"isolation_policy"`
+	Mode                     string      `json:"mode"`
+	ModeValid                bool        `json:"mode_valid"`
+	ModeUpdatedAt            int64       `json:"mode_updated_at,omitempty"`
+	ModeUpdatedAtRFC3339     string      `json:"mode_updated_at_rfc3339,omitempty"`
+	Effective                string      `json:"effective"`
+	ModeBlockers             []string    `json:"mode_blockers"`
+	HomeTarget               *HomeTarget `json:"home_target,omitempty"`
+	HomeExposureWarning      string      `json:"home_exposure_warning,omitempty"`
 }
 
 // Manager owns remote-bash state, history and execution for one workspace.
@@ -276,6 +316,7 @@ func (m *Manager) requireHelperHistoryOperator() error {
 
 func (m *Manager) statePath() string       { return filepath.Join(m.stateDirPath(), "state.json") }
 func (m *Manager) stateLockPath() string   { return filepath.Join(m.stateDirPath(), ".lock") }
+func (m *Manager) modePath() string        { return filepath.Join(m.stateDirPath(), "mode.json") }
 func (m *Manager) historyPath() string     { return filepath.Join(m.historyDirPath(), "history.json") }
 func (m *Manager) historyLockPath() string { return filepath.Join(m.historyDirPath(), ".lock") }
 
@@ -340,6 +381,119 @@ func (m *Manager) State() (State, error) {
 	return st, nil
 }
 
+// Mode reads the remote-bash execution mode without creating any files or
+// directories. Missing mode state means sandbox (the restricted default);
+// malformed, unknown, insecure or version-mismatched state fails closed.
+func (m *Manager) Mode() (ModeState, error) {
+	if err := m.requireHelperOperator(); err != nil {
+		return ModeState{}, err
+	}
+	if err := verifyPrivatePath(m.modePath()); err != nil {
+		return ModeState{}, err
+	}
+	data, err := os.ReadFile(m.modePath())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return ModeState{Version: ModeVersion, Mode: ModeSandbox}, nil
+		}
+		return ModeState{}, fmt.Errorf("read remote bash mode state: %w", err)
+	}
+	var ms ModeState
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&ms); err != nil {
+		return ModeState{}, fmt.Errorf("invalid remote bash mode state: %w", err)
+	}
+	var trailing interface{}
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return ModeState{}, fmt.Errorf("invalid remote bash mode state: trailing data")
+	}
+	if ms.Version != ModeVersion {
+		return ModeState{}, fmt.Errorf("unsupported remote bash mode state version %d", ms.Version)
+	}
+	if ms.Mode != ModeSandbox && ms.Mode != ModeHome {
+		return ModeState{}, fmt.Errorf("invalid remote bash mode %q", ms.Mode)
+	}
+	return ms, nil
+}
+
+// PreflightHomeMode asks the privileged helper to validate the operator home
+// target that would be used in home mode without changing the mode.
+func (m *Manager) PreflightHomeMode() error {
+	if !m.helperManaged() || m.stateDir != "" {
+		return fmt.Errorf("%w: home mode requires the privileged remote-bash helper", ErrHomeAccessUnavailable)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), DefaultProbeTimeout)
+	defer cancel()
+	resp, err := callHelperRaw(ctx, m, helperRequest{
+		Version: helperProtocolVersion, Operation: "validate",
+	}, true)
+	if err != nil {
+		return fmt.Errorf("home mode preflight: %w", err)
+	}
+	if resp.ModeError != "" {
+		return fmt.Errorf("home mode preflight: remote bash mode state invalid: %s", resp.ModeError)
+	}
+	if resp.ErrorKind == "home" {
+		if resp.HomeError != "" {
+			return fmt.Errorf("%w: %s", ErrHomeAccessUnavailable, resp.HomeError)
+		}
+		return fmt.Errorf("%w: %s", ErrHomeAccessUnavailable, helperErrText(resp))
+	}
+	if resp.HomeValid {
+		return nil
+	}
+	if resp.HomeError != "" {
+		return fmt.Errorf("%w: %s", ErrHomeAccessUnavailable, resp.HomeError)
+	}
+	return fmt.Errorf("%w: helper did not validate the operator home target", ErrHomeAccessUnavailable)
+}
+
+// SetMode atomically sets the local operator execution mode. It requires local
+// operator authority and the trusted helper state directory. Setting home mode
+// first validates the root-derived operator home target and refuses on failure.
+func (m *Manager) SetMode(mode string) (ModeState, error) {
+	if mode != ModeSandbox && mode != ModeHome {
+		return ModeState{}, fmt.Errorf("remote bash mode must be %q or %q", ModeSandbox, ModeHome)
+	}
+	if err := CheckLocalAuthority(); err != nil {
+		return ModeState{}, err
+	}
+	if err := m.requireHelperOperator(); err != nil {
+		return ModeState{}, err
+	}
+	if strings.TrimSpace(m.root()) == "" && !m.helperManaged() {
+		return ModeState{}, fmt.Errorf("remote bash workspace root is unavailable")
+	}
+	if mode == ModeHome {
+		if err := m.PreflightHomeMode(); err != nil {
+			return ModeState{}, err
+		}
+	}
+	now := m.now()
+	ms := ModeState{
+		Version:          ModeVersion,
+		Mode:             mode,
+		UpdatedAt:        now.Unix(),
+		UpdatedAtRFC3339: now.UTC().Format(time.RFC3339),
+	}
+	err := m.withStateLock(func() error {
+		if err := verifyPrivatePath(m.modePath()); err != nil {
+			return err
+		}
+		data, err := json.Marshal(ms)
+		if err != nil {
+			return fmt.Errorf("encode remote bash mode state: %w", err)
+		}
+		data = append(data, '\n')
+		return atomicWritePrivate(m.modePath(), data)
+	})
+	if err != nil {
+		return ModeState{}, err
+	}
+	return ms, nil
+}
+
 // SetEnabled atomically sets the local operator enablement state under the
 // workspace private remote-bash directory. It requires local operator
 // authority and enforces private permissions.
@@ -384,6 +538,7 @@ func (m *Manager) Status() (Status, error) {
 		return Status{StateValid: false}, err
 	}
 	st, stateErr := m.State()
+	modeState, modeErr := m.Mode()
 	status := Status{
 		Enabled:                  st.Enabled && stateErr == nil,
 		DefaultEnabled:           false,
@@ -398,6 +553,17 @@ func (m *Manager) Status() (Status, error) {
 		MaxCommandBytes:          DefaultMaxCommand,
 		HistoryProtection:        "0600 file in 0700 root-owned directory; separate durable history directory; atomic replacement under flock",
 		IsolationPolicy:          "privileged host-identity helper, dedicated host uid/gid, nested bubblewrap, no network, minimal binds",
+		Mode:                     ModeSandbox,
+		ModeValid:                modeErr == nil,
+		Effective:                "disabled",
+		ModeBlockers:             []string{},
+	}
+	if modeErr == nil {
+		status.Mode = modeState.Mode
+		status.ModeUpdatedAt = modeState.UpdatedAt
+		status.ModeUpdatedAtRFC3339 = modeState.UpdatedAtRFC3339
+	} else {
+		status.Mode = ""
 	}
 	if m.Config != nil {
 		status.Configured = true
@@ -425,6 +591,26 @@ func (m *Manager) Status() (Status, error) {
 	status.PrerequisiteBlockers = report.Blockers
 	status.PrerequisitesValid = len(report.Blockers) == 0
 	status.IsolationProbeVerified = report.ProbeVerified
+	if report.ModeValid && report.Mode != "" {
+		status.Mode = report.Mode
+		status.ModeValid = true
+		if report.ModeUpdatedAt != 0 {
+			status.ModeUpdatedAt = report.ModeUpdatedAt
+			status.ModeUpdatedAtRFC3339 = report.ModeUpdatedAtRFC3339
+		}
+	}
+	if report.ModeBlockers != nil {
+		status.ModeBlockers = report.ModeBlockers
+	}
+	if report.HomeTarget != nil {
+		status.HomeTarget = report.HomeTarget
+	}
+	if st.Enabled && stateErr == nil && status.ModeValid {
+		status.Effective = status.Mode
+	}
+	if status.Mode == ModeHome && status.ModeValid {
+		status.HomeExposureWarning = HomeExposureWarning
+	}
 	entries, herr := m.readHistory()
 	if herr != nil {
 		return status, herr
@@ -437,6 +623,9 @@ func (m *Manager) Status() (Status, error) {
 	}
 	if stateErr != nil {
 		return status, stateErr
+	}
+	if modeErr != nil {
+		return status, modeErr
 	}
 	return status, nil
 }
