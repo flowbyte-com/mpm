@@ -588,10 +588,10 @@ func (s *Server) handleLogs(ctx context.Context, transport, reqID, op string, ca
 		if e.ProjectID != "" && e.ProjectID != fixedLogsProjectID {
 			drop = true
 		}
-		if (e.Source == "activation" || e.Source == "coordination") && e.Agent != "" && e.Agent != fixedLogsAgentID {
+		if e.Agent != "" && e.Agent != fixedLogsAgentID {
 			drop = true
 		}
-		if filters.Session != "" && (e.Source == "invocations" || e.Source == "activation") && e.SessionID != "" && e.SessionID != filters.Session {
+		if filters.Session != "" && e.SessionID != "" && e.SessionID != filters.Session {
 			drop = true
 		}
 		if drop {
