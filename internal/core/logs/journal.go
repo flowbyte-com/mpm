@@ -12,8 +12,9 @@ import (
 )
 
 const (
-	maxJournalLines = 500
-	maxJournalBytes = 2 * 1024 * 1024
+	maxJournalLines   = 500
+	journalFetchLines = maxJournalLines + 1 // one extra line detects an older tail
+	maxJournalBytes   = 2 * 1024 * 1024
 )
 
 var fixedJournalUnits = map[string]string{
@@ -23,8 +24,8 @@ var fixedJournalUnits = map[string]string{
 }
 
 func defaultJournalRunner(ctx context.Context, unit string, lines int) (string, error) {
-	if lines <= 0 || lines > maxJournalLines {
-		lines = maxJournalLines
+	if lines <= 0 || lines > journalFetchLines {
+		lines = journalFetchLines
 	}
 	path, err := exec.LookPath("journalctl")
 	if err != nil {
@@ -80,36 +81,42 @@ func fetchJournal(ctx context.Context, st *queryState, source string) fetchResul
 	if !st.opts.AllowJournals {
 		return unavailable(source, "journal_local_cli_only")
 	}
-	lines := maxJournalLines
-	if st.maxScan > 0 && st.maxScan < lines {
-		lines = st.maxScan
-	}
 	var runner JournalRunner = defaultJournalRunner
 	if st.opts.JournalRunner != nil {
 		runner = st.opts.JournalRunner
 	}
 	runCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	out, err := runner(runCtx, unit, lines)
+	out, err := runner(runCtx, unit, journalFetchLines)
 	if err != nil {
 		return unavailable(source, "journal_unavailable")
 	}
 	rawLines := strings.Split(strings.TrimRight(out, "\r\n"), "\n")
-	entries := make([]Entry, 0, len(rawLines))
-	scanned := 0
+	lines := make([]string, 0, len(rawLines))
+	for _, raw := range rawLines {
+		line := strings.TrimRight(raw, "\r")
+		if strings.TrimSpace(line) == "" || line == "-- No entries --" {
+			continue
+		}
+		lines = append(lines, line)
+	}
+	// journalctl -n emits chronological order. One extra line was requested
+	// to detect whether an older tail exists; keep the newest fixed bound and
+	// report the clipped tail truthfully.
 	truncated := false
-	// journalctl -n emits chronological order; the unified surface is
-	// newest-first, so walk the bounded tail backwards.
-	for i := len(rawLines) - 1; i >= 0; i-- {
+	if len(lines) > maxJournalLines {
+		lines = lines[len(lines)-maxJournalLines:]
+		truncated = true
+	}
+	entries := make([]Entry, 0, len(lines))
+	scanned := 0
+	for i := len(lines) - 1; i >= 0; i-- {
 		if scanned >= st.maxScan {
 			truncated = true
 			break
 		}
-		line := strings.TrimRight(rawLines[i], "\r")
-		if strings.TrimSpace(line) == "" || line == "-- No entries --" {
-			continue
-		}
 		scanned++
+		line := lines[i]
 		fields := strings.Fields(line)
 		ts := time.Time{}
 		if len(fields) > 0 {
@@ -152,9 +159,6 @@ func fetchJournal(ctx context.Context, st *queryState, source string) fetchResul
 			continue
 		}
 		entries = append(entries, e)
-		if len(entries) >= st.req.Limit+1 {
-			break
-		}
 	}
 	return okOrEmpty(source, entries, truncated)
 }

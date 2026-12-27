@@ -324,6 +324,7 @@ func fetchActivation(ctx context.Context, st *queryState) fetchResult {
 	}
 	var entries []Entry
 	var anyOK bool
+	var partial bool
 	var firstReason string
 
 	// Requests.
@@ -355,6 +356,7 @@ func fetchActivation(ctx context.Context, st *queryState) fetchResult {
 				var id, pid, requester, target, messageID, state, created string
 				if err := rows.Scan(&id, &pid, &requester, &target, &messageID, &state, &created); err != nil {
 					firstReason = "query_failed"
+					partial = true
 					break
 				}
 				ts, ok := sqlTimestamp(created)
@@ -387,10 +389,12 @@ func fetchActivation(ctx context.Context, st *queryState) fetchResult {
 			}
 			if rows.Err() != nil {
 				firstReason = "query_failed"
+				partial = true
 			}
 			rows.Close()
 		} else {
 			firstReason = "query_failed"
+			partial = true
 		}
 	}
 
@@ -425,6 +429,7 @@ func fetchActivation(ctx context.Context, st *queryState) fetchResult {
 				var id, requestID, pid, owner, nativeSession, state, created, requester, target, messageID string
 				if err := rows.Scan(&id, &requestID, &pid, &owner, &nativeSession, &state, &created, &requester, &target, &messageID); err != nil {
 					firstReason = "query_failed"
+					partial = true
 					break
 				}
 				ts, ok := sqlTimestamp(created)
@@ -459,12 +464,14 @@ func fetchActivation(ctx context.Context, st *queryState) fetchResult {
 			}
 			if rows.Err() != nil {
 				firstReason = "query_failed"
+				partial = true
 			}
 			rows.Close()
 		} else {
 			// Attempts table should exist with the ledger; if it does not,
 			// keep request rows but report the degraded source truthfully.
 			firstReason = "query_failed"
+			partial = true
 		}
 	}
 
@@ -491,6 +498,7 @@ func fetchActivation(ctx context.Context, st *queryState) fetchResult {
 			for rows.Next() {
 				var id, pid, target, address, nativeSession, state, created string
 				if err := rows.Scan(&id, &pid, &target, &address, &nativeSession, &state, &created); err != nil {
+					partial = true
 					break
 				}
 				ts, ok := sqlTimestamp(created)
@@ -506,7 +514,7 @@ func fetchActivation(ctx context.Context, st *queryState) fetchResult {
 					Event:     "activation.occupancy",
 					Message:   fmt.Sprintf("state=%s target=%s", cleanToken(state, 32), cleanToken(target, 64)),
 					SessionID: cleanToken(nativeSession, MaxFieldBytes),
-					ProjectID: pid, Agent: FixedOmegaAgentID, Scope: "project",
+					ProjectID: pid, Scope: "project",
 					Metadata: map[string]string{
 						"state":   cleanToken(state, 32),
 						"target":  cleanToken(target, 64),
@@ -514,12 +522,28 @@ func fetchActivation(ctx context.Context, st *queryState) fetchResult {
 					},
 				})
 			}
+			if rows.Err() != nil {
+				partial = true
+			}
 			rows.Close()
+		} else if !strings.Contains(err.Error(), "no such table") {
+			// Occupancy is optional in older/minimal fixtures, but any other
+			// failure degrades the source truthfully.
+			partial = true
 		}
 	}
 
 	if !anyOK {
 		return unavailable(SourceActivation, "query_failed")
+	}
+	if partial {
+		return fetchResult{
+			status: SourceStatus{
+				Name: SourceActivation, Status: StatusUnavailable,
+				Reason: "partial_query_failed", Scope: SourceScope(SourceActivation),
+			},
+			entries: entries,
+		}
 	}
 	if firstReason != "" && len(entries) == 0 {
 		return unavailable(SourceActivation, firstReason)

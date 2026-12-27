@@ -16,7 +16,76 @@ import (
 	"time"
 )
 
-const maxJSONLReadBytes = 8 * 1024 * 1024
+const (
+	maxJSONLReadBytes         = 8 * 1024 * 1024
+	maxJSONLCompressedBytes   = 16 * 1024 * 1024
+	maxJSONLDecompressedBytes = 64 * 1024 * 1024
+)
+
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+// readGzipNewestTail decompresses a bounded gzip rotation while retaining the
+// rolling newest maxJSONLReadBytes tail. The result matches the plain-file
+// reader semantics: when clipped, older bytes are discarded and any partial
+// leading line is removed so the newest complete records remain.
+func readGzipNewestTail(fh io.Reader) ([]byte, bool, error) {
+	cr := &countingReader{r: io.LimitReader(fh, maxJSONLCompressedBytes+1)}
+	gz, err := gzip.NewReader(cr)
+	if err != nil {
+		return nil, false, err
+	}
+	defer gz.Close()
+	tail := make([]byte, 0, 64*1024)
+	buf := make([]byte, 32*1024)
+	total := 0
+	for {
+		n, rerr := gz.Read(buf)
+		if n > 0 {
+			total += n
+			if total > maxJSONLDecompressedBytes {
+				return nil, false, fmt.Errorf("gzip log exceeds decompressed bound")
+			}
+			if n >= maxJSONLReadBytes {
+				tail = append(tail[:0], buf[n-maxJSONLReadBytes:n]...)
+			} else if len(tail)+n > maxJSONLReadBytes {
+				excess := len(tail) + n - maxJSONLReadBytes
+				tail = append(tail[excess:], buf[:n]...)
+			} else {
+				tail = append(tail, buf[:n]...)
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			if cr.n > maxJSONLCompressedBytes {
+				return nil, false, fmt.Errorf("gzip log exceeds compressed bound")
+			}
+			return nil, false, rerr
+		}
+	}
+	if cr.n > maxJSONLCompressedBytes {
+		return nil, false, fmt.Errorf("gzip log exceeds compressed bound")
+	}
+	clipped := total > maxJSONLReadBytes
+	if clipped {
+		if i := bytes.IndexByte(tail, '\n'); i >= 0 {
+			tail = tail[i+1:]
+		} else {
+			tail = nil
+		}
+	}
+	return tail, clipped, nil
+}
 
 type jsonlFile struct {
 	path string
@@ -94,18 +163,9 @@ func readLinesNewest(f jsonlFile) ([]string, bool, error) {
 			return nil, false, err
 		}
 		defer fh.Close()
-		gz, err := gzip.NewReader(fh)
+		data, clipped, err = readGzipNewestTail(fh)
 		if err != nil {
 			return nil, false, err
-		}
-		defer gz.Close()
-		data, err = io.ReadAll(io.LimitReader(gz, maxJSONLReadBytes+1))
-		if err != nil {
-			return nil, false, err
-		}
-		if len(data) > maxJSONLReadBytes {
-			data = data[:maxJSONLReadBytes]
-			clipped = true
 		}
 	} else {
 		fh, err := os.Open(f.path)
@@ -372,7 +432,7 @@ func fetchWatchdog(ctx context.Context, st *queryState) fetchResult {
 			return false
 		}
 		entries = append(entries, e)
-		return len(entries) >= st.req.Limit+1
+		return false
 	})
 	if serr != nil {
 		return unavailable(SourceWatchdog, "read_failed")
@@ -464,7 +524,7 @@ func fetchMirror(ctx context.Context, st *queryState) fetchResult {
 			return false
 		}
 		entries = append(entries, e)
-		return len(entries) >= st.req.Limit+1
+		return false
 	})
 	if serr != nil {
 		return unavailable(SourceMirror, "read_failed")
@@ -544,7 +604,7 @@ func fetchUpdate(ctx context.Context, st *queryState) fetchResult {
 			return false
 		}
 		entries = append(entries, e)
-		return len(entries) >= st.req.Limit+1
+		return false
 	})
 	if serr != nil {
 		return unavailable(SourceUpdate, "read_failed")
@@ -640,7 +700,7 @@ func fetchGatewayAudit(ctx context.Context, st *queryState) fetchResult {
 			return false
 		}
 		entries = append(entries, e)
-		return len(entries) >= st.req.Limit+1
+		return false
 	})
 	if serr != nil {
 		return unavailable(SourceGateway, "read_failed")

@@ -223,8 +223,12 @@ operations**:
 The backend query uses the shared read-only `internal/core/logs` projection.
 The gateway merges its own metadata-only audit JSONL under the same
 newest-first `(ts desc, source asc, id desc)` cursor and defensively filters
-out foreign-project/foreign-agent/out-of-scope/non-allowlisted entries with a
-truthful source status (`foreign_scope_omitted`). Available sources are
+out entries with missing required project/agent/session provenance
+(`missing_required_provenance`), foreign-project/foreign-agent/out-of-scope
+content (`foreign_scope_omitted`), or non-allowlisted sources, with a truthful
+source status. Exact session filtering includes absent session metadata, and
+same-timestamp ties are collected before the limit so cursor pages have no gaps
+or duplicates. Available sources are
 sanitized host metadata `audit` and `watchdog`; fixed-project `activation`,
 `coordination` and project/session-scoped `invocations`; and gateway-local
 `gateway`. Local-only `mirror`/`update` and fixed journal units return

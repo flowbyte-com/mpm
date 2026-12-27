@@ -233,14 +233,21 @@ func executeQuery(ctx context.Context, st *queryState) (*Response, error) {
 			res.status.Scope = SourceScope(name)
 		}
 		// Central defense-in-depth projection: every source result passes
-		// through the same time/severity/session/cursor and redaction checks.
+		// through the same time/severity/session/cursor, provenance and
+		// redaction checks.
 		filtered := make([]Entry, 0, len(res.entries))
+		missingProvenance := 0
+		foreignScope := 0
 		for _, e := range res.entries {
 			e = enforceEntryBounds(e)
-			if !entryMatches(st, e) {
-				continue
+			switch classifyEntry(st, e) {
+			case matchOK:
+				filtered = append(filtered, e)
+			case matchMissingProvenance:
+				missingProvenance++
+			case matchForeignScope:
+				foreignScope++
 			}
-			filtered = append(filtered, e)
 		}
 		res.entries = filtered
 		// Sources may return records in storage order; normalize to the
@@ -249,12 +256,29 @@ func executeQuery(ctx context.Context, st *queryState) (*Response, error) {
 		sort.SliceStable(res.entries, func(i, j int) bool {
 			return entryLess(res.entries[i], res.entries[j])
 		})
-		if res.status.Status == StatusOK || res.status.Status == StatusEmpty {
+		wasAvailable := res.status.Status == StatusOK || res.status.Status == StatusEmpty
+		if wasAvailable {
 			res.status.Matched = len(res.entries)
 			if len(res.entries) == 0 && res.status.Status == StatusOK {
 				res.status.Status = StatusEmpty
 			} else if len(res.entries) > 0 {
 				res.status.Status = StatusOK
+			}
+		}
+		if wasAvailable && (missingProvenance > 0 || foreignScope > 0) {
+			reason := "foreign_scope_omitted"
+			if missingProvenance > 0 {
+				reason = "missing_required_provenance"
+			}
+			if len(res.entries) == 0 {
+				res.status.Status = StatusDenied
+				res.status.Reason = reason
+				res.status.Matched = 0
+			} else {
+				res.status.Truncated = true
+				if res.status.Reason == "" {
+					res.status.Reason = reason
+				}
 			}
 		}
 		if len(res.entries) > st.req.Limit+1 {
@@ -313,10 +337,11 @@ func finalizePage(resp *Response, hasMore bool, st *queryState, scanTruncated bo
 	// Fit under the byte cap by trimming the oldest entries (the tail of
 	// the newest-first page). The cursor points at the last kept entry so
 	// the next page continues without gaps or duplicates.
+	truncated := scanTruncated
 	for {
 		resp.Count = len(resp.Entries)
 		resp.HasMore = hasMore
-		resp.Truncated = scanTruncated
+		resp.Truncated = truncated
 		b, err := json.Marshal(resp)
 		if err == nil && len(b) <= st.req.MaxBytes {
 			return
@@ -327,14 +352,21 @@ func finalizePage(resp *Response, hasMore bool, st *queryState, scanTruncated bo
 			return
 		}
 		if len(resp.Entries) == 1 {
-			// Entries are independently bounded well below the minimum
-			// byte cap; this is a last-resort guard against a loop.
+			if shrinkSingleEntry(resp, st.req.MaxBytes) {
+				truncated = true
+				continue
+			}
+			// Last resort: never return a response over the byte cap.
+			resp.Entries = []Entry{}
+			resp.Count = 0
 			resp.Truncated = true
+			resp.HasMore = false
+			resp.NextCursor = ""
 			return
 		}
 		resp.Entries = resp.Entries[:len(resp.Entries)-1]
 		hasMore = true
-		scanTruncated = true
+		truncated = true
 		resp.NextCursor = encodeCursor(resp.Entries[len(resp.Entries)-1])
 		for i := range resp.Sources {
 			resp.Sources[i].Returned = 0
@@ -349,34 +381,174 @@ func finalizePage(resp *Response, hasMore bool, st *queryState, scanTruncated bo
 	}
 }
 
-func entryMatches(st *queryState, e Entry) bool {
+type matchClass int
+
+const (
+	matchOK matchClass = iota
+	matchFiltered
+	matchMissingProvenance
+	matchForeignScope
+)
+
+func isProjectScopedSource(source string) bool {
+	switch source {
+	case SourceActivation, SourceCoordination, SourceGateway:
+		return true
+	}
+	return false
+}
+
+func sourceRequiresProject(source string) bool {
+	return isProjectScopedSource(source)
+}
+
+func sourceRequiresAgent(e Entry) bool {
+	switch e.Source {
+	case SourceCoordination, SourceGateway:
+		return true
+	case SourceActivation:
+		// Requests/attempts carry requester provenance. Occupancy has no
+		// requester/agent column; it is required to carry project provenance
+		// and is dropped whenever an exact agent filter/scope applies.
+		return e.Event != "activation.occupancy"
+	}
+	return false
+}
+
+func classifyEntry(st *queryState, e Entry) matchClass {
 	if e.TS == "" || e.ID == "" || e.Source == "" {
-		return false
+		return matchFiltered
 	}
 	t, ok := parseTS(e.TS)
 	if !ok {
-		return false
+		return matchFiltered
 	}
 	sec := t.Unix()
 	if sec < st.since || sec > st.until {
-		return false
+		return matchFiltered
 	}
 	if severityRank(normalizeSeverity(e.Severity)) < st.minRank {
-		return false
+		return matchFiltered
 	}
-	if st.req.Session != "" && e.SessionID != st.req.Session {
-		return false
+	projectScoped := isProjectScopedSource(e.Source)
+	if sourceRequiresProject(e.Source) && e.ProjectID == "" {
+		return matchMissingProvenance
 	}
-	if st.req.ProjectID != "" && e.ProjectID != "" && e.ProjectID != st.req.ProjectID {
-		return false
+	if sourceRequiresAgent(e) && e.Agent == "" {
+		return matchMissingProvenance
 	}
-	if st.req.AgentID != "" && e.Agent != "" && e.Agent != st.req.AgentID {
-		return false
+	if st.opts.GatewayScope && e.Source == SourceInvocations && e.SessionID == "" {
+		return matchMissingProvenance
+	}
+	if st.req.ProjectID != "" {
+		if e.ProjectID == "" {
+			if projectScoped {
+				return matchMissingProvenance
+			}
+		} else if e.ProjectID != st.req.ProjectID {
+			return matchForeignScope
+		}
+	}
+	if st.req.AgentID != "" {
+		if e.Agent == "" {
+			if projectScoped {
+				return matchMissingProvenance
+			}
+		} else if e.Agent != st.req.AgentID {
+			return matchForeignScope
+		}
+	}
+	if st.req.Session != "" {
+		if e.SessionID == "" {
+			return matchMissingProvenance
+		}
+		if e.SessionID != st.req.Session {
+			return matchFiltered
+		}
 	}
 	if !entryAfterCursor(e, st.cursor) {
+		return matchFiltered
+	}
+	return matchOK
+}
+
+func marshalFits(resp *Response, maxBytes int) bool {
+	b, err := json.Marshal(resp)
+	return err == nil && len(b) <= maxBytes
+}
+
+// shrinkSingleEntry keeps a single bounded entry within MaxBytes by dropping
+// optional metadata/refs first and then shortening the sanitized message.
+// The entry stays marked truncated and the page remains truthful.
+func shrinkSingleEntry(resp *Response, maxBytes int) bool {
+	if len(resp.Entries) != 1 {
 		return false
 	}
-	return true
+	e := &resp.Entries[0]
+	e.Truncated = true
+	if marshalFits(resp, maxBytes) {
+		return true
+	}
+	for len(e.Metadata) > 0 {
+		keys := make([]string, 0, len(e.Metadata))
+		for k := range e.Metadata {
+			keys = append(keys, k)
+		}
+		sort.Slice(keys, func(i, j int) bool {
+			if len(e.Metadata[keys[i]]) == len(e.Metadata[keys[j]]) {
+				return keys[i] > keys[j]
+			}
+			return len(e.Metadata[keys[i]]) > len(e.Metadata[keys[j]])
+		})
+		delete(e.Metadata, keys[0])
+		if marshalFits(resp, maxBytes) {
+			return true
+		}
+	}
+	e.Metadata = nil
+	for len(e.Refs) > 0 {
+		keys := make([]string, 0, len(e.Refs))
+		for k := range e.Refs {
+			keys = append(keys, k)
+		}
+		sort.Slice(keys, func(i, j int) bool {
+			if len(e.Refs[keys[i]]) == len(e.Refs[keys[j]]) {
+				return keys[i] > keys[j]
+			}
+			return len(e.Refs[keys[i]]) > len(e.Refs[keys[j]])
+		})
+		delete(e.Refs, keys[0])
+		if marshalFits(resp, maxBytes) {
+			return true
+		}
+	}
+	e.Refs = nil
+	if e.Message != "" {
+		runes := []rune(e.Message)
+		lo, hi, best := 0, len(runes), -1
+		for lo <= hi {
+			mid := (lo + hi) / 2
+			e.Message = string(runes[:mid])
+			if marshalFits(resp, maxBytes) {
+				best = mid
+				lo = mid + 1
+			} else {
+				hi = mid - 1
+			}
+		}
+		if best >= 0 {
+			e.Message = string(runes[:best])
+			return true
+		}
+		e.Message = ""
+	}
+	if e.Event != "" {
+		e.Event = ""
+		if marshalFits(resp, maxBytes) {
+			return true
+		}
+	}
+	return marshalFits(resp, maxBytes)
 }
 
 func enforceEntryBounds(e Entry) Entry {

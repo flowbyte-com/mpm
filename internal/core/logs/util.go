@@ -140,9 +140,14 @@ func decodeCursor(raw string) (*cursorKey, error) {
 	if c.Version != 1 {
 		return nil, fmt.Errorf("unsupported cursor version")
 	}
-	if _, ok := parseTS(c.TS); !ok {
+	t, ok := parseTS(c.TS)
+	if !ok {
 		return nil, fmt.Errorf("cursor timestamp is invalid")
 	}
+	// Canonicalize the timestamp to the single stored representation so a
+	// caller cannot express the same instant in a different RFC3339 form and
+	// make raw string keyset comparisons duplicate or skip entries.
+	c.TS = formatTS(t)
 	if !IsKnownSource(c.Source) {
 		return nil, fmt.Errorf("cursor source is invalid")
 	}

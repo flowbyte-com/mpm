@@ -1,9 +1,11 @@
 package logs
 
 import (
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -451,7 +453,7 @@ func TestJournalBoundedFixedUnitsAndMissingSourcesNoCreation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gotUnit != UnitScheduler || gotLines != 500 {
+	if gotUnit != UnitScheduler || gotLines != journalFetchLines {
 		t.Fatalf("journal runner invocation unit=%q lines=%d", gotUnit, gotLines)
 	}
 	j, _ := json.Marshal(resp)
@@ -645,5 +647,420 @@ func TestSeverityThresholdFiltersAuditLevelsTruthfully(t *testing.T) {
 				t.Fatalf("severity=%s returned %s entry: %+v", tc.sev, e.Severity, e)
 			}
 		}
+	}
+}
+
+func paginateSource(t *testing.T, opts Options, source string, limit int) []Entry {
+	t.Helper()
+	var all []Entry
+	seen := map[string]bool{}
+	cursor := ""
+	for pages := 0; ; pages++ {
+		if pages > 100 {
+			t.Fatal("pagination did not terminate")
+		}
+		resp, err := Query(context.Background(), opts, Request{
+			Sources: []string{source}, Limit: limit, Cursor: cursor,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range resp.Entries {
+			key := e.Source + "\x00" + e.TS + "\x00" + e.ID
+			if seen[key] {
+				t.Fatalf("duplicate entry across pages: %s", key)
+			}
+			seen[key] = true
+			all = append(all, e)
+		}
+		if !resp.HasMore {
+			return all
+		}
+		if resp.NextCursor == "" {
+			t.Fatal("has_more without next_cursor")
+		}
+		cursor = resp.NextCursor
+	}
+}
+
+func TestStableKeysetPaginationSameTimestampTies(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now().UTC().Truncate(time.Second)
+	ts := formatTS(now.Add(-time.Minute))
+
+	t.Run("watchdog", func(t *testing.T) {
+		wd := filepath.Join(dir, "watchdog.jsonl")
+		var b strings.Builder
+		for i := 0; i < 12; i++ {
+			fmt.Fprintf(&b, `{"v":2,"ts":%q,"level":"warn","op":"query","detail":"tie-%02d"}`+"\n", ts, i)
+		}
+		if err := os.WriteFile(wd, []byte(b.String()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		opts := Options{WatchdogPath: wd, OperatorLocal: true, Now: func() time.Time { return now }}
+		got := paginateSource(t, opts, SourceWatchdog, 2)
+		if len(got) != 12 {
+			t.Fatalf("watchdog tie pagination returned %d unique entries, want 12", len(got))
+		}
+	})
+
+	t.Run("gateway-audit", func(t *testing.T) {
+		gw := filepath.Join(dir, "gateway-audit.jsonl")
+		var b strings.Builder
+		for i := 0; i < 12; i++ {
+			fmt.Fprintf(&b, `{"ts":%q,"req":"req-%02d","transport":"stdio","operation":"op-%02d","ok":true}`+"\n", ts, i, i)
+		}
+		if err := os.WriteFile(gw, []byte(b.String()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		opts := Options{GatewayAuditPath: gw, OperatorLocal: true, Now: func() time.Time { return now }}
+		got := paginateSource(t, opts, SourceGateway, 2)
+		if len(got) != 12 {
+			t.Fatalf("gateway-audit tie pagination returned %d unique entries, want 12", len(got))
+		}
+	})
+
+	t.Run("journal", func(t *testing.T) {
+		var b strings.Builder
+		for i := 0; i < 12; i++ {
+			fmt.Fprintf(&b, "%s host mpm-scheduler[1]: tie-%02d\n", ts, i)
+		}
+		runner := func(context.Context, string, int) (string, error) { return b.String(), nil }
+		opts := Options{
+			OperatorLocal: true, AllowJournals: true, JournalRunner: runner,
+			Now: func() time.Time { return now },
+		}
+		got := paginateSource(t, opts, SourceSchedulerLog, 2)
+		if len(got) != 12 {
+			t.Fatalf("journal tie pagination returned %d unique entries, want 12", len(got))
+		}
+	})
+}
+
+func TestNoncanonicalCursorTimestampCanonicalized(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now().UTC().Truncate(time.Second)
+	ts := formatTS(now.Add(-time.Minute))
+	wd := filepath.Join(dir, "watchdog.jsonl")
+	line := fmt.Sprintf(`{"v":2,"ts":%q,"level":"warn","op":"query","detail":"canonical"}`+"\n", ts)
+	if err := os.WriteFile(wd, []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opts := Options{WatchdogPath: wd, OperatorLocal: true, Now: func() time.Time { return now }}
+	first, err := Query(context.Background(), opts, Request{Sources: []string{SourceWatchdog}, Limit: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Entries) != 1 {
+		t.Fatalf("first page = %+v", first.Entries)
+	}
+	parsed, _ := parseTS(first.Entries[0].TS)
+	rawCursor, _ := json.Marshal(cursorKey{
+		Version: 1,
+		TS:      parsed.Format(time.RFC3339), // same instant, noncanonical form
+		Source:  first.Entries[0].Source,
+		ID:      first.Entries[0].ID,
+	})
+	cursor := base64.RawURLEncoding.EncodeToString(rawCursor)
+	second, err := Query(context.Background(), opts, Request{
+		Sources: []string{SourceWatchdog}, Limit: 1, Cursor: cursor,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(second.Entries) != 0 {
+		t.Fatalf("equivalent noncanonical timestamp cursor duplicated entry: %+v", second.Entries)
+	}
+}
+
+func TestMissingProvenanceFailsClosed(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	dir := t.TempDir()
+	coordDir := filepath.Join(dir, "coordination")
+	if err := os.MkdirAll(coordDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	coordPath := filepath.Join(coordDir, "history.json")
+	records := []coordinationRecord{
+		{ID: "coord-noagent", TS: formatTS(now.Add(-time.Minute)), ProjectID: FixedOmegaProjectID, Agent: "", Outcome: "completed", Summary: "NOAGENT"},
+		{ID: "coord-noproject", TS: formatTS(now.Add(-2 * time.Minute)), ProjectID: "", Agent: FixedOmegaAgentID, Outcome: "completed", Summary: "NOPROJECT"},
+	}
+	raw, _ := json.Marshal(records)
+	if err := os.WriteFile(coordPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wd := filepath.Join(dir, "watchdog.jsonl")
+	if err := os.WriteFile(wd, []byte(fmt.Sprintf(`{"v":2,"ts":%q,"level":"warn","op":"query","detail":"HOST_OK"}`+"\n", formatTS(now.Add(-30*time.Second)))), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opts := Options{
+		Workspace: dir, CoordinationPath: coordPath, WatchdogPath: wd,
+		GatewayScope: true, FixedProjectID: FixedOmegaProjectID, GatewaySessionID: "gw-sess",
+		Now: func() time.Time { return now }, OperatorLocal: true,
+	}
+	resp, err := Query(context.Background(), opts, Request{
+		Sources: []string{SourceCoordination, SourceWatchdog},
+		Limit:   20, ProjectID: FixedOmegaProjectID, AgentID: FixedOmegaAgentID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var coordStatus, watchdogStatus *SourceStatus
+	for i := range resp.Sources {
+		switch resp.Sources[i].Name {
+		case SourceCoordination:
+			coordStatus = &resp.Sources[i]
+		case SourceWatchdog:
+			watchdogStatus = &resp.Sources[i]
+		}
+	}
+	if coordStatus == nil || coordStatus.Status != StatusDenied || coordStatus.Reason != "missing_required_provenance" {
+		t.Fatalf("coordination missing metadata status = %+v", coordStatus)
+	}
+	if watchdogStatus == nil || watchdogStatus.Status != StatusOK {
+		t.Fatalf("host metadata distinction lost: %+v", watchdogStatus)
+	}
+	for _, e := range resp.Entries {
+		if e.Source == SourceCoordination {
+			t.Fatalf("coordination entry with missing required provenance returned: %+v", e)
+		}
+		if e.Source == SourceWatchdog && !strings.Contains(e.Message, "HOST_OK") {
+			t.Fatalf("host entry content = %+v", e)
+		}
+	}
+	j, _ := json.Marshal(resp)
+	for _, forbidden := range []string{"NOAGENT", "NOPROJECT", "coord-noagent", "coord-noproject"} {
+		if strings.Contains(string(j), forbidden) {
+			t.Fatalf("missing-provenance entry leaked %q: %s", forbidden, j)
+		}
+	}
+
+	// Local scope also fails closed and never invents an agent identity.
+	local, err := Query(context.Background(), Options{CoordinationPath: coordPath, Now: func() time.Time { return now }}, Request{Sources: []string{SourceCoordination}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(local.Entries) != 0 || len(local.Sources) != 1 || local.Sources[0].Status != StatusDenied ||
+		local.Sources[0].Reason != "missing_required_provenance" {
+		t.Fatalf("local coordination missing provenance = entries=%+v sources=%+v", local.Entries, local.Sources)
+	}
+
+	// Exact session filtering treats an absent session as missing provenance,
+	// not as a wildcard.
+	st := &queryState{since: 1, until: now.Unix() + 3600, minRank: 0, req: Request{Session: "sess-1"}}
+	auditEntry := Entry{TS: formatTS(now), Source: SourceAudit, ID: "aud-1", Severity: SeverityInfo, Scope: "host"}
+	if got := classifyEntry(st, auditEntry); got != matchMissingProvenance {
+		t.Fatalf("absent session under exact filter classified %v, want missing provenance", got)
+	}
+}
+
+func TestSingleEntryByteCapNeverExceeded(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	meta := map[string]string{}
+	for i := 0; i < 12; i++ {
+		meta[fmt.Sprintf("meta-%02d", i)] = strings.Repeat("v", 160)
+	}
+	refs := map[string]string{}
+	for i := 0; i < 12; i++ {
+		refs[fmt.Sprintf("ref-%02d", i)] = strings.Repeat("r", 128)
+	}
+	e := Entry{
+		TS: formatTS(now), Source: SourceAudit, ID: "oversize-single", Severity: SeverityInfo,
+		Event: "oversize", Message: strings.Repeat("m", MaxMessageBytes), Scope: "host",
+		Metadata: meta, Refs: refs,
+	}
+	resp := &Response{
+		Success: true, ReadOnly: true, GeneratedAt: formatTS(now),
+		Sources: []SourceStatus{{Name: SourceAudit, Status: StatusOK, Scope: "host"}},
+		Entries: []Entry{e}, Count: 1, Limit: 1,
+	}
+	before, _ := json.Marshal(resp)
+	if len(before) <= 2048 {
+		t.Fatalf("fixture entry not over byte cap: %d", len(before))
+	}
+	st := &queryState{req: Request{MaxBytes: 2048}}
+	finalizePage(resp, false, st, false)
+	after, _ := json.Marshal(resp)
+	if len(after) > 2048 {
+		t.Fatalf("single-entry response exceeds MaxBytes: %d > 2048", len(after))
+	}
+	if !resp.Truncated || len(resp.Entries) != 1 || !resp.Entries[0].Truncated {
+		t.Fatalf("byte-trimmed single entry must be truthfully marked truncated: %+v", resp)
+	}
+}
+
+func TestGzipRotationClippingKeepsNewestTail(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now().UTC().Truncate(time.Second)
+	oldTS := formatTS(now.Add(-3 * time.Minute))
+	fillTS := formatTS(now.Add(-2 * time.Minute))
+	newTS := formatTS(now.Add(-time.Minute))
+	path := filepath.Join(dir, "watchdog.jsonl.1.gz")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gz := gzip.NewWriter(f)
+	write := func(ts, detail string) {
+		fmt.Fprintf(gz, `{"v":2,"ts":%q,"level":"warn","op":"query","detail":%q}`+"\n", ts, detail)
+	}
+	write(oldTS, "OLDEST_MARKER")
+	filler := strings.Repeat("x", 1000)
+	for i := 0; i < 9000; i++ {
+		write(fillTS, fmt.Sprintf("fill-%05d-%s", i, filler))
+	}
+	write(newTS, "NEWEST_MARKER")
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Size() >= maxJSONLCompressedBytes {
+		t.Fatalf("fixture compressed size unexpectedly bounded: %d", st.Size())
+	}
+	opts := Options{
+		WatchdogPath: filepath.Join(dir, "watchdog.jsonl"), OperatorLocal: true,
+		Now: func() time.Time { return now }, MaxScan: 20000,
+	}
+	resp, err := Query(context.Background(), opts, Request{Sources: []string{SourceWatchdog}, Limit: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Entries) == 0 || !strings.Contains(resp.Entries[0].Message, "NEWEST_MARKER") {
+		t.Fatalf("newest gzip tail marker missing: %+v", resp.Entries)
+	}
+	j, _ := json.Marshal(resp)
+	if strings.Contains(string(j), "OLDEST_MARKER") {
+		t.Fatalf("clipped gzip oldest prefix leaked: %s", j)
+	}
+	if !resp.Truncated || len(resp.Sources) != 1 || !resp.Sources[0].Truncated {
+		t.Fatalf("clipped gzip read must report truncation truthfully: %+v", resp)
+	}
+}
+
+func TestJournalTailOver500ReportsTruncated(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	lines := make([]string, 0, journalFetchLines)
+	for i := 0; i < journalFetchLines; i++ {
+		ts := now.Add(-time.Duration(journalFetchLines-i) * time.Second).Format(time.RFC3339Nano)
+		lines = append(lines, fmt.Sprintf("%s host mpm-scheduler[1]: journal-line-%03d", ts, i))
+	}
+	var gotLines int
+	runner := func(_ context.Context, _ string, n int) (string, error) {
+		gotLines = n
+		return strings.Join(lines, "\n") + "\n", nil
+	}
+	opts := Options{
+		OperatorLocal: true, AllowJournals: true, JournalRunner: runner,
+		Now: func() time.Time { return now }, DefaultLimit: 500, MaxLimit: 500,
+	}
+	resp, err := Query(context.Background(), opts, Request{Sources: []string{SourceSchedulerLog}, Limit: 500})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotLines != journalFetchLines {
+		t.Fatalf("journal runner requested %d lines, want %d", gotLines, journalFetchLines)
+	}
+	if len(resp.Entries) != maxJournalLines {
+		t.Fatalf("journal entries = %d, want %d", len(resp.Entries), maxJournalLines)
+	}
+	if !resp.Truncated || !resp.HasMore || !resp.Sources[0].Truncated {
+		t.Fatalf("journal tail overflow must report truncated/has_more truthfully: %+v", resp)
+	}
+}
+
+func TestActivationPartialSubqueryFailureStatus(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "mpm.db")
+	db, err := sql.Open("sqlite3", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testSchema(t, db)
+	now := time.Now().UTC().Truncate(time.Second)
+	ts := now.Add(-time.Minute).Unix()
+	if _, err := db.Exec(`INSERT INTO activation_requests VALUES (?,?,?,?,?,?,?,?,?,?)`,
+		"req-partial-0001", FixedOmegaProjectID, "omega", "alpha", "msg-partial-0001",
+		"r", "k", "running", 1, ts); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`DROP TABLE activation_attempts`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ro, err := sql.Open("sqlite3", "file:"+dbPath+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	opts := Options{DB: ro, Now: func() time.Time { return now }}
+	resp, err := Query(context.Background(), opts, Request{Sources: []string{SourceActivation}, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Sources) != 1 || resp.Sources[0].Status != StatusUnavailable ||
+		resp.Sources[0].Reason != "partial_query_failed" {
+		t.Fatalf("partial activation status = %+v", resp.Sources)
+	}
+	if len(resp.Entries) != 1 || resp.Entries[0].Event != "activation.request" {
+		t.Fatalf("partial activation should keep truthful request rows: %+v", resp.Entries)
+	}
+}
+
+func TestActivationOccupancyDoesNotInventAgent(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "mpm.db")
+	db, err := sql.Open("sqlite3", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testSchema(t, db)
+	now := time.Now().UTC().Truncate(time.Second)
+	ts := now.Add(-time.Minute).Unix()
+	if _, err := db.Exec(`INSERT INTO activation_occupancy
+		(id,project_id,target,address,owner,native_session_id,idempotency_key,epoch,state,reason,created_at,released_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+		"occ-0000000000000001", FixedOmegaProjectID, "alpha", "alpha-a", "runtime",
+		"native-occ-1", "key-occ", 1, "occupied", "", ts, nil); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	ro, err := sql.Open("sqlite3", "file:"+dbPath+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	opts := Options{DB: ro, Now: func() time.Time { return now }}
+	local, err := Query(context.Background(), opts, Request{Sources: []string{SourceActivation}, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(local.Entries) != 1 || local.Entries[0].Event != "activation.occupancy" {
+		t.Fatalf("local occupancy entries = %+v", local.Entries)
+	}
+	if local.Entries[0].Agent != "" {
+		t.Fatalf("occupancy invented agent %q", local.Entries[0].Agent)
+	}
+	gwOpts := opts
+	gwOpts.GatewayScope = true
+	gwOpts.FixedProjectID = FixedOmegaProjectID
+	gwOpts.GatewaySessionID = "gw-sess"
+	gw, err := Query(context.Background(), gwOpts, Request{
+		Sources: []string{SourceActivation}, Limit: 10,
+		ProjectID: FixedOmegaProjectID, AgentID: FixedOmegaAgentID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gw.Entries) != 0 || len(gw.Sources) != 1 || gw.Sources[0].Status != StatusDenied ||
+		gw.Sources[0].Reason != "missing_required_provenance" {
+		t.Fatalf("gateway occupancy missing agent = entries=%+v sources=%+v", gw.Entries, gw.Sources)
 	}
 }

@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"os"
 	"strings"
@@ -281,5 +282,187 @@ func TestOmegaLogsToolDefAndOutcome(t *testing.T) {
 		if _, ok := props[want]; !ok {
 			t.Fatalf("omega_logs schema missing %q: %+v", want, props)
 		}
+	}
+}
+
+func TestOmegaLogsGatewayLocalTiePagination(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	ts := now.Add(-10 * time.Minute)
+	be := &workingContextFakeBackend{fn: func(_ context.Context, _ policy.BackendCall) (interface{}, error) {
+		return mcp.NewToolResultText(`{"success":true,"read_only":true,"sources":[{"name":"gateway","status":"unavailable","scope":"project"}],"entries":[],"count":0,"limit":3}`), nil
+	}}
+	s, auditPath := workingContextServerWithOps(t, be, []string{"omega_logs"})
+	for i := 0; i < 12; i++ {
+		e := audit.Entry{
+			TS: ts.Format(time.RFC3339Nano), Req: "req-tie-" + string(rune('a'+i)),
+			Transport: "stdio", Operation: "mpm_history", OK: true,
+		}
+		raw, _ := json.Marshal(e)
+		f, err := os.OpenFile(auditPath, os.O_APPEND|os.O_WRONLY, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Write(append(raw, '\n')); err != nil {
+			t.Fatal(err)
+		}
+		f.Close()
+	}
+	seen := map[string]bool{}
+	cursor := ""
+	for pages := 0; ; pages++ {
+		if pages > 30 {
+			t.Fatal("gateway local pagination did not terminate")
+		}
+		args := map[string]interface{}{"source": "gateway", "limit": float64(2)}
+		if cursor != "" {
+			args["cursor"] = cursor
+		}
+		doc := logsResultDoc(t, workingContextCall(t, s, "omega_logs", args))
+		for _, raw := range doc["entries"].([]interface{}) {
+			id := raw.(map[string]interface{})["id"].(string)
+			if seen[id] {
+				t.Fatalf("duplicate gateway-local entry across pages: %s", id)
+			}
+			seen[id] = true
+		}
+		if doc["has_more"] != true {
+			break
+		}
+		next, _ := doc["next_cursor"].(string)
+		if next == "" {
+			t.Fatal("has_more without next_cursor")
+		}
+		cursor = next
+	}
+	if len(seen) != 12 {
+		t.Fatalf("gateway-local tie pagination saw %d unique entries, want 12", len(seen))
+	}
+}
+
+func TestOmegaLogsMissingProvenanceFailsClosed(t *testing.T) {
+	now := time.Now().UTC()
+	t.Run("project sources require exact provenance while host metadata stays allowed", func(t *testing.T) {
+		payload := map[string]interface{}{
+			"success": true, "read_only": true, "generated_at": logsTS(now),
+			"sources": []map[string]interface{}{
+				{"name": "audit", "status": "ok", "scope": "host"},
+				{"name": "watchdog", "status": "ok", "scope": "host"},
+				{"name": "activation", "status": "ok", "scope": "project"},
+				{"name": "coordination", "status": "ok", "scope": "project"},
+			},
+			"entries": []map[string]interface{}{
+				{"ts": logsTS(now.Add(-5 * time.Minute)), "source": "audit", "id": "audit-host", "severity": "info", "message": "AUDIT_HOST_OK", "scope": "host"},
+				{"ts": logsTS(now.Add(-4 * time.Minute)), "source": "watchdog", "id": "wd-host", "severity": "info", "message": "WATCHDOG_HOST_OK", "scope": "host"},
+				{"ts": logsTS(now.Add(-3 * time.Minute)), "source": "activation", "id": "act-missing", "severity": "error", "message": "MISSING_ACTIVATION", "scope": "project"},
+				{"ts": logsTS(now.Add(-2 * time.Minute)), "source": "coordination", "id": "coord-noagent", "severity": "error", "message": "MISSING_COORD", "project_id": fixedLogsProjectID, "scope": "project"},
+				{"ts": logsTS(now.Add(-time.Minute)), "source": "audit", "id": "audit-foreign", "severity": "info", "message": "FOREIGN_AUDIT", "project_id": "cpj-9999999999999999", "scope": "host"},
+			},
+			"count": 5, "limit": 26, "has_more": false, "truncated": false,
+		}
+		raw, _ := json.Marshal(payload)
+		be := &workingContextFakeBackend{fn: func(context.Context, policy.BackendCall) (interface{}, error) {
+			return mcp.NewToolResultText(string(raw)), nil
+		}}
+		s, _ := workingContextServerWithOps(t, be, []string{"omega_logs"})
+		doc := logsResultDoc(t, workingContextCall(t, s, "omega_logs", map[string]interface{}{}))
+		text, _ := json.Marshal(doc)
+		for _, forbidden := range []string{"MISSING_ACTIVATION", "MISSING_COORD", "FOREIGN_AUDIT", "coord-noagent", "act-missing"} {
+			if strings.Contains(string(text), forbidden) {
+				t.Fatalf("omega_logs returned missing/foreign provenance %q: %s", forbidden, text)
+			}
+		}
+		for _, want := range []string{"AUDIT_HOST_OK", "WATCHDOG_HOST_OK"} {
+			if !strings.Contains(string(text), want) {
+				t.Fatalf("host metadata %q was over-dropped: %s", want, text)
+			}
+		}
+		statuses := map[string]map[string]interface{}{}
+		for _, rawStatus := range doc["sources"].([]interface{}) {
+			st := rawStatus.(map[string]interface{})
+			statuses[st["name"].(string)] = st
+		}
+		for _, name := range []string{"activation", "coordination"} {
+			st := statuses[name]
+			if st == nil || st["status"] != "denied" || st["reason"] != "missing_required_provenance" {
+				t.Fatalf("%s status = %+v", name, st)
+			}
+		}
+	})
+
+	t.Run("exact session filter rejects absent session", func(t *testing.T) {
+		payload := map[string]interface{}{
+			"success": true, "read_only": true, "generated_at": logsTS(now),
+			"sources": []map[string]interface{}{
+				{"name": "audit", "status": "ok", "scope": "host"},
+				{"name": "activation", "status": "ok", "scope": "project"},
+				{"name": "invocations", "status": "ok", "scope": "host"},
+			},
+			"entries": []map[string]interface{}{
+				{"ts": logsTS(now.Add(-3 * time.Minute)), "source": "audit", "id": "audit-nosess", "severity": "info", "message": "MISSING_SESSION_AUDIT", "scope": "host"},
+				{"ts": logsTS(now.Add(-2 * time.Minute)), "source": "audit", "id": "audit-wrongsess", "severity": "info", "message": "FOREIGN_SESSION_AUDIT", "session_id": "other-session", "scope": "host"},
+				{"ts": logsTS(now.Add(-time.Minute)), "source": "activation", "id": "act-nosess", "severity": "error", "message": "MISSING_SESSION_ACT", "project_id": fixedLogsProjectID, "agent": "omega", "scope": "project"},
+				{"ts": logsTS(now), "source": "invocations", "id": "inv-nosess", "severity": "info", "message": "MISSING_SESSION_INV", "scope": "host"},
+			},
+			"count": 4, "limit": 26, "has_more": false, "truncated": false,
+		}
+		raw, _ := json.Marshal(payload)
+		be := &workingContextFakeBackend{fn: func(context.Context, policy.BackendCall) (interface{}, error) {
+			return mcp.NewToolResultText(string(raw)), nil
+		}}
+		s, _ := workingContextServerWithOps(t, be, []string{"omega_logs"})
+		doc := logsResultDoc(t, workingContextCall(t, s, "omega_logs", map[string]interface{}{
+			"session": "gw-sess", "limit": float64(25),
+		}))
+		text, _ := json.Marshal(doc)
+		for _, forbidden := range []string{"MISSING_SESSION_AUDIT", "FOREIGN_SESSION_AUDIT", "MISSING_SESSION_ACT", "MISSING_SESSION_INV"} {
+			if strings.Contains(string(text), forbidden) {
+				t.Fatalf("exact session filter returned %q: %s", forbidden, text)
+			}
+		}
+		if entries, _ := doc["entries"].([]interface{}); len(entries) != 0 {
+			t.Fatalf("exact session filter returned entries: %+v", entries)
+		}
+	})
+}
+
+func TestOmegaLogsNoncanonicalCursorDoesNotDuplicate(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	ts := now.Add(-5 * time.Minute)
+	be := &workingContextFakeBackend{fn: func(context.Context, policy.BackendCall) (interface{}, error) {
+		return mcp.NewToolResultText(`{"success":true,"read_only":true,"sources":[],"entries":[],"count":0,"limit":2}`), nil
+	}}
+	s, auditPath := workingContextServerWithOps(t, be, []string{"omega_logs"})
+	e := audit.Entry{
+		TS: ts.Format(time.RFC3339Nano), Req: "req-canon",
+		Transport: "stdio", Operation: "mpm_history", OK: true,
+	}
+	raw, _ := json.Marshal(e)
+	f, err := os.OpenFile(auditPath, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write(append(raw, '\n')); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	first := logsResultDoc(t, workingContextCall(t, s, "omega_logs", map[string]interface{}{"source": "gateway", "limit": float64(1)}))
+	firstEntries := first["entries"].([]interface{})
+	if len(firstEntries) != 1 {
+		t.Fatalf("first page = %+v", first)
+	}
+	firstID := firstEntries[0].(map[string]interface{})["id"].(string)
+	parsed, err := time.Parse(time.RFC3339Nano, ts.Format(time.RFC3339Nano))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawCursor, _ := json.Marshal(map[string]interface{}{
+		"v": 1, "ts": parsed.UTC().Format(time.RFC3339), "source": "gateway", "id": firstID,
+	})
+	cursor := base64.RawURLEncoding.EncodeToString(rawCursor)
+	second := logsResultDoc(t, workingContextCall(t, s, "omega_logs", map[string]interface{}{
+		"source": "gateway", "limit": float64(1), "cursor": cursor,
+	}))
+	if entries, _ := second["entries"].([]interface{}); len(entries) != 0 {
+		t.Fatalf("equivalent noncanonical timestamp cursor duplicated entry: %+v", entries)
 	}
 }

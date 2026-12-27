@@ -584,10 +584,14 @@ session-scoped `invocations`, and gateway-local `gateway`. Local-only
 statuses; commands, output, transcripts, mail bodies, previews, stack traces,
 secrets, arbitrary paths/units and privileged helper history are never
 returned. Filters: `source`, minimum `severity`, `since`/`until`, exact
-`session`, `limit` 1..25 (default 25) and opaque `cursor`. Every field is
-redacted and bounded; the complete envelope is capped below `max_response_bytes`
-and 16 KiB (below the MCP spill threshold) with cursor continuation, so there
-is no partial entry or recursive spill.
+`session`, `limit` 1..25 (default 25) and opaque `cursor`. Exact session
+filtering includes absent session metadata, missing required project/agent
+provenance fails closed, canonicalized cursor timestamps and bounded tie
+collection keep pagination gap-free, and host metadata remains distinct from
+project-scoped records. Every field is redacted and bounded; the complete
+envelope is capped below `max_response_bytes` and 16 KiB (below the MCP spill
+threshold) with cursor continuation, so there is no partial entry or recursive
+spill.
 
 **Operator exposure step:** existing explicit `permitted_operations` allowlists
 do not gain `omega_logs` automatically. After an operator-approved release

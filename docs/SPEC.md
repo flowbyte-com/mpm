@@ -5172,7 +5172,7 @@ intentional exclusion is never silently omitted:
 | `coordination` | bounded workspace `coordination/history.json` (project-scoped) | fixed Omega project only |
 | `mirror` | `mirror.jsonl` journal metadata only (`op`/`id`/`collection`/`digest`/`reason`; **no preview**) | denied (`operator_only`) |
 | `update` | `update-history.jsonl` metadata only (no paths/backup dirs/fingerprints/detail) | denied (`operator_only`) |
-| `scheduler-journal`, `gateway-journal`, `monitor-journal` | fixed user units `mpm-scheduler.service`, `mpm-gateway.service`, `mpm-activation-monitor.service` via bounded `journalctl --user -u UNIT -n 500 --no-pager`, redacted line-by-line | denied (`journal_local_only`); local CLI only |
+| `scheduler-journal`, `gateway-journal`, `monitor-journal` | fixed user units `mpm-scheduler.service`, `mpm-gateway.service`, `mpm-activation-monitor.service` via bounded `journalctl --user -u UNIT -n 501 --no-pager` (newest 500 retained; older-tail overflow reported as `truncated`), redacted line-by-line | denied (`journal_local_only`); local CLI only |
 | `bash-local`, `bash-remote`, `transcripts` | not exposed (commands/privileged helper history/transcripts remain on their existing surfaces) | denied with explicit reason |
 
 **Projection, redaction and bounds.** Every displayed free-text/metadata field
@@ -5183,11 +5183,24 @@ paths and secrets are never copied into the unified response. Filters are
 `source`, minimum `severity` (`debug|info|warn|error|critical`), `since`/`until`
 (epoch seconds or RFC3339; default last 24h), exact `session`, `limit`, and
 opaque keyset `cursor`. Ordering is deterministic newest-first
-`(ts desc, source asc, id desc)`; a cursor encodes only `(ts, source, id)` and
-invalid cursors/unknown sources are refused. Sources apply a bounded scan cap
-(default 5000 records) and report `truncated` truthfully rather than silently
-returning a partial window. Responses carry `has_more`, `next_cursor`,
-`truncated`, `read_only:true`, and per-source `status`/`reason`/`returned`.
+`(ts desc, source asc, id desc)`; a cursor encodes only `(ts, source, id)`,
+its timestamp is canonicalized to the stored UTC nanosecond form, and invalid
+cursors/unknown sources are refused. File-backed, journal and gateway-local
+sources collect every candidate in their bounded scan before applying the
+unified order, so same-timestamp ties paginate without gaps or duplicates; a
+bounded scan/read that omits candidates reports `truncated` truthfully.
+Missing required project/agent/session provenance fails closed per source and
+scope (project-scoped records require exact fixed project/agent equality when
+filtered; exact session equality includes absence); host metadata sources
+(`audit`/`watchdog`) may omit project/agent while preserving that host
+distinction, and no agent identity is invented. Responses carry `has_more`,
+`next_cursor`, `truncated`, `read_only:true`, and per-source
+`status`/`reason`/`returned`. The byte cap is hard: trimming uses cursor
+continuation, and a single entry that would exceed `max_bytes` is field-bounded
+and marked `truncated` rather than returned oversized. Oversized gzip
+rotations retain their newest tail bytes (matching plain files), not the oldest
+prefix. Activation subquery failures report `unavailable`
+(`partial_query_failed`) truthfully instead of `ok`.
 
 **Local CLI `mpm logs`.** Read-only unified local operator view:
 
@@ -5228,8 +5241,10 @@ identity/project comes from trusted config. The gateway-local handler calls
 the backend with fixed identity and one extra candidate, merges its own
 metadata-only audit JSONL with backend sources under the shared cursor, drops
 defensively any foreign-project/foreign-agent/out-of-scope/non-allowlisted
-source entry with truthful source status (`foreign_scope_omitted`), and trims
-entries so the **complete** gateway envelope stays below both the configured
+source entry with truthful source status (missing required project/agent or
+session provenance is `missing_required_provenance`; foreign/out-of-scope
+content is `foreign_scope_omitted`; exact session equality includes absence),
+and trims entries so the **complete** gateway envelope stays below both the configured
 response limit and 16 KiB (below the MCP spill threshold and the 32 KiB
 gateway ceiling). Cursor continuation is preserved across byte trimming; there
 is no partial entry and no recursive spill. Existing explicit
@@ -5241,8 +5256,9 @@ bounded workspace file `$MPM_WORKSPACE/coordination/history.json` (directory
 0700, file 0600, symlink/wide-permission/corrupt/oversize fail closed as
 `unavailable`). Records are metadata-only: `id`, `ts`, `project_id`, `agent`,
 `wake_id`/`trigger`, bounded `outcome` token, allowlisted evidence refs,
-sanitized bounded summary/blocker and optional durable timeout/terminal fields;
-no command/output/mail/checkpoint content. The file retains at most the newest
+sanitized bounded summary/blocker and optional durable timeout/terminal fields.
+Missing required `project_id`/`agent` is omitted fail-closed (never defaulted
+to an invented agent identity); no command/output/mail/checkpoint content. The file retains at most the newest
 1,000 records; writing uses the same bounded private atomic/flock replacement
 pattern as Bash history. **#381 implements the read-only reader and storage
 contract only**: the external wake/coordination writer authority and idempotent

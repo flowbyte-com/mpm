@@ -118,19 +118,10 @@ func fetchCoordination(ctx context.Context, st *queryState) fetchResult {
 		if err := ctx.Err(); err != nil {
 			return unavailable(SourceCoordination, "cancelled")
 		}
-		if rec.ProjectID != "" && st.req.ProjectID != "" && rec.ProjectID != st.req.ProjectID {
-			continue
-		}
-		if st.opts.GatewayScope && rec.ProjectID != st.opts.FixedProjectID {
-			continue
-		}
+		// Project/agent provenance is required and exact filtering is enforced
+		// centrally in classifyEntry. Missing metadata is never replaced with a
+		// fabricated agent identity.
 		agent := rec.Agent
-		if agent == "" {
-			agent = FixedOmegaAgentID
-		}
-		if st.req.AgentID != "" && agent != st.req.AgentID {
-			continue
-		}
 		ts, ok := parseTS(rec.TS)
 		if !ok {
 			continue

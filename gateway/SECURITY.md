@@ -180,7 +180,12 @@ out; the gateway exposes no filesystem path or journal unit and merges only its
 own metadata-only audit log. Host metadata (`audit`, `watchdog`) is sanitized
 and allowlisted; project/session-scoped sources (`activation`, `coordination`,
 `invocations`) enforce fixed project and gateway/activation session privacy;
-foreign or out-of-scope entries are omitted with a truthful source status.
+missing required project/agent/session provenance fails closed (never
+defaulted or wildcarded), exact session equality includes absence, and foreign
+or out-of-scope entries are omitted with a truthful source status. Host
+metadata (`audit`/`watchdog`) may omit project/agent while remaining distinct
+from project-scoped records; same-timestamp ties paginate exactly under
+canonicalized cursor timestamps.
 Local-only sources and command/helper/transcript histories return explicit
 denied statuses. All free text is redacted via shared `safetext`, bounded per
 field and per source scan, and the complete response is capped below both the

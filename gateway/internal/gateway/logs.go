@@ -120,9 +120,14 @@ func decodeGWLogsCursor(raw string) (*gwCursor, error) {
 	if err := dec.Decode(&c); err != nil || c.Version != 1 || c.ID == "" || c.Source == "" {
 		return nil, fmt.Errorf("cursor is not valid")
 	}
-	if _, ok := parseGWLogsTS(c.TS); !ok {
+	t, ok := parseGWLogsTS(c.TS)
+	if !ok {
 		return nil, fmt.Errorf("cursor is not valid")
 	}
+	// Canonicalize to the one stored nanosecond UTC form; raw string keyset
+	// comparison otherwise duplicates/skips the same instant encoded
+	// differently by the caller.
+	c.TS = formatGWLogsTS(t)
 	return &c, nil
 }
 
@@ -384,6 +389,7 @@ func readGatewayAuditSource(path string, f gwLogsFilters, limit int) ([]gwLogEnt
 	matched := 0
 	scanned := 0
 	truncated := false
+	cutBySince := false
 	for i := len(lines) - 1; i >= 0; i-- {
 		if scanned >= f.Scan {
 			truncated = true
@@ -401,6 +407,7 @@ func readGatewayAuditSource(path string, f gwLogsFilters, limit int) ([]gwLogEnt
 		}
 		t, _ := parseGWLogsTS(ts)
 		if t.Unix() < f.Since {
+			cutBySince = true
 			break // audit append file is chronological
 		}
 		if t.Unix() > f.Until {
@@ -457,14 +464,73 @@ func readGatewayAuditSource(path string, f gwLogsFilters, limit int) ([]gwLogEnt
 			continue
 		}
 		matched++
-		if len(entries) < limit {
-			entries = append(entries, entry)
-		}
+		entries = append(entries, entry)
 	}
-	if clipped && len(entries) < limit {
+	if clipped && !cutBySince {
+		// Older bytes exist outside the bounded read window and were not
+		// proven older than the query window.
 		truncated = true
 	}
+	// Same-timestamp ties are ordered by id desc across every candidate in
+	// the bounded scan, not by file order, so keyset pagination is exact.
+	sort.SliceStable(entries, func(i, j int) bool { return gwEntryLess(entries[i], entries[j]) })
+	if len(entries) > limit {
+		entries = entries[:limit]
+	}
 	return entries, matched, truncated, ""
+}
+
+type gwDropClass int
+
+const (
+	gwDropNone gwDropClass = iota
+	gwDropForeign
+	gwDropMissingProvenance
+)
+
+func gwProjectScopedSource(source string) bool {
+	switch source {
+	case "activation", "coordination":
+		return true
+	}
+	return false
+}
+
+// gwDefensiveDrop enforces fixed-scope provenance independently of the
+// backend. Project-scoped sources must carry the exact fixed project and
+// agent; host sources may omit project/agent (host metadata distinction) but
+// any present value must match. An exact session filter requires equality
+// including absence, and gateway-scope invocations must identify their
+// scoped session.
+func gwDefensiveDrop(e gwLogEntry, filters gwLogsFilters, backendAllowed map[string]bool) gwDropClass {
+	if !backendAllowed[e.Source] {
+		return gwDropForeign
+	}
+	projectScoped := gwProjectScopedSource(e.Source)
+	if projectScoped && (strings.TrimSpace(e.ProjectID) == "" || strings.TrimSpace(e.Agent) == "") {
+		return gwDropMissingProvenance
+	}
+	if e.ProjectID != "" && e.ProjectID != fixedLogsProjectID {
+		return gwDropForeign
+	}
+	if e.Agent != "" && e.Agent != fixedLogsAgentID {
+		return gwDropForeign
+	}
+	if projectScoped && (e.ProjectID != fixedLogsProjectID || e.Agent != fixedLogsAgentID) {
+		return gwDropForeign
+	}
+	if e.Source == "invocations" && strings.TrimSpace(e.SessionID) == "" {
+		return gwDropMissingProvenance
+	}
+	if filters.Session != "" {
+		if strings.TrimSpace(e.SessionID) == "" {
+			return gwDropMissingProvenance
+		}
+		if e.SessionID != filters.Session {
+			return gwDropForeign
+		}
+	}
+	return gwDropNone
 }
 
 func parseGWLogsBackendResult(res interface{}) (*gwLogsResponse, error) {
@@ -577,26 +643,19 @@ func (s *Server) handleLogs(ctx context.Context, transport, reqID, op string, ca
 	kept := make([]gwLogEntry, 0, len(resp.Entries))
 	keptBySource := map[string]int{}
 	foreignDropped := map[string]bool{}
+	missingDropped := map[string]bool{}
 	backendAllowed := map[string]bool{
 		"audit": true, "watchdog": true, "invocations": true, "activation": true, "coordination": true,
 	}
 	for _, e := range resp.Entries {
-		drop := false
-		if !backendAllowed[e.Source] {
-			drop = true
-		}
-		if e.ProjectID != "" && e.ProjectID != fixedLogsProjectID {
-			drop = true
-		}
-		if e.Agent != "" && e.Agent != fixedLogsAgentID {
-			drop = true
-		}
-		if filters.Session != "" && e.SessionID != "" && e.SessionID != filters.Session {
-			drop = true
-		}
-		if drop {
+		switch gwDefensiveDrop(e, filters, backendAllowed) {
+		case gwDropMissingProvenance:
+			missingDropped[e.Source] = true
+			continue
+		case gwDropForeign:
 			foreignDropped[e.Source] = true
 			continue
+		case gwDropNone:
 		}
 		kept = append(kept, e)
 		keptBySource[e.Source]++
@@ -609,9 +668,13 @@ func (s *Server) handleLogs(ctx context.Context, transport, reqID, op string, ca
 			// its own audit source below.
 			continue
 		}
-		if foreignDropped[st.Name] {
+		if missingDropped[st.Name] || foreignDropped[st.Name] {
+			reason := "foreign_scope_omitted"
+			if missingDropped[st.Name] {
+				reason = "missing_required_provenance"
+			}
 			if st.Reason == "" {
-				st.Reason = "foreign_scope_omitted"
+				st.Reason = reason
 			}
 			if keptBySource[st.Name] == 0 {
 				st.Status = "denied"

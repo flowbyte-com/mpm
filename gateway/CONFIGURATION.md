@@ -490,7 +490,11 @@ audit JSONL under the same cursor, and returns only sanitized metadata from
 `audit`, `watchdog`, `invocations`, `activation`, `gateway` and `coordination`.
 Local-only `mirror`/`update` metadata and fixed journal tails return a truthful
 `denied` source status; no filesystem path or `journalctl` is reachable through
-the gateway or backend. The complete response is capped below both
+the gateway or backend. Missing required project/agent/session provenance and
+exact session mismatches (including absent session) are dropped fail-closed
+with truthful source status; host `audit`/`watchdog` metadata may omit
+project/agent. Cursor timestamps are canonicalized and same-timestamp ties
+paginate without gaps. The complete response is capped below both
 `max_response_bytes` and 16 KiB (below the 20,480-byte MCP output-policy spill
 threshold), with cursor continuation preserved when entries are trimmed; there
 is no partial entry and no recursive spill. Gateway audit records only metadata
