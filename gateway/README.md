@@ -571,6 +571,32 @@ compaction, install or restart is performed by this change. The gateway
 backend timeout bounds one synchronous drain: a timeout is an unknown outcome
 leaving a durable `in_progress` claim and is deliberately not auto-retried.
 
+## Unified read-only diagnostic logs — issue #381 `[IMPLEMENTED]`
+
+One strict read-only operation, `omega_logs`, extends the exact allowlist to
+31 operations and lets fixed Omega inspect sanitized MPM diagnostic metadata
+without Bash. It reuses the shared read-only `internal/core/logs` projection
+through backend `mpm_system action=logs` and merges the gateway's own
+metadata-only audit JSONL under one cursor. Sources are fixed: host metadata
+`audit`/`watchdog`, fixed-project `activation`/`coordination`, gateway/activation
+session-scoped `invocations`, and gateway-local `gateway`. Local-only
+`mirror`/`update` metadata and fixed journal units return explicit `denied`
+statuses; commands, output, transcripts, mail bodies, previews, stack traces,
+secrets, arbitrary paths/units and privileged helper history are never
+returned. Filters: `source`, minimum `severity`, `since`/`until`, exact
+`session`, `limit` 1..25 (default 25) and opaque `cursor`. Every field is
+redacted and bounded; the complete envelope is capped below `max_response_bytes`
+and 16 KiB (below the MCP spill threshold) with cursor continuation, so there
+is no partial entry or recursive spill.
+
+**Operator exposure step:** existing explicit `permitted_operations` allowlists
+do not gain `omega_logs` automatically. After an operator-approved release
+installation, back up the gateway config, add `omega_logs`, run
+`mpm gateway doctor`, restart the gateway, refresh the connector/plugin tool
+schema from gateway `tools/list`, and verify with a bounded read. No live
+config, install or restart is performed by this change. See MPM SPEC §6.28 and
+`TOOL-CONTRACT.md`.
+
 ## Gates (run before any change)
 
 ```bash

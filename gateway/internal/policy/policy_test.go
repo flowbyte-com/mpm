@@ -29,6 +29,7 @@ func TestOpsExactlyApprovedReadSurface(t *testing.T) {
 		"omega_working_context_read", "omega_working_context_replace",
 		"omega_bash_run",
 		"omega_compaction_status", "omega_compaction_dispose",
+		"omega_logs",
 	}
 	if len(Ops) != len(want) {
 		t.Fatalf("public surface must be exactly %d ops, got %d", len(want), len(Ops))

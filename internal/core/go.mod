@@ -25,3 +25,7 @@ require (
 	github.com/spf13/cast v1.7.1 // indirect
 	github.com/yosida95/uritemplate/v3 v3.0.2 // indirect
 )
+
+require github.com/flowbyte-com/mpm-safetext v0.0.0
+
+replace github.com/flowbyte-com/mpm-safetext => ../safetext

@@ -200,13 +200,47 @@ list/resolve, or project/identity expansion.
 
 **Deployment exposure gate:** existing explicit `permitted_operations` lists do
 not gain `omega_compaction_status` or `omega_compaction_dispose` automatically;
-`setup` writes all 30 reviewed operations, while `setup --adopt-release`
+`setup` writes all 31 reviewed operations, while `setup --adopt-release`
 preserves an existing list. After an operator-approved release installation,
 back up the config, add the two names, run `mpm gateway doctor`, restart the
 gateway, refresh the connector/plugin tool schema from gateway `tools/list`,
 and run the read-only status check before the first disposition. The gateway
 backend timeout bounds one synchronous drain; a timeout leaves a durable
 `in_progress` claim and is not auto-retried.
+
+## Unified read-only diagnostic logs — issue #381 `[IMPLEMENTED]`
+
+One strict read-only operation extends the exact allowlist to **31
+operations**:
+
+| Operation | Backend facility | Constraint |
+|---|---|---|
+| `omega_logs` | `mpm_system` / `logs` plus gateway-local audit merge | Fixed trusted Omega/project identity. Optional `source` (fixed name enum or `all`), minimum `severity`, `since`/`until` (epoch seconds or RFC3339), exact `session`, `limit` 1..25 (default 25), opaque `cursor`. Caller project/agent/sender/path/unit/journal/backend/tool/workspace/max-byte overrides and unknown fields are refused. |
+
+The backend query uses the shared read-only `internal/core/logs` projection.
+The gateway merges its own metadata-only audit JSONL under the same
+newest-first `(ts desc, source asc, id desc)` cursor and defensively filters
+out foreign-project/foreign-agent/out-of-scope/non-allowlisted entries with a
+truthful source status (`foreign_scope_omitted`). Available sources are
+sanitized host metadata `audit` and `watchdog`; fixed-project `activation`,
+`coordination` and project/session-scoped `invocations`; and gateway-local
+`gateway`. Local-only `mirror`/`update` and fixed journal units return
+explicit `denied` statuses (`operator_only`/`journal_local_only`); command
+history, privileged helper history and transcripts are never exposed.
+
+Responses are redacted with the shared `safetext` rules, bounded per field and
+per source scan, and trimmed so the complete gateway envelope stays below
+`max_response_bytes` and 16 KiB (below the 20,480-byte MCP output-policy spill
+threshold). Trimming preserves `has_more`/`next_cursor` continuation; invalid
+cursors and unknown sources are refused. Audit records only metadata
+(`logs_read`) and never log content.
+
+**Deployment exposure gate:** existing explicit `permitted_operations` lists do
+not gain `omega_logs` automatically; `setup` writes all 31 reviewed operations,
+while `setup --adopt-release` preserves an existing list. After an
+operator-approved release installation, back up the config, add `omega_logs`,
+run `mpm gateway doctor`, restart the gateway, refresh the connector/plugin
+tool schema from gateway `tools/list`, and run a bounded read check.
 
 ## Refusal catalogue `[ACCEPTED]`
 

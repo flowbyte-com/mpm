@@ -167,3 +167,24 @@ auto-retried.
 - `govulncheck` could not run here (tool crashes fetching its DB);
   dependency surface is `mcp-go v0.55.1` (MPM's own version) + stdlib.
 - Coarse HTTP auth (one shared bearer) — per-client identity is RCN-003.
+
+
+## Unified read-only diagnostic logs (issue #381)
+
+`omega_logs` is the only gateway diagnostic-log operation. It is fixed-scope
+and read-only: trusted identity supplies `omega` / `cpj-f2fe1ca0fc4475d6`;
+caller project/agent/sender/path/unit/journal/backend/tool/workspace/max-byte
+overrides and unknown fields are refused before any backend call. The backend
+accesses only fixed MPM sources through the shared projection and never shells
+out; the gateway exposes no filesystem path or journal unit and merges only its
+own metadata-only audit log. Host metadata (`audit`, `watchdog`) is sanitized
+and allowlisted; project/session-scoped sources (`activation`, `coordination`,
+`invocations`) enforce fixed project and gateway/activation session privacy;
+foreign or out-of-scope entries are omitted with a truthful source status.
+Local-only sources and command/helper/transcript histories return explicit
+denied statuses. All free text is redacted via shared `safetext`, bounded per
+field and per source scan, and the complete response is capped below both the
+configured response limit and 16 KiB (below the MCP output-policy spill
+threshold) with cursor continuation; there is no recursive spill. Gateway
+audit records only metadata (`logs_read`) and never log content. Existing
+`permitted_operations` lists are not widened automatically.

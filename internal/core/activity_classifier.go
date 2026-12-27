@@ -268,6 +268,7 @@ var actionClassMap = map[string]ActionClass{
 	"mpm_system/resolve_cluster":  ActionClassMaintenance,
 	"mpm_system/annotate_cluster": ActionClassMaintenance,
 	"mpm_system/query_audit_log":   ActionClassReadOnly,
+	"mpm_system/logs":              ActionClassReadOnly,
 	"mpm_system/list_clusters":     ActionClassReadOnly,
 	"mpm_system/health_check":      ActionClassDiagnostic,
 	"mpm_system/critic_findings":   ActionClassReadOnly,

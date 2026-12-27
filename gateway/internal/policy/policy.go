@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/flowbyte-com/mpm-gateway/internal/config"
@@ -48,6 +49,82 @@ func enumProp(desc string, values ...string) map[string]interface{} {
 
 func boolProp(desc string) map[string]interface{} {
 	return map[string]interface{}{"type": "boolean", "description": desc}
+}
+
+func strOrNumberProp(desc string) map[string]interface{} {
+	return map[string]interface{}{
+		"description": desc,
+		"oneOf": []map[string]interface{}{
+			{"type": "string"},
+			{"type": "number"},
+		},
+	}
+}
+
+func rejectLogsOverrides(args map[string]interface{}) error {
+	for _, k := range []string{
+		"project_id", "project", "agent_id", "agent", "sender", "owner", "identity",
+		"address", "path", "file", "filepath", "unit", "units", "journal", "journalctl",
+		"backend", "backend_tool", "backend_action", "tool", "action", "workspace",
+		"command", "max_bytes", "max_results", "timeout", "follow",
+	} {
+		if _, present := args[k]; present {
+			return fmt.Errorf("%s is fixed by trusted configuration and cannot be supplied", k)
+		}
+	}
+	return nil
+}
+
+func validateLogsTime(raw interface{}) (int64, error) {
+	if raw == nil {
+		return 0, nil
+	}
+	switch v := raw.(type) {
+	case float64:
+		if v != float64(int64(v)) || v <= 0 {
+			return 0, fmt.Errorf("timestamp must be a positive integer epoch or RFC3339 string")
+		}
+		return int64(v), nil
+	case string:
+		s := strings.TrimSpace(v)
+		if s == "" {
+			return 0, nil
+		}
+		if allDigits(s) {
+			var n int64
+			for _, c := range s {
+				n = n*10 + int64(c-'0')
+				if n > 1<<62 {
+					return 0, fmt.Errorf("timestamp out of range")
+				}
+			}
+			if n <= 0 {
+				return 0, fmt.Errorf("timestamp must be positive")
+			}
+			return n, nil
+		}
+		if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+			return t.Unix(), nil
+		}
+		if t, err := time.Parse(time.RFC3339, s); err == nil {
+			return t.Unix(), nil
+		}
+		return 0, fmt.Errorf("timestamp must be positive epoch seconds or RFC3339")
+	default:
+		return 0, fmt.Errorf("timestamp must be epoch seconds or RFC3339")
+	}
+}
+
+func allDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func queryProps() map[string]interface{} {
@@ -104,6 +181,7 @@ var (
 	activationVariantPattern    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
 	remoteBashLabelPattern      = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 	compactionWakeIDPattern     = regexp.MustCompile(`^wk-[0-9a-f]{32}$`)
+	logsSessionPattern          = regexp.MustCompile(`^[A-Za-z0-9_.:@-]{1,128}$`)
 	workingContextRefPattern    = regexp.MustCompile(`^mpm://(memory|work|lesson|theory|blob|assignment|handoff|decision|evidence)/[A-Za-z0-9_-]{1,128}$`)
 	workingContextStatusPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
 )
@@ -127,6 +205,9 @@ const (
 	maxWorkingContextSafeInteger    = int64(9007199254740991)
 	maxCompactionWakeBatches        = 8
 	defaultCompactionWakeBatches    = 5
+	maxLogsLimit                    = 25
+	defaultLogsLimit                = 25
+	maxLogsCursorBytes              = 512
 )
 
 const (
@@ -225,6 +306,17 @@ var Ops = []Op{
 		"wake_id":     strProp("Exact wk-<32 hex> cron:epistemic-compaction wake id."),
 		"max_batches": intProp("Optional semantic-stage budget for the bounded force=false drain (1..8, default 5).", 1, maxCompactionWakeBatches),
 	}, Required: []string{"wake_id"}},
+	// Issue #381 read-only unified diagnostic logs. Fixed Omega/project scope;
+	// gateway-local audit is merged with backend core logs under one cursor.
+	{Name: "omega_logs", Description: "Read-only bounded diagnostic logs across fixed MPM sources. Gateway merges its metadata-only audit with core audit/watchdog/invocations/activation/coordination metadata, redacted and byte-capped below the MCP spill threshold. Local-only sources (mirror/update metadata, fixed journal tails) return an explicit denied status; no paths, units, commands, output, transcripts, mail bodies or arbitrary selectors are accepted.", BackendTool: "mpm_system", BackendAction: "logs", Props: map[string]interface{}{
+		"source":   enumProp("Fixed source name or all. Local-only/denied names return an explicit denied source status.", "all", "audit", "watchdog", "invocations", "activation", "gateway", "coordination", "mirror", "update", "scheduler-journal", "gateway-journal", "monitor-journal", "bash-local", "bash-remote", "transcripts"),
+		"severity": enumProp("Minimum normalized severity threshold.", "debug", "info", "warn", "error", "critical"),
+		"since":    strOrNumberProp("Window start: positive epoch seconds or RFC3339. Default 24h before until/now."),
+		"until":    strOrNumberProp("Window end: positive epoch seconds or RFC3339. Default now."),
+		"session":  strProp("Exact session identifier filter; gateway scope allows only the gateway backend session and fixed-project activation sessions."),
+		"limit":    intProp("Maximum entries per page (1..25; default 25).", 1, maxLogsLimit),
+		"cursor":   strProp("Opaque keyset cursor from next_cursor."),
+	}, Required: []string{}},
 }
 
 var opByName = func() map[string]Op {
@@ -1415,6 +1507,83 @@ func ValidateAndTranslate(op string, args map[string]interface{}, cfg *config.Co
 			"project_id": projectID, "agent_id": cfg.Identity.AgentID,
 			"wake_id": wakeID, "max_batches": maxBatches,
 		}}, nil
+	case "omega_logs":
+		if err := rejectLogsOverrides(args); err != nil {
+			return BackendCall{}, err
+		}
+		a := takeOnly(args, "source", "severity", "since", "until", "session", "limit", "cursor")
+		if err := rejectUnknown(a); err != nil {
+			return BackendCall{}, err
+		}
+		projectID, err := fixedActivationProject(cfg)
+		if err != nil {
+			return BackendCall{}, fmt.Errorf("logs requires the fixed trusted Omega/project identity")
+		}
+		source, err := validatedEnum(a, "source", "all", "audit", "watchdog", "invocations", "activation", "gateway", "coordination", "mirror", "update", "scheduler-journal", "gateway-journal", "monitor-journal", "bash-local", "bash-remote", "transcripts")
+		if err != nil {
+			return BackendCall{}, err
+		}
+		if source == "" {
+			source = "all"
+		}
+		severity, err := validatedEnum(a, "severity", "debug", "info", "warn", "error", "critical")
+		if err != nil {
+			return BackendCall{}, err
+		}
+		since, err := validateLogsTime(a["since"])
+		if err != nil {
+			return BackendCall{}, fmt.Errorf("since: %w", err)
+		}
+		until, err := validateLogsTime(a["until"])
+		if err != nil {
+			return BackendCall{}, fmt.Errorf("until: %w", err)
+		}
+		if since > 0 && until > 0 && since > until {
+			return BackendCall{}, fmt.Errorf("since must not be after until")
+		}
+		session := ""
+		if v, ok := a["session"]; ok && v != nil {
+			s, ok := v.(string)
+			if !ok || !logsSessionPattern.MatchString(s) || noControl(s) != nil {
+				return BackendCall{}, fmt.Errorf("session must be a bounded exact identifier")
+			}
+			session = s
+		}
+		limit, err := validatedLimit(a, cfg, maxLogsLimit)
+		if err != nil {
+			return BackendCall{}, err
+		}
+		if _, present := a["limit"]; !present || a["limit"] == nil {
+			limit = defaultLogsLimit
+		}
+		cursor := ""
+		if v, ok := a["cursor"]; ok && v != nil {
+			s, ok := v.(string)
+			if !ok || len([]byte(s)) > maxLogsCursorBytes || noControl(s) != nil {
+				return BackendCall{}, fmt.Errorf("cursor out of range")
+			}
+			cursor = s
+		}
+		params := map[string]interface{}{
+			"project_id": projectID, "agent_id": cfg.Identity.AgentID,
+			"source": source, "limit": limit,
+		}
+		if severity != "" {
+			params["severity"] = severity
+		}
+		if since > 0 {
+			params["since"] = since
+		}
+		if until > 0 {
+			params["until"] = until
+		}
+		if session != "" {
+			params["session"] = session
+		}
+		if cursor != "" {
+			params["cursor"] = cursor
+		}
+		return BackendCall{Tool: o.BackendTool, Action: o.BackendAction, Params: params}, nil
 	default:
 		return BackendCall{}, fmt.Errorf("unknown operation %q (allowed: %s)", op, allowedNames())
 	}
