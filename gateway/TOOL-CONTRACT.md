@@ -97,7 +97,8 @@ at head `fd611b3`. Do not treat them as available.
 ## Bounded remote activation — issue #317 [IMPLEMENTED]
 
 The activation operations extend the exact allowlist (with the operations above
-and the two working-context operations in the next section, 30 operations total):
+and the two working-context operations in the next section, 30 operations before
+§381 `omega_logs`, 31 total):
 
 | Operation | Backend facility | Constraint |
 |---|---|---|
@@ -118,8 +119,9 @@ logged.
 
 ## Restricted remote Bash — issue #327 [IMPLEMENTED]
 
-The remote Bash operation extends the exact allowlist (30 operations total with
-the operations above and the two working-context operations):
+The remote Bash operation extends the exact allowlist (30 operations before
+§381 `omega_logs`, 31 total, with the operations above and the two
+working-context operations):
 
 | Operation | Backend facility | Constraint |
 |---|---|---|
@@ -137,8 +139,8 @@ then refreshes the published connector/plugin tool schema from the gateway's
 
 ## Durable Omega working-context continuity — issue #336 [IMPLEMENTED]
 
-Two strict operations extend the exact allowlist (30 operations total with the
-operations above):
+Two strict operations extend the exact allowlist (30 operations before §381
+`omega_logs`, 31 total, with the operations above):
 
 | Operation | Backend facility | Constraint |
 |---|---|---|
@@ -182,7 +184,8 @@ remains 1.
 
 ## Fixed-Omega remote epistemic-compaction wake disposition — issue #347 `[IMPLEMENTED]`
 
-Two strict operations extend the exact allowlist to **30 operations**, reusing
+Two strict operations extend the exact allowlist to **30 operations** at that
+slice (31 with §381 `omega_logs`), reusing
 existing pressure/compaction/wake machinery with fixed trusted Omega identity
 (`omega` / `cpj-f2fe1ca0fc4475d6`):
 
