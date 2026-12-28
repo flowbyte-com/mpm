@@ -81,6 +81,7 @@ Every section is self-contained enough to read in isolation. This document is th
    - 6.25 [Restricted remote Bash for fixed Omega/project through gateway (issue #327)](#625-restricted-remote-bash-for-fixed-omegaproject-through-gateway-issue-327)
    - 6.26 [Omega durable working-context continuity (issue #336)](#626-omega-durable-working-context-continuity-issue-336)
    - 6.27 [Fixed-Omega remote epistemic-compaction wake disposition (issue #347)](#627-fixed-omega-remote-epistemic-compaction-wake-disposition-issue-347)
+   - 6.28 [Unified read-only diagnostic logs (issue #381)](#628-unified-read-only-diagnostic-logs-issue-381)
 7. [Core Stability](#7-core-stability)
 8. [CLI Reference](#8-cli-reference)
 9. [Runtime Services](#9-runtime-services)
@@ -3892,7 +3893,7 @@ recovery path if rollback is incomplete). The versioned bundle path, updater
 GoBuilder and tagged release workflow all use the same staging helper. The
 manifest is release provenance checked by packaging validators, not an
 independent approval authority; the gateway keeps its sealed launcher,
-sandbox boundary, fixed Omega identity, 30-operation allowlist (§6.22 adds the two
+sandbox boundary, fixed Omega identity, exact operation allowlist (31 operations; §6.22 adds the two
 reviewed activation operations, §6.25 adds the one restricted remote Bash
 operation, §6.26 adds the two fixed-scope working-context operations and §6.27
 adds the two fixed-scope compaction-wake operations), credential
@@ -4928,7 +4929,7 @@ PATH entry as root.
 
 **Exposure gate.** Existing gateway configs with explicit
 `permitted_operations` lists do not gain `omega_bash_run` automatically;
-`setup` writes all 30 operations, while `setup --adopt-release` preserves an
+`setup` writes all 31 operations (including `omega_logs` from §6.28), while `setup --adopt-release` preserves an
 existing list. After an approved release installation the operator adds
 `omega_bash_run`, configures `remote_bash` including the privileged
 host-identity helper service, runs `mpm gateway doctor`, and restarts the
@@ -5151,8 +5152,8 @@ result (a recorded `outcome=failed` is not a transport refusal).
 
 #### Gateway operations
 
-Two strict reviewed operations extend the exact allowlist (30 operations total
-with the prior 28):
+Two strict reviewed operations extended the exact allowlist at this slice (30 operations total
+with the prior 28; 31 with §6.28 `omega_logs`):
 
 - `omega_compaction_status` — no arguments; maps to
   `mpm_system/compaction_wake_status` with the fixed trusted project/agent.
@@ -5185,8 +5186,8 @@ recorded receipt returns with `duplicate:true` and no second drain runs.
 (5) `omega_compaction_status` readback shows the durable disposition summary.
 
 **Operator enablement (separate).** Existing explicit `permitted_operations`
-allowlists do not gain these operations automatically; `setup` writes all 30
-reviewed operations. After an operator-approved release installation, the
+allowlists do not gain these operations automatically; `setup` writes all 31
+reviewed operations (including `omega_logs`). After an operator-approved release installation, the
 operator backs up the gateway config, adds `omega_compaction_status` and
 `omega_compaction_dispose` to `permitted_operations` (the same explicit
 exposure gate as prior slices), runs `mpm gateway doctor`, restarts the
@@ -5204,6 +5205,127 @@ the existing model provider for synthesis and an operator-exposed gateway
 operation; it does not add `read_wake_context`/cluster triage (#338 F1),
 activation-monitor changes (#349), wake-rendering changes (#352), scheduled
 cleanup, or automatic lesson promotion.
+
+### 6.28 Unified read-only diagnostic logs (issue #381)
+
+Issue #381 consolidates **access**, not physical storage: existing logs remain
+where they are, with their existing retention and authority unchanged. One
+read-only projection (`internal/core/logs`) normalizes safe metadata from a
+fixed source registry and backs three surfaces. There is no new daemon, no new
+log database, no schema migration and no background cleanup. Reads never
+write, rotate, purge, append or create a database/JSONL file.
+
+**Fixed source registry.** Source names, scope and access are fixed; callers
+never supply paths, journal units, agent selectors or arbitrary backends.
+`scope` is `host`, `project` or `local`. Each response reports a truthful
+per-source status (`ok`, `empty`, `unavailable`, `denied`, with a stable
+reason code) so missing permission, corrupt input, missing configuration or
+intentional exclusion is never silently omitted:
+
+| Source | Storage reused | Gateway `omega_logs` |
+|---|---|---|
+| `audit` | `system_audit_log` metadata (level/component/event_code/sanitized message; no stack or raw context) | allowed as sanitized host metadata |
+| `watchdog` | `watchdog.jsonl` + `.gz` rotations metadata and sanitized detail/error (no previews or SQL values) | allowed as sanitized host metadata |
+| `invocations` | `tool_invocations` dispatch metadata + sanitized error | scoped to the gateway backend session and fixed-project activation sessions |
+| `activation` | `activation_requests` / `activation_attempts` / `activation_occupancy` ledger metadata | fixed Omega project only; missing timeout evidence reports `timeout_status=unavailable` and `terminal_class` from existing state, never inferred from elapsed silence |
+| `gateway` | gateway metadata-only audit JSONL (existing allowlisted fields) | merged by the gateway-local handler |
+| `coordination` | bounded workspace `coordination/history.json` (project-scoped) | fixed Omega project only |
+| `mirror` | `mirror.jsonl` journal metadata only (`op`/`id`/`collection`/`digest`/`reason`; **no preview**) | denied (`operator_only`) |
+| `update` | `update-history.jsonl` metadata only (no paths/backup dirs/fingerprints/detail) | denied (`operator_only`) |
+| `scheduler-journal`, `gateway-journal`, `monitor-journal` | fixed user units `mpm-scheduler.service`, `mpm-gateway.service`, `mpm-activation-monitor.service` via bounded `journalctl --user -u UNIT -n 501 --no-pager` (newest 500 retained; older-tail overflow reported as `truncated`), redacted line-by-line | denied (`journal_local_only`); local CLI only |
+| `bash-local`, `bash-remote`, `transcripts` | not exposed (commands/privileged helper history/transcripts remain on their existing surfaces) | denied with explicit reason |
+
+**Projection, redaction and bounds.** Every displayed free-text/metadata field
+passes the shared `safetext` redaction and is UTF-8/byte bounded. Allowlisted
+fields only: raw command/output, stack traces, raw audit context, mirror
+previews, mail bodies/subjects, checkpoint content, transcripts, arbitrary
+paths and secrets are never copied into the unified response. Filters are
+`source`, minimum `severity` (`debug|info|warn|error|critical`), `since`/`until`
+(epoch seconds or RFC3339; default last 24h), exact `session`, `limit`, and
+opaque keyset `cursor`. Ordering is deterministic newest-first
+`(ts desc, source asc, id desc)`; a cursor encodes only `(ts, source, id)`,
+its timestamp is canonicalized to the stored UTC nanosecond form, and invalid
+cursors/unknown sources are refused. File-backed, journal and gateway-local
+sources collect every candidate in their bounded scan before applying the
+unified order, so same-timestamp ties paginate without gaps or duplicates; a
+bounded scan/read that omits candidates reports `truncated` truthfully.
+Missing required project/agent/session provenance fails closed per source and
+scope (project-scoped records require exact fixed project/agent equality when
+filtered; exact session equality includes absence); host metadata sources
+(`audit`/`watchdog`) may omit project/agent while preserving that host
+distinction, and no agent identity is invented. Responses carry `has_more`,
+`next_cursor`, `truncated`, `read_only:true`, and per-source
+`status`/`reason`/`returned`. The byte cap is hard: trimming uses cursor
+continuation, and a single entry that would exceed `max_bytes` is field-bounded
+and marked `truncated` rather than returned oversized. Oversized gzip
+rotations retain their newest tail bytes (matching plain files), not the oldest
+prefix. Activation subquery failures report `unavailable`
+(`partial_query_failed`) truthfully instead of `ok`.
+
+**Local CLI `mpm logs`.** Read-only unified local operator view:
+
+```bash
+mpm logs [--source <name|all>]... [--severity <min>]
+         [--since <rfc3339|epoch>] [--until <rfc3339|epoch>]
+         [--session <exact-id>] [--limit N] [--cursor <opaque>] [--json|-j]
+mpm logs --sources
+```
+
+`--limit` defaults to 50 (max 500). Local operator access includes the
+metadata-only `mirror`/`update` sources and the three fixed journal tails; no
+caller-selected path/unit exists. `--sources` lists the fixed registry and
+access policy without printing filesystem paths. Existing commands
+(`mpm audit`, `mpm ops logs`, `mpm scheduler logs`, `mpm gateway logs`,
+`mpm bash history`, `mpm activation monitor`, `mpm dashboard`) remain
+unchanged.
+
+**MCP/backend action `mpm_system action=logs`.** The same `internal/core/logs`
+query backs the strict `mpm_system` action (`source`/`sources`, `severity`,
+`since`, `until`, `session`, `limit` 1..100 default 25, `cursor`,
+`project_id`, `agent_id`). It defaults to no journals and no local-only
+sources. In gateway backend context (`framework=mpm-gateway`) project/agent are
+fixed to `cpj-f2fe1ca0fc4475d6`/`omega`, foreign project overrides are refused,
+foreign session filters return `denied` (`session_not_in_scope`), and the
+backend result is capped at 16 KiB — below the 20,480-byte default MCP
+output-policy spill threshold — so log reads do not recursively spill into a
+blob pointer envelope.
+
+**Gateway operation `omega_logs`.** One strict read-only operation in the
+exact allowlist (31 operations with #347/#381) uses the existing gateway
+authenticated transport, strict policy translation and metadata-only audit
+(`outcome=logs_read`). It accepts only `source`, `severity`, `since`, `until`,
+`session`, `limit` (1..25, default 25) and `cursor`; caller-supplied project,
+agent, sender, path, unit, journal, backend, tool, workspace or max-byte
+overrides and unknown fields are refused before any backend call. Fixed
+identity/project comes from trusted config. The gateway-local handler calls
+the backend with fixed identity and one extra candidate, merges its own
+metadata-only audit JSONL with backend sources under the shared cursor, drops
+defensively any foreign-project/foreign-agent/out-of-scope/non-allowlisted
+source entry with truthful source status (missing required project/agent or
+session provenance is `missing_required_provenance`; foreign/out-of-scope
+content is `foreign_scope_omitted`; exact session equality includes absence),
+and trims entries so the **complete** gateway envelope stays below both the configured
+response limit and 16 KiB (below the MCP spill threshold and the 32 KiB
+gateway ceiling). Cursor continuation is preserved across byte trimming; there
+is no partial entry and no recursive spill. Existing explicit
+`permitted_operations` lists are not auto-widened: the operator adds
+`omega_logs` explicitly and restarts after an approved release.
+
+**Coordination history (for #338) and #379.** The reader integrates the fixed
+bounded workspace file `$MPM_WORKSPACE/coordination/history.json` (directory
+0700, file 0600, symlink/wide-permission/corrupt/oversize fail closed as
+`unavailable`). Records are metadata-only: `id`, `ts`, `project_id`, `agent`,
+`wake_id`/`trigger`, bounded `outcome` token, allowlisted evidence refs,
+sanitized bounded summary/blocker and optional durable timeout/terminal fields.
+Missing required `project_id`/`agent` is omitted fail-closed (never defaulted
+to an invented agent identity); no command/output/mail/checkpoint content. The file retains at most the newest
+1,000 records; writing uses the same bounded private atomic/flock replacement
+pattern as Bash history. **#381 implements the read-only reader and storage
+contract only**: the external wake/coordination writer authority and idempotent
+append surface belong to #338 scope and are documented separately rather than
+fabricated here. #379 timeout/activity fields are passed through only when
+durably present; absent evidence is reported `unavailable`/unknown, never
+inferred.
 
 ## 7. Core Stability
 
@@ -5933,6 +6055,24 @@ The two signals are therefore separate and both truthful: the **counts** say
 what was changed, and the **exit status** says whether every operation ran. A
 routine race with a concurrent writer changes a count; it does not fail the run.
 
+### `logs` — Unified Diagnostic Logs
+
+Read-only unified view over the fixed source registry described in §6.28:
+
+```bash
+mpm logs [--source <name|all>]... [--severity <min>]
+         [--since <rfc3339|epoch>] [--until <rfc3339|epoch>]
+         [--session <exact-id>] [--limit N] [--cursor <opaque>] [--json|-j]
+mpm logs --sources
+```
+
+JSON output is independent of terminal rendering. `--sources` lists fixed
+names, scopes and local/gateway access without filesystem paths. Local CLI may
+read metadata-only `mirror`/`update` and bounded redacted fixed-unit journal
+tails (`scheduler-journal`, `gateway-journal`, `monitor-journal`); local-only,
+command-content, privileged-helper and transcript sources are explicitly
+denied elsewhere. Existing `mpm audit`/`mpm ops logs` surfaces are unchanged.
+
 ### `debug` — Low-Level Inspection
 
 ```bash
@@ -6206,6 +6346,7 @@ Top-level commands registered in `cmd/mpm/router.go`. Subcommand surfaces (e.g. 
 - **`lifecycle`** — Lifecycle asymmetry notes for artifact families
 - **`lint`** — Validate router frontmatter (YAML + regex compile)
 - **`list-skills`** — List skills (scope: all|local|shared)
+- **`logs`** — Read-only unified diagnostic logs over fixed MPM sources (--source, --severity, --since, --until, --session, --limit, --cursor, --json, --sources)
 - **`ls`** — List memories
 - **`maintain`** — Run self-maintenance sweep
 - **`maintenance`** — Reviewed maintenance manifest workflow
@@ -7435,6 +7576,10 @@ mpm call mpm_system --payload '{"action":"query_audit_log","params":{"component"
 ```
 
 The wake context surfaces a single-line summary when errors or fatals were logged in the last 24h.
+For read-only access across audit, watchdog, invocations, activation, gateway,
+coordination and local metadata/journal sources, use `mpm logs` (or
+`mpm_system action=logs`); see §6.28. Gateway exposes the same fixed-scope view
+through `omega_logs`.
 
 #### Runtime state ownership
 

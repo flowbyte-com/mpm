@@ -7997,6 +7997,8 @@ func handleMpmSystem(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, payloa
 		return handleMigrate(dm, ac, params)
 	case "query_audit_log":
 		return handleQueryAuditLog(dm, ac, params)
+	case "logs":
+		return handleLogsQuery(dm, ac, params)
 	case "list_clusters":
 		return handleListActiveClusters(dm, ac, params)
 	case "snooze_cluster":
@@ -8034,7 +8036,7 @@ func handleMpmSystem(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, payloa
 		// operator/agent can read them without grepping system_audit_log.
 		return handleCriticFindings(dm, ac, params)
 	default:
-		return nil, fmt.Errorf("unknown action %q for mpm_system. Valid actions include gc_run, compact, health_check, migrate, query_audit_log, list_clusters, snooze_cluster, unsnooze_cluster, resolve_cluster, annotate_cluster, critic_findings, event_ingest, event_counters, compaction_wake_status, compaction_wake_dispose", action)
+		return nil, fmt.Errorf("unknown action %q for mpm_system. Valid actions include gc_run, compact, health_check, migrate, query_audit_log, logs, list_clusters, snooze_cluster, unsnooze_cluster, resolve_cluster, annotate_cluster, critic_findings, event_ingest, event_counters, compaction_wake_status, compaction_wake_dispose", action)
 	}
 }
 

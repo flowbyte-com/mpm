@@ -79,7 +79,7 @@ would reject them today). Implementation is required before use.
 | `mode` | Exactly `synthetic_pilot` or `authorised_live`; operator-approved, never implicit, never caller-selectable. |
 | `workspace_root` / `db_path` | Synthetic mode: disposable pilot root with the accepted `config.Validate` semantics. Live mode: exact root `/home/v/.mpm` and DB `/home/v/.mpm/src/db/mpm.db` (plus WAL/SHM sidecars and the locking directory); no secondary store or replica. |
 | `fixed_identity` | `agent_id=omega`, `project_id=cpj-f2fe1ca0fc4475d6`, `address=omega`; trusted launch configuration, not caller input. |
-| `permitted_operations` | Exact allowlist of gateway operations; unknown operations and backend tool names refused. `setup` writes all 30 reviewed operations (including `omega_activation_request`, `omega_activation_status`, `omega_working_context_read`, `omega_working_context_replace`, `omega_bash_run`, `omega_compaction_status` and `omega_compaction_dispose`). An existing explicit allowlist is not widened automatically by `setup --adopt-release`: after an approved release installation the operator adds the new operation names, runs `mpm gateway doctor` and restarts, then refreshes the connector/plugin tool schema from gateway `tools/list` to publish them. |
+| `permitted_operations` | Exact allowlist of gateway operations; unknown operations and backend tool names refused. `setup` writes all 31 reviewed operations (including `omega_activation_request`, `omega_activation_status`, `omega_working_context_read`, `omega_working_context_replace`, `omega_bash_run`, `omega_compaction_status`, `omega_compaction_dispose` and `omega_logs`). An existing explicit allowlist is not widened automatically by `setup --adopt-release`: after an approved release installation the operator adds the new operation names, runs `mpm gateway doctor` and restarts, then refreshes the connector/plugin tool schema from gateway `tools/list` to publish them. |
 | `audit_path` / `log_path` | Metadata-only append-only audit (0600, inside the authorised root) and bounded operational log; no credentials or contents. |
 
 Shared verb flags (target): `--config PATH` required for every operational
@@ -526,3 +526,37 @@ control, log or support export may contain one.
   Ordinary `setup` never rewrites an existing config's pinned manifest to
   another release, and conflicting duplicate `--adopt-release` flags are
   refused before mutation.
+
+
+## Unified read-only diagnostic logs — issue #381
+
+`omega_logs` is one strict read-only operation added to the exact allowlist
+(31 operations total). It accepts only `source`, `severity`, `since`, `until`,
+`session`, `limit` (1..25, default 25) and `cursor`; caller-supplied project,
+agent, sender, path, unit, journal, backend, tool, workspace or max-byte
+overrides are refused before any backend call. Fixed Omega identity/project
+comes from trusted configuration.
+
+The gateway calls the backend `mpm_system` / `logs` action with the fixed
+project/agent and one extra candidate, merges its own metadata-only gateway
+audit JSONL under the same cursor, and returns only sanitized metadata from
+`audit`, `watchdog`, `invocations`, `activation`, `gateway` and `coordination`.
+Local-only `mirror`/`update` metadata and fixed journal tails return a truthful
+`denied` source status; no filesystem path or `journalctl` is reachable through
+the gateway or backend. Missing required project/agent/session provenance and
+exact session mismatches (including absent session) are dropped fail-closed
+with truthful source status; host `audit`/`watchdog` metadata may omit
+project/agent. Cursor timestamps are canonicalized and same-timestamp ties
+paginate without gaps. The complete response is capped below both
+`max_response_bytes` and 16 KiB (below the 20,480-byte MCP output-policy spill
+threshold), with cursor continuation preserved when entries are trimmed; there
+is no partial entry and no recursive spill. Gateway audit records only metadata
+(`operation=omega_logs`, outcome `logs_read`).
+
+**Exposure is explicit:** existing `permitted_operations` lists are not widened
+automatically by upgrade or `setup --adopt-release`. After an
+operator-approved release installation, back up the config, add `omega_logs`
+to `permitted_operations`, run `mpm gateway doctor`, restart the gateway,
+refresh the connector/plugin tool schema from gateway `tools/list`, and verify
+with a bounded read. No live configuration, installation or restart is
+performed by the implementation.

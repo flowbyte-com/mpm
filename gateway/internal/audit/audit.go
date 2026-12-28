@@ -49,6 +49,7 @@ const (
 	OutcomeRemoteBashRun          = "remote_bash_run"
 	OutcomeCompactionStatus       = "compaction_status"
 	OutcomeCompactionDisposed     = "compaction_disposed"
+	OutcomeLogsRead               = "logs_read"
 )
 
 var categories = map[string]struct{}{
@@ -224,6 +225,7 @@ func (l *Logger) Record(e Entry) error {
 		OutcomeRemoteBashRun:          true,
 		OutcomeCompactionStatus:       true,
 		OutcomeCompactionDisposed:     true,
+		OutcomeLogsRead:               true,
 	}[e.Outcome]; !ok {
 		e.Outcome = ""
 	}

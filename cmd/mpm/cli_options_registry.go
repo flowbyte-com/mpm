@@ -97,6 +97,7 @@ func init() {
 		"status":    {"json", "j"},
 		"start":     {"json", "j"},
 		"dashboard": {"once", "json", "j"},
+		"logs":      {"source", "sources", "severity", "since", "until", "session", "limit", "cursor", "json", "j"},
 		"info":      {"user", "value"},
 		"wake":      {"compact", "strict", "json", "j", "pigeonhole-project", "pigeonhole-address"},
 		// The engineering queue's read-only door and the operator's

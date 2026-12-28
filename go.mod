@@ -61,3 +61,7 @@ require (
 	golang.org/x/sys v0.45.0
 	golang.org/x/text v0.37.0 // indirect
 )
+
+require github.com/flowbyte-com/mpm-safetext v0.0.0
+
+replace github.com/flowbyte-com/mpm-safetext => ./safetext

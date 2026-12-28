@@ -174,6 +174,9 @@ func (s *Server) handle(op string) server.ToolHandlerFunc {
 		if op == "omega_bash_run" {
 			return s.handleRemoteBash(ctx, transport, reqID, op, call, rawArgs, start)
 		}
+		if op == "omega_logs" {
+			return s.handleLogs(ctx, transport, reqID, op, call, rawArgs, start)
+		}
 		res, err := s.be.Call(ctx, call)
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			// Cancellation recognised at any point wins over a late backend
@@ -211,6 +214,8 @@ func (s *Server) handle(op string) server.ToolHandlerFunc {
 				refusal = "backend refused: compaction status unavailable"
 			case "omega_compaction_dispose":
 				refusal = "backend refused: compaction wake disposition not accepted"
+			case "omega_logs":
+				refusal = "backend refused: logs query refused"
 			}
 			return s.finish(transport, reqID, op, call.Tool, call.Action, audit.CategoryRefused,
 				false, start, len(rawArgs), 0, "", refusal, "")
@@ -417,6 +422,8 @@ func outcomeFor(op string, ok bool) string {
 		return audit.OutcomeCompactionStatus
 	case "omega_compaction_dispose":
 		return audit.OutcomeCompactionDisposed
+	case "omega_logs":
+		return audit.OutcomeLogsRead
 	}
 	return ""
 }

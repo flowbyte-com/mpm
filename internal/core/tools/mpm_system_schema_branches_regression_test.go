@@ -68,6 +68,7 @@ var mpmSystemActionBranches = []string{
 	"health_check",
 	"migrate",
 	"query_audit_log",
+	"logs",
 	"list_clusters",
 	"snooze_cluster",
 	"unsnooze_cluster",
@@ -262,6 +263,7 @@ func TestMpmSystem_SchemaDeclarationsCoverHandlerReads(t *testing.T) {
 		"health_check":            {}, // no params
 		"migrate":                 {"confirm", "from_path", "format", "label", "dry_run", "commit", "commit_batch", "undo_batch"},
 		"query_audit_log":         {"level", "component", "artifact_id", "days", "since", "limit", "include_stack"},
+		"logs":                    {"source", "sources", "severity", "since", "until", "session", "limit", "cursor", "project_id", "agent_id"},
 		"list_clusters":           {}, // no params
 		"snooze_cluster":          {"cluster_key", "snooze_until", "reason"},
 		"unsnooze_cluster":        {"cluster_key", "reason"},

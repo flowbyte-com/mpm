@@ -28,3 +28,7 @@ require (
 )
 
 replace github.com/flowbyte-com/mpm-core => ..
+
+require github.com/flowbyte-com/mpm-safetext v0.0.0
+
+replace github.com/flowbyte-com/mpm-safetext => ../../../safetext
