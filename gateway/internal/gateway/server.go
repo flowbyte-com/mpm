@@ -260,23 +260,24 @@ func unknownOutcomeText(op, prefix string) string {
 // output or workspace path; audit remains metadata-only.
 func (s *Server) handleRemoteBash(ctx context.Context, transport, reqID, op string, call policy.BackendCall, rawArgs []byte, start time.Time) (*mcp.CallToolResult, error) {
 	if s.remoteBash == nil {
-		return s.finish(transport, reqID, op, call.Tool, call.Action, audit.CategoryRefused,
-			false, start, len(rawArgs), 0, "", "remote bash unavailable: gateway has no workspace root", "")
+		return s.finishWithMode(transport, reqID, op, call.Tool, call.Action, audit.CategoryRefused,
+			false, start, len(rawArgs), 0, "", "remote bash unavailable: gateway has no workspace root", "", "")
 	}
 	ws, _ := call.Params["workspace"].(string)
 	cmd, _ := call.Params["command"].(string)
 	res, runErr := s.remoteBash.Run(ctx, remotebash.RunRequest{Workspace: ws, Command: cmd})
+	mode := res.Mode
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return s.finish(transport, reqID, op, call.Tool, call.Action, audit.CategoryRefused,
-			false, start, len(rawArgs), 0, "", "request cancelled", "")
+		return s.finishWithMode(transport, reqID, op, call.Tool, call.Action, audit.CategoryRefused,
+			false, start, len(rawArgs), 0, "", "request cancelled", "", mode)
 	}
 	if runErr != nil || res.Outcome == remotebash.OutcomeRefused {
 		reason := res.Reason
 		if reason == "" && runErr != nil {
 			reason = remotebash.ReasonAuditWrite
 		}
-		return s.finish(transport, reqID, op, call.Tool, call.Action, audit.CategoryRefused,
-			false, start, len(rawArgs), 0, "", "remote bash refused: "+safeRemoteBashReason(reason), "")
+		return s.finishWithMode(transport, reqID, op, call.Tool, call.Action, audit.CategoryRefused,
+			false, start, len(rawArgs), 0, "", "remote bash refused: "+safeRemoteBashReason(reason), "", mode)
 	}
 	out, err := json.Marshal(map[string]interface{}{
 		"success": true, "operation": op,
@@ -284,14 +285,15 @@ func (s *Server) handleRemoteBash(ctx context.Context, transport, reqID, op stri
 		"result": res,
 	})
 	if err != nil {
-		return s.finish(transport, reqID, op, call.Tool, call.Action, audit.CategoryEncodeFailed,
-			false, start, len(rawArgs), 0, "", "result encoding failed", "")
+		return s.finishWithMode(transport, reqID, op, call.Tool, call.Action, audit.CategoryEncodeFailed,
+			false, start, len(rawArgs), 0, "", "result encoding failed", "", mode)
 	}
 	if len(out) > s.cfg.Limits.MaxResponseBytes {
-		return s.finish(transport, reqID, op, call.Tool, call.Action, audit.CategoryResponseTooLarge,
-			false, start, len(rawArgs), len(out), "", "response too large: refused", "")
+		return s.finishWithMode(transport, reqID, op, call.Tool, call.Action, audit.CategoryResponseTooLarge,
+			false, start, len(rawArgs), len(out), "", "response too large: refused", "", mode)
 	}
-	return s.finish(transport, reqID, op, call.Tool, call.Action, "", true, start, len(rawArgs), len(out), string(out), "", "")
+	return s.finishWithMode(transport, reqID, op, call.Tool, call.Action, "",
+		true, start, len(rawArgs), len(out), string(out), "", "", mode)
 }
 
 // safeRemoteBashReason maps a runner reason onto a bounded refusal token.
@@ -323,6 +325,10 @@ func safeRemoteBashReason(reason string) string {
 		return "start_failed"
 	case remotebash.ReasonLocalAuthority:
 		return "local_authority_required"
+	case remotebash.ReasonModeChanged:
+		return "mode_changed"
+	case remotebash.ReasonHomeAccessUnavailable:
+		return "home_access_unavailable"
 	default:
 		return "refused"
 	}
@@ -427,7 +433,11 @@ func outcomeFor(op string, ok bool) string {
 // category is an allowlisted audit category, never an error string — raw
 // backend text and caller-controlled names/queries never reach the log.
 func (s *Server) finish(transport, req, op, tool, action, category string, ok bool, start time.Time, in, out int, success, refusal, messageID string) (*mcp.CallToolResult, error) {
-	if err := s.record(transport, req, op, tool, action, category, ok, start, in, out, messageID); err != nil {
+	return s.finishWithMode(transport, req, op, tool, action, category, ok, start, in, out, success, refusal, messageID, "")
+}
+
+func (s *Server) finishWithMode(transport, req, op, tool, action, category string, ok bool, start time.Time, in, out int, success, refusal, messageID, mode string) (*mcp.CallToolResult, error) {
+	if err := s.recordWithMode(transport, req, op, tool, action, category, ok, start, in, out, messageID, mode); err != nil {
 		// Best effort: leave an audit_failed trace if the first write was
 		// transiently broken. The request is refused either way.
 		_ = s.record(transport, req, op, tool, action, audit.CategoryAuditFailed, false, start, in, out, "")
@@ -440,6 +450,10 @@ func (s *Server) finish(transport, req, op, tool, action, category string, ok bo
 }
 
 func (s *Server) record(transport, req, op, tool, action, category string, ok bool, start time.Time, in, out int, messageID string) error {
+	return s.recordWithMode(transport, req, op, tool, action, category, ok, start, in, out, messageID, "")
+}
+
+func (s *Server) recordWithMode(transport, req, op, tool, action, category string, ok bool, start time.Time, in, out int, messageID, mode string) error {
 	if s.auditRefused || s.audit == nil {
 		return fmt.Errorf("audit unavailable for request %s", req)
 	}
@@ -448,7 +462,7 @@ func (s *Server) record(transport, req, op, tool, action, category string, ok bo
 		BackendTool: tool, BackendAct: action,
 		OK: ok, Ms: time.Since(start).Milliseconds(),
 		InBytes: in, OutBytes: out, Error: category,
-		Outcome: outcomeFor(op, ok), MessageID: messageID,
+		Outcome: outcomeFor(op, ok), MessageID: messageID, Mode: mode,
 	})
 }
 

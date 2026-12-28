@@ -18,7 +18,7 @@ import (
 
 const (
 	helperSocketName       = "helper.sock"
-	helperProtocolVersion  = 1
+	helperProtocolVersion  = 2
 	maxHelperResponseBytes = 1 << 20
 	helperCallTimeout      = 5 * time.Second
 	helperServiceUnitName  = "mpm-remote-bash-helper.service"
@@ -36,6 +36,13 @@ func helperDirMissingDetail(dir string) string {
 // privileged host-identity boundary. Callers map it to identity_unavailable.
 var ErrHostIdentityUnavailable = errors.New("dedicated host identity unverified")
 
+// ErrHomeAccessUnavailable marks a refused or unavailable operator home target
+// for home mode. Callers map it to home_access_unavailable.
+var ErrHomeAccessUnavailable = errors.New("operator home access unavailable")
+
+// ErrModeInvalid marks invalid/corrupt/unsafe remote-bash mode state.
+var ErrModeInvalid = errors.New("remote bash mode state invalid")
+
 type helperRequest struct {
 	Version   int    `json:"version"`
 	Operation string `json:"operation"`
@@ -44,36 +51,47 @@ type helperRequest struct {
 }
 
 type helperResponse struct {
-	Version             int    `json:"version"`
-	OK                  bool   `json:"ok"`
-	Kind                string `json:"kind,omitempty"`
-	Enabled             bool   `json:"enabled,omitempty"`
-	ProbeVerified       bool   `json:"probe_verified,omitempty"`
-	Outcome             string `json:"outcome,omitempty"`
-	Reason              string `json:"reason,omitempty"`
-	AttemptID           string `json:"attempt_id,omitempty"`
-	Workspace           string `json:"workspace,omitempty"`
-	ErrorKind           string `json:"error_kind,omitempty"`
-	Error               string `json:"error,omitempty"`
-	HostUID             int    `json:"host_uid,omitempty"`
-	HostGID             int    `json:"host_gid,omitempty"`
-	FileUID             int    `json:"file_uid,omitempty"`
-	FileGID             int    `json:"file_gid,omitempty"`
-	StartedAt           int64  `json:"started_at,omitempty"`
-	StartedAtRFC3339    string `json:"started_at_rfc3339,omitempty"`
-	CompletedAt         int64  `json:"completed_at,omitempty"`
-	CompletedAtRFC3339  string `json:"completed_at_rfc3339,omitempty"`
-	DurationMs          int64  `json:"duration_ms,omitempty"`
-	Exited              bool   `json:"exited,omitempty"`
-	ExitCode            int    `json:"exit_code,omitempty"`
-	Output              string `json:"output,omitempty"`
-	OutputBytes         int64  `json:"output_bytes,omitempty"`
-	OutputTruncated     bool   `json:"output_truncated,omitempty"`
-	CommandRedacted     bool   `json:"command_redacted,omitempty"`
-	CommandTruncated    bool   `json:"command_truncated,omitempty"`
-	Cancelled           bool   `json:"cancelled,omitempty"`
-	TimedOut            bool   `json:"timed_out,omitempty"`
-	ProcessGroupCleaned bool   `json:"process_group_cleaned,omitempty"`
+	Version              int    `json:"version"`
+	OK                   bool   `json:"ok"`
+	Kind                 string `json:"kind,omitempty"`
+	Enabled              bool   `json:"enabled,omitempty"`
+	ProbeVerified        bool   `json:"probe_verified,omitempty"`
+	Outcome              string `json:"outcome,omitempty"`
+	Reason               string `json:"reason,omitempty"`
+	AttemptID            string `json:"attempt_id,omitempty"`
+	Workspace            string `json:"workspace,omitempty"`
+	ErrorKind            string `json:"error_kind,omitempty"`
+	Error                string `json:"error,omitempty"`
+	HostUID              int    `json:"host_uid,omitempty"`
+	HostGID              int    `json:"host_gid,omitempty"`
+	FileUID              int    `json:"file_uid,omitempty"`
+	FileGID              int    `json:"file_gid,omitempty"`
+	Mode                 string `json:"mode,omitempty"`
+	ModeValid            bool   `json:"mode_valid"`
+	ModeError            string `json:"mode_error,omitempty"`
+	ModeUpdatedAt        int64  `json:"mode_updated_at,omitempty"`
+	ModeUpdatedAtRFC3339 string `json:"mode_updated_at_rfc3339,omitempty"`
+	HomeName             string `json:"home_name,omitempty"`
+	HomeUID              int    `json:"home_uid,omitempty"`
+	HomeGID              int    `json:"home_gid,omitempty"`
+	HomePath             string `json:"home_path,omitempty"`
+	HomeValid            bool   `json:"home_valid"`
+	HomeError            string `json:"home_error,omitempty"`
+	StartedAt            int64  `json:"started_at,omitempty"`
+	StartedAtRFC3339     string `json:"started_at_rfc3339,omitempty"`
+	CompletedAt          int64  `json:"completed_at,omitempty"`
+	CompletedAtRFC3339   string `json:"completed_at_rfc3339,omitempty"`
+	DurationMs           int64  `json:"duration_ms,omitempty"`
+	Exited               bool   `json:"exited,omitempty"`
+	ExitCode             int    `json:"exit_code,omitempty"`
+	Output               string `json:"output,omitempty"`
+	OutputBytes          int64  `json:"output_bytes,omitempty"`
+	OutputTruncated      bool   `json:"output_truncated,omitempty"`
+	CommandRedacted      bool   `json:"command_redacted,omitempty"`
+	CommandTruncated     bool   `json:"command_truncated,omitempty"`
+	Cancelled            bool   `json:"cancelled,omitempty"`
+	TimedOut             bool   `json:"timed_out,omitempty"`
+	ProcessGroupCleaned  bool   `json:"process_group_cleaned,omitempty"`
 }
 
 func validateHelperDir(dir string) (string, error) {
@@ -122,39 +140,58 @@ func helperSocketPath(dir string) (string, error) {
 
 type helperRunner struct{}
 
-func (helperRunner) Probe(ctx context.Context, m *Manager, id config.RemoteBashIdentity, workspaceLabel, workspacePath string, lim config.RemoteBashLimits) error {
+func (helperRunner) Probe(ctx context.Context, m *Manager, id config.RemoteBashIdentity, workspaceLabel, workspacePath string, lim config.RemoteBashLimits) (ProbeInfo, error) {
 	_ = workspacePath
 	_ = lim
+	var info ProbeInfo
 	if m == nil || m.Config == nil {
-		return fmt.Errorf("%w: remote bash policy unavailable", ErrHostIdentityUnavailable)
+		return info, fmt.Errorf("%w: remote bash policy unavailable", ErrHostIdentityUnavailable)
 	}
 	resp, err := callHelperRaw(ctx, m, helperRequest{
 		Version: helperProtocolVersion, Operation: "validate", Workspace: workspaceLabel,
 	}, true)
 	if err != nil {
-		return err
+		return info, err
+	}
+	info = probeInfoFromResponse(resp)
+	if resp.ModeError != "" {
+		return info, fmt.Errorf("%w: %s", ErrModeInvalid, resp.ModeError)
 	}
 	if !resp.OK {
-		if resp.ErrorKind == "identity" || resp.ErrorKind == "trust" || resp.ErrorKind == "config" || resp.ErrorKind == "state" || resp.ErrorKind == "audit" || resp.ErrorKind == "history" {
-			return fmt.Errorf("%w: helper probe failed: %s", ErrHostIdentityUnavailable, helperErrText(resp))
+		if resp.ErrorKind == "home" {
+			return info, fmt.Errorf("%w: %s", ErrHomeAccessUnavailable, helperErrText(resp))
 		}
-		return fmt.Errorf("helper probe failed (%s): %s", resp.ErrorKind, helperErrText(resp))
+		if resp.ErrorKind == "identity" || resp.ErrorKind == "trust" || resp.ErrorKind == "config" || resp.ErrorKind == "state" || resp.ErrorKind == "audit" || resp.ErrorKind == "history" {
+			return info, fmt.Errorf("%w: helper probe failed: %s", ErrHostIdentityUnavailable, helperErrText(resp))
+		}
+		return info, fmt.Errorf("helper probe failed (%s): %s", resp.ErrorKind, helperErrText(resp))
 	}
 	if resp.Kind != "probe" && resp.Kind != "validate" {
-		return fmt.Errorf("%w: helper returned unexpected probe kind %q", ErrHostIdentityUnavailable, resp.Kind)
+		return info, fmt.Errorf("%w: helper returned unexpected probe kind %q", ErrHostIdentityUnavailable, resp.Kind)
+	}
+	if !resp.ModeValid || (resp.Mode != ModeSandbox && resp.Mode != ModeHome) {
+		return info, fmt.Errorf("%w: helper returned invalid mode %q", ErrHostIdentityUnavailable, resp.Mode)
 	}
 	if !resp.ProbeVerified {
-		return fmt.Errorf("%w: helper reported disabled/unverified without running the isolation probe", ErrHostIdentityUnavailable)
+		return info, fmt.Errorf("%w: helper reported disabled/unverified without running the isolation probe", ErrHostIdentityUnavailable)
 	}
-	if resp.HostUID != id.UID || resp.HostGID != id.GID || resp.FileUID != id.UID || resp.FileGID != id.GID {
-		return fmt.Errorf("%w: helper observed host uid/gid %d:%d and file owner %d:%d, want %d:%d",
-			ErrHostIdentityUnavailable, resp.HostUID, resp.HostGID, resp.FileUID, resp.FileGID, id.UID, id.GID)
+	switch resp.Mode {
+	case ModeSandbox:
+		if resp.HostUID != id.UID || resp.HostGID != id.GID || resp.FileUID != id.UID || resp.FileGID != id.GID {
+			return info, fmt.Errorf("%w: helper observed host uid/gid %d:%d and file owner %d:%d, want %d:%d",
+				ErrHostIdentityUnavailable, resp.HostUID, resp.HostGID, resp.FileUID, resp.FileGID, id.UID, id.GID)
+		}
+		selfUID, selfGID := m.selfIDs()
+		if resp.HostUID == selfUID || resp.HostGID == selfGID {
+			return info, fmt.Errorf("%w: helper host identity matches the gateway service identity", ErrHostIdentityUnavailable)
+		}
+	case ModeHome:
+		if resp.HostUID <= 0 || resp.HostGID <= 0 || resp.HostUID != resp.HomeUID || resp.HostGID != resp.HomeGID ||
+			resp.FileUID != resp.HostUID || resp.FileGID != resp.HostGID || resp.HomePath == "" {
+			return info, fmt.Errorf("%w: helper home-mode host identity/ownership evidence is inconsistent", ErrHomeAccessUnavailable)
+		}
 	}
-	selfUID, selfGID := m.selfIDs()
-	if resp.HostUID == selfUID || resp.HostGID == selfGID {
-		return fmt.Errorf("%w: helper host identity matches the gateway service identity", ErrHostIdentityUnavailable)
-	}
-	return nil
+	return info, nil
 }
 
 func (helperRunner) Execute(ctx context.Context, m *Manager, id config.RemoteBashIdentity, workspaceLabel, workspacePath, command string, lim config.RemoteBashLimits, out *outputCapture) (sandboxExecResult, error) {
@@ -205,9 +242,16 @@ func (helperRunner) RunAttempt(ctx context.Context, m *Manager, req RunRequest) 
 	if err != nil {
 		return RunResult{Outcome: OutcomeRefused, Reason: ReasonIdentity, Workspace: req.Workspace}, err
 	}
+	if resp.Mode != "" && resp.Mode != ModeSandbox && resp.Mode != ModeHome {
+		return RunResult{Outcome: OutcomeRefused, Reason: ReasonStateInvalid, Workspace: req.Workspace}, fmt.Errorf("%w: helper returned invalid mode %q", ErrHostIdentityUnavailable, resp.Mode)
+	}
+	if resp.OK && resp.Kind == "run" && resp.Mode == "" {
+		return RunResult{Outcome: OutcomeRefused, Reason: ReasonStateInvalid, Workspace: req.Workspace}, fmt.Errorf("%w: helper run response omitted mode", ErrHostIdentityUnavailable)
+	}
 	res := RunResult{
 		Outcome:             resp.Outcome,
 		Reason:              resp.Reason,
+		Mode:                resp.Mode,
 		Workspace:           resp.Workspace,
 		StartedAt:           resp.StartedAt,
 		StartedAtRFC3339:    resp.StartedAtRFC3339,
@@ -267,6 +311,8 @@ func helperReasonForErrorKind(kind string) string {
 		return ReasonIsolation
 	case "identity":
 		return ReasonIdentity
+	case "home":
+		return ReasonHomeAccessUnavailable
 	default:
 		return ReasonConfigInvalid
 	}

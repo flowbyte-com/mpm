@@ -678,22 +678,16 @@ func GetOpenClawDBPath() string {
 // Resolution order:
 //  1. MPM_WORKSPACE environment variable (explicit override; required
 //     for all production deployments)
+//  2. $HOME/.mpm (default)
+//  3. Current working directory, only when os.UserHomeDir() fails
 //
-// The legacy ~/.mpm fallback was removed when MPM migrated to
-// system-level paths (/var/lib/mpm) on 2026-07-18. Silently writing
-// to the operator's home directory caused permission errors under
-// systemd User=v where the unit ran before login or lacked write
-// access to /home. With the Lazy-Start Architecture in place
-// (AGENTS.md Session Startup step 2 starts the daemon post-`/home`
-// mount), that permission concern is no longer a hazard — `$HOME`
-// is always available when `GetMPMDir` runs from an agent wake,
-// and for non-agent callers the systemd-user `ExecStartPre`
-// delay-start drop-in keeps the daemon from running before the
-// mount is up. Falling back to CWD was the wrong trade: a daemon
-// launched from /var/log or /tmp would initialize the SQLite data
-// plane there, silently losing the entire procedural memory layer
-// on reboot. `$HOME/.mpm` is the only sane default for a
-// persistent background service.
+// `$HOME/.mpm` is the deliberate default for a persistent background
+// service. Falling back to CWD on a normal host would let a daemon
+// launched from /var/log or /tmp initialize the SQLite data plane
+// there, silently losing the entire procedural memory layer on reboot.
+// The CWD path is only a last-resort failsafe for an environment where
+// HOME is unreachable; the misconfiguration surfaces on the next
+// invocation.
 func GetMPMDir() string {
 	if envPath := os.Getenv("MPM_WORKSPACE"); envPath != "" {
 		os.MkdirAll(envPath, 0700)

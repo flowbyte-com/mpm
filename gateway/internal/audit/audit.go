@@ -107,6 +107,7 @@ type Entry struct {
 	Error       string `json:"error,omitempty"`
 	Outcome     string `json:"outcome,omitempty"`
 	MessageID   string `json:"message_id,omitempty"`
+	Mode        string `json:"mode,omitempty"`
 }
 
 // Logger is a concurrency-safe append-only log.
@@ -230,6 +231,9 @@ func (l *Logger) Record(e Entry) error {
 	}
 	if !messageIDPattern.MatchString(e.MessageID) {
 		e.MessageID = ""
+	}
+	if e.Mode != "sandbox" && e.Mode != "home" {
+		e.Mode = ""
 	}
 	if e.TS == "" {
 		e.TS = time.Now().UTC().Format(time.RFC3339Nano)

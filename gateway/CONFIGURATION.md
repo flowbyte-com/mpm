@@ -408,20 +408,73 @@ root/sudo in helper-managed mode because state and durable history are
 root-owned and a same-UID gateway peer must not control enablement:
 
 ```sh
-sudo mpm gateway remote-bash on|off|status|history [--config PATH] [--json] [--limit N]
+sudo mpm gateway remote-bash on|off|mode sandbox|home|status|history [--config PATH] [--json] [--limit N]
 ```
 
 `on`/`off` update `<worker_helper>/state/state.json` (root-owned 0700 dir,
 0600 file); `history` reads the root-owned durable `<history_dir>/history.json`
 (0600); missing/corrupt/insecure state fails closed as disabled. `off` also
 terminates active remote commands and descendants (the helper polls the
-state). Remote callers and socket peers cannot enable/disable, read history or
-change policy, permissions, limits or identity. Existing explicit
-`permitted_operations` lists do not gain `omega_bash_run` automatically; the
-operator adds it after an approved installation, configures the block, runs
-`mpm gateway doctor` and restarts. The gateway's operator-editable config may
-remain gateway-readable, but the privileged helper config must be the
-root-owned copy above and kept in sync by the operator.
+state). Remote callers and socket peers cannot enable/disable/change mode, read
+history or change policy, permissions, limits or identity. Privileged
+remote-bash commands (`on|off|mode|status|history|provision|refresh`) require
+a verified root-owned, non-writable staged executable/release under sudo; never
+invoke a user-writable release or PATH-resolved copy as root.
+
+### Operator-only sandbox|home mode (issue #377)
+
+Remote Bash execution mode is a second, independent root-operator control:
+
+```sh
+sudo /opt/mpm/release/<rev>/bin/mpm gateway remote-bash mode sandbox|home --config "$HOME/.config/mpm/gateway/gateway.json" [--json]
+```
+
+`on`/`off` never change the mode and `mode` never changes enablement;
+effective execution is `disabled` when off, otherwise `mode`. Mode state is a
+root-owned `0600` `mode.json` in the volatile root-owned `state/` directory
+under `worker_helper` (absent = `sandbox`; strict version/mode/fields/fowner/
+mode/parent validation; atomic replacement under the state lock). It survives
+helper/gateway restarts, is cleared by a clean stop/host reboot (resetting to
+off+sandbox), and invalid/corrupt/unsafe mode state fails closed in run,
+status and doctor (`state_invalid`) with no sandbox fallback. Switching mode
+cancels active commands/descendants (`mode_changed`). The remote
+`omega_bash_run` schema is unchanged.
+
+`mode home` derives its target solely from the root helper's
+`--allowed-uid/--allowed-gid` and `/etc/passwd` (matching non-root/non-nobody
+login account and gid; real non-symlink home dir owned by that uid:gid; not
+`/`/`/nonexistent`; not overlapping trusted/system/helper/state/history
+paths). `mode home` preflights this target before writing `mode.json`; later
+degradation fails closed with `home_access_unavailable` in run, status and
+doctor. Home mode keeps the same `--unshare-all --clearenv` nested bubblewrap
+isolation, read-only system paths, approved workspace `/workspace`, limits and
+root redacted history, and adds the validated operator home bound read-write
+at the same path running under the validated operator UID/GID (no network, no
+`/run`/privileged IPC, no inherited credentials, `no_new_privs`, zero
+capabilities, no root/setuid elevation). Status/doctor show `enabled`, `mode`,
+`mode_valid`, `effective`, `mode_updated_at[_rfc3339]`, mode blockers and home
+target identity, and always run the mode-appropriate real probe even when
+disabled. History records and gateway audit carry a bounded `mode` where
+known.
+
+**EXPOSURE WARNING:** home mode intentionally grants Omega read/write access
+to all operator-user readable/writable home files, including configuration,
+credentials, keys, shell history/rc, `.ssh`/`.gnupg`, gateway config/tunnel
+runtime key, the MPM repository/database/releases and audit/log files. Kernel
+credentials/`no_new_privs`/user namespaces prevent direct root/setuid
+elevation inside the sandbox, but indirect elevation cannot be structurally
+guaranteed: any later operator action that runs a user-writable file as root
+(for example sudo on a user-writable release, script, binary or PATH entry)
+could execute Omega-influenced code. Use only root-owned staged executables
+under sudo. If credential confidentiality from Omega is required, stay in
+sandbox mode or use a dedicated restricted workspace.
+
+Existing explicit `permitted_operations` lists do not gain `omega_bash_run`
+automatically; the operator adds it after an approved installation, configures
+the block, runs `mpm gateway doctor` and restarts. The gateway's
+operator-editable config may remain gateway-readable, but the privileged
+helper config must be the root-owned copy above and kept in sync by the
+operator.
 
 ## Never in configuration
 

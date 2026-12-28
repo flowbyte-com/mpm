@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -15,7 +16,7 @@ import (
 // host-identity helper. Tests in this package may substitute a deterministic
 // fixture without touching any production configuration path.
 type sandboxRunner interface {
-	Probe(ctx context.Context, m *Manager, id config.RemoteBashIdentity, workspaceLabel, workspacePath string, lim config.RemoteBashLimits) error
+	Probe(ctx context.Context, m *Manager, id config.RemoteBashIdentity, workspaceLabel, workspacePath string, lim config.RemoteBashLimits) (ProbeInfo, error)
 	Execute(ctx context.Context, m *Manager, id config.RemoteBashIdentity, workspaceLabel, workspacePath, command string, lim config.RemoteBashLimits, out *outputCapture) (sandboxExecResult, error)
 }
 
@@ -83,6 +84,54 @@ func buildBwrapArgv(bwrapPath, bashPath string, id config.RemoteBashIdentity, wo
 		"--chdir", "/workspace",
 		"--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
 		"--setenv", "HOME", "/workspace",
+		"--setenv", "TMPDIR", "/tmp",
+		"--setenv", "LANG", "C.UTF-8",
+	}
+	argv = append(argv, command...)
+	return argv, nil
+}
+
+// buildHomeBwrapArgv builds the home-mode nested isolation argv. It retains
+// the same unshare/clear-environment/read-only-system layout as sandbox mode,
+// adds exactly the validated operator home as a read-write bind and workspace,
+// and runs under the validated operator UID/GID. It never binds /run, host
+// /proc, network, other homes or other workspaces.
+func buildHomeBwrapArgv(bwrapPath, bashPath string, id config.RemoteBashIdentity, workspace, home string, lim config.RemoteBashLimits, command []string) ([]string, error) {
+	if strings.TrimSpace(bwrapPath) == "" {
+		bwrapPath = defaultBwrapPath
+	}
+	if err := checkBwrap(bwrapPath); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(bashPath) == "" {
+		bashPath = defaultBashPath
+	}
+	if home == "" || !filepath.IsAbs(home) || filepath.Clean(home) != home {
+		return nil, fmt.Errorf("home path must be an absolute clean path")
+	}
+	_ = lim
+	argv := []string{
+		bwrapPath,
+		"--unshare-all",
+		"--die-with-parent",
+		"--clearenv",
+		"--new-session",
+		"--ro-bind", "/usr", "/usr",
+		"--ro-bind", "/lib", "/lib",
+		"--ro-bind", "/lib64", "/lib64",
+		"--ro-bind", "/etc", "/etc",
+		"--symlink", "usr/bin", "/bin",
+		"--symlink", "usr/sbin", "/sbin",
+		"--bind", workspace, "/workspace",
+		"--bind", home, home,
+		"--tmpfs", "/tmp",
+		"--proc", "/proc",
+		"--dev", "/dev",
+		"--uid", strconv.Itoa(id.UID),
+		"--gid", strconv.Itoa(id.GID),
+		"--chdir", home,
+		"--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
+		"--setenv", "HOME", home,
 		"--setenv", "TMPDIR", "/tmp",
 		"--setenv", "LANG", "C.UTF-8",
 	}
