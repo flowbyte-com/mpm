@@ -283,12 +283,15 @@ group/other-writable, and the versioned release's
 client/launcher digests. A user-writable release tree (for example `~/.mpm`)
 is refused even if its binary and manifest are internally consistent; stage
 the verified release under a root-owned path (for example
-`/opt/mpm/release/<rev>`) and invoke that staged release's `mpm` entrypoint.
-Run it explicitly under sudo; it never escalates privileges itself and never
-invokes sudo:
+`/opt/mpm/release/<rev>`) and invoke that staged release's root-owned
+`mpm-gateway` entrypoint directly. A user-installed `mpm` on `PATH` is
+refused under sudo, and the delegating `mpm gateway` frontend refuses an
+unadopted staged sibling gateway that differs from the approved launch
+manifest. Run the staged entrypoint explicitly under sudo; it never escalates
+privileges itself and never invokes sudo:
 
 ```sh
-sudo /opt/mpm/release/<rev>/bin/mpm gateway remote-bash provision --config "$HOME/.config/mpm/gateway/gateway.json"
+sudo /opt/mpm/release/<rev>/bin/mpm-gateway remote-bash provision --config "$HOME/.config/mpm/gateway/gateway.json"
 # flags --allowed-uid UID --allowed-gid GID default to SUDO_UID/SUDO_GID under sudo
 ```
 
@@ -305,15 +308,16 @@ installed paths (no hardcoded executable/config mismatch), then runs
 `--json` for machine-readable output:
 
 ```sh
-sudo mpm gateway remote-bash provision --config <gateway.json> --json
-sudo mpm gateway remote-bash refresh   --config <gateway.json>
+sudo /opt/mpm/release/<rev>/bin/mpm-gateway remote-bash provision --config <gateway.json> --json
+sudo /opt/mpm/release/<rev>/bin/mpm-gateway remote-bash refresh   --config <gateway.json>
 ```
 
 After an approved release installation/update, rerun `provision`/`refresh` to
 update the root-owned helper binary and unit together. Missing/stale helper
 binary, missing unit, disabled unit, and unit/path mismatch are detected with
 actionable diagnostics in `mpm gateway doctor`, `mpm gateway status`,
-`mpm gateway remote-bash status`, and `mpm status`; `mpm gateway doctor` and
+the staged root-owned `mpm-gateway remote-bash status` command, and
+`mpm status`; `mpm gateway doctor` and
 preflight fail closed until the helper lifecycle is consistent. The helper
 re-reads and revalidates the root policy on every request and also validates
 `bwrap`, `bash`, `id`, `/etc/passwd` and its own executable.
@@ -382,8 +386,9 @@ directory (default `/var/lib/mpm-remote-bash-helper`, provisioned above)
 containing `history.json` and `.lock` (`0600`); it must not overlap
 `worker_helper`. Redacted history retains the newest 1000 attempts across
 gateway/helper restarts and host reboots, oldest trimmed first; only root (the
-privileged helper and `sudo mpm gateway remote-bash history`) can read it, and
-the gateway service identity, same-UID socket peers, the restricted dedicated
+privileged helper and the staged root-owned `mpm-gateway remote-bash history`
+command) can read it, and the gateway service identity, same-UID socket peers,
+the restricted dedicated
 identity and the outer sandbox cannot access it. The launcher also validates
 the `worker_helper` directory's root ownership/safe mode/parent chain, binds
 only it at `/run/mpm-remote-bash-helper` (never `history_dir`), binds approved
@@ -408,7 +413,7 @@ root/sudo in helper-managed mode because state and durable history are
 root-owned and a same-UID gateway peer must not control enablement:
 
 ```sh
-sudo mpm gateway remote-bash on|off|mode sandbox|home|status|history [--config PATH] [--json] [--limit N]
+sudo /opt/mpm/release/<rev>/bin/mpm-gateway remote-bash on|off|mode sandbox|home|status|history [--config PATH] [--json] [--limit N]
 ```
 
 `on`/`off` update `<worker_helper>/state/state.json` (root-owned 0700 dir,
@@ -426,8 +431,15 @@ invoke a user-writable release or PATH-resolved copy as root.
 Remote Bash execution mode is a second, independent root-operator control:
 
 ```sh
-sudo /opt/mpm/release/<rev>/bin/mpm gateway remote-bash mode sandbox|home --config "$HOME/.config/mpm/gateway/gateway.json" [--json]
+sudo /opt/mpm/release/<rev>/bin/mpm-gateway remote-bash mode sandbox|home --config "$HOME/.config/mpm/gateway/gateway.json" [--json]
 ```
+
+Invoke the root-owned staged `mpm-gateway` entrypoint directly (the staged
+release must include it). The delegated `mpm gateway remote-bash ...` form is
+usable only from a root-owned staged `mpm` whose sibling gateway matches the
+approved launch manifest; an installed user-owned `mpm` on `PATH` is refused
+under sudo and an unadopted staged sibling is refused as ambiguous. Both
+surfaces enforce the same root-owned staged entrypoint check.
 
 `on`/`off` never change the mode and `mode` never changes enablement;
 effective execution is `disabled` when off, otherwise `mode`. Mode state is a

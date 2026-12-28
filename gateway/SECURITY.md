@@ -93,8 +93,9 @@ auto-retried.
 - `omega_bash_run` is a fixed-identity, operator-enabled gateway-local path; it
   never calls the backend `mpm-mcp` child and has no remote enable/disable/
   mode, policy, permissions, limits or identity control.
-- The local operator switches (`sudo mpm gateway remote-bash on|off` and
-  independent `mode sandbox|home`) are separate from local `mpm bash on|off`;
+- The local operator switches (`sudo <staged-release>/bin/mpm-gateway
+  remote-bash on|off` and independent `mode sandbox|home`) are separate from
+  local `mpm bash on|off`;
   operator-only means root/sudo in helper-managed mode, invoked from a verified
   root-owned non-writable staged executable/release (never a user-writable
   release or PATH entry). Volatile authorization and mode state are root-owned
@@ -135,7 +136,7 @@ auto-retried.
   user-writable release tree (for example `~/.mpm`) is refused even if the
   binary and `trusted/gateway-release.json` were rewritten together for the
   same user; stage the verified release in a root-owned path and invoke its
-  staged `mpm` entrypoint with `sudo ... gateway remote-bash
+  staged `mpm-gateway` entrypoint with `sudo ... remote-bash
   provision|refresh --config PATH`. Provisioning verifies the release manifest, preserves any existing
   root policy, installs the root-owned binary/unit and enables/restarts the
   existing systemd unit (no privilege escalation, no new supervisor); the rendered
