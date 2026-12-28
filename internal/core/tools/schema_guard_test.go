@@ -5,33 +5,38 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
 	"unicode"
+
+	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
 // TestSchemaSupersetOfHandlerPayloadReads guards against TWO silent
 // drift classes:
 //
-//  (1) Under-declaration: handler reads payload["k"] but the JSON-Schema
-//      doesn't declare property "k". MCP clients can't supply it (schema
-//      validation rejects unknown keys depending on additionalProperties);
-//      CLI callers via `mpm call <tool>` route through the same schema
-//      and surface runtime errors. Both paths fail silently until a
-//      downstream caller exercises the handler — which is why the
-//      original drift (c4c16a1 / 633ddf2) was live for months.
+//	(1) Under-declaration: handler reads payload["k"] but the JSON-Schema
+//	    doesn't declare property "k". MCP clients can't supply it (schema
+//	    validation rejects unknown keys depending on additionalProperties);
+//	    CLI callers via `mpm call <tool>` route through the same schema
+//	    and surface runtime errors. Both paths fail silently until a
+//	    downstream caller exercises the handler — which is why the
+//	    original drift (c4c16a1 / 633ddf2) was live for months.
 //
-//  (2) Over-declaration: JSON-Schema declares property "k" but the
-//      handler doesn't read it (no payload["k"], no getString(payload,"k")).
-//      A client supplies the value, schema validates it, the handler
-//      silently drops it. The call "succeeds" but the data is gone —
-//      a lying contract. Surfaced 2026-07-06 by add_evidence schema
-//      advertising source_url / source_path with no DB column, no
-//      EvidenceInput field, no handler read, and no CLI flag.
+//	(2) Over-declaration: JSON-Schema declares property "k" but the
+//	    handler doesn't read it (no payload["k"], no getString(payload,"k")).
+//	    A client supplies the value, schema validates it, the handler
+//	    silently drops it. The call "succeeds" but the data is gone —
+//	    a lying contract. Surfaced 2026-07-06 by add_evidence schema
+//	    advertising source_url / source_path with no DB column, no
+//	    EvidenceInput field, no handler read, and no CLI flag.
 //
 // Invariant: ∀ tool ∈ Registry,
-//     schema.properties(tool) = handler-payload-reads(tool)
+//
+//	schema.properties(tool) = handler-payload-reads(tool)
 //
 // Both directions of drift are now hard-fails: the schema is the
 // single source of truth for what the wire accepts, and any divergence
@@ -153,12 +158,586 @@ func TestSchemaSupersetOfHandlerPayloadReads(t *testing.T) {
 	}
 }
 
+// TestSchemaGuard_NestedActionParamsMatchHandlers closes the blind spot the
+// top-level guard above leaves open: aggregator schemas declare their real
+// fields inside `params` (often under per-action `oneOf` branches), while the
+// top-level pass only compares `{action, params}`.
+//
+// For every action-keyed oneOf branch whose params declares its own
+// properties, this walks the handler the action actually dispatches to and
+// requires:
+//
+//   - every payload key the handler reads is declared in the branch (or in
+//     the branch's shared top-level params properties), including documented
+//     aliases such as original_id / decision_id / id;
+//   - no branch advertises a field that action's handler never reads
+//     (false advertised fields);
+//   - branch-level `required` entries stay inside the params envelope and
+//     name parameters the handler actually reads.
+//
+// A branch whose params has no own properties (e.g. mpm_evidence shares its
+// properties at the top level) still gets the required-key and envelope
+// checks. The tool's own dispatcher maps each case literal to the handle*
+// target; if that mapping breaks, the non-vacuous coverage assertions below
+// fail instead of silently checking nothing.
+func TestSchemaGuard_NestedActionParamsMatchHandlers(t *testing.T) {
+	funcs, argReads := parseHandlerFuncsForGuard(t)
+	checkedBranches := 0
+	checkedTools := map[string]int{}
+	checkedActions := map[string]bool{}
+
+	for _, tool := range Registry {
+		var schema map[string]interface{}
+		if err := json.Unmarshal(tool.Schema, &schema); err != nil {
+			t.Fatalf("%s: schema is not valid JSON: %v", tool.Name, err)
+		}
+		rawBranches, _ := schema["oneOf"].([]interface{})
+		if len(rawBranches) == 0 {
+			continue
+		}
+		// Does this tool actually use action-keyed branches? (mpm_theories'
+		// oneOf lives inside params and is shape-keyed, not action-keyed.)
+		dispatch := actionDispatchForTool(t, tool, funcs)
+		if len(dispatch) == 0 {
+			continue
+		}
+
+		globalParamsProps := map[string]bool{}
+		if topProps, ok := schema["properties"].(map[string]interface{}); ok {
+			if topParams, ok := topProps["params"].(map[string]interface{}); ok {
+				if nested, ok := topParams["properties"].(map[string]interface{}); ok {
+					for k := range nested {
+						globalParamsProps[k] = true
+					}
+				}
+			}
+			if topParams, ok := topProps["params"].(map[string]interface{}); ok {
+				for _, r := range stringSlice(topParams["required"]) {
+					if !globalParamsProps[r] {
+						t.Errorf("%s: top-level params.required names %q which is not declared in params.properties", tool.Name, r)
+					}
+				}
+			}
+		}
+
+		for _, raw := range rawBranches {
+			branch, ok := raw.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			propsObj, _ := branch["properties"].(map[string]interface{})
+			actionObj, _ := propsObj["action"].(map[string]interface{})
+			actionConst, _ := actionObj["const"].(string)
+			if actionConst == "" {
+				continue
+			}
+			checkedBranches++
+			checkedTools[tool.Name]++
+			checkedActions[tool.Name+"/"+actionConst] = true
+
+			// Required fields declared at the branch level must be inside
+			// the params envelope (plus the action itself).
+			for _, r := range stringSlice(branch["required"]) {
+				if r != "params" && r != "action" {
+					t.Errorf("%s action=%s: branch required %q sits outside the params envelope; move it into params.required",
+						tool.Name, actionConst, r)
+				}
+			}
+
+			paramsObj, _ := propsObj["params"].(map[string]interface{})
+			branchProps := map[string]bool{}
+			if propsObj, ok := paramsObj["properties"].(map[string]interface{}); ok {
+				for k := range propsObj {
+					branchProps[k] = true
+				}
+			}
+			required := stringSlice(paramsObj["required"])
+
+			disp, present := dispatch[actionConst]
+			if !present {
+				t.Errorf("%s action=%s: schema declares an action branch but the dispatcher has no case for it",
+					tool.Name, actionConst)
+				continue
+			}
+			targets := disp.targets
+			handlerReads := map[string]bool{}
+			for k := range disp.direct {
+				handlerReads[k] = true
+			}
+			for _, target := range targets {
+				mergeStringSet(handlerReads, transitivePayloadReads(target, funcs, argReads, map[string]bool{}))
+			}
+
+			// Required entries must be declared and must actually be read by
+			// the action's handler.
+			for _, req := range required {
+				if !branchProps[req] && !globalParamsProps[req] {
+					t.Errorf("%s action=%s: params.required names %q but no params.properties declares it",
+						tool.Name, actionConst, req)
+				}
+				if !handlerReads[req] {
+					t.Errorf("%s action=%s: params.required names %q but the handler (%v) never reads it (false requirement)",
+						tool.Name, actionConst, req, targets)
+				}
+			}
+
+			// Per-branch property truthfulness. Branches without own
+			// properties share the global params.properties and are covered
+			// by the required checks above; skipping the per-action phantom
+			// check there avoids flagging a global field used by a sibling
+			// action.
+			if len(branchProps) == 0 {
+				continue
+			}
+			missing, phantom := schemaParamMismatch(branchProps, handlerReads)
+			if len(missing) > 0 {
+				t.Errorf("%s action=%s: handler (%v) reads params %v not declared in the branch schema (under-declaration)",
+					tool.Name, actionConst, targets, missing)
+			}
+			if len(phantom) > 0 {
+				t.Errorf("%s action=%s: schema declares params %v the handler (%v) never reads (over-declaration — false advertised field)",
+					tool.Name, actionConst, phantom, targets)
+			}
+		}
+	}
+
+	// Non-vacuity: the guard must actually have walked the action-branch
+	// tools, including the ones this contract fix targets.
+	if checkedBranches < 20 {
+		t.Fatalf("nested schema guard checked only %d action branches across %v — dispatch extraction may be broken; this would pass vacuously",
+			checkedBranches, checkedTools)
+	}
+	for _, want := range []string{
+		"mpm_decisions/show", "mpm_decisions/record", "mpm_decisions/supersede",
+		"mpm_scratchpad/flush", "mpm_system/migrate", "mpm_handoff/write",
+		"mpm_work/create", "mpm_evidence/list",
+	} {
+		if !checkedActions[want] {
+			t.Errorf("nested schema guard did not check %s — coverage regressed", want)
+		}
+	}
+}
+
+// schemaParamMismatch compares the declared params of one action branch with
+// the payload keys its handler reads. It returns sorted missing (read but not
+// declared) and phantom (declared but unread) lists. It is a pure function so
+// the negative-control test below can prove both directions fire.
+func schemaParamMismatch(declared, read map[string]bool) (missing, phantom []string) {
+	for k := range read {
+		if !declared[k] {
+			missing = append(missing, k)
+		}
+	}
+	for k := range declared {
+		if !read[k] {
+			phantom = append(phantom, k)
+		}
+	}
+	sort.Strings(missing)
+	sort.Strings(phantom)
+	return missing, phantom
+}
+
+// TestSchemaGuard_NestedComparatorIsNonVacuous is the negative control for
+// schemaParamMismatch: both drift directions must be reported.
+func TestSchemaGuard_NestedComparatorIsNonVacuous(t *testing.T) {
+	missing, phantom := schemaParamMismatch(
+		map[string]bool{"declared_only": true, "shared": true},
+		map[string]bool{"read_only": true, "shared": true},
+	)
+	if len(missing) != 1 || missing[0] != "read_only" {
+		t.Errorf("missing = %v, want [read_only]", missing)
+	}
+	if len(phantom) != 1 || phantom[0] != "declared_only" {
+		t.Errorf("phantom = %v, want [declared_only]", phantom)
+	}
+	if m, p := schemaParamMismatch(map[string]bool{"a": true}, map[string]bool{"a": true}); len(m) != 0 || len(p) != 0 {
+		t.Errorf("identical sets must compare clean, got missing=%v phantom=%v", m, p)
+	}
+}
+
+func stringSlice(v interface{}) []string {
+	raw, _ := v.([]interface{})
+	out := make([]string, 0, len(raw))
+	for _, e := range raw {
+		if s, ok := e.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func mergeStringSet(dst, src map[string]bool) {
+	for k := range src {
+		dst[k] = true
+	}
+}
+
+// parseHandlerFuncsForGuard parses every non-test Go source file in the
+// tools package and returns their function declarations plus each function's
+// direct payload-key reads. All files are included because dispatch targets
+// live in handlers.go, work_handlers.go and handlers_*.go alike.
+func parseHandlerFuncsForGuard(t *testing.T) (map[string]*ast.FuncDecl, map[string]map[string]bool) {
+	t.Helper()
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatalf("glob package sources: %v", err)
+	}
+	funcs := map[string]*ast.FuncDecl{}
+	reads := map[string]map[string]bool{}
+	fset := token.NewFileSet()
+	parsed := 0
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, name, nil, parser.ParseComments)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		parsed++
+		for _, decl := range f.Decls {
+			fd, ok := decl.(*ast.FuncDecl)
+			if !ok || fd.Body == nil {
+				continue
+			}
+			funcs[fd.Name.Name] = fd
+			reads[fd.Name.Name] = payloadReadsInNode(fd.Body)
+		}
+	}
+	if parsed == 0 || len(funcs) == 0 {
+		t.Fatal("parseHandlerFuncsForGuard parsed no functions — guard would be vacuous")
+	}
+	return funcs, reads
+}
+
+func payloadReadsInNode(node ast.Node) map[string]bool {
+	out := map[string]bool{}
+	ast.Inspect(node, func(n ast.Node) bool {
+		if k := literalFromPayloadIndex(n); k != "" {
+			out[k] = true
+			return true
+		}
+		if k := literalFromGetStringCall(n); k != "" {
+			out[k] = true
+			return true
+		}
+		for _, k := range literalKeysFromHelperCall(n) {
+			out[k] = true
+		}
+		if k := literalFromPassthroughCall(n); k != "" {
+			out[k] = true
+		}
+		return true
+	})
+	for _, k := range payloadAllowlistKeys(node) {
+		out[k] = true
+	}
+	return out
+}
+
+// isParamKeyName filters helper-call string literals to plausible parameter
+// names so an error message passed alongside a payload map is not mistaken
+// for a payload key.
+func isParamKeyName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// literalKeysFromHelperCall extracts string-literal parameter names from a
+// helper call that receives the payload map, e.g.
+// compactionWakeInt(params, "max_batches") or
+// compactionWakeRejectUnknown(params, "project_id", "agent_id", ...).
+// These helpers read/validate the named payload keys indirectly, so the
+// literal key names are not visible as p["key"] index expressions.
+func literalKeysFromHelperCall(n ast.Node) []string {
+	cl, ok := n.(*ast.CallExpr)
+	if !ok {
+		return nil
+	}
+	id, ok := cl.Fun.(*ast.Ident)
+	if !ok {
+		return nil
+	}
+	if id.Name == "getString" || id.Name == "extractParamsOrFail" || strings.HasPrefix(id.Name, "handle") {
+		// Already handled by the direct detectors / dispatch walker.
+		return nil
+	}
+	hasPayloadArg := false
+	for _, arg := range cl.Args {
+		if aid, ok := arg.(*ast.Ident); ok && isPayloadArgName(aid.Name) {
+			hasPayloadArg = true
+			break
+		}
+	}
+	if !hasPayloadArg {
+		return nil
+	}
+	var out []string
+	for _, arg := range cl.Args {
+		lit, ok := arg.(*ast.BasicLit)
+		if !ok || lit.Kind != token.STRING {
+			continue
+		}
+		key := strings.Trim(lit.Value, `"`)
+		if isParamKeyName(key) && !strings.HasPrefix(key, "mpm_") {
+			out = append(out, key)
+		}
+	}
+	return out
+}
+
+// payloadAllowlistKeys recognises the "validated key set" pattern:
+//
+//	allowed := map[string]bool{"source": true, "sources": true, ...}
+//	for k := range p { if !allowed[k] { return err } }
+//
+// The loop reads every allowed key without spelling p["source"] anywhere,
+// so the AST index detector would otherwise miss all of them.
+func payloadAllowlistKeys(node ast.Node) []string {
+	if node == nil {
+		return nil
+	}
+	maps := map[string]map[string]bool{}
+	ast.Inspect(node, func(n ast.Node) bool {
+		as, ok := n.(*ast.AssignStmt)
+		if !ok {
+			return true
+		}
+		for i, lhs := range as.Lhs {
+			id, ok := lhs.(*ast.Ident)
+			if !ok {
+				continue
+			}
+			var rhs ast.Expr
+			if i < len(as.Rhs) {
+				rhs = as.Rhs[i]
+			} else if len(as.Rhs) == 1 {
+				rhs = as.Rhs[0]
+			}
+			cl, ok := rhs.(*ast.CompositeLit)
+			if !ok {
+				continue
+			}
+			keys := map[string]bool{}
+			for _, elt := range cl.Elts {
+				kv, ok := elt.(*ast.KeyValueExpr)
+				if !ok {
+					continue
+				}
+				lit, ok := kv.Key.(*ast.BasicLit)
+				if !ok || lit.Kind != token.STRING {
+					continue
+				}
+				key := strings.Trim(lit.Value, `"`)
+				if isParamKeyName(key) {
+					keys[key] = true
+				}
+			}
+			if len(keys) > 0 {
+				maps[id.Name] = keys
+			}
+		}
+		return true
+	})
+	if len(maps) == 0 {
+		return nil
+	}
+	rangeVars := map[string]bool{}
+	ast.Inspect(node, func(n ast.Node) bool {
+		rs, ok := n.(*ast.RangeStmt)
+		if !ok {
+			return true
+		}
+		x, ok := rs.X.(*ast.Ident)
+		if !ok || !isPayloadArgName(x.Name) {
+			return true
+		}
+		if k, ok := rs.Key.(*ast.Ident); ok {
+			rangeVars[k.Name] = true
+		}
+		return true
+	})
+	if len(rangeVars) == 0 {
+		return nil
+	}
+	var out []string
+	ast.Inspect(node, func(n ast.Node) bool {
+		idx, ok := n.(*ast.IndexExpr)
+		if !ok {
+			return true
+		}
+		x, ok := idx.X.(*ast.Ident)
+		if !ok {
+			return true
+		}
+		keys, ok := maps[x.Name]
+		if !ok {
+			return true
+		}
+		ix, ok := idx.Index.(*ast.Ident)
+		if ok && rangeVars[ix.Name] {
+			for k := range keys {
+				out = append(out, k)
+			}
+		}
+		return true
+	})
+	return out
+}
+
+func isPayloadArgName(name string) bool {
+	return name == "payload" || name == "p" || name == "params"
+}
+
+// transitivePayloadReads returns the payload keys read by fn and by any
+// local helper that fn calls with its payload map (e.g. scratchpadSessionID).
+func transitivePayloadReads(fn string, funcs map[string]*ast.FuncDecl, direct map[string]map[string]bool, visiting map[string]bool) map[string]bool {
+	out := map[string]bool{}
+	if visiting[fn] {
+		return out
+	}
+	visiting[fn] = true
+	defer delete(visiting, fn)
+	for k := range direct[fn] {
+		out[k] = true
+	}
+	fd := funcs[fn]
+	if fd == nil || fd.Body == nil {
+		return out
+	}
+	ast.Inspect(fd.Body, func(n ast.Node) bool {
+		cl, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		id, ok := cl.Fun.(*ast.Ident)
+		if !ok {
+			return true
+		}
+		if _, exists := funcs[id.Name]; !exists {
+			return true
+		}
+		passesPayload := false
+		for _, arg := range cl.Args {
+			if argID, ok := arg.(*ast.Ident); ok && isPayloadArgName(argID.Name) {
+				passesPayload = true
+				break
+			}
+		}
+		if passesPayload {
+			mergeStringSet(out, transitivePayloadReads(id.Name, funcs, direct, visiting))
+		}
+		return true
+	})
+	return out
+}
+
+type actionDispatchEntry struct {
+	targets []string
+	direct  map[string]bool
+}
+
+// actionDispatchForTool maps each action literal in the tool handler's
+// action switch to the handle* functions that case invokes and any payload
+// keys the case body reads inline.
+func actionDispatchForTool(t *testing.T, tool Tool, funcs map[string]*ast.FuncDecl) map[string]actionDispatchEntry {
+	t.Helper()
+	// Registry constructors may wrap Tool.Handler (registry intercept), so
+	// use the repository's stable handler naming convention instead of a
+	// runtime code pointer: mpm_decisions -> handleMpmDecisions.
+	handlerName := "handle" + snakeToCamel(tool.Name)
+	fd := funcs[handlerName]
+	if fd == nil || fd.Body == nil {
+		t.Logf("nested schema guard: no AST function %s for %s; skipping", handlerName, tool.Name)
+		return nil
+	}
+	out := map[string]actionDispatchEntry{}
+	ast.Inspect(fd.Body, func(n ast.Node) bool {
+		sw, ok := n.(*ast.SwitchStmt)
+		if !ok {
+			return true
+		}
+		tag, ok := sw.Tag.(*ast.Ident)
+		if !ok || tag.Name != "action" {
+			return true
+		}
+		for _, stmt := range sw.Body.List {
+			cc, ok := stmt.(*ast.CaseClause)
+			if !ok {
+				continue
+			}
+			var actions []string
+			for _, e := range cc.List {
+				lit, ok := e.(*ast.BasicLit)
+				if !ok || lit.Kind != token.STRING {
+					continue
+				}
+				actions = append(actions, strings.Trim(lit.Value, `"`))
+			}
+			if len(actions) == 0 {
+				continue // default
+			}
+			body := &ast.BlockStmt{List: cc.Body}
+			direct := payloadReadsInNode(body)
+			// The passthrough detector records the payload variable name
+			// itself (e.g. "params") when a case forwards to a handle*
+			// target; that is not a parameter key.
+			for _, k := range []string{"params", "payload", "p"} {
+				delete(direct, k)
+			}
+			var targets []string
+			seen := map[string]bool{}
+			ast.Inspect(body, func(m ast.Node) bool {
+				cl, ok := m.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				id, ok := cl.Fun.(*ast.Ident)
+				if !ok || !strings.HasPrefix(id.Name, "handle") {
+					return true
+				}
+				if _, exists := funcs[id.Name]; exists && !seen[id.Name] {
+					seen[id.Name] = true
+					targets = append(targets, id.Name)
+				}
+				return true
+			})
+			for _, a := range actions {
+				out[a] = actionDispatchEntry{targets: targets, direct: direct}
+			}
+		}
+		return false
+	})
+	return out
+}
+
+// readToolSource is a small helper for tests that assert on adapter source
+// files relative to the repository root.
+func readToolSource(t *testing.T, parts ...string) string {
+	t.Helper()
+	path := filepath.Join(parts...)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return string(raw)
+}
+
 // camelToSnake converts CamelCase → snake_case, including acronyms.
 // e.g.
-//   "AddEvidence"     → "add_evidence"
-//   "LogToChangelog"  → "mpm_log_to_changelog"
-//   "GCRun"           → "gc_run"        (not "g_c_run")
-//   "XMLHttpRequest"  → "xml_http_request"
+//
+//	"AddEvidence"     → "add_evidence"
+//	"LogToChangelog"  → "mpm_log_to_changelog"
+//	"GCRun"           → "gc_run"        (not "g_c_run")
+//	"XMLHttpRequest"  → "xml_http_request"
 //
 // Word-boundary rule: insert '_' before an uppercase letter when
 // either (a) the previous letter is lowercase (camelCase boundary)
@@ -201,9 +780,9 @@ func camelToSnake(s string) string {
 // acronyms, this helper will need to grow the same boundary logic
 // camelToSnake uses.
 //
-//   "add_evidence"     → "AddEvidence"
-//   "mpm_log_to_changelog" → "LogToChangelog"
-//   "gc_run"           → "GcRun"
+//	"add_evidence"     → "AddEvidence"
+//	"mpm_log_to_changelog" → "LogToChangelog"
+//	"gc_run"           → "GcRun"
 func snakeToCamel(s string) string {
 	parts := strings.Split(s, "_")
 	var b strings.Builder
@@ -291,6 +870,9 @@ func extractHandlerPayloadReads(t *testing.T) map[string]map[string]bool {
 				keys[k] = true
 				return true
 			}
+			for _, k := range literalKeysFromHelperCall(m) {
+				keys[k] = true
+			}
 			// Passthrough detection: when an aggregator like
 			// handleMpmMemory forwards `params` (or `p`) to a
 			// handle* call, the schema's `params` property is
@@ -301,6 +883,9 @@ func extractHandlerPayloadReads(t *testing.T) map[string]map[string]bool {
 			}
 			return true
 		})
+		for _, k := range payloadAllowlistKeys(fd.Body) {
+			keys[k] = true
+		}
 		out[fd.Name.Name] = keys
 		return false // body already traversed; prevent outer descent.
 	})
@@ -528,6 +1113,279 @@ func literalFromGetStringCall(n ast.Node) string {
 		return strings.Trim(lit.Value, `"`)
 	}
 	return ""
+}
+
+// actionBranch returns the decoded oneOf branch for action on toolName.
+func actionBranch(t *testing.T, toolName, action string) map[string]interface{} {
+	t.Helper()
+	tool, ok := ByName(toolName)
+	if !ok {
+		t.Fatalf("%s not registered", toolName)
+	}
+	var schema map[string]interface{}
+	if err := json.Unmarshal(tool.Schema, &schema); err != nil {
+		t.Fatalf("%s schema invalid JSON: %v", toolName, err)
+	}
+	branches, _ := schema["oneOf"].([]interface{})
+	for _, raw := range branches {
+		branch, _ := raw.(map[string]interface{})
+		props, _ := branch["properties"].(map[string]interface{})
+		act, _ := props["action"].(map[string]interface{})
+		if act["const"] == action {
+			return branch
+		}
+	}
+	t.Fatalf("%s schema has no action branch %q", toolName, action)
+	return nil
+}
+
+func branchParamsMap(branch map[string]interface{}) map[string]interface{} {
+	props, _ := branch["properties"].(map[string]interface{})
+	params, _ := props["params"].(map[string]interface{})
+	return params
+}
+
+func branchParamProps(branch map[string]interface{}) map[string]bool {
+	out := map[string]bool{}
+	params := branchParamsMap(branch)
+	if props, ok := params["properties"].(map[string]interface{}); ok {
+		for k := range props {
+			out[k] = true
+		}
+	}
+	return out
+}
+
+func hasRequired(branch map[string]interface{}, key string) bool {
+	params := branchParamsMap(branch)
+	for _, r := range stringSlice(params["required"]) {
+		if r == key {
+			return true
+		}
+	}
+	return false
+}
+
+// TestSchemaGuard_F1RegistryContracts pins the issue-#322 F1 contract
+// corrections: decisions/confidence declare their real params, decisions
+// reads no longer falsely require choice, scratchpad flush requires thesis,
+// and system migrate keeps confirm inside its params envelope.
+func TestSchemaGuard_F1RegistryContracts(t *testing.T) {
+	t.Run("decisions", func(t *testing.T) {
+		for _, action := range []string{"record", "supersede", "invalidate", "show", "list", "query"} {
+			branch := actionBranch(t, "mpm_decisions", action)
+			if len(branchParamProps(branch)) == 0 {
+				t.Fatalf("decisions/%s declares no params properties", action)
+			}
+		}
+		record := actionBranch(t, "mpm_decisions", "record")
+		if !hasRequired(record, "choice") {
+			t.Error("decisions/record must require choice")
+		}
+		supersede := actionBranch(t, "mpm_decisions", "supersede")
+		if got := branchParamProps(supersede); !got["id"] || !got["original_id"] || !got["choice"] {
+			t.Errorf("decisions/supersede props = %v, want id + original_id + choice", got)
+		}
+		invalidate := actionBranch(t, "mpm_decisions", "invalidate")
+		if got := branchParamProps(invalidate); !got["id"] || !got["decision_id"] || !got["reason"] {
+			t.Errorf("decisions/invalidate props = %v, want id + decision_id + reason", got)
+		}
+		show := actionBranch(t, "mpm_decisions", "show")
+		if hasRequired(show, "choice") {
+			t.Error("decisions/show still falsely requires choice (read action)")
+		}
+		if !hasRequired(show, "id") {
+			t.Error("decisions/show must require id")
+		}
+		list := branchParamProps(actionBranch(t, "mpm_decisions", "list"))
+		for _, key := range []string{"status", "limit", "tags"} {
+			if !list[key] {
+				t.Errorf("decisions/list missing %q", key)
+			}
+		}
+		queryBranch := actionBranch(t, "mpm_decisions", "query")
+		if !hasRequired(queryBranch, "query") {
+			t.Error("decisions/query must require query")
+		}
+		for _, key := range []string{"status", "limit"} {
+			if !branchParamProps(queryBranch)[key] {
+				t.Errorf("decisions/query missing %q", key)
+			}
+		}
+	})
+
+	t.Run("confidence", func(t *testing.T) {
+		tool, ok := ByName("mpm_confidence")
+		if !ok {
+			t.Fatal("mpm_confidence not registered")
+		}
+		var schema map[string]interface{}
+		if err := json.Unmarshal(tool.Schema, &schema); err != nil {
+			t.Fatalf("confidence schema invalid JSON: %v", err)
+		}
+		props, _ := schema["properties"].(map[string]interface{})
+		params, _ := props["params"].(map[string]interface{})
+		paramsProps, _ := params["properties"].(map[string]interface{})
+		want := map[string]bool{
+			"artifact_id": true, "artifact_type": true, "limit": true,
+			"since": true, "since_seconds_ago": true, "window_days": true,
+		}
+		for key := range want {
+			if _, ok := paramsProps[key]; !ok {
+				t.Errorf("mpm_confidence params omits %q", key)
+			}
+		}
+		for key := range paramsProps {
+			if !want[key] {
+				t.Errorf("mpm_confidence params advertises %q which no confidence handler reads", key)
+			}
+		}
+	})
+
+	t.Run("scratchpad", func(t *testing.T) {
+		flush := actionBranch(t, "mpm_scratchpad", "flush")
+		if !hasRequired(flush, "thesis") {
+			t.Error("scratchpad/flush must require thesis")
+		}
+		if hasRequired(flush, "session_id") {
+			t.Error("scratchpad/flush must not require session_id as a param: the canonical MPM session resolves from context")
+		}
+		if got := branchParamProps(flush); !got["session_id"] || !got["thesis"] || !got["supporting"] {
+			t.Errorf("scratchpad/flush props = %v, want session_id + thesis + supporting", got)
+		}
+		for _, action := range []string{"read", "discard", "promote"} {
+			branch := actionBranch(t, "mpm_scratchpad", action)
+			if hasRequired(branch, "thesis") {
+				t.Errorf("scratchpad/%s must not require thesis", action)
+			}
+			if got := branchParamProps(branch); !got["session_id"] {
+				t.Errorf("scratchpad/%s must declare optional session_id (got %v)", action, got)
+			}
+		}
+	})
+
+	t.Run("system migrate confirm envelope", func(t *testing.T) {
+		migrate := actionBranch(t, "mpm_system", "migrate")
+		if !hasRequired(migrate, "confirm") {
+			t.Error("mpm_system/migrate must require params.confirm")
+		}
+		for _, r := range stringSlice(migrate["required"]) {
+			if r == "confirm" {
+				t.Error("mpm_system/migrate branch-level required still contains confirm; it belongs inside params.required")
+			}
+		}
+		if !branchParamProps(migrate)["confirm"] {
+			t.Error("mpm_system/migrate params.properties must declare confirm")
+		}
+	})
+}
+
+// compileGuardSchema compiles a tool's registered schema with a real JSON
+// Schema validator so the regression cases assert the schema's VERDICT, not
+// merely the presence of a `required` array (which cannot see oneOf/anyOf).
+func compileGuardSchema(t *testing.T, toolName string) *jsonschema.Schema {
+	t.Helper()
+	tool, ok := ByName(toolName)
+	if !ok {
+		t.Fatalf("%s not registered", toolName)
+	}
+	var doc any
+	if err := json.Unmarshal(tool.Schema, &doc); err != nil {
+		t.Fatalf("%s schema invalid JSON: %v", toolName, err)
+	}
+	c := jsonschema.NewCompiler()
+	requireNoErr := func(err error) {
+		if err != nil {
+			t.Fatalf("%s schema compile: %v", toolName, err)
+		}
+	}
+	requireNoErr(c.AddResource(toolName+".json", doc))
+	sch, err := c.Compile(toolName + ".json")
+	requireNoErr(err)
+	return sch
+}
+
+// TestSchemaGuard_F1PayloadVerdicts reproduces the issue-#322 F1 defects
+// against a real JSON Schema validator: the pre-fix decisions schema
+// rejected show/list/query payloads (falsely requiring choice), the
+// scratchpad schema accepted flush without thesis, and the system migrate
+// branch required confirm at the top level instead of inside params.
+func TestSchemaGuard_F1PayloadVerdicts(t *testing.T) {
+	schemas := map[string]*jsonschema.Schema{
+		"mpm_decisions":  compileGuardSchema(t, "mpm_decisions"),
+		"mpm_scratchpad": compileGuardSchema(t, "mpm_scratchpad"),
+		"mpm_system":     compileGuardSchema(t, "mpm_system"),
+		"mpm_confidence": compileGuardSchema(t, "mpm_confidence"),
+	}
+	cases := []struct {
+		name    string
+		tool    string
+		payload map[string]any
+		valid   bool
+	}{
+		// decisions: reads must not require choice; record must.
+		{"decisions record missing choice", "mpm_decisions", map[string]any{"action": "record", "params": map[string]any{"context": "c"}}, false},
+		{"decisions record with choice", "mpm_decisions", map[string]any{"action": "record", "params": map[string]any{"choice": "x"}}, true},
+		{"decisions show id", "mpm_decisions", map[string]any{"action": "show", "params": map[string]any{"id": "dec-1"}}, true},
+		{"decisions show missing id", "mpm_decisions", map[string]any{"action": "show", "params": map[string]any{}}, false},
+		{"decisions list empty params", "mpm_decisions", map[string]any{"action": "list", "params": map[string]any{}}, true},
+		{"decisions list filters", "mpm_decisions", map[string]any{"action": "list", "params": map[string]any{"status": "active", "limit": 5, "tags": []any{"a"}}}, true},
+		{"decisions query", "mpm_decisions", map[string]any{"action": "query", "params": map[string]any{"query": "q", "status": "active", "limit": 5}}, true},
+		{"decisions query missing query", "mpm_decisions", map[string]any{"action": "query", "params": map[string]any{}}, false},
+		{"decisions supersede id", "mpm_decisions", map[string]any{"action": "supersede", "params": map[string]any{"id": "dec-1", "choice": "new"}}, true},
+		{"decisions supersede original_id alias", "mpm_decisions", map[string]any{"action": "supersede", "params": map[string]any{"original_id": "dec-1", "choice": "new"}}, true},
+		{"decisions supersede missing identity", "mpm_decisions", map[string]any{"action": "supersede", "params": map[string]any{"choice": "new"}}, false},
+		{"decisions invalidate id", "mpm_decisions", map[string]any{"action": "invalidate", "params": map[string]any{"id": "dec-1", "reason": "r"}}, true},
+		{"decisions invalidate decision_id alias", "mpm_decisions", map[string]any{"action": "invalidate", "params": map[string]any{"decision_id": "dec-1"}}, true},
+		{"decisions invalidate missing identity", "mpm_decisions", map[string]any{"action": "invalidate", "params": map[string]any{"reason": "r"}}, false},
+
+		// scratchpad: flush requires thesis; read/discard/promote do not.
+		{"scratchpad flush thesis", "mpm_scratchpad", map[string]any{"action": "flush", "params": map[string]any{"thesis": "t"}}, true},
+		{"scratchpad flush missing thesis", "mpm_scratchpad", map[string]any{"action": "flush", "params": map[string]any{"session_id": "s"}}, false},
+		{"scratchpad read empty params", "mpm_scratchpad", map[string]any{"action": "read", "params": map[string]any{}}, true},
+		{"scratchpad discard session", "mpm_scratchpad", map[string]any{"action": "discard", "params": map[string]any{"session_id": "s"}}, true},
+		{"scratchpad promote empty params", "mpm_scratchpad", map[string]any{"action": "promote", "params": map[string]any{}}, true},
+
+		// system migrate: confirm belongs inside params.
+		{"migrate confirm in params", "mpm_system", map[string]any{"action": "migrate", "params": map[string]any{"confirm": true, "from_path": "/tmp/x.md"}}, true},
+		{"migrate missing confirm", "mpm_system", map[string]any{"action": "migrate", "params": map[string]any{"from_path": "/tmp/x.md"}}, false},
+		{"migrate confirm outside params", "mpm_system", map[string]any{"action": "migrate", "confirm": true, "params": map[string]any{"from_path": "/tmp/x.md"}}, false},
+
+		// confidence: declares the previously omitted fields.
+		{"confidence changes filters", "mpm_confidence", map[string]any{"action": "changes", "params": map[string]any{"artifact_id": "m1", "artifact_type": "memory", "since": 1, "limit": 5}}, true},
+		{"confidence trend window", "mpm_confidence", map[string]any{"action": "trend", "params": map[string]any{"artifact_id": "m1", "artifact_type": "memory", "window_days": 7}}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := schemas[tc.tool].Validate(tc.payload)
+			if tc.valid && err != nil {
+				t.Errorf("schema rejected valid payload: %v", err)
+			}
+			if !tc.valid && err == nil {
+				t.Error("schema accepted invalid payload")
+			}
+		})
+	}
+}
+
+// TestSchemaGuard_OpenCodeDescriptions pins the F6 description corrections in
+// the OpenCode plugin source: mpm_handoff list must not advertise session_id,
+// and mpm_system migrate must state the required confirm=true gate.
+func TestSchemaGuard_OpenCodeDescriptions(t *testing.T) {
+	source := readToolSource(t, "..", "..", "..", "agent_installation", "mpm-opencode", "src", "index.v2.ts")
+
+	handoffList := pluginDescriptionLine(t, source, "mpm_handoff", "list")
+	if strings.Contains(handoffList, "params.session_id") {
+		t.Errorf("mpm_handoff list description still advertises params.session_id: %q", handoffList)
+	}
+	if !strings.Contains(handoffList, "no session_id filter") {
+		t.Errorf("mpm_handoff list description does not clarify the absent session_id filter: %q", handoffList)
+	}
+
+	migrate := pluginDescriptionLine(t, source, "mpm_system", "migrate")
+	if !strings.Contains(migrate, "params.confirm=true") {
+		t.Errorf("mpm_system migrate description omits required params.confirm=true: %q", migrate)
+	}
 }
 
 // contains is a tiny helper used by the per-tool schema guard tests

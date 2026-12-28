@@ -36,7 +36,32 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
+
+// maxOneLinerBytes bounds the catalogue's per-tool one_liner. The full
+// description stays available through action=show; list rows are a compact
+// index, so a tool whose description begins with a long paragraph must not
+// expand every list response without bound.
+const maxOneLinerBytes = 200
+
+// oneLiner derives the bounded list summary from a tool description: its
+// first line, truncated on a UTF-8 rune boundary to at most
+// maxOneLinerBytes bytes (including the ellipsis).
+func oneLiner(description string) string {
+	if i := strings.IndexByte(description, '\n'); i >= 0 {
+		description = description[:i]
+	}
+	if len(description) <= maxOneLinerBytes {
+		return description
+	}
+	const ellipsis = "…"
+	cut := maxOneLinerBytes - len(ellipsis)
+	for cut > 0 && !utf8.RuneStart(description[cut]) {
+		cut--
+	}
+	return description[:cut] + ellipsis
+}
 
 // inputSchemaField is the response field that carries a tool's registered
 // JSON input schema.
@@ -47,8 +72,10 @@ import (
 // is the snake_case spelling of the MCP wire name "inputSchema".
 //
 // WHAT SCHEMA THIS CARRIES: the tool's REGISTERED schema — the registry
-// entry's own `Tool.Schema`, which is the schema the `mpm call` path and
-// the runtime dispatcher validate an incoming payload against.
+// entry's own `Tool.Schema`, which is the published contract/discovery
+// description. It is NOT runtime-validated: no JSON-schema enforcement
+// exists in `mpm call`, the runtime dispatcher, or the MCP server; handlers
+// remain authoritative.
 //
 // WHAT SCHEMA THIS DOES NOT CLAIM: the schema the native COMPACT MCP
 // wrapper for the same tool publishes. Those wrappers deliberately
@@ -174,13 +201,9 @@ func Help(action, toolName string) (map[string]interface{}, error) {
 	case "list":
 		rows := make([]map[string]interface{}, 0, len(Registry))
 		for _, t := range Registry {
-			short := t.Description
-			if i := strings.Index(short, "\n"); i >= 0 {
-				short = short[:i]
-			}
 			rows = append(rows, map[string]interface{}{
 				"name":          t.Name,
-				"one_liner":     short,
+				"one_liner":     oneLiner(t.Description),
 				"reach_via_cli": cliReach(t.Name),
 			})
 		}

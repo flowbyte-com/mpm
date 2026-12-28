@@ -631,9 +631,9 @@ To record a URL for later WITHOUT fetching it, use mpm_evidence action=add with 
 		name: "mpm_handoff",
 		description: `Inter-session communication: write, read, and audit handoff records. Literal actions:
   write — Write a handoff for the next session. Required params.summary. Optional: params.session_id, params.state ("clean"|"crashed"|"interrupted"|"force_end"), params.commitments, params.open_questions. There is NO params.note: the write surface persists only summary, session_id, state, commitments and open_questions, and any other params key is accepted and SILENTLY DROPPED — so put the next actions in params.commitments and the blockers in params.open_questions.
-  read — Read the LATEST handoff, or a specific one with params.handoff_id. Optional: params.unread (latest unread only), params.mark_read. There is no session_id filter on read.
-  list — List handoffs. Optional: params.session_id, params.unread, params.limit (default 10).
-  shred — Hard-delete a handoff. Required params.handoff_id. Optional: params.confirm (true).`,
+  read — Read the LATEST handoff, or a specific one with params.handoff_id (alias params.id). Optional: params.unread (latest unread only), params.mark_read. There is no session_id filter on read.
+  list — List handoffs. Optional: params.unread, params.limit (default 10). There is no session_id filter on list.
+  shred — Hard-delete a handoff by params.handoff_id (aliases params.id or params.session_id). Cannot be undone.`,
 	});
 
 	registerDomainTool(bin, tools, {

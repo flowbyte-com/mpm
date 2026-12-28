@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 // TestHelp_ListEnumeratesRegistry pins that discovery reports every
@@ -59,6 +60,55 @@ func TestHelp_ListEnumeratesRegistry(t *testing.T) {
 	for _, tl := range Registry {
 		if !seen[tl.Name] {
 			t.Errorf("discovery is missing registry tool %q", tl.Name)
+		}
+	}
+}
+
+// TestHelp_ListOneLinerIsBounded pins the catalogue compactness contract:
+// every list row's one_liner is at most 200 UTF-8 bytes and valid UTF-8,
+// even when the full description starts with a very long single-line
+// paragraph (mpm_orientation / mpm_activation), while show still returns the
+// complete description unchanged.
+func TestHelp_ListOneLinerIsBounded(t *testing.T) {
+	res, err := Help("list", "")
+	if err != nil {
+		t.Fatalf("Help(list): %v", err)
+	}
+	rows := res["tools"].([]map[string]interface{})
+	sawTruncated := false
+	for _, row := range rows {
+		name, _ := row["name"].(string)
+		short, _ := row["one_liner"].(string)
+		if len(short) > maxOneLinerBytes {
+			t.Errorf("%s one_liner is %d bytes, want <= %d", name, len(short), maxOneLinerBytes)
+		}
+		if !utf8.ValidString(short) {
+			t.Errorf("%s one_liner is not valid UTF-8: %q", name, short)
+		}
+		if short == "" {
+			t.Errorf("%s one_liner is empty", name)
+		}
+		if strings.HasSuffix(short, "…") {
+			sawTruncated = true
+		}
+	}
+	if !sawTruncated {
+		t.Error("no one_liner was truncated — the 200-byte bound may have become a no-op")
+	}
+	for _, name := range []string{"mpm_orientation", "mpm_activation"} {
+		tool, ok := ByName(name)
+		if !ok {
+			t.Fatalf("%s not registered", name)
+		}
+		if len(tool.Description) <= maxOneLinerBytes {
+			t.Errorf("%s description is %d bytes; test expects it to exceed the one_liner bound to prove truncation", name, len(tool.Description))
+		}
+		shown, err := Help("show", name)
+		if err != nil {
+			t.Fatalf("Help(show,%s): %v", name, err)
+		}
+		if shown["description"] != tool.Description {
+			t.Errorf("%s show description was altered; full description must be retained", name)
 		}
 	}
 }
@@ -234,9 +284,9 @@ func TestCallRoutedTools_PinsTheDiscoverySurface(t *testing.T) {
 // properties — because guessing any of them produces a rejected call.
 //
 // The schema must be the registry's OWN schema, verbatim: the same object
-// the MCP surface publishes as the tool's inputSchema and the same object
-// the runtime dispatcher validates against. A second, hand-written copy
-// would drift from the one that actually decides whether a call is legal.
+// the MCP surface publishes as the tool's inputSchema. A second,
+// hand-written copy would drift from the published contract. The schema is
+// discovery, not runtime enforcement — handlers remain authoritative.
 
 // helpSchemaOf returns a tool's registered schema decoded as a JSON object.
 func helpSchemaOf(t *testing.T, tool Tool) map[string]interface{} {
