@@ -282,12 +282,26 @@ func renderBudget(b ActivationBudgetView) []string {
 		}
 		return lines
 	}
-	lines = append(lines, fmt.Sprintf("  enabled=%t armed=%t policy_source=%s policy_valid=%t",
-		b.Enabled, b.Armed, orUnknown(b.PolicySource), b.PolicyValid))
-	lines = append(lines, fmt.Sprintf("  limits: max_inflight=%d max_queue=%d max_total_launches=%d",
-		b.MaxInflight, b.MaxQueue, b.MaxTotalLaunches))
-	lines = append(lines, fmt.Sprintf("  budget: used=%d remaining=%d exhausted=%t requests_admitted=%d launches_performed=%d",
-		b.Used, b.Remaining, b.Exhausted, b.RequestsAdmitted, b.LaunchesPerformed))
+	lines = append(lines, fmt.Sprintf("  enabled=%t effective_enabled=%t expired=%t armed=%t policy_source=%s policy_valid=%t",
+		b.Enabled, b.EffectiveEnabled, b.Expired, b.Armed, orUnknown(b.PolicySource), b.PolicyValid))
+	if b.ExpiresAt > 0 {
+		remaining := (time.Duration(b.TimeRemainingSeconds) * time.Second).String()
+		lines = append(lines, fmt.Sprintf("  expiry: expires_at=%s remaining=%s expired=%t",
+			b.ExpiresAtRFC3339, remaining, b.Expired))
+	} else {
+		lines = append(lines, "  expiry: none (legacy policy)")
+	}
+	if b.UnlimitedLaunches {
+		lines = append(lines, fmt.Sprintf("  limits: max_inflight=%d max_queue=%d max_total_launches=unlimited",
+			b.MaxInflight, b.MaxQueue))
+		lines = append(lines, fmt.Sprintf("  budget: unlimited requests_admitted=%d launches_performed=%d",
+			b.RequestsAdmitted, b.LaunchesPerformed))
+	} else {
+		lines = append(lines, fmt.Sprintf("  limits: max_inflight=%d max_queue=%d max_total_launches=%d",
+			b.MaxInflight, b.MaxQueue, b.MaxTotalLaunches))
+		lines = append(lines, fmt.Sprintf("  budget: used=%d remaining=%d exhausted=%t requests_admitted=%d launches_performed=%d",
+			b.Used, b.Remaining, b.Exhausted, b.RequestsAdmitted, b.LaunchesPerformed))
+	}
 	lines = append(lines, fmt.Sprintf("  concurrency: active_sessions=%d/%d (%d%%) active_attempts=%d",
 		b.ActiveSessions, b.MaxInflight, b.ConcurrencyUtilizationPct, b.ActiveAttempts))
 	if b.Detail != "" {

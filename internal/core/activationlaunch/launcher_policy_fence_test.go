@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	core "github.com/flowbyte-com/mpm-core"
 )
@@ -95,6 +96,19 @@ func TestLauncherFreshOperatorPolicyFenceBeforeSpawn(t *testing.T) {
 				}
 			},
 			wantDetail: "operator activation settings changed",
+		},
+		{
+			name: "window_expired_after_claim_before_spawn",
+			mutate: func(t *testing.T, f *launchFixture, _ string, cfg Config) {
+				pastNow := time.Now().Add(-2 * time.Hour)
+				if _, err := ArmPilot(f.dm, cfg, ArmParams{
+					MaxTotalLaunches: 5, ExpiresAt: pastNow.Add(time.Hour).Unix(),
+					MinIntervalSeconds: 0, MaxInflight: 1, MaxQueue: 5, Now: pastNow,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantDetail: "authority window has expired",
 		},
 	}
 	for _, tc := range cases {

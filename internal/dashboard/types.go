@@ -18,6 +18,7 @@ const (
 	StateUnknown     State = "unknown"
 	StateUnavailable State = "unavailable"
 	StateExhausted   State = "exhausted"
+	StateExpired     State = "expired"
 )
 
 const (
@@ -160,8 +161,14 @@ type QueuedActivationView struct {
 type ActivationBudgetView struct {
 	Status                    State  `json:"status"`
 	Enabled                   bool   `json:"enabled"`
+	EffectiveEnabled          bool   `json:"effective_enabled"`
 	Armed                     bool   `json:"armed"`
 	ArmedAt                   int64  `json:"armed_at,omitempty"`
+	ExpiresAt                 int64  `json:"expires_at,omitempty"`
+	ExpiresAtRFC3339          string `json:"expires_at_rfc3339,omitempty"`
+	Expired                   bool   `json:"expired"`
+	TimeRemainingSeconds      int64  `json:"time_remaining_seconds"`
+	UnlimitedLaunches         bool   `json:"unlimited_launches"`
 	PolicySource              string `json:"policy_source,omitempty"`
 	PolicyValid               bool   `json:"policy_valid"`
 	MaxInflight               int    `json:"max_inflight"`

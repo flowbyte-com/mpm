@@ -31,6 +31,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	core "github.com/flowbyte-com/mpm-core"
 	"github.com/flowbyte-com/mpm-core/config"
@@ -101,7 +102,11 @@ func NewWithConfigPath(dm core.CoreDB, cfg Config, configPath string) (*Launcher
 		return nil, fmt.Errorf("activation launcher: armed operator policy unreadable: %w", aerr)
 	}
 	if present {
-		l.fence = &operatorPolicyFence{settings: LoadPilotSettings(dm)}
+		settings, serr := LoadPilotSettingsChecked(dm)
+		if serr != nil {
+			return nil, fmt.Errorf("activation launcher: operator settings unreadable: %w", serr)
+		}
+		l.fence = &operatorPolicyFence{settings: settings}
 	}
 	return l, nil
 }
@@ -114,9 +119,15 @@ func (l *Launcher) currentOperatorConfig() (Config, error) {
 	if l.fence == nil {
 		return l.cfg, nil
 	}
-	settings := LoadPilotSettings(l.dm)
+	settings, settingsErr := LoadPilotSettingsChecked(l.dm)
+	if settingsErr != nil {
+		return Config{}, errors.New("operator activation settings are malformed or unreadable")
+	}
 	if !settings.Enabled {
 		return Config{}, errors.New("operator activation is disabled")
+	}
+	if IsActivationExpired(settings, time.Now().UTC().Unix()) {
+		return Config{}, errors.New("operator activation authority window has expired")
 	}
 	if settings != l.fence.settings {
 		return Config{}, errors.New("operator activation settings changed after claim")

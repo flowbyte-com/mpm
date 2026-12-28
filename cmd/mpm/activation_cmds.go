@@ -15,6 +15,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/flowbyte-com/mpm-core/activationlaunch"
 	"github.com/flowbyte-com/mpm-core/usererror"
@@ -54,6 +55,9 @@ type activationArmFlags struct {
 	configPath         string
 	maxLaunches        int64
 	maxLaunchesSet     bool
+	expiresIn          string
+	expiresInSet       bool
+	unlimitedLaunches  bool
 	maxInflight        int
 	maxInflightSet     bool
 	minIntervalSeconds int
@@ -112,6 +116,20 @@ func parseActivationArmFlags(args []string) (*activationArmFlags, error) {
 				return nil, err
 			}
 			f.maxLaunches, f.maxLaunchesSet = n, true
+		case "--expires-in":
+			v, err := take()
+			if err != nil {
+				return nil, err
+			}
+			if strings.TrimSpace(v) == "" {
+				return nil, fmt.Errorf("--expires-in must not be empty")
+			}
+			f.expiresIn, f.expiresInSet = v, true
+		case "--unlimited-launches":
+			if hasInline {
+				return nil, fmt.Errorf("--unlimited-launches does not take a value")
+			}
+			f.unlimitedLaunches = true
 		case "--max-inflight":
 			v, err := take()
 			if err != nil {
@@ -188,14 +206,32 @@ func parseActivationStatusFlags(args []string) (*activationStatusFlags, error) {
 	return f, nil
 }
 
+func parseActivationExpiryDuration(raw string) (time.Duration, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, fmt.Errorf("--expires-in must not be empty")
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, fmt.Errorf("--expires-in %q is not a valid duration", raw)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("--expires-in must be a positive duration")
+	}
+	if d%time.Second != 0 {
+		return 0, fmt.Errorf("--expires-in must resolve to whole seconds")
+	}
+	return d, nil
+}
+
 func handleActivationArm(args []string) int {
 	f, err := parseActivationArmFlags(args)
 	if err != nil {
 		usererror.Error("mpm activation arm: %v", err)
 		return 1
 	}
-	if !f.maxLaunchesSet {
-		usererror.Error("mpm activation arm: --max-launches is required (explicit bounded lifetime launch budget)")
+	if f.unlimitedLaunches && f.maxLaunchesSet {
+		usererror.Error("mpm activation arm: --unlimited-launches cannot be combined with --max-launches")
 		return 1
 	}
 	if f.maxInflightSet && (f.maxInflight < 1 || f.maxInflight > activationlaunch.MaxPilotInflight) {
@@ -210,6 +246,14 @@ func handleActivationArm(args []string) int {
 		usererror.Error("mpm activation arm: --min-interval-seconds must be 0..%d", activationlaunch.MaxPilotMinInterval)
 		return 1
 	}
+	var expiryDuration time.Duration
+	if f.expiresInSet {
+		expiryDuration, err = parseActivationExpiryDuration(f.expiresIn)
+		if err != nil {
+			usererror.Error("mpm activation arm: %v", err)
+			return 1
+		}
+	}
 	cfg, err := activationlaunch.LoadConfig(f.configPath)
 	if err != nil {
 		usererror.Error("mpm activation arm: %v", err)
@@ -220,28 +264,76 @@ func handleActivationArm(args []string) int {
 		usererror.Error("database unavailable")
 		return 1
 	}
-	// Re-arming to edit the launch config (for example, to register another
-	// explicit target) preserves the currently armed limits when a limit flag
-	// is omitted. Explicit flags still override; first arm uses defaults.
-	if !f.maxInflightSet || !f.minIntervalSet || !f.maxQueueSet {
-		current := activationlaunch.LoadPilotSettings(dm)
-		if current.ArmedAt > 0 {
-			if !f.maxInflightSet {
-				f.maxInflight = current.MaxInflight
-			}
-			if !f.minIntervalSet {
-				f.minIntervalSeconds = current.MinIntervalSeconds
-			}
-			if !f.maxQueueSet {
-				f.maxQueue = current.MaxQueue
-			}
+	current, err := activationlaunch.LoadPilotSettingsChecked(dm)
+	if err != nil {
+		usererror.Error("mpm activation arm: %v", err)
+		return 1
+	}
+	armedBefore := current.ArmedAt > 0
+	// Re-arming to edit the launch config preserves currently armed limits
+	// when a limit flag is omitted (explicit flags override; first arm uses
+	// defaults). A preserved absolute expiry is never silently extended.
+	if armedBefore {
+		if !f.maxInflightSet {
+			f.maxInflight = current.MaxInflight
+		}
+		if !f.minIntervalSet {
+			f.minIntervalSeconds = current.MinIntervalSeconds
+		}
+		if !f.maxQueueSet {
+			f.maxQueue = current.MaxQueue
 		}
 	}
+	now := time.Now().UTC()
+	expiresAt := int64(0)
+	if armedBefore {
+		expiresAt = current.ExpiresAt
+	}
+	if f.expiresInSet {
+		expiresAt = now.Add(expiryDuration).Unix()
+		if expiresAt <= now.Unix() {
+			usererror.Error("mpm activation arm: --expires-in did not resolve to a future expiry")
+			return 1
+		}
+	}
+	maxTotalLaunches := current.MaxTotalLaunches
+	unlimited := current.UnlimitedLaunches
+	if f.maxLaunchesSet {
+		if f.maxLaunches < 1 || f.maxLaunches > activationlaunch.MaxPilotLaunches {
+			usererror.Error("mpm activation arm: max_launches must be 1..%d", activationlaunch.MaxPilotLaunches)
+			return 1
+		}
+		maxTotalLaunches = f.maxLaunches
+		unlimited = false
+	} else if f.unlimitedLaunches {
+		unlimited = true
+		maxTotalLaunches = 0
+	} else if !armedBefore {
+		usererror.Error("mpm activation arm: --max-launches is required (explicit bounded lifetime launch budget), or use --expires-in <duration> --unlimited-launches")
+		return 1
+	}
+	if unlimited {
+		if expiresAt <= 0 {
+			usererror.Error("mpm activation arm: --unlimited-launches requires a finite --expires-in window")
+			return 1
+		}
+		maxTotalLaunches = 0
+	} else if maxTotalLaunches <= 0 {
+		usererror.Error("mpm activation arm: --max-launches is required (explicit bounded lifetime launch budget), or use --expires-in <duration> --unlimited-launches")
+		return 1
+	}
+	if expiresAt > 0 && expiresAt <= now.Unix() {
+		usererror.Error("mpm activation arm: armed activation authority window is expired; supply --expires-in <duration> to re-arm")
+		return 1
+	}
 	status, err := activationlaunch.ArmPilot(dm, cfg, activationlaunch.ArmParams{
-		MaxTotalLaunches:   f.maxLaunches,
+		MaxTotalLaunches:   maxTotalLaunches,
+		ExpiresAt:          expiresAt,
+		UnlimitedLaunches:  unlimited,
 		MaxInflight:        f.maxInflight,
 		MinIntervalSeconds: f.minIntervalSeconds,
 		MaxQueue:           f.maxQueue,
+		Now:                now,
 	})
 	if err != nil {
 		usererror.Error("mpm activation arm: %v", err)
@@ -306,6 +398,12 @@ func renderActivationOperatorStatus(command, configPath string, status activatio
 			"config_path":                 configPath,
 			"config_matches_armed_policy": configMatches,
 			"enabled":                     status.Enabled,
+			"effective_enabled":           status.EffectiveEnabled,
+			"expired":                     status.Expired,
+			"expires_at":                  status.ExpiresAt,
+			"expires_at_rfc3339":          status.ExpiresAtRFC3339,
+			"time_remaining_seconds":      status.TimeRemainingSeconds,
+			"unlimited_launches":          status.UnlimitedLaunches,
 			"policy_source":               status.PolicySource,
 			"policy_valid":                status.PolicyValid,
 			"max_inflight":                status.MaxInflight,
@@ -324,15 +422,23 @@ func renderActivationOperatorStatus(command, configPath string, status activatio
 		}
 		return 0
 	}
-	fmt.Printf("activation pilot (%s): %s\n", command, enabledLabel(status.Enabled))
+	fmt.Printf("activation pilot (%s): %s\n", command, activationEnabledLabel(status))
 	fmt.Printf("  config:                 %s\n", configPath)
 	fmt.Printf("  config matches armed:   %t\n", configMatches)
 	fmt.Printf("  policy source/valid:    %s / %t\n", status.PolicySource, status.PolicyValid)
-	fmt.Printf("  limits:                 max_inflight=%d min_interval_seconds=%d max_queue=%d max_total_launches=%d\n",
-		status.MaxInflight, status.MinIntervalSeconds, status.MaxQueue, status.MaxTotalLaunches)
-	fmt.Printf("  budget:                 used=%d/%d requests=%d launches=%d remaining=%d exhausted=%t\n",
-		status.Budget.Used, status.Budget.MaxTotalLaunches, status.Budget.RequestsAdmitted,
-		status.Budget.LaunchesPerformed, status.Budget.Remaining, status.Budget.Exhausted)
+	fmt.Printf("  expiry:                 %s\n", activationExpiryLabel(status))
+	if status.UnlimitedLaunches {
+		fmt.Printf("  limits:                 max_inflight=%d min_interval_seconds=%d max_queue=%d max_total_launches=unlimited\n",
+			status.MaxInflight, status.MinIntervalSeconds, status.MaxQueue)
+		fmt.Printf("  budget:                 unlimited requests=%d launches=%d\n",
+			status.Budget.RequestsAdmitted, status.Budget.LaunchesPerformed)
+	} else {
+		fmt.Printf("  limits:                 max_inflight=%d min_interval_seconds=%d max_queue=%d max_total_launches=%d\n",
+			status.MaxInflight, status.MinIntervalSeconds, status.MaxQueue, status.MaxTotalLaunches)
+		fmt.Printf("  budget:                 used=%d/%d requests=%d launches=%d remaining=%d exhausted=%t\n",
+			status.Budget.Used, status.Budget.MaxTotalLaunches, status.Budget.RequestsAdmitted,
+			status.Budget.LaunchesPerformed, status.Budget.Remaining, status.Budget.Exhausted)
+	}
 	if len(choices) > 0 {
 		fmt.Println("  approved choices:")
 		for target, t := range choices {
@@ -343,6 +449,28 @@ func renderActivationOperatorStatus(command, configPath string, status activatio
 		}
 	}
 	return 0
+}
+
+func activationEnabledLabel(status activationlaunch.PilotStatus) string {
+	if status.Expired {
+		if status.Enabled {
+			return "ENABLED (EXPIRED)"
+		}
+		return "DISABLED (EXPIRED)"
+	}
+	return enabledLabel(status.Enabled)
+}
+
+func activationExpiryLabel(status activationlaunch.PilotStatus) string {
+	if status.ExpiresAt <= 0 {
+		return "none (legacy policy)"
+	}
+	at := time.Unix(status.ExpiresAt, 0).UTC().Format(time.RFC3339)
+	if status.Expired {
+		return fmt.Sprintf("EXPIRED at %s (0s remaining)", at)
+	}
+	remaining := time.Duration(status.TimeRemainingSeconds) * time.Second
+	return fmt.Sprintf("active until %s (%s remaining)", at, remaining.String())
 }
 
 func enabledLabel(enabled bool) string {
@@ -367,8 +495,22 @@ there is no remote enable/disable/config/budget-reset operation.
                --config <path>           launch config path (default
                                          $MPM_ACTIVATION_LAUNCH_CONFIG or
                                          <MPM data root>/activation-launch.json)
-               --max-launches <N>        REQUIRED explicit lifetime budget
-                                         (1..1000) for this armed pilot
+               --max-launches <N>        explicit bounded lifetime budget
+                                         (1..1000); required for legacy
+                                         policies and bounded windows unless
+                                         re-arming preserves the armed mode
+               [--expires-in <duration>] finite authority window from now,
+                                         e.g. 12h or 24h (positive, whole
+                                         seconds; stored as durable absolute
+                                         UTC expiry). Omit on re-arm to
+                                         preserve the existing expiry (never
+                                         extends it); supply to extend/re-arm
+                                         after expiry
+               [--unlimited-launches]    explicit opt-in to NO cumulative
+                                         launch-count ceiling within a finite
+                                         expiry window; requires --expires-in
+                                         (or a preserved active expiry) and
+                                         cannot combine with --max-launches
                [--max-inflight <N>]      default 1 (1..32); preserved on
                                          re-arm when omitted
                [--min-interval-seconds <N>] default 60 (0..86400); preserved
@@ -376,11 +518,22 @@ there is no remote enable/disable/config/budget-reset operation.
                [--max-queue <N>]         default 50 (1..1000); preserved on
                                          re-arm when omitted
                [--json]
-  status     read-only status of limits, budget, approved choices/defaults
+  status     read-only status of limits, expiry/time remaining, budget,
+             approved choices/defaults
                [--config <path>] [--json]
   disarm     safe local kill switch: set activation.enabled=0 (no new claims;
              does not kill an already-running session, reset budgets, or
              mutate the activation ledger/occupancy); [--json]
+
+Existing finite-budget policies without --expires-in keep legacy semantics
+(no expiry, finite --max-launches required). A time-bound window with
+--unlimited-launches is bounded by durable absolute UTC expiry only, not a
+cumulative launch count. Expiry is enforced at request admission and at
+scheduler dispatch/pre-spawn; already-running sessions may finish. Queued
+requests left at expiry become unavailable (reason expired) and are not
+silently replayed on a later re-arm. Status and correspondence remain
+available after expiry. The operator alone extends or revokes authority by
+re-arming or disarming locally.
   monitor    read-only live view of active and recently completed scheduler
              sessions plus recent agent-report metadata; uses Linux inotify
              plus bounded deadline timers for event/watchdog detection, never

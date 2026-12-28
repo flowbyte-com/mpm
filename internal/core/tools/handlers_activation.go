@@ -37,6 +37,7 @@ var (
 var (
 	errActivationIdempotencyConflict  = errors.New("idempotency_conflict")
 	errActivationBudgetExhausted      = errors.New("budget_exhausted")
+	errActivationExpired              = errors.New("expired")
 	errActivationQueueFull            = errors.New("queue_full")
 	errActivationPolicyUnavailable    = errors.New("selection_unavailable")
 	errActivationTargetNotAllowed     = errors.New("target_not_allowed")
@@ -207,7 +208,7 @@ func existingActivationReceipt(q activationRowQuerier, projectID, key, target, m
 // remain allowed to queue, but the scheduler refuses to claim without an
 // explicit armed budget.
 func activationBudgetExhaustedNode(node mpminternal.DBNode, settings activationlaunch.PilotSettings) (bool, error) {
-	if settings.MaxTotalLaunches <= 0 {
+	if settings.UnlimitedLaunches || settings.MaxTotalLaunches <= 0 {
 		return false, nil
 	}
 	var totalRequests, totalLaunches int64
@@ -378,6 +379,13 @@ func activationRequest(dm mpminternal.CoreDB, params map[string]interface{}) (in
 		if serr != nil {
 			return fmt.Errorf("activation settings: %w", serr)
 		}
+		// Expiry is checked inside the admission transaction using the
+		// durable absolute UTC expiry, before any epoch or request row is
+		// written. Retries of an existing receipt returned above remain
+		// bound to their original decision.
+		if activationlaunch.IsActivationExpired(settings, time.Now().UTC().Unix()) {
+			return errActivationExpired
+		}
 		// Atomic explicit budget and queue admission bounds. Refusals roll
 		// back this transaction without writing a request row or epoch.
 		exhausted, berr := activationBudgetExhaustedNode(node, settings)
@@ -455,6 +463,8 @@ func activationRequest(dm mpminternal.CoreDB, params map[string]interface{}) (in
 			return activationRefusal("unsupported_selection", "model/variant combination is not approved for this target; no request written")
 		case errors.Is(err, errActivationBudgetExhausted):
 			return activationRefusal("budget_exhausted", "the armed activation pilot lifetime budget is exhausted; no request written")
+		case errors.Is(err, errActivationExpired):
+			return activationRefusal("expired", "the armed activation authority window has expired; no request written")
 		case errors.Is(err, errActivationQueueFull):
 			return activationRefusal("queue_full", "the activation queue for this target is at its operator-configured limit; no request written")
 		case errors.Is(err, errActivationIdempotencyConflict) || strings.Contains(err.Error(), "idempotency_conflict"):
@@ -484,6 +494,9 @@ func activationQueuedBarriers(dm mpminternal.CoreDB, projectID, target, selected
 	if !settings.Enabled {
 		barriers = append(barriers, "disabled")
 	}
+	if activationlaunch.IsActivationExpired(settings, time.Now().UTC().Unix()) {
+		barriers = append(barriers, "expired")
+	}
 	if !policyValid {
 		barriers = append(barriers, "policy_unavailable")
 	} else if _, ok := policy.Targets[target]; !ok {
@@ -501,7 +514,10 @@ func activationQueuedBarriers(dm mpminternal.CoreDB, projectID, target, selected
 	} else if _, err := policy.RevalidateSelection(target, selectedModel, selectedVariant); err != nil {
 		barriers = append(barriers, "selection_unavailable")
 	}
-	if settings.MaxTotalLaunches <= 0 {
+	if settings.UnlimitedLaunches {
+		// Explicit time-bound policy: no cumulative count ceiling within
+		// the finite window. Admission/dispatch expiry remains the bound.
+	} else if settings.MaxTotalLaunches <= 0 {
 		barriers = append(barriers, "budget_unset")
 	} else if budget, err := activationlaunch.ReadPilotBudget(dm, settings); err == nil {
 		// Mirror the scheduler claim fence (claimActivationGroupTx): an
@@ -572,12 +588,15 @@ func activationQueuedBarriers(dm mpminternal.CoreDB, projectID, target, selected
 // when exactly at the admission cap).
 func activationAdmissionBarriers(dm mpminternal.CoreDB, projectID, target string, settings activationlaunch.PilotSettings, policy activationlaunch.ApprovedPolicy, policyValid bool) []string {
 	barriers := make([]string, 0, 3)
+	if activationlaunch.IsActivationExpired(settings, time.Now().UTC().Unix()) {
+		barriers = append(barriers, "expired")
+	}
 	if !policyValid {
 		barriers = append(barriers, "policy_unavailable")
 	} else if _, ok := policy.Targets[target]; !ok {
 		barriers = append(barriers, "target_not_allowed")
 	}
-	if settings.MaxTotalLaunches > 0 {
+	if !settings.UnlimitedLaunches && settings.MaxTotalLaunches > 0 {
 		if budget, err := activationlaunch.ReadPilotBudget(dm, settings); err == nil && budget.Exhausted {
 			barriers = append(barriers, "budget_exhausted")
 		}
@@ -639,18 +658,29 @@ func activationStatus(dm mpminternal.CoreDB, params map[string]interface{}) (int
 		}
 	}
 
-	settings := activationlaunch.LoadPilotSettings(dm)
+	settings, settingsErr := activationlaunch.LoadPilotSettingsChecked(dm)
+	if settingsErr != nil {
+		return activationRefusal("settings_unavailable", "armed activation settings are malformed or ambiguous")
+	}
+	nowUnix := time.Now().UTC().Unix()
+	expired := activationlaunch.IsActivationExpired(settings, nowUnix)
 	policy, source, policyErr := activationlaunch.ResolvePolicyForRemote(dm, "")
 	policyValid := policyErr == nil && policy.Validate() == nil
 	pilotOut := map[string]interface{}{
-		"enabled":              settings.Enabled,
-		"policy_source":        source,
-		"policy_valid":         policyValid,
-		"max_inflight":         settings.MaxInflight,
-		"min_interval_seconds": settings.MinIntervalSeconds,
-		"max_queue":            settings.MaxQueue,
-		"max_total_launches":   settings.MaxTotalLaunches,
-		"armed_at":             settings.ArmedAt,
+		"enabled":                settings.Enabled,
+		"effective_enabled":      settings.Enabled && !expired && policyValid,
+		"expired":                expired,
+		"expires_at":             settings.ExpiresAt,
+		"expires_at_rfc3339":     activationExpiresAtRFC3339(settings.ExpiresAt),
+		"time_remaining_seconds": activationlaunch.ActivationTimeRemainingSeconds(settings, nowUnix),
+		"unlimited_launches":     settings.UnlimitedLaunches,
+		"policy_source":          source,
+		"policy_valid":           policyValid,
+		"max_inflight":           settings.MaxInflight,
+		"min_interval_seconds":   settings.MinIntervalSeconds,
+		"max_queue":              settings.MaxQueue,
+		"max_total_launches":     settings.MaxTotalLaunches,
+		"armed_at":               settings.ArmedAt,
 	}
 	if budget, berr := activationlaunch.ReadPilotBudget(dm, settings); berr == nil {
 		pilotOut["budget"] = budget
@@ -757,6 +787,13 @@ func activationStatus(dm mpminternal.CoreDB, params map[string]interface{}) (int
 		out["policy_error"] = activationSafePolicyError(policyErr)
 	}
 	return out, nil
+}
+
+func activationExpiresAtRFC3339(expiresAt int64) string {
+	if expiresAt <= 0 {
+		return ""
+	}
+	return time.Unix(expiresAt, 0).UTC().Format(time.RFC3339)
 }
 
 func activationSafePolicyError(err error) string {

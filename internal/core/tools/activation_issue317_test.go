@@ -20,7 +20,7 @@ func armedActivationFixture(t *testing.T, params activationlaunch.ArmParams) (*m
 	if err != nil {
 		t.Fatalf("load activation fixture config: %v", err)
 	}
-	if params.MaxTotalLaunches == 0 {
+	if params.MaxTotalLaunches == 0 && !params.UnlimitedLaunches {
 		params.MaxTotalLaunches = 10
 	}
 	if params.MaxInflight == 0 {

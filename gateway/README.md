@@ -368,6 +368,7 @@ Local operator authority remains separate and CLI-only:
 
 ```sh
 mpm activation arm --config <activation-launch.json> --max-launches <N> \
+  [--expires-in <duration>] [--unlimited-launches] \
   [--max-inflight <N>] [--min-interval-seconds <N>] [--max-queue <N>] [--json]
 mpm activation status [--config <activation-launch.json>] [--json]
 mpm activation disarm [--json]
@@ -376,10 +377,19 @@ mpm activation disarm [--json]
 `arm` validates the strict launch config (regular non-symlink mode-0600
 object read through the safe descriptor-checked loader, including exact
 approved model+variant choices/defaults per target), writes the bounded
-limits, budget baseline and sanitised approved policy snapshot to the
-workspace `system_config` store, and enables the schedule. On re-arm omitted
-limit flags preserve currently armed limits; explicit flags override, and
-`--max-launches` remains required and re-baselines the budget. Target keys may
+limits, optional durable absolute UTC expiry, optional explicit time-bound
+unlimited-count opt-in, budget baseline and sanitised approved policy snapshot
+to the workspace `system_config` store, and enables the schedule. Legacy
+finite-budget policies keep requiring `--max-launches`; `--expires-in` adds a
+finite authority window (positive whole-second duration, stored as durable
+absolute UTC expiry) that is enforced at admission, dispatch/claim and
+pre-spawn, while `--unlimited-launches` explicitly removes the cumulative
+count ceiling only inside that finite window. Expired queued requests become
+unavailable (`expired`) and are not silently replayed on re-arm; running
+sessions may finish. On re-arm omitted limit flags preserve currently armed
+limits, the existing expiry is preserved unless `--expires-in` is supplied
+(never silently extended), explicit flags override, and `--max-launches`
+re-baselines the finite budget. Target keys may
 be any bounded valid agent label (1..64 bytes matching
 `[A-Za-z0-9][A-Za-z0-9_.-]*`, distinct case-insensitively; `omega` is reserved
 case-insensitively), with no fixed target/pair count. Every target requires
@@ -395,14 +405,19 @@ digest (including workspace, agent, timeout, prompt or binary) differs from
 the armed snapshot.
 `disarm` is the safe local kill switch (`activation.enabled=0` only; it does
 not kill an in-flight session or reset budgets). Default remains disabled.
-Queued status reports dispatch barriers such as `disabled`,
-`occupancy_active`, `inflight_cap`, `min_interval`, `budget_exhausted` and
-selection/policy unavailability in `barriers`, and separately reports
-new-request admission saturation (including `queue_limit` at `>= max_queue`
-and lifetime-budget saturation at `requests_admitted >= max_total_launches`)
-in `admission_barriers`; dispatch `budget_exhausted` mirrors the claim fence
-(launches reaching the cap or admitted requests exceeding it), so admission
-saturation alone does not block the last permitted queued launch. Legacy empty
+Pilot status reports `expires_at`, `expired`, `time_remaining_seconds`,
+`effective_enabled`, `unlimited_launches`, counters and the optional budget
+truthfully. Queued status reports dispatch barriers such as `disabled`,
+`expired`, `occupancy_active`, `inflight_cap`, `min_interval`,
+`budget_exhausted` and selection/policy unavailability in `barriers`, and
+separately reports new-request admission saturation (including `expired`,
+`queue_limit` at `>= max_queue` and lifetime-budget saturation at
+`requests_admitted >= max_total_launches`) in `admission_barriers`; dispatch
+`budget_exhausted` mirrors the claim fence (launches reaching the cap or
+admitted requests exceeding it), so admission saturation alone does not block
+the last permitted queued launch. An explicit time-bound unlimited-count
+policy omits `budget_unset`/`budget_exhausted` barriers (the finite expiry is
+the authority bound) while still reporting counters. Legacy empty
 selections resolve the current default;
 a fresh pre-spawn fence refuses disarm/config/re-arm changes after claim with
 no runtime spawn. Native session success is exposed with

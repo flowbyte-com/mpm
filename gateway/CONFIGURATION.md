@@ -171,6 +171,7 @@ core state:
 
 ```sh
 mpm activation arm --config <activation-launch.json> --max-launches <N> \
+  [--expires-in <duration>] [--unlimited-launches] \
   [--max-inflight <N>] [--min-interval-seconds <N>] [--max-queue <N>] [--json]
 mpm activation status [--config <activation-launch.json>] [--json]
 mpm activation disarm [--json]
@@ -178,18 +179,27 @@ mpm activation disarm [--json]
 
 `arm` validates the strict operator launch config (regular non-symlink
 mode-0600 file enforced on the opened descriptor) and writes the explicit
-bounded lifetime budget, limits and a sanitised approved model+variant policy
-snapshot (target names and exact default/approved pairs only; no workspace,
-agent, prompt or binary) to the existing `system_config` store in the
-workspace database. This DB snapshot is deliberately what lets the confined
+bounded lifetime budget, optional durable absolute UTC expiry, optional
+explicit time-bound unlimited-count opt-in, limits and a sanitised approved
+model+variant policy snapshot (target names and exact default/approved pairs
+only; no workspace, agent, prompt or binary) to the existing `system_config`
+store in the workspace database. This DB snapshot is deliberately what lets the confined
 live gateway backend read approved choices/defaults without mounting the
-launch config file. The host scheduler still reads the live launch config on
+launch config file. Legacy policies without `--expires-in` retain finite
+`--max-launches` semantics; `--expires-in <duration>` adds a positive
+whole-second finite authority window (malformed/zero/negative/overflow values
+fail closed), and `--unlimited-launches` explicitly opts out of the
+cumulative count ceiling only within that finite window. Expiry is enforced
+at admission, scheduler claim/dispatch and pre-spawn; already-running
+sessions may finish, and queued requests left at expiry become unavailable
+(`expired`) rather than replayable after re-arm. The host scheduler still reads the live launch config on
 each tick and refuses to claim if its approved policy or complete operator
 config digest differs from the armed snapshot (or if no arm snapshot exists);
 re-run `arm` after an intentional config change. Omitted
 `--max-inflight`/`--min-interval-seconds`/`--max-queue` on re-arm preserve the
-currently armed limits; explicit flags override them, while `--max-launches`
-remains required and re-baselines the budget. Target keys may be any bounded
+currently armed limits; explicit flags override them, the existing absolute
+expiry is preserved unless `--expires-in` is supplied (never silently
+extended), and `--max-launches` re-baselines the finite budget. Target keys may be any bounded
 valid agent label (1..64 bytes matching `[A-Za-z0-9][A-Za-z0-9_.-]*`, distinct
 case-insensitively; `omega` is reserved case-insensitively), with no fixed
 target/pair count. Every configured target needs its own disjoint canonical
