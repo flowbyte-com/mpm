@@ -488,12 +488,16 @@ independent root-owned, non-writable trust root (a user-writable release such
 as `~/.mpm` is refused even if its binary and `trusted/gateway-release.json`
 were rewritten together; the entrypoint and release/staging tree must be
 root-owned and not group/other-writable, and the manifest must bind the
-release asset digests):
+release asset digests). The staged release must include the root-owned
+`mpm-gateway` entrypoint; invoke it directly as shown below. A
+user-installed `mpm` on `PATH` is refused under sudo, and the delegating
+`mpm gateway` frontend refuses an unadopted staged sibling gateway that
+differs from the approved launch manifest:
 
 ```sh
-sudo /opt/mpm/release/<rev>/bin/mpm gateway remote-bash provision --config "$HOME/.config/mpm/gateway/gateway.json"
+sudo /opt/mpm/release/<rev>/bin/mpm-gateway remote-bash provision --config "$HOME/.config/mpm/gateway/gateway.json"
 # refresh after an approved release installation/update
-sudo /opt/mpm/release/<rev>/bin/mpm gateway remote-bash refresh   --config "$HOME/.config/mpm/gateway/gateway.json"
+sudo /opt/mpm/release/<rev>/bin/mpm-gateway remote-bash refresh   --config "$HOME/.config/mpm/gateway/gateway.json"
 ```
 
 `provision`/`refresh` installs the root-owned helper binary at
@@ -503,10 +507,11 @@ policy is preserved), renders the root unit with the actual installed paths,
 and runs `systemctl daemon-reload`/`enable`/`restart`. Missing/stale helper
 binary, missing/disabled unit and unit/path mismatch are reported with
 actionable diagnostics by `mpm gateway doctor`, `mpm gateway status`,
-`mpm gateway remote-bash status` and `mpm status`; preflight fails closed until
-corrected. Gateway start/status check the root helper across the system/user
-systemd boundary via the gateway unit `ExecStartPre` wait and the gateway's
-request-time probe.
+`mpm status` and the staged root-owned
+`sudo /opt/mpm/release/<rev>/bin/mpm-gateway remote-bash status` command;
+preflight fails closed until corrected. Gateway start/status check the root
+helper across the system/user systemd boundary via the gateway unit
+`ExecStartPre` wait and the gateway's request-time probe.
 
 Operator reboot verification (disposable fixtures are used in tests; perform
 live steps only when authorised):
@@ -518,11 +523,11 @@ live steps only when authorised):
 3. For remote Bash, `mpm gateway doctor` reports
    `remote_bash.prerequisites`, `remote_bash.mode` and
    `remote_bash.helper_lifecycle` PASS and
-   `sudo mpm gateway remote-bash status --json` reports
-   `helper_lifecycle.ready` true, `mode` `sandbox` (or the explicitly selected
-   mode), `mode_valid` true and `effective` `disabled`; remote Bash remains
-   default-off + sandbox after reboot/missing state while durable `history_dir`
-   history survives. Privileged remote-bash commands require a verified
+   `sudo /opt/mpm/release/<rev>/bin/mpm-gateway remote-bash status --config "$HOME/.config/mpm/gateway/gateway.json" --json`
+   reports `helper_lifecycle.ready` true, `mode` `sandbox` (or the explicitly
+   selected mode), `mode_valid` true and `effective` `disabled`; remote Bash
+   remains default-off + sandbox after reboot/missing state while durable
+   `history_dir` history survives. Privileged remote-bash commands require a verified
    root-owned non-writable staged executable under sudo.
 4. Reboot/login and run `mpm status`, `mpm gateway status --json`,
    `systemctl --user is-active mpm-scheduler.service mpm-gateway.service mpm-activation-monitor.service`

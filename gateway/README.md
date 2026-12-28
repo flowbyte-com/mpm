@@ -441,8 +441,9 @@ persisted; private redacted history in the separate durable root-owned
 1000 attempts across gateway/helper restarts and host reboots, including
 refusals/failures/timeouts; volatile authorization state under
 `worker_helper/state` defaults off after reboot or missing/invalid state.
-Gateway audit is metadata-only (`remote_bash_run`). `mpm gateway remote-bash
-off` blocks new runs and cancels active commands so the helper terminates
+Gateway audit is metadata-only (`remote_bash_run`). The staged root-owned
+`mpm-gateway remote-bash off` command blocks new runs and cancels active
+commands so the helper terminates
 their process group/descendants. See MPM SPEC §6.25 and `CONFIGURATION.md`
 for operator prerequisites, helper service invocation and configuration.
 
@@ -466,7 +467,7 @@ target.
 Local operator-only control is separate from the local Bash switch:
 
 ```sh
-sudo mpm gateway remote-bash on|off|mode sandbox|home|status|history [--config PATH] [--json] [--limit N]
+sudo /opt/mpm/release/<rev>/bin/mpm-gateway remote-bash on|off|mode sandbox|home|status|history [--config PATH] [--json] [--limit N]
 ```
 
 In helper-managed mode volatile operator state is root-owned under
@@ -489,9 +490,9 @@ non-writable tree (a user-writable release such as `~/.mpm` is refused even
 if its binary and manifest were rewritten together):
 
 ```sh
-sudo /opt/mpm/release/<rev>/bin/mpm gateway remote-bash provision --config "$HOME/.config/mpm/gateway/gateway.json"
+sudo /opt/mpm/release/<rev>/bin/mpm-gateway remote-bash provision --config "$HOME/.config/mpm/gateway/gateway.json"
 # or refresh after an approved release update
-sudo /opt/mpm/release/<rev>/bin/mpm gateway remote-bash refresh   --config "$HOME/.config/mpm/gateway/gateway.json"
+sudo /opt/mpm/release/<rev>/bin/mpm-gateway remote-bash refresh   --config "$HOME/.config/mpm/gateway/gateway.json"
 ```
 
 It verifies the trusted release tree and `trusted/gateway-release.json`,
@@ -502,8 +503,9 @@ reloads/enables/restarts the root systemd service whose
 directory (`0755`) after reboot and preserve durable history (`0700`). It
 never escalates privileges itself. Missing/stale helper binary,
 missing/disabled unit and unit/path mismatch are actionable diagnostics in
-`mpm gateway doctor`, `mpm gateway status`, `mpm gateway remote-bash status`
-and `mpm status`; if the helper is not ready, gateway preflight fails closed
+`mpm gateway doctor`, `mpm gateway status`, the staged root-owned
+`mpm-gateway remote-bash status` command and `mpm status`; if the helper
+is not ready, gateway preflight fails closed
 and the gateway user unit's `_wait-helper` `ExecStartPre` handles the cross
 system/user systemd boundary at boot. `CONFIGURATION.md` carries the full
 runbook. No live enablement, account, config or service change is performed

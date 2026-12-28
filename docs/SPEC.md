@@ -3973,9 +3973,10 @@ is not restarted; it is restarted only when its unit changed or it is not
 active. Monitor readiness is reported in `mpm status` and `mpm gateway
 status`. `mpm status`/`mpm start` treat the non-optional scheduler as required
 for overall readiness. The privileged remote-bash helper lifecycle is an
-explicit root provisioning/refresh (`sudo mpm gateway remote-bash
-provision|refresh --config PATH [--allowed-uid UID --allowed-gid GID]`,
-defaulting allowed ids from SUDO_UID/SUDO_GID) with an independent trust root:
+explicit root provisioning/refresh
+(`sudo <staged-release>/bin/mpm-gateway remote-bash provision|refresh --config
+PATH [--allowed-uid UID --allowed-gid GID]`, defaulting allowed ids from
+SUDO_UID/SUDO_GID) with an independent trust root:
 the invoking entrypoint and release/staging tree must be root-owned and not
 group/other-writable (a user-writable release is refused even when its binary
 and `trusted/gateway-release.json` are rewritten together), and the running
@@ -3987,9 +3988,10 @@ preserving an existing root policy, renders the root unit with the actual
 installed paths, and reloads/enables/restarts `mpm-remote-bash-helper.service`
 through systemd. Missing/stale helper binary, missing/disabled unit and
 unit/path mismatch are actionable diagnostics in `mpm gateway doctor`,
-`mpm gateway status`, `mpm gateway remote-bash status` and `mpm status`, and
-preflight fails closed until corrected. This preserves root policy, restricted
-identity, default-off remote Bash after reboot and durable history.
+`mpm gateway status`, the staged root-owned `mpm-gateway remote-bash status`
+command and `mpm status`, and preflight fails closed until corrected. This
+preserves root policy, restricted identity, default-off remote Bash after
+reboot and durable history.
 
 Monotonic regression: the previous core-only update could leave
 the gateway executable absent from the active release. That is now handled by the
@@ -4681,8 +4683,14 @@ runtime state while redacted history survives gateway/helper restarts and
 host reboots.
 
 ```sh
-sudo mpm gateway remote-bash on|off|mode sandbox|home|status|history [--config PATH] [--json] [--limit N]
+sudo <staged-release>/bin/mpm-gateway remote-bash on|off|mode sandbox|home|status|history [--config PATH] [--json] [--limit N]
 ```
+
+The root-owned staged `mpm-gateway` entrypoint is invoked directly: a
+user-installed `mpm` on `PATH` is refused under sudo, and the delegating
+`mpm gateway remote-bash ...` form is usable only from a root-owned staged
+`mpm` whose sibling gateway matches the approved launch manifest (an
+unadopted staged sibling is refused as ambiguous).
 
 The operator owns a strict optional gateway config block
 (`remote_bash`) containing the dedicated restricted OS identity, the
@@ -4735,9 +4743,9 @@ renders the root systemd unit with actual paths, enables/restarts the unit
 and reports diagnostics; it never auto-elevates privileges:
 
 ```sh
-sudo /opt/mpm/release/<rev>/bin/mpm gateway remote-bash provision --config <gateway.json> \
+sudo /opt/mpm/release/<rev>/bin/mpm-gateway remote-bash provision --config <gateway.json> \
   [--allowed-uid <gateway-service-uid> --allowed-gid <gateway-service-gid>] [--json]
-sudo /opt/mpm/release/<rev>/bin/mpm gateway remote-bash refresh --config <gateway.json>
+sudo /opt/mpm/release/<rev>/bin/mpm-gateway remote-bash refresh --config <gateway.json>
 ```
 
 Missing/stale helper binary, missing/disabled root unit and unit/path mismatch
@@ -4837,8 +4845,9 @@ SIGTERM to the sandbox process group, then SIGKILL after a short grace period,
 and `--die-with-parent`/nested PID namespace teardown plus process-group
 cleanup removes descendants.
 
-**Disable kills active work.** `sudo mpm gateway remote-bash off` atomically
-writes the disabled, root-owned state file; the root helper polls that state
+**Disable kills active work.** `sudo <staged-release>/bin/mpm-gateway
+remote-bash off` atomically writes the disabled, root-owned state file; the
+root helper polls that state
 during every active probe/command execution and cancels the process
 group and descendants (SIGTERM then SIGKILL), blocking new runs and marking the
 active attempt cancelled with reason `disabled`. Gateway/worker restart with
