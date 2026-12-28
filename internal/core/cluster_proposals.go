@@ -57,6 +57,7 @@ func HashMessage(msg string) string {
 func ClusterKey(component, messageHash string) string {
 	return component + ":" + messageHash
 }
+
 // ClusterProposal is the structured representation of one row from
 // audit_cluster_proposals, enriched with the "known vs unknown"
 // classification. Returned by ActiveClusters() and consumed by both
@@ -270,12 +271,12 @@ func (dm *DatabaseManager) SetClusterStatus(clusterKey, status, snoozeUntil, rea
 	var ctxJSON string
 	if reason != "" {
 		if b, jerr := json.Marshal(map[string]interface{}{
-			"cluster_key":     clusterKey,
-			"prior_status":    existingStatus,
-			"prior_count":     existingCount,
-			"new_status":      status,
-			"snooze_until":    snoozeUntil,
-			"reason":          reason,
+			"cluster_key":  clusterKey,
+			"prior_status": existingStatus,
+			"prior_count":  existingCount,
+			"new_status":   status,
+			"snooze_until": snoozeUntil,
+			"reason":       reason,
 		}); jerr == nil {
 			ctxJSON = string(b)
 		}
@@ -390,11 +391,11 @@ func (dm *DatabaseManager) AnnotateCluster(clusterKey, annotation, reason string
 	if c := dm.LogAudit; c != nil {
 		c(AuditWarn, "cluster", message, "",
 			AuditContext{
-				"cluster_key":   clusterKey,
-				"annotation":    annotation,
-				"prior_status":  existingStatus,
-				"prior_count":   existingCount,
-				"reason":        reason,
+				"cluster_key":  clusterKey,
+				"annotation":   annotation,
+				"prior_status": existingStatus,
+				"prior_count":  existingCount,
+				"reason":       reason,
 			})
 	}
 

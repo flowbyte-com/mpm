@@ -163,42 +163,88 @@ func resolveExecutable(name string) (string, error) {
 	return p, nil
 }
 
+func prelaunchDiagnostic(code string) core.ActivationLaunchDiagnostic {
+	if code == "" {
+		code = "prelaunch_refused"
+	}
+	return core.ActivationLaunchDiagnostic{
+		FailureClass: "prelaunch_refused", FailureCode: code, FailureSource: "opencode_launcher",
+		TimeoutStatus:   core.ActivationTimeoutNotConfirmed,
+		TimeoutEvidence: "opencode_launcher:" + code,
+	}
+}
+
+func notStartedResult(code, detail string) (core.ActivationLaunchResult, error) {
+	return core.ActivationLaunchResult{Diagnostic: prelaunchDiagnostic(code)}, notStarted(detail)
+}
+
+func ambiguousResult(code, detail string) (core.ActivationLaunchResult, error) {
+	if code == "" {
+		code = "invalid_runtime_readback"
+	}
+	return core.ActivationLaunchResult{Diagnostic: core.ActivationLaunchDiagnostic{
+		FailureClass: "launch_ambiguous", FailureCode: code, FailureSource: "opencode_launcher",
+		TimeoutStatus:   core.ActivationTimeoutNotConfirmed,
+		TimeoutEvidence: "opencode_launcher:" + code,
+	}}, errors.New("activation launch outcome is ambiguous: " + detail)
+}
+
+func launchErrorDiagnostic(le *oc.LaunchError) core.ActivationLaunchDiagnostic {
+	code := ""
+	if le.RunFailure != "" {
+		code = string(le.RunFailure)
+	} else if le.InspectFailure != "" {
+		code = string(le.InspectFailure)
+	}
+	if code == "" {
+		code = "ambiguous"
+	}
+	timeoutStatus := core.ActivationTimeoutNotConfirmed
+	if le.RunFailure == oc.LaunchDeadlineExceeded {
+		timeoutStatus = core.ActivationTimeoutConfirmed
+	}
+	return core.ActivationLaunchDiagnostic{
+		FailureClass: "launch_ambiguous", FailureCode: code, FailureSource: "opencode_launcher",
+		TimeoutStatus: timeoutStatus, TimeoutEvidence: "opencode_launcher:" + code,
+	}
+}
+
 // LaunchActivation implements core.ActivationLauncher.
 func (l *Launcher) LaunchActivation(ctx context.Context, req core.ActivationLaunchRequest) (core.ActivationLaunchResult, error) {
 	if l == nil || l.dm == nil {
-		return core.ActivationLaunchResult{}, notStarted("launcher is not configured")
+		return notStartedResult("launcher_unconfigured", "launcher is not configured")
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if _, ok := l.cfg.Targets[req.Target]; !ok {
-		return core.ActivationLaunchResult{}, notStarted("target is not in the operator launch allowlist")
+		return notStartedResult("target_not_allowlisted", "target is not in the operator launch allowlist")
 	}
 	if !core.ValidOrientationProjectID(req.ProjectID) {
-		return core.ActivationLaunchResult{}, notStarted("project id is not an exact cpj- identifier")
+		return notStartedResult("invalid_project_id", "project id is not an exact cpj- identifier")
 	}
 	if req.Address == "" || hasControl(req.Address) || len(req.Address) > core.OrientationMaxAddressBytes {
-		return core.ActivationLaunchResult{}, notStarted("canonical address identity is invalid")
+		return notStartedResult("invalid_address", "canonical address identity is invalid")
 	}
 	if req.Owner != core.ActivationSchedulerOwner {
-		return core.ActivationLaunchResult{}, notStarted("owner is not the exact scheduler owner")
+		return notStartedResult("invalid_owner", "owner is not the exact scheduler owner")
 	}
 	if req.NativeSessionID == "" || hasControl(req.NativeSessionID) || len(req.NativeSessionID) > core.OrientationMaxSessionIDBytes {
-		return core.ActivationLaunchResult{}, notStarted("native session id is invalid")
+		return notStartedResult("invalid_session_id", "native session id is invalid")
 	}
 	if req.OccupancyID == "" || req.OccupancyEpoch < 1 {
-		return core.ActivationLaunchResult{}, notStarted("exact-owner occupancy fence is required")
+		return notStartedResult("missing_occupancy_fence", "exact-owner occupancy fence is required")
 	}
 	// Fresh current-policy fence before any spawn preparation: verify the
 	// current armed policy/digest, pilot enabled/settings and live operator
 	// config still match the tick snapshot captured when the claim began.
 	currentCfg, fenceErr := l.currentOperatorConfig()
 	if fenceErr != nil {
-		return core.ActivationLaunchResult{}, notStarted("operator policy fence: " + fenceErr.Error())
+		return notStartedResult("policy_fence_refused", "operator policy fence: "+fenceErr.Error())
 	}
 	tcfg, ok := currentCfg.Targets[req.Target]
 	if !ok {
-		return core.ActivationLaunchResult{}, notStarted("target is not in the current operator launch allowlist")
+		return notStartedResult("target_not_allowlisted", "target is not in the current operator launch allowlist")
 	}
 	// Revalidate the selected model+native-variant pair against the fresh
 	// current operator policy immediately before any spawn preparation. A
@@ -207,18 +253,18 @@ func (l *Launcher) LaunchActivation(ctx context.Context, req core.ActivationLaun
 	// choices fail closed as a pre-launch refusal.
 	selection, selErr := currentCfg.Policy().ResolveSelection(req.Target, req.SelectedModel, req.SelectedVariant)
 	if selErr != nil {
-		return core.ActivationLaunchResult{}, notStarted("approved model/variant selection is not valid: " + selErr.Error())
+		return notStartedResult("selection_not_approved", "approved model/variant selection is not valid: "+selErr.Error())
 	}
 
 	// Re-verify the workspace is the exact canonical directory now (the
 	// filesystem may have changed since config load).
 	canonical, err := core.CanonicalizeLocalPath(tcfg.Workspace)
 	if err != nil || canonical != tcfg.Workspace {
-		return core.ActivationLaunchResult{}, notStarted("configured workspace is no longer the exact canonical directory")
+		return notStartedResult("workspace_invalid", "configured workspace is no longer the exact canonical directory")
 	}
 	info, err := os.Stat(canonical)
 	if err != nil || !info.IsDir() {
-		return core.ActivationLaunchResult{}, notStarted("configured workspace is not an existing directory")
+		return notStartedResult("workspace_invalid", "configured workspace is not an existing directory")
 	}
 
 	// Workspace must be operator-registered to this exact project, and the
@@ -228,16 +274,16 @@ func (l *Launcher) LaunchActivation(ctx context.Context, req core.ActivationLaun
 		ProjectID: req.ProjectID, ProjectIDSet: true,
 	}, tcfg.Workspace, true)
 	if err != nil {
-		return core.ActivationLaunchResult{}, notStarted("workspace binding/orientation resolution failed")
+		return notStartedResult("orientation_binding_refused", "workspace binding/orientation resolution failed")
 	}
 	if orientation == nil || !orientation.Success || !orientation.ProjectLive ||
 		orientation.ProjectID != req.ProjectID || orientation.Address != req.Address ||
 		orientation.AgentID != req.Target {
-		return core.ActivationLaunchResult{}, notStarted("workspace is not registered to the exact project/target/address")
+		return notStartedResult("orientation_binding_refused", "workspace is not registered to the exact project/target/address")
 	}
 
 	if err := l.verifyOccupancyFence(req); err != nil {
-		return core.ActivationLaunchResult{}, err
+		return core.ActivationLaunchResult{Diagnostic: prelaunchDiagnostic("occupancy_fence_refused")}, err
 	}
 
 	root := filepath.Join(l.stateBase, req.ProjectID, req.Target)
@@ -249,27 +295,27 @@ func (l *Launcher) LaunchActivation(ctx context.Context, req core.ActivationLaun
 		Timeout:       tcfg.Timeout(),
 	})
 	if err != nil {
-		return core.ActivationLaunchResult{}, notStarted("runtime state initialization failed")
+		return notStartedResult("runtime_init_failed", "runtime state initialization failed")
 	}
 	if err := rt.VerifyAgent(ctx, tcfg.Agent); err != nil {
-		return core.ActivationLaunchResult{}, notStarted("configured runtime agent is not available")
+		return notStartedResult("runtime_agent_unavailable", "configured runtime agent is not available")
 	}
 	if ctx.Err() != nil {
-		return core.ActivationLaunchResult{}, notStarted("context cancelled before runtime spawn")
+		return notStartedResult("cancelled_before_launch", "context cancelled before runtime spawn")
 	}
 	// Re-check immediately before spawn after the bounded agent verification
 	// command. If the occupancy fence was released/changed concurrently, or
 	// the operator disarmed/re-armed/edited config after claim, do not launch
 	// blind; revalidate the selected pair against the fresh current policy.
 	if err := l.verifyOccupancyFence(req); err != nil {
-		return core.ActivationLaunchResult{}, err
+		return core.ActivationLaunchResult{Diagnostic: prelaunchDiagnostic("occupancy_fence_refused")}, err
 	}
 	freshCfg, fenceErr := l.currentOperatorConfig()
 	if fenceErr != nil {
-		return core.ActivationLaunchResult{}, notStarted("operator policy fence: " + fenceErr.Error())
+		return notStartedResult("policy_fence_refused", "operator policy fence: "+fenceErr.Error())
 	}
 	if _, selErr := freshCfg.Policy().ResolveSelection(req.Target, req.SelectedModel, req.SelectedVariant); selErr != nil {
-		return core.ActivationLaunchResult{}, notStarted("approved model/variant selection is not valid: " + selErr.Error())
+		return notStartedResult("selection_not_approved", "approved model/variant selection is not valid: "+selErr.Error())
 	}
 
 	prompt := tcfg.Prompt(req.Target)
@@ -294,35 +340,41 @@ func (l *Launcher) LaunchActivation(ctx context.Context, req core.ActivationLaun
 		var le *oc.LaunchError
 		if errors.As(launchErr, &le) {
 			if le.RunFailure == oc.LaunchStartFailed && !le.StateObserved {
-				return core.ActivationLaunchResult{}, notStarted("runtime command could not start")
+				diag := core.ActivationLaunchDiagnostic{
+					FailureClass: "launch_not_started", FailureCode: string(le.RunFailure),
+					FailureSource: "opencode_launcher", TimeoutStatus: core.ActivationTimeoutNotConfirmed,
+					TimeoutEvidence: "opencode_launcher:" + string(le.RunFailure),
+				}
+				return core.ActivationLaunchResult{Diagnostic: diag}, notStarted("runtime command could not start")
 			}
 			// Timeout, cancellation, exit failure or unreadable session
 			// report after the command started is ambiguous: preserve the
 			// hard barrier and never claim success from a spawned process.
-			return core.ActivationLaunchResult{}, fmt.Errorf("activation launch outcome is ambiguous: %s", le.Error())
+			return core.ActivationLaunchResult{Diagnostic: launchErrorDiagnostic(le)},
+				fmt.Errorf("activation launch outcome is ambiguous: %s", le.Error())
 		}
 		// Launch returns a non-LaunchError only for pre-run verification
 		// failures (the run itself failed before spawning did not happen).
-		return core.ActivationLaunchResult{}, notStarted("runtime pre-launch verification failed")
+		return notStartedResult("runtime_preflight_refused", "runtime pre-launch verification failed")
 	}
 	if res == nil || res.State == nil {
-		return core.ActivationLaunchResult{}, errors.New("activation launch outcome is ambiguous: runtime produced no session state")
+		return ambiguousResult("runtime_readback_invalid", "runtime produced no session state")
 	}
 	state := res.State
 	if res.SessionID != req.NativeSessionID || state.ID != req.NativeSessionID {
-		return core.ActivationLaunchResult{}, errors.New("activation launch outcome is ambiguous: native session id binding mismatch")
+		return ambiguousResult("session_binding_mismatch", "native session id binding mismatch")
 	}
 	if state.Agent != tcfg.Agent {
-		return core.ActivationLaunchResult{}, errors.New("activation launch outcome is ambiguous: runtime reported a different agent definition")
+		return ambiguousResult("agent_binding_mismatch", "runtime reported a different agent definition")
 	}
 	if filepath.Clean(state.Location.Directory) != tcfg.Workspace {
-		return core.ActivationLaunchResult{}, errors.New("activation launch outcome is ambiguous: runtime reported a different workspace directory")
+		return ambiguousResult("workspace_binding_mismatch", "runtime reported a different workspace directory")
 	}
 	if !modelMatches(selection.Model, state.Model) {
-		return core.ActivationLaunchResult{}, errors.New("activation launch outcome is ambiguous: runtime reported a different model")
+		return ambiguousResult("model_binding_mismatch", "runtime reported a different model")
 	}
 	if state.Model.Variant != selection.Variant {
-		return core.ActivationLaunchResult{}, errors.New("activation launch outcome is ambiguous: runtime reported a different model variant")
+		return ambiguousResult("model_variant_mismatch", "runtime reported a different model variant")
 	}
 	effectiveModel := state.Model.ID
 	if state.Model.ProviderID != "" && effectiveModel != "" {
@@ -339,11 +391,16 @@ func (l *Launcher) LaunchActivation(ctx context.Context, req core.ActivationLaun
 		return core.ActivationLaunchResult{
 			State:          core.ActivationLaunchFailed,
 			EffectiveModel: effectiveModel, EffectiveVariant: effectiveVariant,
+			Diagnostic: core.ActivationLaunchDiagnostic{
+				FailureClass: "runtime_reported_failure", FailureCode: state.Outcome,
+				FailureSource: "opencode_session_state", TimeoutStatus: core.ActivationTimeoutNotConfirmed,
+				TimeoutEvidence: "opencode_session_state:" + state.Outcome,
+			},
 		}, nil
 	case "":
-		return core.ActivationLaunchResult{}, errors.New("activation launch outcome is ambiguous: runtime reported no terminal session outcome")
+		return ambiguousResult("missing_terminal_outcome", "runtime reported no terminal session outcome")
 	default:
-		return core.ActivationLaunchResult{}, errors.New("activation launch outcome is ambiguous: unrecognised runtime session outcome")
+		return ambiguousResult("unrecognized_terminal_outcome", "unrecognised runtime session outcome")
 	}
 }
 

@@ -84,13 +84,13 @@ CREATE TABLE scheduled_wakes (
     fired INTEGER);
 CREATE TABLE audit_cluster_proposals (
     cluster_key TEXT PRIMARY KEY, component TEXT, message_hash TEXT,
-    count INTEGER, last_seen TEXT, status TEXT);
+    count INTEGER, last_seen INTEGER, status TEXT);
 CREATE TABLE epistemic_cascade_outbox (
     id TEXT PRIMARY KEY, invalidation_event_id TEXT, status TEXT,
     created_at INTEGER);
 CREATE TABLE system_audit_log (
     id TEXT PRIMARY KEY, level TEXT, component TEXT, message TEXT,
-    stack_trace TEXT, context TEXT, created_at TEXT, invocation_id TEXT,
+    stack_trace TEXT, context TEXT, created_at INTEGER, invocation_id TEXT,
     mpm_session_id TEXT, framework_name TEXT, framework_session_id TEXT,
     event_code TEXT);
 CREATE TABLE works (
@@ -587,6 +587,147 @@ class TestDurabilityLinkAccounting(unittest.TestCase):
         self.assertIn("of an artifact_type this report cannot look up          : 1", proc.stdout)
         self.assertIn("ABSENT — in no artifact table at all                    : 0", proc.stdout)
         self.assertIn("does not claim a loss it cannot look up", proc.stdout)
+
+
+class TestMixedAuditTimestamps(unittest.TestCase):
+    """Audit reads must handle legacy TEXT timestamps and new integer epochs.
+
+    The schema declares INTEGER, but historical rows may still hold TEXT
+    ("YYYY-MM-DD HH:MM:SS"). Each probe writes both shapes and proves the
+    report includes the new epoch rows instead of silently dropping or
+    mis-displaying them.
+    """
+
+    def _insert_tool_invocation(
+        self, con: sqlite3.Connection, row_id: str, started_at: int
+    ) -> None:
+        con.execute(
+            "INSERT INTO tool_invocations VALUES "
+            "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                row_id,
+                "sess",
+                "mpm_handoff",
+                "write",
+                f"inv-{row_id}",
+                "agent",
+                "opencode",
+                "sha256:x",
+                "success",
+                started_at,
+                started_at + 1,
+                1,
+                None,
+                "mpm-sess",
+                None,
+                "ok",
+                "",
+            ),
+        )
+
+    def test_audit_window_counts_legacy_text_and_integer_epoch_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = build_fixture(Path(tmp) / "mpm.db", proposals=True)
+            now = int(time.time())
+            legacy_at = time.strftime(
+                "%Y-%m-%d %H:%M:%S", time.gmtime(now - 120)
+            )
+            con = sqlite3.connect(db)
+            try:
+                con.execute(
+                    "INSERT INTO system_audit_log "
+                    "(id, level, component, message, created_at) VALUES (?,?,?,?,?)",
+                    ("legacy-window", "warn", "legacy_probe",
+                     "legacy window row", legacy_at),
+                )
+                con.execute(
+                    "INSERT INTO system_audit_log "
+                    "(id, level, component, message, created_at) VALUES (?,?,?,?,?)",
+                    ("epoch-window", "error", "epoch_probe",
+                     "epoch window row", now - 60),
+                )
+                con.commit()
+            finally:
+                con.close()
+            proc = run_script(db)
+        self.assertEqual(proc.returncode, 0, proc.stdout[-3000:])
+        self.assertRegex(proc.stdout, r"audit log \(window, warn\+\):")
+        self.assertRegex(proc.stdout, r"warn legacy_probe\s+1")
+        self.assertRegex(proc.stdout, r"error epoch_probe\s+1")
+        self.assertNotIn("no warn/error entries", proc.stdout)
+
+    def test_handoff_failure_correlates_nearby_invocation_for_both_shapes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = build_fixture(Path(tmp) / "mpm.db", proposals=True)
+            now = int(time.time())
+            legacy_epoch = now - 180
+            epoch_epoch = now - 120
+            legacy_at = time.strftime(
+                "%Y-%m-%d %H:%M:%S", time.gmtime(legacy_epoch)
+            )
+            epoch_at = time.strftime(
+                "%Y-%m-%d %H:%M:%S", time.gmtime(epoch_epoch)
+            )
+            con = sqlite3.connect(db)
+            try:
+                con.execute(
+                    "INSERT INTO system_audit_log "
+                    "(id, level, component, message, created_at) VALUES (?,?,?,?,?)",
+                    ("legacy-handoff", "error", "handoff",
+                     "EndSessionV2 insert failed legacy-1", legacy_at),
+                )
+                con.execute(
+                    "INSERT INTO system_audit_log "
+                    "(id, level, component, message, created_at) VALUES (?,?,?,?,?)",
+                    ("epoch-handoff", "error", "handoff",
+                     "EndSessionV2 insert failed epoch-2", epoch_epoch),
+                )
+                # Invocations sit one second after their audit rows, inside the
+                # script's +-5s correlation window.
+                self._insert_tool_invocation(con, "t-legacy", legacy_epoch + 1)
+                self._insert_tool_invocation(con, "t-epoch", epoch_epoch + 1)
+                con.commit()
+            finally:
+                con.close()
+            proc = run_script(db)
+        self.assertEqual(proc.returncode, 0, proc.stdout[-3000:])
+        lines = proc.stdout.splitlines()
+        legacy_line = next(line for line in lines if "legacy-1" in line)
+        epoch_line = next(line for line in lines if "epoch-2" in line)
+        self.assertIn(legacy_at, legacy_line)
+        self.assertIn("success/ok", legacy_line)
+        self.assertNotIn("no nearby tool call", legacy_line)
+        self.assertIn(epoch_at, epoch_line)
+        self.assertIn("success/ok", epoch_line)
+        self.assertNotIn("no nearby tool call", epoch_line)
+
+    def test_cluster_last_seen_formats_epoch_and_preserves_legacy_text(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = build_fixture(Path(tmp) / "mpm.db", proposals=True)
+            now = int(time.time())
+            seen_epoch = now - 300
+            seen_display = time.strftime(
+                "%Y-%m-%d %H:%M:%S", time.gmtime(seen_epoch)
+            )
+            con = sqlite3.connect(db)
+            try:
+                con.execute(
+                    "INSERT INTO audit_cluster_proposals VALUES (?,?,?,?,?,?)",
+                    ("k-epoch", "relay_epoch_probe", "h", 9, seen_epoch, "active"),
+                )
+                con.commit()
+            finally:
+                con.close()
+            proc = run_script(db)
+        self.assertEqual(proc.returncode, 0, proc.stdout[-3000:])
+        lines = proc.stdout.splitlines()
+        epoch_line = next(line for line in lines if "relay_epoch_probe" in line)
+        self.assertIn(seen_display, epoch_line)
+        self.assertNotIn(str(seen_epoch), epoch_line)
+        legacy_line = next(
+            line for line in lines if "web_db" in line and "2026-10-01" in line
+        )
+        self.assertIn("2026-10-01", legacy_line)
 
 
 class TestNoProductionChangingCommands(unittest.TestCase):

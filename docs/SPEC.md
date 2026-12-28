@@ -1364,6 +1364,18 @@ SessionStart wake hook and fail-closed orientation handling.
 | **OpenCode** | TypeScript plugin (17 typed tools + `mpm call` CLI fallback to the full registry) + the `AGENTS.md` managed block | Automatic (push into the system prompt before the first model call) |
 | **Claude Code** | Canonical `mpm-mcp` stdio server + `CLAUDE.md` managed block + SessionStart hook with explicit identity/project binding | Verified automatic first-turn wake injection through `hookSpecificOutput.additionalContext`; fail-closed notice + explicit `read_wake_context` recovery when verification fails |
 
+Both adapters propagate the host-owned native session id as
+`MPM_PROVENANCE_FRAMEWORK_SESSION_ID` when the host exposes it: the Claude Code
+SessionStart hook accepts a bounded printable `session_id` from its JSON stdin
+payload (falling back to `CLAUDE_SESSION_ID`), and the OpenCode plugin attaches
+`sessionID` on native tool and wake calls. OpenCode shell-tool invocations
+receive no host session id from the host hook contract and are therefore not
+attributed to a guessed session; their rows retain `framework_session_id =
+NULL` rather than inventing one. `mpm call` and the MCP server both read
+`MPM_PROVENANCE_FRAMEWORK_SESSION_ID` into `ActiveContext.FrameworkSessionID`;
+the MCP server cannot observe a Claude Code session id that the host does not
+place in its environment.
+
 The mechanism details, installation steps and host-specific constraints live in
 [`agent_installation/`](../agent_installation/README.md); the procedural manual
 is [`agent_installation/INSTALL.md`](../agent_installation/INSTALL.md).
@@ -4167,6 +4179,28 @@ ambiguous fail-closed outcome (never a silent downgrade or substitution).
 Requested/selected/effective settings persist on the exact request and
 attempt rows.
 
+#### Activation failure and timeout diagnostics
+
+A second additive migration (`activation_diagnostics_v1`) adds
+`failure_class`, `failure_code`, `failure_source`, `timeout_status` and
+`timeout_evidence` (all `TEXT NOT NULL DEFAULT ''`) to both
+`activation_requests` and `activation_attempts`; the pinned S1 DDL is
+unchanged and legacy rows remain empty/unknown. The scheduler persists these
+diagnostic fields in the same terminal fenced write as the request/attempt
+state and verifies the read-back, so a durable `failed`/`stale` row carries
+its producer evidence rather than only a generic reason. Prelaunch refusals
+record a stable scheduler/launcher code with `timeout_status=not_confirmed`.
+Launcher failures map the structured launcher error: an ambiguous launch is
+`launch_ambiguous` with the launcher failure/inspection code, and only the
+launcher's explicit `command_deadline_exceeded` code records
+`timeout_status=confirmed` with `timeout_evidence=opencode_launcher:command_deadline_exceeded`.
+A runtime terminal `failed`/`interrupted` session records
+`failure_class=runtime_reported_failure` with its observed outcome and
+`timeout_status=not_confirmed`. Inactivity, elapsed runtime or state alone is
+never classified as a confirmed timeout. Legacy rows with empty diagnostic
+columns continue to project `timeout_status=unavailable` and
+`timeout_evidence=producer_does_not_record_timeout_evidence`.
+
 #### Remote gateway contract and readback
 
 The gateway adds only two reviewed operations to its exact allowlist:
@@ -4450,13 +4484,16 @@ timeout-evidence status.
     `failed` is `generic_failure`; `stale` is `ambiguous_stale`; a confirmed
     timeout is `confirmed_timeout` ONLY when explicit structured timeout
     evidence with a non-empty source is supplied (`ClassifyTerminal` accepts
-    that evidence). The current activation producer persists only
-    failed/stale state and records no structured timeout reason, so the
-    monitor reports `timeout_status=unavailable` with
-    `timeout_evidence=producer_does_not_record_timeout_evidence` and never
+    that evidence). The activation scheduler now persists producer-recorded
+    failure/timeout diagnostics on the request and attempt rows (§6.22
+    additive `activation_diagnostics_v1` migration); the monitor reads those
+    fields into the classifier, so a launcher-confirmed
+    `command_deadline_exceeded` reports `timeout_status=confirmed` with its
+    evidence source, a non-timeout failure reports `not_confirmed` with its
+    producer evidence, and legacy rows with empty diagnostic columns report
+    `timeout_status=unavailable` with
+    `timeout_evidence=producer_does_not_record_timeout_evidence`. It never
     infers a timeout from elapsed time, attempt state or launch config.
-    Persisting structured timeout evidence in the producer is a separate
-    future change, not part of this read-only monitor work.
   - **Missing commissioned reply.** For a terminal attempt whose attempt and
     request both succeeded, the grace clock starts at the first monitor
     observation of that success (not from any historical completion time).
@@ -5236,7 +5273,7 @@ intentional exclusion is never silently omitted:
 | `audit` | `system_audit_log` metadata (level/component/event_code/sanitized message; no stack or raw context) | allowed as sanitized host metadata |
 | `watchdog` | `watchdog.jsonl` + `.gz` rotations metadata and sanitized detail/error (no previews or SQL values) | allowed as sanitized host metadata |
 | `invocations` | `tool_invocations` dispatch metadata + sanitized error | scoped to the gateway backend session and fixed-project activation sessions |
-| `activation` | `activation_requests` / `activation_attempts` / `activation_occupancy` ledger metadata | fixed Omega project only; missing timeout evidence reports `timeout_status=unavailable` and `terminal_class` from existing state, never inferred from elapsed silence |
+| `activation` | `activation_requests` / `activation_attempts` / `activation_occupancy` ledger metadata including persisted `failure_class`/`failure_code`/`failure_source`/`timeout_status`/`timeout_evidence`; occupancy agent derived only from a linked fixed-project attempt/request requester | fixed Omega project only; legacy rows without persisted diagnostics report `timeout_status=unavailable` and `terminal_class` from existing state, never inferred from elapsed silence |
 | `gateway` | gateway metadata-only audit JSONL (existing allowlisted fields) | merged by the gateway-local handler |
 | `coordination` | bounded workspace `coordination/history.json` (project-scoped) | fixed Omega project only |
 | `mirror` | `mirror.jsonl` journal metadata only (`op`/`id`/`collection`/`digest`/`reason`; **no preview**) | denied (`operator_only`) |
@@ -5269,7 +5306,10 @@ continuation, and a single entry that would exceed `max_bytes` is field-bounded
 and marked `truncated` rather than returned oversized. Oversized gzip
 rotations retain their newest tail bytes (matching plain files), not the oldest
 prefix. Activation subquery failures report `unavailable`
-(`partial_query_failed`) truthfully instead of `ok`.
+(`partial_query_failed`) truthfully instead of `ok`. Audit timestamp filters
+use the same mixed-format epoch expression as audit retention/query so legacy
+`system_audit_log.created_at` text timestamps and new integer epochs are both
+handled; new audit and cluster-counter writes persist integer epoch seconds.
 
 **Local CLI `mpm logs`.** Read-only unified local operator view:
 
@@ -5320,7 +5360,7 @@ is no partial entry and no recursive spill. Existing explicit
 `permitted_operations` lists are not auto-widened: the operator adds
 `omega_logs` explicitly and restarts after an approved release.
 
-**Coordination history (for #338) and #379.** The reader integrates the fixed
+**Coordination history and #379.** The reader integrates the fixed
 bounded workspace file `$MPM_WORKSPACE/coordination/history.json` (directory
 0700, file 0600, symlink/wide-permission/corrupt/oversize fail closed as
 `unavailable`). Records are metadata-only: `id`, `ts`, `project_id`, `agent`,
@@ -5330,11 +5370,10 @@ Missing required `project_id`/`agent` is omitted fail-closed (never defaulted
 to an invented agent identity); no command/output/mail/checkpoint content. The file retains at most the newest
 1,000 records; writing uses the same bounded private atomic/flock replacement
 pattern as Bash history. **#381 implements the read-only reader and storage
-contract only**: the external wake/coordination writer authority and idempotent
-append surface belong to #338 scope and are documented separately rather than
-fabricated here. #379 timeout/activity fields are passed through only when
-durably present; absent evidence is reported `unavailable`/unknown, never
-inferred.
+contract only**: no external wake/coordination writer or idempotent append
+surface exists in this tree and none is fabricated here. #379
+timeout/activity fields are passed through only when durably present; absent
+evidence is reported `unavailable`/unknown, never inferred.
 
 ## 7. Core Stability
 

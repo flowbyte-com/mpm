@@ -561,7 +561,7 @@ func (t txDB) QueryRow(query string, args ...interface{}) *sql.Row {
 func degradedSinceApproval(db queryRower, approvedAt int64) bool {
 	var n int
 	err := db.QueryRow(`SELECT count(*) FROM system_audit_log
-		WHERE level='error' AND created_at > ? AND (message LIKE '%access_write_failed%' OR message LIKE '%degraded%')`, approvedAt).Scan(&n)
+		WHERE level='error' AND COALESCE(CAST(strftime('%s', created_at) AS INTEGER), CAST(created_at AS INTEGER)) > ? AND (message LIKE '%access_write_failed%' OR message LIKE '%degraded%')`, approvedAt).Scan(&n)
 	if err != nil {
 		return false
 	}

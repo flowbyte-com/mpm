@@ -402,7 +402,12 @@ T_CASCADE_FAILED="$(q1 "SELECT COUNT(*) FROM epistemic_cascade_outbox WHERE stat
 echo "  theories pending (reviewable) : ${T_HEORY_PENDING:-UNAVAILABLE}"
 echo "  audit clusters active          : ${T_CLUSTER_ACTIVE:-UNAVAILABLE}  (snoozed: ${T_CLUSTER_SNOOZED:-UNAVAILABLE})"
 echo "  cascade outbox pending/failed  : ${T_CASCADE_PENDING:-UNAVAILABLE} / ${T_CASCADE_FAILED:-UNAVAILABLE}"
-CLUST_ROWS="$(q 'SELECT component, message_hash, count, last_seen FROM audit_cluster_proposals WHERE status='"'"'active'"'"' ORDER BY count DESC;')"
+CLUST_ROWS="$(q "SELECT component, message_hash, count,
+	CASE
+	  WHEN strftime('%s', last_seen) IS NOT NULL THEN CAST(last_seen AS TEXT)
+	  ELSE COALESCE(strftime('%Y-%m-%d %H:%M:%S', CAST(last_seen AS INTEGER), 'unixepoch'), CAST(last_seen AS TEXT))
+	END AS last_seen
+	FROM audit_cluster_proposals WHERE status='active' ORDER BY count DESC;")"
 if [[ -n "$CLUST_ROWS" ]]; then
 	echo "  active clusters (component · count · last seen):"
 	while IFS=$'\t' read -r comp _hash cnt seen; do
@@ -746,21 +751,29 @@ if [[ -n "$BUSY_ROWS" ]]; then
 		printf '      %s  %-22s %s\n' "$at" "$k" "$msg"
 	done <<<"$BUSY_ROWS"
 fi
-echo "    NOTE: system_audit_log.created_at is TEXT in an INTEGER column, so"
-echo "    an epoch comparison matches EVERY row. This script uses strftime."
+echo "    NOTE: system_audit_log.created_at may hold legacy TEXT timestamps"
+echo "    or integer epoch seconds. Comparisons and display normalize both;"
+echo "    a bare CAST on TEXT or strftime on an epoch is wrong."
 
 echo
 echo "  7g. handoff persistence failures (audit log):"
 HO_FAIL="$(q1 "SELECT COUNT(*) FROM system_audit_log WHERE component='handoff' AND message LIKE '%failed%';")"
 echo "    'EndSessionV2 … failed' rows (all time) : ${HO_FAIL:-UNAVAILABLE}"
-HO_FAIL_ROWS="$(gq "SELECT created_at, substr(message,1,58) FROM system_audit_log WHERE component='handoff' AND message LIKE '%failed%' ORDER BY created_at;")"
+HO_FAIL_ROWS="$(gq "SELECT
+	CASE
+	  WHEN strftime('%s', created_at) IS NOT NULL THEN CAST(created_at AS TEXT)
+	  ELSE COALESCE(strftime('%Y-%m-%d %H:%M:%S', CAST(created_at AS INTEGER), 'unixepoch'), CAST(created_at AS TEXT))
+	END AS at,
+	COALESCE(CAST(strftime('%s', created_at) AS INTEGER), CAST(created_at AS INTEGER)) AS ep,
+	substr(message,1,58)
+	FROM system_audit_log WHERE component='handoff' AND message LIKE '%failed%'
+	ORDER BY ep;")"
 if [[ -n "$HO_FAIL_ROWS" ]]; then
-	while IFS=$'\t' read -r at msg; do
+	while IFS=$'\t' read -r at ep msg; do
 		[[ -z "$at" ]] && continue
-		EP="$(sqlite3 -readonly "$SNAP_DB" "SELECT CAST(strftime('%s','${at}') AS INTEGER);" 2>/dev/null)"
 		NEAR="no nearby tool call"
-		if [[ -n "$EP" ]]; then
-			NEAR="$(sqlite3 -readonly "$SNAP_DB" "SELECT ti.result_status||'/'||COALESCE(NULLIF(ti.outcome_class,''),'-') FROM tool_invocations ti WHERE ti.tool_name='mpm_handoff' AND ti.action='write' AND ti.started_at BETWEEN ${EP}-5 AND ${EP}+5 ORDER BY ABS(ti.started_at-${EP}) LIMIT 1;" 2>/dev/null)"
+		if [[ "$ep" =~ ^-?[0-9]+$ ]]; then
+			NEAR="$(sqlite3 -readonly "$SNAP_DB" "SELECT ti.result_status||'/'||COALESCE(NULLIF(ti.outcome_class,''),'-') FROM tool_invocations ti WHERE ti.tool_name='mpm_handoff' AND ti.action='write' AND ti.started_at BETWEEN ${ep}-5 AND ${ep}+5 ORDER BY ABS(ti.started_at-${ep}) LIMIT 1;" 2>/dev/null)"
 			[[ -z "$NEAR" ]] && NEAR="no nearby tool call"
 		fi
 		printf '      %s  %-60s -> %s\n' "$at" "$msg" "$NEAR"
@@ -913,10 +926,11 @@ for f in "${MPM_WORKSPACE}/run/"*"conflicted"*.state; do
 done
 echo "  conflicted state files  : ${CONFLICTED}"
 echo "  WAL size                : $(du -h "$(dirname "$DB")/mpm.db-wal" 2>/dev/null | cut -f1 || echo unknown)"
-# `system_audit_log.created_at` is TEXT inside an INTEGER-declared column.
-# An epoch comparison against it matches every row, so the window is
-# computed with strftime('%s', created_at).
-AUDIT="$(q "SELECT level||' '||component, COUNT(*) FROM system_audit_log WHERE CAST(strftime('%s',created_at) AS INTEGER) >= ${SINCE_UNIX} AND level IN ('error','warn','fatal','critical') GROUP BY 1 ORDER BY 2 DESC;")"
+# `system_audit_log.created_at` may hold legacy TEXT timestamps
+# ("YYYY-MM-DD HH:MM:SS") or integer epoch seconds. Normalize both to epoch
+# seconds before comparing with SINCE_UNIX: strftime() returns NULL for an
+# epoch integer, while CAST() turns a legacy date into the year 2026.
+AUDIT="$(q "SELECT level||' '||component, COUNT(*) FROM system_audit_log WHERE COALESCE(CAST(strftime('%s', created_at) AS INTEGER), CAST(created_at AS INTEGER)) >= ${SINCE_UNIX} AND level IN ('error','warn','fatal','critical') GROUP BY 1 ORDER BY 2 DESC;")"
 if [[ -n "$AUDIT" ]]; then
 	echo "  audit log (window, warn+):"
 	while IFS=$'\t' read -r k n; do

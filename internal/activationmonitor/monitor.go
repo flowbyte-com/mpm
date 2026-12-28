@@ -179,6 +179,12 @@ type SessionView struct {
 	ElapsedStatus            string              `json:"elapsed_status,omitempty"`
 	Output                   SessionOutputView   `json:"output"`
 	Watchdog                 SessionWatchdogView `json:"watchdog"`
+
+	failureClass    string
+	failureCode     string
+	failureSource   string
+	timeoutStatus   string
+	timeoutEvidence string
 }
 
 type AgentReportView struct {
@@ -1146,8 +1152,15 @@ func (m *Monitor) enrichSessionWatchdog(ctx context.Context, now time.Time, s *S
 	} else {
 		wd.ActivityStatus = ActivityStatusNotApplicable
 		wd.TelemetryStatus = TelemetryStatusNotCollected
+		ev := TimeoutEvidence{}
+		if s.failureClass != "" || s.failureCode != "" || s.failureSource != "" ||
+			s.timeoutStatus != "" || s.timeoutEvidence != "" {
+			ev.Available = true
+			ev.Confirmed = s.timeoutStatus == "confirmed"
+			ev.Source = firstNonEmpty(s.timeoutEvidence, s.failureSource, s.failureClass)
+		}
 		wd.TerminalClass, wd.TimeoutStatus, wd.TimeoutEvidence =
-			ClassifyTerminal(s.State, TimeoutEvidence{})
+			ClassifyTerminal(s.State, ev)
 		m.evaluateReplyWatchdog(ctx, now, s, &wd)
 	}
 	s.Watchdog = wd
@@ -1441,7 +1454,10 @@ func (m *Monitor) querySessions(ctx context.Context, now time.Time) ([]SessionVi
 	                 a.effective_model, a.effective_variant,
 	                 r.requested_model, r.requested_variant,
 	                 r.selected_model, r.selected_variant,
-	                 r.effective_model, r.effective_variant
+	                 r.effective_model, r.effective_variant,
+	                 COALESCE(a.failure_class,''), COALESCE(a.failure_code,''),
+	                 COALESCE(a.failure_source,''), COALESCE(a.timeout_status,''),
+	                 COALESCE(a.timeout_evidence,'')
 	            FROM activation_attempts a
 	            JOIN activation_requests r ON r.id = a.request_id
 	           WHERE a.state IN ('claimed','running')
@@ -1463,7 +1479,8 @@ func (m *Monitor) querySessions(ctx context.Context, now time.Time) ([]SessionVi
 		if err := rows.Scan(&v.AttemptID, &v.RequestID, &v.ProjectID, &requester, &messageID, &v.Agent,
 			&v.NativeSessionID, &v.State, &v.RequestState, &v.StartedAt,
 			&attModel, &attVariant, &attEffModel, &attEffVariant,
-			&reqModel, &reqVariant, &reqSelModel, &reqSelVariant, &reqEffModel, &reqEffVariant); err != nil {
+			&reqModel, &reqVariant, &reqSelModel, &reqSelVariant, &reqEffModel, &reqEffVariant,
+			&v.failureClass, &v.failureCode, &v.failureSource, &v.timeoutStatus, &v.timeoutEvidence); err != nil {
 			return nil, nil, fmt.Errorf("activation monitor: scan session: %w", err)
 		}
 		rawState, rawRequestState := v.State, v.RequestState

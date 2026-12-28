@@ -653,7 +653,7 @@ func (s *DoctorService) cronPendingCount() (int, error) {
 	var n int
 	if err := s.dm.SQLDB().QueryRow(`
 		SELECT COUNT(*) FROM scheduled_wakes
-		WHERE fired = 0 AND `+mpminternal.WakeCronKindFilter+`
+		WHERE fired = 0 AND ` + mpminternal.WakeCronKindFilter + `
 	`).Scan(&n); err != nil {
 		return 0, fmt.Errorf("cron pending count: %w", err)
 	}
@@ -1288,10 +1288,10 @@ func (s *DoctorService) computeAttention() (*DoctorAttention, error) {
 		`SELECT component,
 		        COALESCE(event_code, '') AS event_code,
 		        COUNT(*) AS c,
-		        MAX(created_at) AS last_seen
+		        CAST(MAX(COALESCE(CAST(strftime('%s', created_at) AS INTEGER), CAST(created_at AS INTEGER))) AS TEXT) AS last_seen
 		 FROM system_audit_log
 		 WHERE level IN ('error','fatal','critical')
-		   AND created_at >= ?
+		   AND COALESCE(CAST(strftime('%s', created_at) AS INTEGER), CAST(created_at AS INTEGER)) >= ?
 		   AND component != 'security'
 		 GROUP BY component, event_code
 		 ORDER BY c DESC, last_seen DESC
@@ -1308,9 +1308,7 @@ func (s *DoctorService) computeAttention() (*DoctorAttention, error) {
 			rows.Close()
 			return nil, fmt.Errorf("system_audit_log operational scan: %w", scanErr)
 		}
-		if t, parseErr := time.Parse("2006-01-02 15:04:05", lastSeenStr); parseErr == nil {
-			ev.LastSeen = t.Unix()
-		}
+		ev.LastSeen = parseUnixOrZero(lastSeenStr)
 		a.OperationalEvents = append(a.OperationalEvents, ev)
 		a.OperationalIssues7d += ev.Count
 	}
@@ -1322,9 +1320,13 @@ func (s *DoctorService) computeAttention() (*DoctorAttention, error) {
 	//    NullString and fall back gracefully so Doctor tolerates the
 	//    mixed-type legacy state without crashing.
 	rows, err = s.dm.SQLDB().Query(
-		`SELECT component, count, last_seen, status FROM audit_cluster_proposals
+		`SELECT component, count,
+		        COALESCE(CAST(strftime('%s', last_seen) AS INTEGER), CAST(last_seen AS INTEGER)) AS last_seen,
+		        status
+		 FROM audit_cluster_proposals
 		 WHERE status = 'active' AND count > 1
-		 ORDER BY count DESC, last_seen DESC LIMIT 5`,
+		 ORDER BY count DESC, COALESCE(CAST(strftime('%s', last_seen) AS INTEGER), CAST(last_seen AS INTEGER)) DESC
+		 LIMIT 5`,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("audit_cluster_proposals: %w", err)
@@ -1350,7 +1352,7 @@ func (s *DoctorService) computeAttention() (*DoctorAttention, error) {
 		 WHERE component = 'security'
 		   AND event_code IN ('memory_save_sensitive_content_blocked',
 		                     'memory_save_poison_content_blocked')
-		   AND created_at >= ?`,
+		   AND COALESCE(CAST(strftime('%s', created_at) AS INTEGER), CAST(created_at AS INTEGER)) >= ?`,
 		cutoff7d,
 	).Scan(&a.SecurityEvents7d); err != nil {
 		return nil, fmt.Errorf("system_audit_log security: %w", err)

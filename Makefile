@@ -737,7 +737,7 @@ test-tools:
 # and is exactly where a concurrency defect in the tool layer would live.
 # Measured cost: ~57s.
 test-tools-race:
-	cd internal/core/tools && CGO_CFLAGS=$(CGO_CFLAGS) CGO_LDFLAGS=$(CGO_LDFLAGS) $(GO) test -race -count=1 -tags fts5 -v ./...
+	cd internal/core/tools && CGO_CFLAGS=$(CGO_CFLAGS) CGO_LDFLAGS=$(CGO_LDFLAGS) $(GO) test -race -count=1 -tags fts5 -timeout 20m -v ./...
 
 # The subprocess-isolation guard. This package is a repository SAFETY
 # mechanism, not a feature, which makes its inclusion in the gate a

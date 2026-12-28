@@ -12,6 +12,10 @@ server, registered by the operator (see below).
    assertions, which must match the registered binding). It never infers an
    identity from the prompt, `CLAUDE_MODEL`, provider, credentials,
    `CLAUDE_SESSION_ID`, working directory, git remote or host lifecycle id.
+   The host-owned session id from the SessionStart JSON stdin payload (falling
+   back to `CLAUDE_SESSION_ID`) is forwarded only as
+   `MPM_PROVENANCE_FRAMEWORK_SESSION_ID` provenance, never as orientation or
+   authority.
 2. **Project binding.** In a Claude Code session, `CLAUDE_PROJECT_DIR` is
    passed to `mpm orientation resolve --project-dir <dir>`. That path uses
    only an operator-registered workspace binding (`mpm assignment

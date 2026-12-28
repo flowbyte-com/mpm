@@ -16,6 +16,13 @@ func dbUnavailable(st *queryState, name string) (fetchResult, bool) {
 	return fetchResult{}, false
 }
 
+// auditEpochSQL compares epoch INTEGER columns and legacy ISO TEXT rows
+// uniformly as Unix seconds. SQLite evaluates TEXT > INTEGER as true, which
+// made range queries, ordering and retention miss legacy text timestamps.
+func auditEpochSQL(column string) string {
+	return fmt.Sprintf("COALESCE(CAST(strftime('%%s', %s) AS INTEGER), CAST(%s AS INTEGER))", column, column)
+}
+
 func sqlTimestamp(raw string) (string, bool) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -34,12 +41,13 @@ func fetchAudit(ctx context.Context, st *queryState) fetchResult {
 	if res, ok := dbUnavailable(st, SourceAudit); ok {
 		return res
 	}
+	createdEpoch := auditEpochSQL("created_at")
 	args := []interface{}{st.since, st.until}
 	q := `SELECT id, COALESCE(level,''), COALESCE(component,''), COALESCE(message,''),
 	             COALESCE(event_code,''), COALESCE(mpm_session_id,''), COALESCE(framework_session_id,''),
 	             COALESCE(invocation_id,''), COALESCE(framework_name,''), CAST(created_at AS TEXT)
 	      FROM system_audit_log
-	      WHERE CAST(created_at AS INTEGER) >= ? AND CAST(created_at AS INTEGER) <= ?`
+	      WHERE ` + createdEpoch + ` >= ? AND ` + createdEpoch + ` <= ?`
 	minLevelClause := ""
 	switch st.minRank {
 	case 0:
@@ -57,8 +65,8 @@ func fetchAudit(ctx context.Context, st *queryState) fetchResult {
 		q += " AND (mpm_session_id = ? OR framework_session_id = ?)"
 		args = append(args, st.req.Session, st.req.Session)
 	}
-	q += sqlCursorClause(SourceAudit, st.cursor, "CAST(created_at AS INTEGER)", "id", &args)
-	q += " ORDER BY CAST(created_at AS INTEGER) DESC, id DESC LIMIT ?"
+	q += sqlCursorClause(SourceAudit, st.cursor, createdEpoch, "id", &args)
+	q += " ORDER BY " + createdEpoch + " DESC, id DESC LIMIT ?"
 	args = append(args, st.req.Limit+1)
 	rows, err := st.opts.DB.QueryContext(ctx, q, args...)
 	if err != nil {
@@ -331,7 +339,9 @@ func fetchActivation(ctx context.Context, st *queryState) fetchResult {
 	{
 		args := []interface{}{st.since, st.until}
 		q := `SELECT ID, COALESCE(project_id,''), COALESCE(requester,''), COALESCE(target,''),
-		             COALESCE(message_id,''), COALESCE(state,''), CAST(created_at AS TEXT)
+		             COALESCE(message_id,''), COALESCE(state,''), CAST(created_at AS TEXT),
+		             COALESCE(failure_class,''), COALESCE(failure_code,''), COALESCE(failure_source,''),
+		             COALESCE(timeout_status,''), COALESCE(timeout_evidence,'')
 		      FROM activation_requests
 		      WHERE created_at >= ? AND created_at <= ?`
 		if projectID != "" {
@@ -354,7 +364,9 @@ func fetchActivation(ctx context.Context, st *queryState) fetchResult {
 			anyOK = true
 			for rows.Next() {
 				var id, pid, requester, target, messageID, state, created string
-				if err := rows.Scan(&id, &pid, &requester, &target, &messageID, &state, &created); err != nil {
+				var failureClass, failureCode, failureSource, timeoutStatus, timeoutEvidence string
+				if err := rows.Scan(&id, &pid, &requester, &target, &messageID, &state, &created,
+					&failureClass, &failureCode, &failureSource, &timeoutStatus, &timeoutEvidence); err != nil {
 					firstReason = "query_failed"
 					partial = true
 					break
@@ -364,10 +376,16 @@ func fetchActivation(ctx context.Context, st *queryState) fetchResult {
 					continue
 				}
 				sev := activationSeverity(state)
+				terminalClass, tStatus, tEvidence := activationDiagnosticProjection(state,
+					failureClass, failureCode, failureSource, timeoutStatus, timeoutEvidence)
 				meta := map[string]string{
-					"state":  cleanToken(state, 32),
-					"target": cleanToken(target, 64),
+					"state":            cleanToken(state, 32),
+					"target":           cleanToken(target, 64),
+					"terminal_class":   terminalClass,
+					"timeout_status":   tStatus,
+					"timeout_evidence": tEvidence,
 				}
+				addActivationFailureMeta(meta, failureClass, failureCode, failureSource)
 				refs := map[string]string{"receipt": cleanToken(id, MaxFieldBytes)}
 				if messageID != "" {
 					refs["message_id"] = cleanToken(messageID, MaxFieldBytes)
@@ -403,7 +421,9 @@ func fetchActivation(ctx context.Context, st *queryState) fetchResult {
 		args := []interface{}{st.since, st.until}
 		q := `SELECT a.ID, a.request_id, COALESCE(r.project_id,''), COALESCE(a.owner,''),
 		             COALESCE(a.native_session_id,''), COALESCE(a.state,''), CAST(a.created_at AS TEXT),
-		             COALESCE(r.requester,''), COALESCE(r.target,''), COALESCE(r.message_id,'')
+		             COALESCE(r.requester,''), COALESCE(r.target,''), COALESCE(r.message_id,''),
+		             COALESCE(a.failure_class,''), COALESCE(a.failure_code,''), COALESCE(a.failure_source,''),
+		             COALESCE(a.timeout_status,''), COALESCE(a.timeout_evidence,'')
 		      FROM activation_attempts a
 		      JOIN activation_requests r ON r.id = a.request_id
 		      WHERE a.created_at >= ? AND a.created_at <= ?`
@@ -427,7 +447,9 @@ func fetchActivation(ctx context.Context, st *queryState) fetchResult {
 			anyOK = true
 			for rows.Next() {
 				var id, requestID, pid, owner, nativeSession, state, created, requester, target, messageID string
-				if err := rows.Scan(&id, &requestID, &pid, &owner, &nativeSession, &state, &created, &requester, &target, &messageID); err != nil {
+				var failureClass, failureCode, failureSource, timeoutStatus, timeoutEvidence string
+				if err := rows.Scan(&id, &requestID, &pid, &owner, &nativeSession, &state, &created, &requester, &target, &messageID,
+					&failureClass, &failureCode, &failureSource, &timeoutStatus, &timeoutEvidence); err != nil {
 					firstReason = "query_failed"
 					partial = true
 					break
@@ -437,15 +459,17 @@ func fetchActivation(ctx context.Context, st *queryState) fetchResult {
 					continue
 				}
 				sev := activationSeverity(state)
-				terminalClass, timeoutStatus, timeoutEvidence := activationTimeoutProjection(state)
+				terminalClass, tStatus, tEvidence := activationDiagnosticProjection(state,
+					failureClass, failureCode, failureSource, timeoutStatus, timeoutEvidence)
 				meta := map[string]string{
 					"state":            cleanToken(state, 32),
 					"target":           cleanToken(target, 64),
 					"owner":            cleanToken(owner, 64),
 					"terminal_class":   terminalClass,
-					"timeout_status":   timeoutStatus,
-					"timeout_evidence": timeoutEvidence,
+					"timeout_status":   tStatus,
+					"timeout_evidence": tEvidence,
 				}
+				addActivationFailureMeta(meta, failureClass, failureCode, failureSource)
 				refs := map[string]string{
 					"receipt":    cleanToken(requestID, MaxFieldBytes),
 					"attempt_id": cleanToken(id, MaxFieldBytes),
@@ -478,26 +502,33 @@ func fetchActivation(ctx context.Context, st *queryState) fetchResult {
 	// Occupancy is optional across older/minimal fixtures; tolerate absence.
 	{
 		args := []interface{}{st.since, st.until}
-		q := `SELECT id, COALESCE(project_id,''), COALESCE(target,''), COALESCE(address,''),
-		             COALESCE(native_session_id,''), COALESCE(state,''), CAST(created_at AS TEXT)
-		      FROM activation_occupancy
-		      WHERE created_at >= ? AND created_at <= ?`
+		q := `SELECT o.id, COALESCE(o.project_id,''), COALESCE(o.target,''), COALESCE(o.address,''),
+		             COALESCE(o.native_session_id,''), COALESCE(o.state,''), CAST(o.created_at AS TEXT),
+		             COALESCE((SELECT r.requester
+		                         FROM activation_attempts a
+		                         JOIN activation_requests r ON r.id = a.request_id
+		                        WHERE o.native_session_id <> ''
+		                          AND a.native_session_id = o.native_session_id
+		                          AND r.project_id = o.project_id
+		                        ORDER BY a.created_at DESC, a.id DESC LIMIT 1), '')
+		      FROM activation_occupancy o
+		      WHERE o.created_at >= ? AND o.created_at <= ?`
 		if projectID != "" {
-			q += " AND project_id = ?"
+			q += " AND o.project_id = ?"
 			args = append(args, projectID)
 		}
 		if st.req.Session != "" {
-			q += " AND native_session_id = ?"
+			q += " AND o.native_session_id = ?"
 			args = append(args, st.req.Session)
 		}
-		q += sqlCursorClause(SourceActivation, st.cursor, "created_at", "id", &args)
-		q += " ORDER BY created_at DESC, id DESC LIMIT ?"
+		q += sqlCursorClause(SourceActivation, st.cursor, "o.created_at", "o.id", &args)
+		q += " ORDER BY o.created_at DESC, o.id DESC LIMIT ?"
 		args = append(args, st.req.Limit+1)
 		rows, err := st.opts.DB.QueryContext(ctx, q, args...)
 		if err == nil {
 			for rows.Next() {
-				var id, pid, target, address, nativeSession, state, created string
-				if err := rows.Scan(&id, &pid, &target, &address, &nativeSession, &state, &created); err != nil {
+				var id, pid, target, address, nativeSession, state, created, requester string
+				if err := rows.Scan(&id, &pid, &target, &address, &nativeSession, &state, &created, &requester); err != nil {
 					partial = true
 					break
 				}
@@ -514,7 +545,7 @@ func fetchActivation(ctx context.Context, st *queryState) fetchResult {
 					Event:     "activation.occupancy",
 					Message:   fmt.Sprintf("state=%s target=%s", cleanToken(state, 32), cleanToken(target, 64)),
 					SessionID: cleanToken(nativeSession, MaxFieldBytes),
-					ProjectID: pid, Scope: "project",
+					ProjectID: pid, Agent: cleanToken(requester, 64), Scope: "project",
 					Metadata: map[string]string{
 						"state":   cleanToken(state, 32),
 						"target":  cleanToken(target, 64),
@@ -562,21 +593,49 @@ func activationSeverity(state string) string {
 	}
 }
 
-// activationTimeoutProjection mirrors the activation monitor's truthful
-// projection: the ledger records no timeout evidence today, so absence is
-// reported as unavailable rather than inferred from elapsed silence. If a
-// future producer stores durable evidence, this is the single place to pass
-// it through.
-func activationTimeoutProjection(state string) (terminalClass, timeoutStatus, timeoutEvidence string) {
+// activationDiagnosticProjection uses producer-recorded structured
+// diagnostics when present. Legacy rows (all diagnostic columns empty) keep
+// the explicit unavailable/unknown projection; timeout is never inferred
+// from elapsed runtime or state alone.
+func activationDiagnosticProjection(state, failureClass, failureCode, failureSource, timeoutStatus, timeoutEvidence string) (terminalClass, outTimeoutStatus, outTimeoutEvidence string) {
 	switch strings.ToLower(strings.TrimSpace(state)) {
 	case "succeeded":
 		return "succeeded", "not_applicable", ""
+	}
+	if fc := cleanToken(failureClass, 64); fc != "" {
+		terminalClass = fc
+		if strings.TrimSpace(timeoutStatus) == "confirmed" {
+			terminalClass = "confirmed_timeout"
+		}
+		outTimeoutStatus = cleanToken(timeoutStatus, 32)
+		if outTimeoutStatus == "" {
+			outTimeoutStatus = "unavailable"
+		}
+		outTimeoutEvidence = cleanToken(timeoutEvidence, MaxMetaBytes)
+		if outTimeoutEvidence == "" && outTimeoutStatus == "unavailable" {
+			outTimeoutEvidence = "producer_does_not_record_timeout_evidence"
+		}
+		return terminalClass, outTimeoutStatus, outTimeoutEvidence
+	}
+	switch strings.ToLower(strings.TrimSpace(state)) {
 	case "failed":
 		return "generic_failure", "unavailable", "producer_does_not_record_timeout_evidence"
 	case "stale":
 		return "ambiguous_stale", "unavailable", "producer_does_not_record_timeout_evidence"
 	default:
 		return "unknown", "unavailable", "producer_does_not_record_timeout_evidence"
+	}
+}
+
+func addActivationFailureMeta(meta map[string]string, failureClass, failureCode, failureSource string) {
+	if v := cleanToken(failureClass, 64); v != "" {
+		meta["failure_class"] = v
+	}
+	if v := cleanToken(failureCode, 64); v != "" {
+		meta["failure_code"] = v
+	}
+	if v := cleanToken(failureSource, 128); v != "" {
+		meta["failure_source"] = v
 	}
 }
 
