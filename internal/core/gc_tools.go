@@ -110,7 +110,7 @@ func (dm *DatabaseManager) RunGC(opts GCOptions) (*GCRunResult, error) {
 			stale = len(result.StaleTheories)
 		}
 		var audit, handoffs, cascade, scratchpad int
-		if err := dm.db.QueryRow(`SELECT count(*) FROM system_audit_log WHERE created_at < CAST(strftime('%s','now','-30 days') AS INTEGER)`).Scan(&audit); err != nil {
+		if err := dm.db.QueryRow(`SELECT count(*) FROM system_audit_log WHERE COALESCE(CAST(strftime('%s', created_at) AS INTEGER), CAST(created_at AS INTEGER)) < CAST(strftime('%s','now','-30 days') AS INTEGER)`).Scan(&audit); err != nil {
 			return fmt.Errorf("gc preview: audit count: %w", err)
 		}
 		if err := dm.db.QueryRow(`SELECT count(*) FROM session_handoffs WHERE ended_at < CAST(strftime('%s','now','-90 days') AS INTEGER)`).Scan(&handoffs); err != nil {

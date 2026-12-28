@@ -3413,6 +3413,14 @@ func (dm *DatabaseManager) initUnifiedSchema() error {
 		return fmt.Errorf("activation selection migration failed: %w", err)
 	}
 
+	// Additive terminal diagnostic metadata on the same activation rows.
+	// The pinned S1/S2 DDL stays unchanged; legacy rows keep empty defaults
+	// and are reported as unknown/unavailable rather than inferred.
+	if err := MigrateActivationDiagnostics(tx); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("activation diagnostics migration failed: %w", err)
+	}
+
 	// Continuity 001 recovery: the immutable supersession lineage.
 	//
 	// Same reasoning again: local-only, created here rather than in

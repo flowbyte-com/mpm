@@ -36,10 +36,16 @@ func testSchema(t *testing.T, db *sql.DB) {
 		`CREATE TABLE activation_requests (
 			id TEXT PRIMARY KEY, project_id TEXT, requester TEXT, target TEXT,
 			message_id TEXT, reason TEXT, idempotency_key TEXT, state TEXT,
-			epoch INTEGER, created_at INTEGER)`,
+			epoch INTEGER, created_at INTEGER,
+			failure_class TEXT NOT NULL DEFAULT '', failure_code TEXT NOT NULL DEFAULT '',
+			failure_source TEXT NOT NULL DEFAULT '', timeout_status TEXT NOT NULL DEFAULT '',
+			timeout_evidence TEXT NOT NULL DEFAULT '')`,
 		`CREATE TABLE activation_attempts (
 			id TEXT PRIMARY KEY, request_id TEXT, attempt INTEGER, claim_epoch INTEGER,
-			owner TEXT, native_session_id TEXT, state TEXT, created_at INTEGER)`,
+			owner TEXT, native_session_id TEXT, state TEXT, created_at INTEGER,
+			failure_class TEXT NOT NULL DEFAULT '', failure_code TEXT NOT NULL DEFAULT '',
+			failure_source TEXT NOT NULL DEFAULT '', timeout_status TEXT NOT NULL DEFAULT '',
+			timeout_evidence TEXT NOT NULL DEFAULT '')`,
 		`CREATE TABLE activation_occupancy (
 			id TEXT PRIMARY KEY, project_id TEXT, target TEXT, address TEXT,
 			owner TEXT, native_session_id TEXT, idempotency_key TEXT,
@@ -93,17 +99,17 @@ func TestQueryRedactionAllowlistAndReadOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	// activation fixed and foreign projects
-	if _, err := db.Exec(`INSERT INTO activation_requests VALUES (?,?,?,?,?,?,?,?,?,?)`,
+	if _, err := db.Exec(`INSERT INTO activation_requests (id,project_id,requester,target,message_id,reason,idempotency_key,state,epoch,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
 		"req-0000000000000001", FixedOmegaProjectID, "omega", "alpha", "msg-1111111111111111",
 		"SECRET_REASON_BODY", "key1", "failed", 1, ts+2); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`INSERT INTO activation_requests VALUES (?,?,?,?,?,?,?,?,?,?)`,
+	if _, err := db.Exec(`INSERT INTO activation_requests (id,project_id,requester,target,message_id,reason,idempotency_key,state,epoch,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
 		"req-0000000000000002", "cpj-9999999999999999", "omega", "bravo", "msg-2222222222222222",
 		"FOREIGN_REASON", "key2", "running", 1, ts+3); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`INSERT INTO activation_attempts VALUES (?,?,?,?,?,?,?,?)`,
+	if _, err := db.Exec(`INSERT INTO activation_attempts (id,request_id,attempt,claim_epoch,owner,native_session_id,state,created_at) VALUES (?,?,?,?,?,?,?,?)`,
 		"att-0000000000000001", "req-0000000000000001", 1, 1, "mpm-scheduler",
 		"native-sess-1", "failed", ts+3); err != nil {
 		t.Fatal(err)
@@ -318,13 +324,13 @@ func TestGatewayScopePrivacyAndTimeoutTruthfulness(t *testing.T) {
 			t.Fatalf("seed: %v", err)
 		}
 	}
-	exec(`INSERT INTO activation_requests VALUES (?,?,?,?,?,?,?,?,?,?)`,
+	exec(`INSERT INTO activation_requests (id,project_id,requester,target,message_id,reason,idempotency_key,state,epoch,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
 		"req-0000000000000001", FixedOmegaProjectID, "omega", "alpha", "msg-1111111111111111", "r", "k1", "failed", 1, ts)
-	exec(`INSERT INTO activation_requests VALUES (?,?,?,?,?,?,?,?,?,?)`,
+	exec(`INSERT INTO activation_requests (id,project_id,requester,target,message_id,reason,idempotency_key,state,epoch,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
 		"req-0000000000000002", "cpj-9999999999999999", "omega", "bravo", "msg-2222222222222222", "r", "k2", "failed", 1, ts+1)
-	exec(`INSERT INTO activation_attempts VALUES (?,?,?,?,?,?,?,?)`,
+	exec(`INSERT INTO activation_attempts (id,request_id,attempt,claim_epoch,owner,native_session_id,state,created_at) VALUES (?,?,?,?,?,?,?,?)`,
 		"att-0000000000000001", "req-0000000000000001", 1, 1, "mpm-scheduler", "native-fixed", "failed", ts)
-	exec(`INSERT INTO activation_attempts VALUES (?,?,?,?,?,?,?,?)`,
+	exec(`INSERT INTO activation_attempts (id,request_id,attempt,claim_epoch,owner,native_session_id,state,created_at) VALUES (?,?,?,?,?,?,?,?)`,
 		"att-0000000000000002", "req-0000000000000002", 1, 1, "mpm-scheduler", "native-foreign", "succeeded", ts+1)
 	exec(`INSERT INTO tool_invocations
 		(id,session_id,tool_name,action,invocation_id,actor_kind,framework_name,payload_hash,result_status,started_at,mpm_session_id,framework_session_id)
@@ -984,7 +990,7 @@ func TestActivationPartialSubqueryFailureStatus(t *testing.T) {
 	testSchema(t, db)
 	now := time.Now().UTC().Truncate(time.Second)
 	ts := now.Add(-time.Minute).Unix()
-	if _, err := db.Exec(`INSERT INTO activation_requests VALUES (?,?,?,?,?,?,?,?,?,?)`,
+	if _, err := db.Exec(`INSERT INTO activation_requests (id,project_id,requester,target,message_id,reason,idempotency_key,state,epoch,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
 		"req-partial-0001", FixedOmegaProjectID, "omega", "alpha", "msg-partial-0001",
 		"r", "k", "running", 1, ts); err != nil {
 		t.Fatal(err)

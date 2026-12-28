@@ -383,7 +383,10 @@ jobs:
       - name: Run full test suite with coverage
         shell: bash
         run: |
-          go test -tags fts5 -race -timeout 20m -count=1 -covermode=atomic -coverprofile=coverage.out ./...
+          # -timeout 30m: `cmd/mpm` under race+coverage reached ~20m58s on
+          # recent runners with all assertions passing; the old 20m cap
+          # killed the sweep before completion. No package or test skipped.
+          go test -tags fts5 -race -timeout 30m -count=1 -covermode=atomic -coverprofile=coverage.out ./...
           go tool cover -func=coverage.out
       - name: Generate Workflow Step Summary
         shell: bash

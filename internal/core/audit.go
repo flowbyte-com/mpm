@@ -8,32 +8,32 @@
 //
 // Design principles:
 //
-//   1. ALWAYS-ON. Subsystems that emit audit events should call LogAudit
-//      unconditionally on the error path. We do not want a missing audit
-//      call to be the difference between "the agent knew" and "the agent
-//      was blind."
+//  1. ALWAYS-ON. Subsystems that emit audit events should call LogAudit
+//     unconditionally on the error path. We do not want a missing audit
+//     call to be the difference between "the agent knew" and "the agent
+//     was blind."
 //
-//   2. SAFE TO CALL FROM ANYWHERE. LogAudit must not panic on closed DB
-//      or nil args. A failed audit insert is logged to stderr and
-//      swallowed — the failing subsystem is what matters.
+//  2. SAFE TO CALL FROM ANYWHERE. LogAudit must not panic on closed DB
+//     or nil args. A failed audit insert is logged to stderr and
+//     swallowed — the failing subsystem is what matters.
 //
-//   3. STRUCTURED CONTEXT. The context field is JSON (not free text) so
-//      the agent can query it. Store the most useful 3-5 fields only;
-//      this is not a log file replacement, it is a queryable ledger.
+//  3. STRUCTURED CONTEXT. The context field is JSON (not free text) so
+//     the agent can query it. Store the most useful 3-5 fields only;
+//     this is not a log file replacement, it is a queryable ledger.
 //
-//   4. RETENTION IS POLICY, NOT INVARIANT. A 30-day TTL is enforced by
-//      the gc sweep in runOpsMaintain. We do not use SQLite triggers
-//      because retention is a tunable — different deployments may want
-//      different windows.
+//  4. RETENTION IS POLICY, NOT INVARIANT. A 30-day TTL is enforced by
+//     the gc sweep in runOpsMaintain. We do not use SQLite triggers
+//     because retention is a tunable — different deployments may want
+//     different windows.
 //
-//   5. DUAL-PURPOSE TABLE (since AuditInfo, 2026-07-06).
-//      warn/error/fatal = anomalies (cluster-detected, surfaced in
-//      wake context). info = deliberate state mutations with downstream
-//      blast radius (irrecoverable deletes, cross-agent writes,
-//      theory state transitions). AuditInfo events are written for the
-//      operator's forensic trail but do NOT trigger cluster detection —
-//      see gating in LogAudit and the rationale in
-//      migrateAuditLevelConstraint's commit message.
+//  5. DUAL-PURPOSE TABLE (since AuditInfo, 2026-07-06).
+//     warn/error/fatal = anomalies (cluster-detected, surfaced in
+//     wake context). info = deliberate state mutations with downstream
+//     blast radius (irrecoverable deletes, cross-agent writes,
+//     theory state transitions). AuditInfo events are written for the
+//     operator's forensic trail but do NOT trigger cluster detection —
+//     see gating in LogAudit and the rationale in
+//     migrateAuditLevelConstraint's commit message.
 package internal
 
 import (
@@ -52,14 +52,14 @@ import (
 //
 // Two distinct audiences:
 //
-//	* warn/error/fatal — anomalies. Cluster-detected. Surfaced in wake
-//	  context via AuditSummary. The snooze_cluster workflow is the
-//	  operator's tool for triaging this stream.
+//   - warn/error/fatal — anomalies. Cluster-detected. Surfaced in wake
+//     context via AuditSummary. The snooze_cluster workflow is the
+//     operator's tool for triaging this stream.
 //
-//	* info — deliberate state mutations with downstream blast radius
-//	  (irrecoverable deletes, cross-agent writes, theory state
-//	  transitions). Written for the operator's forensic trail only;
-//	  NOT cluster-detected, NOT surfaced in AuditSummary.
+//   - info — deliberate state mutations with downstream blast radius
+//     (irrecoverable deletes, cross-agent writes, theory state
+//     transitions). Written for the operator's forensic trail only;
+//     NOT cluster-detected, NOT surfaced in AuditSummary.
 //
 // The split is enforced in LogAudit's cluster-upsert gate, not in the
 // level itself. A future migration could add more levels (debug, audit)
@@ -68,10 +68,10 @@ import (
 type AuditLevel string
 
 const (
-	AuditInfo    AuditLevel = "info"    // deliberate, non-anomalous event (forensic trail only)
-	AuditWarn    AuditLevel = "warn"    // recoverable anomaly
-	AuditError   AuditLevel = "error"   // anomaly with operator-visible impact
-	AuditFatal   AuditLevel = "fatal"   // would-be-crash, captured
+	AuditInfo     AuditLevel = "info"     // deliberate, non-anomalous event (forensic trail only)
+	AuditWarn     AuditLevel = "warn"     // recoverable anomaly
+	AuditError    AuditLevel = "error"    // anomaly with operator-visible impact
+	AuditFatal    AuditLevel = "fatal"    // would-be-crash, captured
 	AuditCritical AuditLevel = "critical" // high-stakes cascade dead-letter and depth-suppression events
 )
 
@@ -131,12 +131,15 @@ func (dm *DatabaseManager) LogAuditErr(level AuditLevel, component, message, sta
 			ctxJSON = sql.NullString{String: string(b), Valid: true}
 		}
 	}
-	// Derive `now` once and pass the same string to both the raw
-	// audit insert and the cluster upsert. Temporal alignment
+	// Derive `now` once as Unix epoch seconds and pass the same value to
+	// both the raw audit insert and the cluster upsert. Temporal alignment
 	// matters: the cluster's last_seen must match the audit_log's
 	// created_at so the 7d rolling-window reset (see
-	// upsertClusterCounter) uses the same moment as the event.
-	now := time.Now().UTC().Format("2006-01-02 15:04:05")
+	// upsertClusterCounter) uses the same moment as the event. Both
+	// columns are declared INTEGER epoch seconds; writing a formatted
+	// date string here broke range queries, ordering and retention on
+	// SQLite's TEXT > INTEGER comparison rule.
+	now := time.Now().Unix()
 	if _, err := dm.ExecTracked(
 		`INSERT INTO system_audit_log (id, level, component, message, stack_trace, context, created_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -217,7 +220,7 @@ func (dm *DatabaseManager) LogAuditForInvocation(
 			ctxJSON = sql.NullString{String: string(b), Valid: true}
 		}
 	}
-	now := time.Now().UTC().Format("2006-01-02 15:04:05")
+	now := time.Now().Unix()
 	if _, err := dm.ExecTracked(
 		`INSERT INTO system_audit_log
 		    (id, level, component, message, stack_trace, context, created_at,
@@ -308,9 +311,12 @@ func (dm *DatabaseManager) QueryAuditLog(level AuditLevel, component, artifactID
 	}
 
 	args := []interface{}{}
-	q := `SELECT id, level, component, message, stack_trace, context, created_at
+	q := `SELECT id, level, component, message, stack_trace, context,
+	             CASE WHEN strftime('%s', created_at) IS NOT NULL THEN CAST(created_at AS TEXT)
+	                  ELSE COALESCE(strftime('%Y-%m-%d %H:%M:%S', CAST(created_at AS INTEGER), 'unixepoch'), CAST(created_at AS TEXT))
+	             END AS created_at
 	      FROM system_audit_log
-	      WHERE created_at >= CAST(strftime('%s','now', ?) AS INTEGER)`
+	      WHERE COALESCE(CAST(strftime('%s', created_at) AS INTEGER), CAST(created_at AS INTEGER)) >= CAST(strftime('%s','now', ?) AS INTEGER)`
 	args = append(args, fmt.Sprintf("-%d days", days))
 
 	if level != "" {
@@ -329,7 +335,7 @@ func (dm *DatabaseManager) QueryAuditLog(level AuditLevel, component, artifactID
 		q += " AND json_extract(context, '$.artifact_id') = ?"
 		args = append(args, artifactID)
 	}
-	q += " ORDER BY created_at DESC LIMIT ?"
+	q += " ORDER BY COALESCE(CAST(strftime('%s', created_at) AS INTEGER), CAST(created_at AS INTEGER)) DESC, id DESC LIMIT ?"
 	args = append(args, limit)
 
 	rows, err := dm.db.Query(q, args...)
@@ -403,7 +409,7 @@ func (dm *DatabaseManager) PruneAuditLog(retentionDays int) (int64, error) {
 		retentionDays = 30
 	}
 	res, err := dm.db.Exec(
-		"DELETE FROM system_audit_log WHERE created_at < CAST(strftime('%s','now', ?) AS INTEGER)",
+		"DELETE FROM system_audit_log WHERE COALESCE(CAST(strftime('%s', created_at) AS INTEGER), CAST(created_at AS INTEGER)) < CAST(strftime('%s','now', ?) AS INTEGER)",
 		fmt.Sprintf("-%d days", retentionDays),
 	)
 	if err != nil {
@@ -543,23 +549,23 @@ func (dm *DatabaseManager) migrateAuditLevelConstraint() error {
 // the same cluster will retry).
 //
 // The single SQL statement does five things atomically:
-//   1. INSERT a new row on first occurrence (count=1).
-//   2. ON CONFLICT (existing cluster_key), increment count.
-//   3. If last_seen is older than ClusterWindowDays, reset count to 1
-//      and first_seen to now (true rolling window — dormant clusters
-//      decay naturally and re-cluster if they come back).
-//   4. Update last_seen to the event's timestamp (passed in for
-//      temporal alignment with system_audit_log.created_at).
-//   5. Auto-reactivate snoozed clusters whose snooze_until has passed
-//      (status='snoozed' → 'active'). Resolved clusters are NOT
-//      auto-reactivated — that's an explicit agent decision that the
-//      write-side must not override.
+//  1. INSERT a new row on first occurrence (count=1).
+//  2. ON CONFLICT (existing cluster_key), increment count.
+//  3. If last_seen is older than ClusterWindowDays, reset count to 1
+//     and first_seen to now (true rolling window — dormant clusters
+//     decay naturally and re-cluster if they come back).
+//  4. Update last_seen to the event's timestamp (passed in for
+//     temporal alignment with system_audit_log.created_at).
+//  5. Auto-reactivate snoozed clusters whose snooze_until has passed
+//     (status='snoozed' → 'active'). Resolved clusters are NOT
+//     auto-reactivated — that's an explicit agent decision that the
+//     write-side must not override.
 //
 // Helpers (HashMessage, ClusterKey) live in internal/cluster_proposals.go
 // as the canonical home for the cluster proposal API. Both the write
 // path (here) and the future read path (wake_context.AuditSummary)
 // share them so there's no copy-paste drift.
-func (dm *DatabaseManager) upsertClusterCounter(component, message, now string) error {
+func (dm *DatabaseManager) upsertClusterCounter(component, message string, now int64) error {
 	if dm == nil || dm.db == nil {
 		return fmt.Errorf("db not initialized")
 	}
@@ -573,12 +579,12 @@ func (dm *DatabaseManager) upsertClusterCounter(component, message, now string) 
 		VALUES (?, ?, ?, 1, ?, ?)
 		ON CONFLICT(cluster_key) DO UPDATE SET
 		    count = CASE
-		        WHEN audit_cluster_proposals.last_seen < CAST(strftime('%s','now', ?) AS INTEGER)
+		        WHEN COALESCE(CAST(strftime('%s', audit_cluster_proposals.last_seen) AS INTEGER), CAST(audit_cluster_proposals.last_seen AS INTEGER)) < CAST(strftime('%s','now', ?) AS INTEGER)
 		        THEN 1
 		        ELSE audit_cluster_proposals.count + 1
 		    END,
 		    first_seen = CASE
-		        WHEN audit_cluster_proposals.last_seen < CAST(strftime('%s','now', ?) AS INTEGER)
+		        WHEN COALESCE(CAST(strftime('%s', audit_cluster_proposals.last_seen) AS INTEGER), CAST(audit_cluster_proposals.last_seen AS INTEGER)) < CAST(strftime('%s','now', ?) AS INTEGER)
 		        THEN excluded.last_seen
 		        ELSE audit_cluster_proposals.first_seen
 		    END,

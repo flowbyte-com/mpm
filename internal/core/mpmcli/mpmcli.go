@@ -48,6 +48,10 @@ func ResolveWorkspace() string {
 // spawning a real framework harness (e.g. Claude Code) so the audit
 // rows attributable to that drill can be queried together.
 //
+// MPM_PROVENANCE_FRAMEWORK_SESSION_ID, when set, is the host-owned native
+// session identifier stamped onto tool_invocations.framework_session_id.
+// It is never synthesized when absent.
+//
 // MPM_FRAMEWORK, when set, identifies the calling agent framework
 // (e.g. "openclaw", "opencode", "pi", "claude-code", "hermes"). The
 // substrate uses this for wake-time directive scope filtering
@@ -74,9 +78,10 @@ func ActiveContextFromEnv() internal.ActiveContext {
 		framework = "mcp"
 	}
 	return internal.ActiveContext{
-		Mode:          os.Getenv("MPM_ACTIVE_MODE"),
-		Persona:       os.Getenv("MPM_ACTIVE_PERSONA"),
-		SessionID:     os.Getenv("MPM_SESSION_ID"),
-		FrameworkName: framework,
+		Mode:               os.Getenv("MPM_ACTIVE_MODE"),
+		Persona:            os.Getenv("MPM_ACTIVE_PERSONA"),
+		SessionID:          os.Getenv("MPM_SESSION_ID"),
+		FrameworkSessionID: os.Getenv("MPM_PROVENANCE_FRAMEWORK_SESSION_ID"),
+		FrameworkName:      framework,
 	}
 }

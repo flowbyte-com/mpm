@@ -10,6 +10,10 @@
 #     workspace binding for Claude Code's CLAUDE_PROJECT_DIR. It never infers
 #     a logical agent or project from the prompt, model, provider, session id,
 #     working directory, git remote or host lifecycle id.
+#   * Propagates the host-owned Claude Code session id as provenance
+#     (MPM_PROVENANCE_FRAMEWORK_SESSION_ID) from the SessionStart JSON payload
+#     on stdin, falling back to CLAUDE_SESSION_ID. Only a bounded printable
+#     token is accepted; malformed input is ignored rather than failing wake.
 #   * Runs `mpm orientation resolve --json` to verify the explicit orientation
 #     before the first model turn. A refusal is reported with its typed status.
 #   * Only after orientation resolves successfully, calls `mpm call
@@ -39,10 +43,6 @@ fi
 if [ -n "${CLAUDE_INVOCATION_ID:-}" ]; then
   export MPM_PROVENANCE_INVOCATION_ID="$CLAUDE_INVOCATION_ID"
 fi
-if [ -n "${CLAUDE_SESSION_ID:-}" ]; then
-  # Native conversational session identity — NOT a causal parent invocation.
-  export MPM_PROVENANCE_FRAMEWORK_SESSION_ID="$CLAUDE_SESSION_ID"
-fi
 
 emit_static_fallback() {
   printf '%s' '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"**MPM WAKE UNVERIFIED - fail closed.** The mpm-claude-code SessionStart hook could not verify first-turn wake context. No orientation, identity, assignment or authority is established. Before substantive work call mpm call mpm_context with action read_wake_context, then read active directives, and state plainly that orientation could not be confirmed."}}'
@@ -59,6 +59,35 @@ if [ -z "$HOOK_TMP" ]; then
   exit 0
 fi
 trap 'rm -rf "$HOOK_TMP"' EXIT
+
+# Native conversation session identity — NOT a causal parent invocation.
+# Claude Code passes session_id in the SessionStart hook JSON on stdin; its
+# environment does not reliably export CLAUDE_SESSION_ID. Accept only one
+# bounded printable token from the payload and fall back to the environment
+# when stdin is a TTY, empty or malformed. The parsed value is never trusted
+# as shell syntax: it is validated against an allowlist and emitted only when
+# matched.
+HOOK_SESSION_ID=""
+if [ ! -t 0 ]; then
+  head -c 65536 > "$HOOK_TMP/hook-input.json" 2>/dev/null || true
+  HOOK_SESSION_ID=$(python3 - "$HOOK_TMP/hook-input.json" <<'PY' 2>/dev/null || true
+import json, re, sys
+try:
+    raw = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+    data = json.loads(raw) if raw.strip() else None
+except (OSError, ValueError):
+    data = None
+sid = data.get("session_id") if isinstance(data, dict) else None
+if isinstance(sid, str) and re.fullmatch(r"[A-Za-z0-9._:@+-]{1,128}", sid):
+    sys.stdout.write(sid)
+PY
+)
+fi
+if [ -n "${HOOK_SESSION_ID:-}" ]; then
+  export MPM_PROVENANCE_FRAMEWORK_SESSION_ID="$HOOK_SESSION_ID"
+elif [ -n "${CLAUDE_SESSION_ID:-}" ]; then
+  export MPM_PROVENANCE_FRAMEWORK_SESSION_ID="$CLAUDE_SESSION_ID"
+fi
 
 # Locate the mpm binary. A missing binary is a verified failure, never an
 # empty successful injection.

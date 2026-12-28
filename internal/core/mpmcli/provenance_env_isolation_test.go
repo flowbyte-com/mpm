@@ -3,7 +3,8 @@
 //
 // ActiveContextFromEnv reads the caller's identity from the environment:
 // MPM_PROVENANCE_FRAMEWORK (canonical), MPM_FRAMEWORK (legacy fallback),
-// MPM_ACTIVE_MODE, MPM_ACTIVE_PERSONA and MPM_SESSION_ID. A developer
+// MPM_ACTIVE_MODE, MPM_ACTIVE_PERSONA, MPM_SESSION_ID and
+// MPM_PROVENANCE_FRAMEWORK_SESSION_ID. A developer
 // shell, an agent harness or a CI job may export any of those — this
 // repository's own OpenCode environment exports
 // MPM_PROVENANCE_FRAMEWORK=opencode — and a test that asserts a DEFAULT
@@ -41,6 +42,7 @@ var ambientProvenanceEnvVars = []string{
 	"MPM_ACTIVE_MODE",
 	"MPM_ACTIVE_PERSONA",
 	"MPM_SESSION_ID",
+	"MPM_PROVENANCE_FRAMEWORK_SESSION_ID",
 	// Runtime root — read by config.GetWorkspace, which
 	// mpmcli.ResolveWorkspace delegates to.
 	"MPM_WORKSPACE",
@@ -78,6 +80,7 @@ func TestClearAmbientProvenanceEnv_CoversEveryReader(t *testing.T) {
 		"MPM_ACTIVE_MODE",
 		"MPM_ACTIVE_PERSONA",
 		"MPM_SESSION_ID",
+		"MPM_PROVENANCE_FRAMEWORK_SESSION_ID",
 		"MPM_WORKSPACE",
 	}
 
@@ -127,7 +130,7 @@ func TestClearAmbientProvenanceEnv_ActuallyClears(t *testing.T) {
 		t.Errorf("FrameworkName = %q after isolation, want the %q default",
 			ac.FrameworkName, "mcp")
 	}
-	if ac.Mode != "" || ac.Persona != "" || ac.SessionID != "" {
+	if ac.Mode != "" || ac.Persona != "" || ac.SessionID != "" || ac.FrameworkSessionID != "" {
 		t.Errorf("ActiveContext = %+v after isolation, want empty identity", ac)
 	}
 }
@@ -146,6 +149,7 @@ func TestActiveContextFromEnv_IgnoresAmbientShell(t *testing.T) {
 	t.Setenv("MPM_ACTIVE_MODE", "ambient-pollution")
 	t.Setenv("MPM_ACTIVE_PERSONA", "ambient-pollution")
 	t.Setenv("MPM_SESSION_ID", "ambient-pollution")
+	t.Setenv("MPM_PROVENANCE_FRAMEWORK_SESSION_ID", "ambient-pollution")
 
 	clearAmbientProvenanceEnv(t)
 
@@ -153,8 +157,19 @@ func TestActiveContextFromEnv_IgnoresAmbientShell(t *testing.T) {
 	if ac.FrameworkName != "mcp" {
 		t.Errorf("FrameworkName = %q, want %q", ac.FrameworkName, "mcp")
 	}
-	if ac.Mode != "" || ac.Persona != "" || ac.SessionID != "" {
+	if ac.Mode != "" || ac.Persona != "" || ac.SessionID != "" || ac.FrameworkSessionID != "" {
 		t.Errorf("ActiveContext = %+v, want empty identity", ac)
+	}
+}
+
+// TestActiveContextFromEnv_FrameworkSessionID proves the MCP server's
+// shared context carries the host-owned native session id from the
+// adapter environment instead of dropping it on the way to tool_invocations.
+func TestActiveContextFromEnv_FrameworkSessionID(t *testing.T) {
+	clearAmbientProvenanceEnv(t)
+	t.Setenv("MPM_PROVENANCE_FRAMEWORK_SESSION_ID", "native-session-123")
+	if got := ActiveContextFromEnv().FrameworkSessionID; got != "native-session-123" {
+		t.Fatalf("FrameworkSessionID = %q, want native-session-123", got)
 	}
 }
 

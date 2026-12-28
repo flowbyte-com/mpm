@@ -95,14 +95,35 @@ type ActivationLaunchRequest struct {
 	SelectedVariant string
 }
 
+// ActivationLaunchDiagnostic is bounded, metadata-only terminal failure
+// evidence reported by the launcher (or scheduler for pre-launch/reconcile
+// outcomes). It never carries raw command output or model text. Empty old
+// rows mean "unknown" and are never inferred as timeout.
+type ActivationLaunchDiagnostic struct {
+	FailureClass    string
+	FailureCode     string
+	FailureSource   string
+	TimeoutStatus   string
+	TimeoutEvidence string
+}
+
+const (
+	ActivationTimeoutConfirmed     = "confirmed"
+	ActivationTimeoutNotConfirmed  = "not_confirmed"
+	ActivationTimeoutUnavailable   = "unavailable"
+	ActivationTimeoutNotApplicable = "not_applicable"
+)
+
 // ActivationLaunchResult is the launcher's reported outcome. Unknown values
 // are treated as an ambiguous attempt hard barrier. EffectiveModel and
 // EffectiveVariant carry the runtime's own verified model/variant readback
-// and are persisted to the exact request/attempt rows.
+// and are persisted to the exact request/attempt rows. Diagnostic carries
+// truthful failure/timeout metadata on failure paths.
 type ActivationLaunchResult struct {
 	State            string
 	EffectiveModel   string
 	EffectiveVariant string
+	Diagnostic       ActivationLaunchDiagnostic
 }
 
 // ActivationLauncher is the controlled launch seam. This slice exercises
@@ -256,6 +277,7 @@ type activationClaimedGroup struct {
 	Attempts         []activationLedgerAttempt
 	OccupancyID      string
 	OccupancyEpoch   int64
+	Diagnostic       ActivationLaunchDiagnostic
 }
 
 var errActivationClaimConflict = errors.New("activation: claim conflict")
@@ -265,6 +287,44 @@ var errActivationClaimConflict = errors.New("activation: claim conflict")
 // binding, occupancy fence or pre-spawn agent verification). It is distinct
 // from an ambiguous in-flight launch error, which must remain a hard barrier.
 var ErrActivationLaunchNotStarted = errors.New("activation: launch did not start")
+
+func truncateDiagnosticField(s string, max int) string {
+	return truncateUTF8(strings.TrimSpace(s), max)
+}
+
+func normalizeActivationDiagnostic(d ActivationLaunchDiagnostic) ActivationLaunchDiagnostic {
+	d.FailureClass = truncateDiagnosticField(d.FailureClass, 64)
+	d.FailureCode = truncateDiagnosticField(d.FailureCode, 64)
+	d.FailureSource = truncateDiagnosticField(d.FailureSource, 128)
+	d.TimeoutStatus = truncateDiagnosticField(d.TimeoutStatus, 32)
+	d.TimeoutEvidence = truncateDiagnosticField(d.TimeoutEvidence, 160)
+	return d
+}
+
+func schedulerActivationDiagnostic(class, code string) ActivationLaunchDiagnostic {
+	return normalizeActivationDiagnostic(ActivationLaunchDiagnostic{
+		FailureClass:    class,
+		FailureCode:     code,
+		FailureSource:   "activation_scheduler",
+		TimeoutStatus:   ActivationTimeoutNotConfirmed,
+		TimeoutEvidence: "activation_scheduler:" + code,
+	})
+}
+
+func fallbackLaunchErrorDiagnostic(notStarted bool) ActivationLaunchDiagnostic {
+	if notStarted {
+		return normalizeActivationDiagnostic(ActivationLaunchDiagnostic{
+			FailureClass: "prelaunch_refused", FailureCode: "prelaunch_refused",
+			FailureSource: "activation_launcher", TimeoutStatus: ActivationTimeoutNotConfirmed,
+			TimeoutEvidence: "activation_launcher:prelaunch_refused",
+		})
+	}
+	return normalizeActivationDiagnostic(ActivationLaunchDiagnostic{
+		FailureClass: "launch_ambiguous", FailureCode: "ambiguous_launch_error",
+		FailureSource: "activation_launcher", TimeoutStatus: ActivationTimeoutUnavailable,
+		TimeoutEvidence: "producer_does_not_record_timeout_evidence",
+	})
+}
 
 func normalizeActivationOptions(o ActivationSchedulerOptions) ActivationSchedulerOptions {
 	if o.Owner == "" {
@@ -479,13 +539,16 @@ func markQueuedRequestsUnavailable(dm CoreDB, reqs []activationLedgerRequest, re
 	if len(reqs) == 0 {
 		return nil
 	}
-	_ = reason // reason is reported in the metadata result; state is the durable term
+	diag := schedulerActivationDiagnostic("prelaunch_unavailable", reason)
 	return dm.WithTx(func(node DBNode) error {
 		for _, r := range reqs {
 			res, err := node.ExecTracked(
-				`UPDATE activation_requests SET state = 'unavailable'
+				`UPDATE activation_requests
+				    SET state = 'unavailable', failure_class = ?, failure_code = ?,
+				        failure_source = ?, timeout_status = ?, timeout_evidence = ?
 				  WHERE id = ? AND project_id = ? AND epoch = ? AND state = 'queued'`,
-				5, r.ID, r.ProjectID, r.Epoch,
+				5, diag.FailureClass, diag.FailureCode, diag.FailureSource, diag.TimeoutStatus, diag.TimeoutEvidence,
+				r.ID, r.ProjectID, r.Epoch,
 			)
 			if err != nil {
 				return err
@@ -658,6 +721,7 @@ func processActivationGroup(ctx context.Context, dm CoreDB, opts ActivationSched
 		case "occupancy_busy":
 			stateReason = ActivationReasonOccupancyUnknown
 		}
+		claimed.Diagnostic = schedulerActivationDiagnostic("prelaunch_failure", stateReason)
 		if err := activationFinalizeGroup(dm, claimed, ActivationStateUnavailable, ActivationAttemptStateFailed, false, stateReason, now); err != nil {
 			return true, err
 		}
@@ -676,6 +740,7 @@ func processActivationGroup(ctx context.Context, dm CoreDB, opts ActivationSched
 	if err := activationMarkRunning(dm, claimed, now); err != nil {
 		// Pre-launch failure: release the occupancy we just acquired in
 		// the same terminal transaction where possible.
+		claimed.Diagnostic = schedulerActivationDiagnostic("prelaunch_failure", ActivationReasonFenced)
 		if ferr := activationFinalizeGroup(dm, claimed, ActivationStateFailed, ActivationAttemptStateFailed, true, ActivationReasonFenced, now); ferr != nil {
 			return true, ferr
 		}
@@ -687,6 +752,7 @@ func processActivationGroup(ctx context.Context, dm CoreDB, opts ActivationSched
 		return true, nil
 	}
 	if err := ctx.Err(); err != nil {
+		claimed.Diagnostic = schedulerActivationDiagnostic("launch_not_started", ActivationReasonCancelledBeforeLaunch)
 		if ferr := activationFinalizeGroup(dm, claimed, ActivationStateFailed, ActivationAttemptStateFailed, true, ActivationReasonCancelledBeforeLaunch, now); ferr != nil {
 			return true, ferr
 		}
@@ -723,7 +789,12 @@ func finishActivation(ctx context.Context, dm CoreDB, opts ActivationSchedulerOp
 	result, launchErr := safeLaunchActivation(ctx, opts.Launcher, launchReq)
 	report.Launched++
 	if launchErr != nil {
+		diag := normalizeActivationDiagnostic(result.Diagnostic)
 		if errors.Is(launchErr, ErrActivationLaunchNotStarted) {
+			if diag.FailureClass == "" {
+				diag = fallbackLaunchErrorDiagnostic(true)
+			}
+			claimed.Diagnostic = diag
 			// The launcher refused before spawning anything. This is a
 			// definitive pre-launch failure: fail the request/attempt and
 			// release the exact-owner occupancy, with no retry loop.
@@ -737,6 +808,10 @@ func finishActivation(ctx context.Context, dm CoreDB, opts ActivationSchedulerOp
 			})
 			return true, nil
 		}
+		if diag.FailureClass == "" {
+			diag = fallbackLaunchErrorDiagnostic(false)
+		}
+		claimed.Diagnostic = diag
 		// The launcher may have started a process/session before failing.
 		// Ambiguous attempt: hard barrier, no auto retry/reuse, occupancy
 		// remains occupied to block blind relaunch until operator action.
@@ -752,6 +827,7 @@ func finishActivation(ctx context.Context, dm CoreDB, opts ActivationSchedulerOp
 	}
 	claimed.EffectiveModel = result.EffectiveModel
 	claimed.EffectiveVariant = result.EffectiveVariant
+	claimed.Diagnostic = normalizeActivationDiagnostic(result.Diagnostic)
 	switch result.State {
 	case ActivationLaunchSucceeded:
 		if err := activationFinalizeGroup(dm, claimed, ActivationStateSucceeded, ActivationAttemptStateSucceeded, true, "activation succeeded", now); err != nil {
@@ -763,6 +839,13 @@ func finishActivation(ctx context.Context, dm CoreDB, opts ActivationSchedulerOp
 			NativeSessionID: claimed.NativeSessionID, State: ActivationStateSucceeded, Reason: "launched",
 		})
 	case ActivationLaunchFailed:
+		if claimed.Diagnostic.FailureClass == "" {
+			claimed.Diagnostic = normalizeActivationDiagnostic(ActivationLaunchDiagnostic{
+				FailureClass: "runtime_reported_failure", FailureCode: "failed",
+				FailureSource: "opencode_session_state", TimeoutStatus: ActivationTimeoutNotConfirmed,
+				TimeoutEvidence: "opencode_session_state:failed",
+			})
+		}
 		if err := activationFinalizeGroup(dm, claimed, ActivationStateFailed, ActivationAttemptStateFailed, true, ActivationReasonLaunchFailed, now); err != nil {
 			return true, err
 		}
@@ -781,6 +864,9 @@ func finishActivation(ctx context.Context, dm CoreDB, opts ActivationSchedulerOp
 			NativeSessionID: claimed.NativeSessionID, State: ActivationStateRunning, Reason: "launched",
 		})
 	default:
+		if claimed.Diagnostic.FailureClass == "" {
+			claimed.Diagnostic = fallbackLaunchErrorDiagnostic(false)
+		}
 		if err := activationFinalizeGroup(dm, claimed, ActivationStateStale, ActivationAttemptStateStale, false, ActivationReasonLaunchAmbiguous, now); err != nil {
 			return true, err
 		}
@@ -1107,13 +1193,17 @@ func activationMarkRunning(dm CoreDB, g *activationClaimedGroup, now time.Time) 
 }
 
 func activationFinalizeGroup(dm CoreDB, g *activationClaimedGroup, reqState, attState string, release bool, reason string, now time.Time) error {
+	diag := normalizeActivationDiagnostic(g.Diagnostic)
 	return dm.WithTx(func(node DBNode) error {
 		for _, r := range g.Requests {
 			res, err := node.ExecTracked(
-				`UPDATE activation_requests SET state = ?
+				`UPDATE activation_requests
+				    SET state = ?, failure_class = ?, failure_code = ?, failure_source = ?,
+				        timeout_status = ?, timeout_evidence = ?
 				  WHERE id = ? AND project_id = ? AND epoch = ?
 				    AND state IN ('queued','claimed','running')`,
-				5, reqState, r.ID, r.ProjectID, r.Epoch,
+				5, reqState, diag.FailureClass, diag.FailureCode, diag.FailureSource,
+				diag.TimeoutStatus, diag.TimeoutEvidence, r.ID, r.ProjectID, r.Epoch,
 			)
 			if err != nil {
 				return err
@@ -1137,10 +1227,13 @@ func activationFinalizeGroup(dm CoreDB, g *activationClaimedGroup, reqState, att
 		}
 		for _, a := range g.Attempts {
 			res, err := node.ExecTracked(
-				`UPDATE activation_attempts SET state = ?
+				`UPDATE activation_attempts
+				    SET state = ?, failure_class = ?, failure_code = ?, failure_source = ?,
+				        timeout_status = ?, timeout_evidence = ?
 				  WHERE id = ? AND request_id = ? AND claim_epoch = ?
 				    AND state IN ('claimed','running')`,
-				5, attState, a.ID, a.RequestID, a.ClaimEpoch,
+				5, attState, diag.FailureClass, diag.FailureCode, diag.FailureSource,
+				diag.TimeoutStatus, diag.TimeoutEvidence, a.ID, a.RequestID, a.ClaimEpoch,
 			)
 			if err != nil {
 				return err
@@ -1224,21 +1317,27 @@ func activationFinalizeGroup(dm CoreDB, g *activationClaimedGroup, reqState, att
 			}
 		}
 		for _, r := range g.Requests {
-			var state string
-			if err := node.QueryRowTracked(`SELECT state FROM activation_requests WHERE id = ?`, r.ID).Scan(&state); err != nil {
+			var state, fclass, fcode, fsrc, tstatus, tevidence string
+			if err := node.QueryRowTracked(`SELECT state, failure_class, failure_code, failure_source, timeout_status, timeout_evidence FROM activation_requests WHERE id = ?`, r.ID).Scan(&state, &fclass, &fcode, &fsrc, &tstatus, &tevidence); err != nil {
 				return err
 			}
 			if state != reqState {
 				return fmt.Errorf("activation scheduler: request finalize read-back %s=%s", r.ID, state)
 			}
+			if fclass != diag.FailureClass || fcode != diag.FailureCode || fsrc != diag.FailureSource || tstatus != diag.TimeoutStatus || tevidence != diag.TimeoutEvidence {
+				return fmt.Errorf("activation scheduler: request diagnostic read-back mismatch for %s", r.ID)
+			}
 		}
 		for _, a := range g.Attempts {
-			var state string
-			if err := node.QueryRowTracked(`SELECT state FROM activation_attempts WHERE id = ?`, a.ID).Scan(&state); err != nil {
+			var state, fclass, fcode, fsrc, tstatus, tevidence string
+			if err := node.QueryRowTracked(`SELECT state, failure_class, failure_code, failure_source, timeout_status, timeout_evidence FROM activation_attempts WHERE id = ?`, a.ID).Scan(&state, &fclass, &fcode, &fsrc, &tstatus, &tevidence); err != nil {
 				return err
 			}
 			if state != attState {
 				return fmt.Errorf("activation scheduler: attempt finalize read-back %s=%s", a.ID, state)
+			}
+			if fclass != diag.FailureClass || fcode != diag.FailureCode || fsrc != diag.FailureSource || tstatus != diag.TimeoutStatus || tevidence != diag.TimeoutEvidence {
+				return fmt.Errorf("activation scheduler: attempt diagnostic read-back mismatch for %s", a.ID)
 			}
 			if g.EffectiveModel != "" || g.EffectiveVariant != "" {
 				var em, ev string
@@ -1447,10 +1546,12 @@ func reconcileActivationGroupRows(dm CoreDB, opts ActivationSchedulerOptions, ro
 	}
 	if len(live) > 1 {
 		// Ambiguous occupancy ownership: fail closed as a hard barrier.
-		if err := activationFinalizeGroup(dm, &activationClaimedGroup{
+		diagGroup := &activationClaimedGroup{
 			ProjectID: project, Target: target, Owner: owner, NativeSessionID: session,
 			Requests: allRequested, Attempts: allAttempts,
-		}, ActivationStateStale, ActivationAttemptStateStale, false, ActivationReasonFenced, opts.Now()); err != nil {
+			Diagnostic: schedulerActivationDiagnostic("fenced", ActivationReasonFenced),
+		}
+		if err := activationFinalizeGroup(dm, diagGroup, ActivationStateStale, ActivationAttemptStateStale, false, ActivationReasonFenced, opts.Now()); err != nil {
 			return err
 		}
 		base.State = ActivationStateStale
@@ -1479,6 +1580,7 @@ func reconcileActivationGroupRows(dm CoreDB, opts ActivationSchedulerOptions, ro
 		// the launcher). This is an unambiguous pre-launch recovery: fail
 		// the request/attempt and release any occupancy acquired before the
 		// crash. No retry/relaunch is attempted.
+		group.Diagnostic = schedulerActivationDiagnostic("prelaunch_recovery", ActivationReasonPreLaunchRecovery)
 		if err := activationFinalizeGroup(dm, group, ActivationStateFailed, ActivationAttemptStateFailed, occ != nil, ActivationReasonPreLaunchRecovery, opts.Now()); err != nil {
 			return err
 		}
@@ -1523,6 +1625,7 @@ func reconcileActivationGroupRows(dm CoreDB, opts ActivationSchedulerOptions, ro
 		// A running launch whose exact session is absent is an AMBIGUOUS
 		// attempt. It is a hard barrier: mark request/attempt stale and
 		// leave occupancy occupied so the target cannot be blind-relaunched.
+		group.Diagnostic = schedulerActivationDiagnostic("launch_ambiguous", ActivationReasonAmbiguousAttempt)
 		if err := activationFinalizeGroup(dm, group, ActivationStateStale, ActivationAttemptStateStale, false, ActivationReasonAmbiguousAttempt, opts.Now()); err != nil {
 			return err
 		}
@@ -1535,6 +1638,7 @@ func reconcileActivationGroupRows(dm CoreDB, opts ActivationSchedulerOptions, ro
 		// The exact session reached a closed terminal transition. Activation
 		// outcome succeeded; release the exact-owner occupancy in the same
 		// fenced transaction.
+		group.Diagnostic = ActivationLaunchDiagnostic{}
 		if err := activationFinalizeGroup(dm, group, ActivationStateSucceeded, ActivationAttemptStateSucceeded, occ != nil, ActivationReasonSessionEnded, opts.Now()); err != nil {
 			return err
 		}

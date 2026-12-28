@@ -1836,7 +1836,7 @@ func (dm *DatabaseManager) auditSummaryRichChecked() (string, error) {
 			COALESCE(SUM(CASE WHEN level = 'error' THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN level = 'warn'  THEN 1 ELSE 0 END), 0)
 		FROM system_audit_log
-		WHERE created_at >= CAST(strftime('%s','now', '-7 days') AS INTEGER)`)
+		WHERE COALESCE(CAST(strftime('%s', created_at) AS INTEGER), CAST(created_at AS INTEGER)) >= CAST(strftime('%s','now', '-7 days') AS INTEGER)`)
 	if err := row.Scan(&errCount, &warnCount); err != nil {
 		// Non-fatal: the caller records the failure in read_failures
 		// instead of silently claiming there is nothing to report.

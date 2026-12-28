@@ -355,7 +355,7 @@ class HookTests(unittest.TestCase):
 
     def run_hook(self, *, orient=ok_orientation(), wake=GOOD_WAKE, orient_raw=None,
                  wake_raw=None, orient_exit=0, wake_exit=0, extra_env=None,
-                 omit_env=()):
+                 omit_env=(), stdin_data=None):
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "HOME": str(self.home),
@@ -371,9 +371,10 @@ class HookTests(unittest.TestCase):
             env.update(extra_env)
         for key in omit_env:
             env.pop(key, None)
+        stdin_kwargs = {"stdin": subprocess.DEVNULL} if stdin_data is None else {"input": stdin_data}
         proc = subprocess.run(
             ["bash", str(HOOK)], capture_output=True, text=True, env=env,
-            cwd=str(self.cwd), timeout=30,
+            cwd=str(self.cwd), timeout=30, **stdin_kwargs,
         )
         self.assertEqual(proc.returncode, 0, f"hook must exit 0: stderr={proc.stderr}")
         payload = json.loads(proc.stdout)
@@ -424,6 +425,52 @@ class HookTests(unittest.TestCase):
         self.assertIs(ack_payload["params"].get("mark_read"), True)
         self.assertNotEqual(orient["cwd"], str(self.cwd),
                             "cwd must not be used as workspace or identity")
+
+    def test_stdin_session_id_is_propagated_as_framework_session_id(self):
+        hook_input = json.dumps({
+            "session_id": "native-claude-session-7",
+            "hook_event_name": "SessionStart",
+            "source": "startup",
+        })
+        ctx, entries = self.run_hook(
+            stdin_data=hook_input,
+            extra_env={
+                "MPM_AGENT_ID": "bravo",
+                "CLAUDE_PROJECT_DIR": str(self.project),
+                "CLAUDE_SESSION_ID": "stale-env-session",
+            },
+        )
+        self.assertEqual(ctx, GOOD_WAKE_TEXT)
+        self.assertEqual(len(entries), 3, f"unexpected calls: {entries}")
+        for entry in entries:
+            self.assertEqual(
+                entry["env"]["MPM_PROVENANCE_FRAMEWORK_SESSION_ID"],
+                "native-claude-session-7",
+                "every hook-invoked mpm call must carry the payload session id",
+            )
+
+    def test_malformed_stdin_session_id_falls_back_to_env(self):
+        for stdin_data in ("not-json", json.dumps({"session_id": "bad value\n"}),
+                           json.dumps({"session_id": "x" * 129}),
+                           json.dumps({"session_id": 123})):
+            with self.subTest(stdin_data=stdin_data):
+                if self.log.exists():
+                    self.log.unlink()
+                ctx, entries = self.run_hook(
+                    stdin_data=stdin_data,
+                    extra_env={
+                        "MPM_AGENT_ID": "bravo",
+                        "CLAUDE_PROJECT_DIR": str(self.project),
+                        "CLAUDE_SESSION_ID": "env-fallback-session",
+                    },
+                )
+                self.assertEqual(ctx, GOOD_WAKE_TEXT)
+                self.assertEqual(len(entries), 3, f"unexpected calls: {entries}")
+                for entry in entries:
+                    self.assertEqual(
+                        entry["env"]["MPM_PROVENANCE_FRAMEWORK_SESSION_ID"],
+                        "env-fallback-session",
+                    )
 
     def test_missing_identity_is_never_inferred_and_is_reported_fail_closed(self):
         refused_wake = dict(GOOD_WAKE, content=GOOD_WAKE_TEXT.replace(
