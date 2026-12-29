@@ -8227,21 +8227,6 @@ func handleCriticFindings(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, p
 
 // ── Pointer / Blob tools (Phase 1) ────────────────────────────────────────
 
-// handleMpmResolve resolves a mpm:// URI to its content via the global resolver.
-// Phase 2 supports mpm://blob/<id>, mpm://memory/<id>, mpm://lesson/<id>,
-// and mpm://theory/<id>. max_bytes applies a soft ceiling on the amount of
-// content returned; 0 means unlimited (subject to the resolver's own limits).
-func handleMpmResolve(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, payload map[string]interface{}) (interface{}, error) {
-	out, err := handleMpmResolveCore(dm, ac, payload)
-	if err != nil {
-		return nil, err
-	}
-	if resp, ok := out.(map[string]interface{}); ok {
-		return boundResolveResponse(resp), nil
-	}
-	return out, nil
-}
-
 // boundResolveResponse keeps a resolved payload below the MCP spill
 // threshold. Without this, resolving a spilled blob produced a resolve
 // result larger than the threshold, which the transport spilled into yet
@@ -8307,7 +8292,11 @@ func boundResolveResponse(resp map[string]interface{}) map[string]interface{} {
 	return resp
 }
 
-func handleMpmResolveCore(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, payload map[string]interface{}) (interface{}, error) {
+// handleMpmResolve resolves a mpm:// URI to its content via the global resolver.
+// Phase 2 supports mpm://blob/<id>, mpm://memory/<id>, mpm://lesson/<id>,
+// and mpm://theory/<id>. max_bytes applies a soft ceiling on the amount of
+// content returned; 0 means unlimited (subject to the resolver's own limits).
+func handleMpmResolve(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, payload map[string]interface{}) (interface{}, error) {
 	uri, _ := payload["uri"].(string)
 	if uri == "" {
 		return nil, fmt.Errorf("uri is required")
@@ -8397,7 +8386,7 @@ func handleMpmResolveCore(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, p
 			isChallenged, banner := deriveChallengeFields(metaForChallenge)
 			resp["is_challenged"] = isChallenged
 			resp["banner"] = banner
-			return resp, nil
+			return boundResolveResponse(resp), nil
 		case "lesson":
 			lesson, err := dm.GetLesson(ptr.ID)
 			if err != nil {
@@ -8417,7 +8406,7 @@ func handleMpmResolveCore(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, p
 			if lessonBounded {
 				lessonContent = lessonContent[:lessonMaxB]
 			}
-			return map[string]interface{}{
+			return boundResolveResponse(map[string]interface{}{
 				"content":      lessonContent,
 				"content_type": "text/plain",
 				"pointer":      "mpm://lesson/" + ptr.ID,
@@ -8426,7 +8415,7 @@ func handleMpmResolveCore(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, p
 					"id":   lesson.ID,
 					"type": string(lesson.Type),
 				},
-			}, nil
+			}), nil
 		case "theory":
 			mem, err := dm.GetMemory(ptr.ID)
 			if err != nil {
@@ -8449,7 +8438,7 @@ func handleMpmResolveCore(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, p
 			if theoryBounded {
 				content = content[:theoryMaxB]
 			}
-			return map[string]interface{}{
+			return boundResolveResponse(map[string]interface{}{
 				"content":      content,
 				"content_type": "text/plain",
 				"pointer":      "mpm://theory/" + ptr.ID,
@@ -8458,7 +8447,7 @@ func handleMpmResolveCore(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, p
 				// so the bounded top-level content is the only place the
 				// full payload can appear in the response.
 				"metadata": resolveMetadataFor(mem),
-			}, nil
+			}), nil
 		case "work":
 			work, err := dm.GetWork(ptr.ID)
 			if err != nil {
@@ -8489,12 +8478,12 @@ func handleMpmResolveCore(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, p
 				}
 			}
 			_ = dm.RecordRetrieval(ptr.ID, "work")
-			return map[string]interface{}{
+			return boundResolveResponse(map[string]interface{}{
 				"content":      content,
 				"content_type": "text/plain",
 				"pointer":      "mpm://work/" + ptr.ID,
 				"bounded":      bounded,
-			}, nil
+			}), nil
 		case "blob":
 			return nil, fmt.Errorf("blob store not initialized; SetBlobStore was not called at boot")
 		default:
@@ -8546,7 +8535,7 @@ func handleMpmResolveCore(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, p
 	isChallenged, banner := deriveChallengeFields(metaForChallenge)
 	resp["is_challenged"] = isChallenged
 	resp["banner"] = banner
-	return resp, nil
+	return boundResolveResponse(resp), nil
 }
 
 // parsePointerURI parses a mpm:// URI into a Pointer.
