@@ -119,7 +119,7 @@ func (a *artifactResolverAdapter) resolveBlob(ctx context.Context, p tools.Point
 		return tools.Resolution{}, err
 	}
 	bounded := false
-	if opts.MaxBytes > 0 && int64(len(content)) > opts.MaxBytes {
+	if !opts.Full && opts.MaxBytes > 0 && int64(len(content)) > opts.MaxBytes {
 		content = content[:opts.MaxBytes]
 		bounded = true
 	}
@@ -144,13 +144,16 @@ func (a *artifactResolverAdapter) resolveWork(ctx context.Context, p tools.Point
 		content = work.Title + "\n\n" + work.Content
 	}
 
-	maxBytes := int(opts.MaxBytes)
-	if maxBytes <= 0 {
-		maxBytes = 512
-	}
-	bounded := len(content) > maxBytes
-	if bounded {
-		content = core.SummarizeWork(content, maxBytes)
+	bounded := false
+	if !opts.Full {
+		maxBytes := int(opts.MaxBytes)
+		if maxBytes <= 0 {
+			maxBytes = 512
+		}
+		bounded = len(content) > maxBytes
+		if bounded {
+			content = core.SummarizeWork(content, maxBytes)
+		}
 	}
 
 	_ = a.dm.RecordRetrieval(p.ID, "work")
@@ -172,13 +175,18 @@ func (a *artifactResolverAdapter) resolveMemory(ctx context.Context, p tools.Poi
 	content, _ := mem["content"].(string)
 
 	// Bounded materialization: truncate to max_bytes, default 512 bytes.
-	maxBytes := int(opts.MaxBytes)
-	if maxBytes <= 0 {
-		maxBytes = 512
-	}
-	bounded := len(content) > maxBytes
-	if bounded {
-		content = core.SummarizeBounded(content, maxBytes)
+	// Full requests the complete raw content for bounded page delivery by
+	// the resolve handler.
+	bounded := false
+	if !opts.Full {
+		maxBytes := int(opts.MaxBytes)
+		if maxBytes <= 0 {
+			maxBytes = 512
+		}
+		bounded = len(content) > maxBytes
+		if bounded {
+			content = core.SummarizeBounded(content, maxBytes)
+		}
 	}
 
 	// Fire-and-forget retrieval telemetry.
@@ -226,17 +234,19 @@ func (a *artifactResolverAdapter) resolveLesson(ctx context.Context, p tools.Poi
 
 	// Bounded by default to match mpm://memory/<id> / mpm://work/<id>
 	// behaviour. The audit's data showed lesson spills up to 145 KB —
-	// not always compact. Caller can opt in to full content via
-	// ResolveOptions{MaxBytes: 0} returns it raw; explicit higher
-	// max_bytes overrides.
-	maxBytes := int(opts.MaxBytes)
-	if maxBytes <= 0 {
-		maxBytes = 512
-	}
+	// not always compact. Full requests the complete raw content for
+	// bounded page delivery by the resolve handler.
 	content := lesson.Content
-	bounded := len(content) > maxBytes
-	if bounded {
-		content = core.SummarizeBounded(content, maxBytes)
+	bounded := false
+	if !opts.Full {
+		maxBytes := int(opts.MaxBytes)
+		if maxBytes <= 0 {
+			maxBytes = 512
+		}
+		bounded = len(content) > maxBytes
+		if bounded {
+			content = core.SummarizeBounded(content, maxBytes)
+		}
 	}
 
 	_ = a.dm.RecordRetrieval(p.ID, "lesson")
@@ -272,14 +282,18 @@ func (a *artifactResolverAdapter) resolveTheory(ctx context.Context, p tools.Poi
 	// showed mpm_resolve spilling at the 4.8K-token median), so the
 	// default opt-in path has to be bounded to avoid pushing a 145KB
 	// payload through one mpm_resolve call when the caller only wanted
-	// a pointer-preview to decide whether to resolve.
-	maxBytes := int(opts.MaxBytes)
-	if maxBytes <= 0 {
-		maxBytes = 512
-	}
-	bounded := len(content) > maxBytes
-	if bounded {
-		content = core.SummarizeBounded(content, maxBytes)
+	// a pointer-preview to decide whether to resolve. Full requests the
+	// complete raw content for bounded page delivery by the handler.
+	bounded := false
+	if !opts.Full {
+		maxBytes := int(opts.MaxBytes)
+		if maxBytes <= 0 {
+			maxBytes = 512
+		}
+		bounded = len(content) > maxBytes
+		if bounded {
+			content = core.SummarizeBounded(content, maxBytes)
+		}
 	}
 
 	_ = a.dm.RecordRetrieval(p.ID, "theory")
@@ -742,7 +756,7 @@ func mcpAdapter(dm *core.DatabaseManager, ac core.ActiveContext, handler tools.H
 			// the fail-closed backstop against recursive indirection (#338).
 			if req.Params.Name == "mpm_resolve" {
 				return mcp.NewToolResultError(fmt.Sprintf(
-					"mpm_resolve result exceeds the inline output threshold (%d > %d bytes); retry with a smaller max_bytes",
+					"mpm_resolve result exceeds the inline output threshold (%d > %d bytes); retry using offset/next_offset bounded pages (or set full=false with a smaller max_bytes)",
 					len(jsonBytes), threshold)), nil
 			}
 			// Spill: store result in blob store and return an envelope.

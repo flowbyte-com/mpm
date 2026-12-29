@@ -951,9 +951,10 @@ Each component responds independently and in parallel. One component's failure d
 	{
 		Name: "mpm_resolve",
 		Description: `Resolve a mpm:// URI to its content. Phase 2 supports mpm://blob/<id>, mpm://work/<id>, mpm://memory/<id>, mpm://lesson/<id>, and mpm://theory/<id>.
-Use when: you have a pointer from a previous result and need to dereference it to get the actual content. This is the dereferencing step — you get back the bounded projection by default; pass full=true to retrieve the complete unabridged payload.
-max_bytes applies a soft materialization ceiling for large results. full=true bypasses that ceiling.`,
-		Schema:  json.RawMessage(`{"type":"object","properties":{"uri":{"type":"string","description":"mpm://blob/|work/|memory/|lesson/|theory/<id>"},"max_bytes":{"type":"integer","description":"Phase 2: caller-requested materialization ceiling in bytes"},"full":{"type":"boolean","description":"Bypass the bounded inline projection; return the complete payload. Default false (bounded)."}},"required":["uri"]}`),
+Use when: you have a pointer from a previous result and need to dereference it to get the actual content. Responses are always bounded below the MCP inline spill threshold and are never recursively spilled.
+By default you get a bounded projection; max_bytes is the per-request content byte ceiling (default 512 for non-blob artifacts; blobs use the inline budget). full=true requests the complete unabridged payload and ignores max_bytes.
+Both modes recover oversized content in bounded pages: follow next_offset with offset=next_offset (keeping the same full/max_bytes settings) while has_more is true.`,
+		Schema:  json.RawMessage(`{"type":"object","properties":{"uri":{"type":"string","description":"mpm://blob/|work/|memory/|lesson/|theory/<id>"},"offset":{"type":"integer","minimum":0,"description":"Byte offset into the resolved content; use next_offset from a previous bounded response to continue."},"max_bytes":{"type":"integer","description":"Per-response content ceiling in bytes when full=false (default 512 for non-blob artifacts). Ignored when full=true; responses remain bounded and paged."},"full":{"type":"boolean","description":"Request the complete unabridged payload across bounded pages (ignores max_bytes). Default false (bounded projection); follow next_offset while has_more."}},"required":["uri"]}`),
 		Handler: handleMpmResolve,
 	},
 	// ── Memory primitives ──

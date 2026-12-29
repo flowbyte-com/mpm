@@ -60,6 +60,58 @@ func TestCorrespondenceAckOutcomeAndMessageID(t *testing.T) {
 	}
 }
 
+func TestToolDefsAnnotationsReflectMutationSemantics(t *testing.T) {
+	type want struct {
+		idempotent  bool
+		destructive bool
+	}
+	mutating := map[string]want{
+		"omega_pigeonhole_read":         {idempotent: true, destructive: false},
+		"omega_pigeonhole_ack":          {idempotent: true, destructive: false},
+		"omega_pigeonhole_send":         {idempotent: false, destructive: false},
+		"omega_pigeonhole_reply":        {idempotent: false, destructive: false},
+		"omega_activation_request":      {idempotent: true, destructive: false},
+		"omega_working_context_replace": {idempotent: true, destructive: false},
+		"omega_compaction_dispose":      {idempotent: true, destructive: false},
+		"omega_bash_run":                {idempotent: false, destructive: true},
+	}
+	defs := ToolDefs()
+	seen := make(map[string]bool, len(defs))
+	for _, def := range defs {
+		seen[def.Name] = true
+		ann := def.Annotations
+		if ann.ReadOnlyHint == nil || ann.DestructiveHint == nil || ann.IdempotentHint == nil {
+			t.Fatalf("%s missing annotation hints", def.Name)
+		}
+		if w, ok := mutating[def.Name]; ok {
+			if *ann.ReadOnlyHint {
+				t.Errorf("%s is mutating but marked read-only", def.Name)
+			}
+			if ann.Title == "Institutional knowledge retrieval (logical read scope)" {
+				t.Errorf("%s carries the read-only scope title", def.Name)
+			}
+			if *ann.IdempotentHint != w.idempotent {
+				t.Errorf("%s idempotent = %v, want %v", def.Name, *ann.IdempotentHint, w.idempotent)
+			}
+			if *ann.DestructiveHint != w.destructive {
+				t.Errorf("%s destructive = %v, want %v", def.Name, *ann.DestructiveHint, w.destructive)
+			}
+			continue
+		}
+		if !*ann.ReadOnlyHint {
+			t.Errorf("%s unexpectedly marked non-read-only", def.Name)
+		}
+		if *ann.DestructiveHint {
+			t.Errorf("%s read-only operation marked destructive", def.Name)
+		}
+	}
+	for name := range mutating {
+		if !seen[name] {
+			t.Errorf("expected mutating operation %s not advertised", name)
+		}
+	}
+}
+
 func TestPigeonholeAckOptInGatewayCallAndAudit(t *testing.T) {
 	var calls []struct {
 		tool string

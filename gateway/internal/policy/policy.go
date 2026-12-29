@@ -1266,7 +1266,8 @@ func ValidateAndTranslate(op string, args map[string]interface{}, cfg *config.Co
 		if !operationExplicitlyAllowed(cfg, "omega_pigeonhole_ack") {
 			return BackendCall{}, fmt.Errorf("omega_pigeonhole_ack requires explicit operator opt-in in permitted_operations")
 		}
-		if cfg.Identity.AgentID != "omega" || cfg.Identity.Address != "omega" || !activationProjectPattern.MatchString(cfg.Identity.ProjectID) {
+		projectID, err := fixedActivationProject(cfg)
+		if err != nil {
 			return BackendCall{}, fmt.Errorf("omega_pigeonhole_ack requires the fixed trusted Omega/project identity")
 		}
 		a := takeOnly(args, "message_id", "sender", "project_id", "address", "recipient")
@@ -1283,7 +1284,7 @@ func ValidateAndTranslate(op string, args map[string]interface{}, cfg *config.Co
 			return BackendCall{}, err
 		}
 		return BackendCall{Tool: o.BackendTool, Action: o.BackendAction, Params: map[string]interface{}{
-			"message_id": id, "project_id": cfg.Identity.ProjectID, "address": cfg.Identity.Address,
+			"message_id": id, "project_id": projectID, "address": cfg.Identity.Address,
 		}}, nil
 	case "omega_pigeonhole_send":
 		a := takeOnly(args, "recipient", "subject", "body", "reference", "idempotency_key", "sender", "project_id", "address")

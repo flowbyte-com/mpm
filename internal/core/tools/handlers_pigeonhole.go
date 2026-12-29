@@ -137,10 +137,10 @@ func handleMpmPigeonhole(dm mpminternal.CoreDB, _ mpminternal.ActiveContext, pay
 
 	case "ack":
 		projectID := ""
-		if raw, present := params["project_id"]; present && raw != nil {
+		if raw, present := params["project_id"]; present {
 			v, ok := raw.(string)
-			if !ok || v == "" {
-				return nil, fmt.Errorf("project_id must be a cpj- id")
+			if !ok || !pigeonhole.ValidProjectID(v) {
+				return pigeonholeRefusal(pigeonholeInvalidf("project_id must be a cpj- id"))
 			}
 			projectID = v
 		}

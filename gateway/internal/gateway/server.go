@@ -58,11 +58,29 @@ func ToolDefs() []mcp.Tool {
 	for _, op := range policy.Ops {
 		ro, no, yes := true, false, true
 		switch op.Name {
-		case "omega_working_context_replace", "omega_compaction_dispose":
+		case "omega_pigeonhole_read", "omega_pigeonhole_ack",
+			"omega_activation_request", "omega_working_context_replace",
+			"omega_compaction_dispose":
+			// Side-effecting but retry-safe: first-read attribution,
+			// idempotent acknowledgement/request/replacement/disposition.
 			ro = false
+		case "omega_pigeonhole_send", "omega_pigeonhole_reply":
+			// Each call mints a new durable message.
+			ro, yes = false, false
+		case "omega_bash_run":
+			// Arbitrary bounded commands may modify or delete files and are
+			// not idempotent.
+			ro, no, yes = false, true, false
+		}
+		title := "Institutional knowledge retrieval (logical read scope)"
+		if !ro {
+			title = "MPM gateway operation (fixed Omega identity)"
+		}
+		if op.Name == "omega_bash_run" {
+			title = "Restricted operator-approved command execution"
 		}
 		ann := mcp.ToolAnnotation{
-			Title:        "Institutional knowledge retrieval (logical read scope)",
+			Title:        title,
 			ReadOnlyHint: &ro, DestructiveHint: &no,
 			IdempotentHint: &yes, OpenWorldHint: &no,
 		}

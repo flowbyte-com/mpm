@@ -221,4 +221,16 @@ func TestPigeonholeAckRequiresExplicitOptInAndFixedScope(t *testing.T) {
 	if _, err := ValidateAndTranslate("omega_pigeonhole_ack", args, bad); err == nil {
 		t.Fatal("ack accepted for non-Omega fixed identity")
 	}
+	badProject := correspondenceConfig()
+	badProject.Operations = []string{"omega_pigeonhole_ack"}
+	badProject.Identity.ProjectID = "cpj-0123456789abcdef"
+	if _, err := ValidateAndTranslate("omega_pigeonhole_ack", args, badProject); err == nil {
+		t.Fatal("ack accepted for non-fixed project identity")
+	}
+	badAgent := correspondenceConfig()
+	badAgent.Operations = []string{"omega_pigeonhole_ack"}
+	badAgent.Identity.AgentID = "delta"
+	if _, err := ValidateAndTranslate("omega_pigeonhole_ack", args, badAgent); err == nil {
+		t.Fatal("ack accepted for non-Omega agent identity")
+	}
 }

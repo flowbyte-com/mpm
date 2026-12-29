@@ -136,7 +136,7 @@ func TestMPMResolveNeverSpillsRecursively(t *testing.T) {
 	if strings.Contains(text, "mpm://blob/") || strings.Contains(text, `"status":"spilled"`) {
 		t.Fatalf("resolve result still carries a recursive spill pointer: %s", text)
 	}
-	if !strings.Contains(text, "max_bytes") {
-		t.Fatalf("refusal lacks actionable max_bytes guidance: %s", text)
+	if !strings.Contains(text, "max_bytes") || !strings.Contains(text, "next_offset") {
+		t.Fatalf("refusal lacks actionable max_bytes/next_offset guidance: %s", text)
 	}
 }

@@ -479,3 +479,15 @@ func TestPigeonholeWakeHintBounded(t *testing.T) {
 		t.Fatalf("one-param hint was accepted: rc=%d %s %s", code, out, errOut)
 	}
 }
+
+func TestPigeonholeHelpDocumentsAckProjectScope(t *testing.T) {
+	ws := t.TempDir()
+	out, errOut, code := pigeonRun(t, ws, "pigeonhole", "help")
+	if code != 0 {
+		t.Fatalf("pigeonhole help rc=%d err=%s", code, errOut)
+	}
+	if !strings.Contains(out, "ack      explicitly confirm receipt") ||
+		!strings.Contains(out, "--id <msg-id> --address <addr> [--project <cpj-id>] [--json]") {
+		t.Fatalf("ack help does not advertise optional --project scope:\n%s", out)
+	}
+}

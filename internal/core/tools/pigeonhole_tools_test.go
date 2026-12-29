@@ -727,3 +727,32 @@ func TestPigeonholeToolAckScopedToProjectAndRecipient(t *testing.T) {
 		t.Fatalf("repeat scoped ack = %+v (first %+v)", repeat, first)
 	}
 }
+
+// TestPigeonholeToolAckRejectsMalformedScopeTyped pins the exact project-scope
+// boundary for MCP acknowledgement: any present project_id must be a valid cpj
+// id; explicit null, empty and malformed values are typed refusals and never
+// acknowledge the message unscoped.
+func TestPigeonholeToolAckRejectsMalformedScopeTyped(t *testing.T) {
+	dm := newTestDMForTools(t)
+	const project = "cpj-2323232323232323"
+	pigeonToolsProject(t, dm, project)
+	sent := pigeonToolCall(t, dm, "send", map[string]interface{}{
+		"project_id": project, "sender": "alpha", "recipient": "omega",
+		"subject": "scope", "body": "body", "idempotency_key": "ack-scope-bad",
+	})
+	id := sent["message_id"].(string)
+	for _, raw := range []interface{}{nil, "", "not-a-project", float64(42)} {
+		res := pigeonToolCall(t, dm, "ack", map[string]interface{}{
+			"project_id": raw, "message_id": id, "address": "omega",
+		})
+		if res["success"] != false || res["reason"] != "pigeonhole_invalid" {
+			t.Fatalf("ack with project_id=%#v = %+v, want typed pigeonhole_invalid", raw, res)
+		}
+	}
+	valid := pigeonToolCall(t, dm, "ack", map[string]interface{}{
+		"project_id": project, "message_id": id, "address": "omega",
+	})
+	if valid["success"] != true || valid["already_acknowledged"] != false {
+		t.Fatalf("malformed refusals changed acknowledgement state: %+v", valid)
+	}
+}
