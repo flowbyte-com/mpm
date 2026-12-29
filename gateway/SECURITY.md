@@ -164,7 +164,11 @@ auto-retried.
   UID/GID, verifies `/proc/<pid>/status` real/effective/saved/fs UID/GID and no
   supplementary groups, releases it to exec the nested bubblewrap
   `--unshare-all --clearenv` sandbox as that same host identity, and verifies
-  host-observed probe-file ownership equals the dedicated identity.
+  host-observed probe-file ownership equals the mode-appropriate identity
+  (sandbox workspace file or home-mode operator-home file). Failed probes
+  remove their disposable files; diagnostics distinguish identity, workspace,
+  home and isolation failures, and status/doctor only report effective
+  sandbox/home when enabled and verified.
   Namespace-only UID mapping is not accepted; missing/unverifiable separation
   fails closed in run, status and doctor with no fallback to the host/gateway
   user. The launcher also validates the helper directory trust shape and binds

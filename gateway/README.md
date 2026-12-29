@@ -462,7 +462,11 @@ elevation remains kernel-blocked but indirect elevation via later root actions
 on user-writable files cannot be structurally guaranteed, so privileged
 commands require a root-owned staged executable under sudo. Status/doctor show
 enabled, mode, mode_valid, effective, mode timestamps, blockers and home
-target.
+target; effective reports sandbox/home only while enabled and the
+mode-appropriate probe and prerequisites are verified, otherwise disabled.
+Home mode verifies identity and a disposable home file (the approved workspace
+stays bound but may be inaccessible under dedicated sandbox ownership);
+sandbox mode verifies its workspace probe.
 
 Local operator-only control is separate from the local Bash switch:
 

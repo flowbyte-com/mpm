@@ -1580,3 +1580,242 @@ func cloneMap(in map[string]interface{}) map[string]interface{} {
 	_ = json.Unmarshal(raw, &out)
 	return out
 }
+
+// TestGatewayRemoteBashHomeModeDedicatedWorkspaceAcceptance reproduces the
+// live issue #390 setup with a disposable real privileged helper and nested
+// bubblewrap: the approved workspace is owned by the dedicated sandbox
+// identity (1:1, mode 0700), while home mode must run under the distinct
+// operator home identity (from passwd) and use only that home directory.
+func TestGatewayRemoteBashHomeModeDedicatedWorkspaceAcceptance(t *testing.T) {
+	uid, gid, home, ok := operatorHomeTargetAvailable()
+	remoteBashRequirement(t, ok, "operator home target fixture unavailable for current uid/gid")
+	f := setupRemoteBashFixture(t)
+	sock := filepath.Join(f.helperDir, "helper.sock")
+	historyPath := filepath.Join(f.historyDir, "history.json")
+	t.Cleanup(func() {
+		_ = rootCommand("chown", strconv.Itoa(os.Getuid())+":"+strconv.Itoa(os.Getgid()), f.approved).Run()
+		_ = rootCommand("chmod", "0777", f.approved).Run()
+	})
+
+	// Reproduce #390: the approved sandbox workspace belongs exclusively to
+	// the dedicated sandbox identity, so the operator home identity cannot
+	// write /workspace.
+	_ = mustRoot(t, "chown", "1:1", f.approved)
+	rootChmod(t, f.approved, "0700")
+
+	if out := gatewayRemoteBashCLI(t, f.workspace, f.helperBin, f.configPath, "on", "--json"); !strings.Contains(out, `"enabled": true`) {
+		t.Fatalf("enable failed: %s", out)
+	}
+	modeOut := gatewayRemoteBashCLI(t, f.workspace, f.helperBin, f.configPath, "mode", "home", "--json")
+	var modeDoc map[string]interface{}
+	if err := json.Unmarshal([]byte(modeOut), &modeDoc); err != nil {
+		t.Fatalf("decode mode home: %v\n%s", err, modeOut)
+	}
+	if modeDoc["mode"] != "home" || modeDoc["mode_valid"] != true || modeDoc["effective"] != "home" ||
+		modeDoc["prerequisites_valid"] != true || modeDoc["isolation_probe_verified"] != true {
+		t.Fatalf("home mode did not become usable with dedicated workspace: %s", modeOut)
+	}
+	statusOut := gatewayRemoteBashCLI(t, f.workspace, f.helperBin, f.configPath, "status", "--json")
+	var statusDoc map[string]interface{}
+	if err := json.Unmarshal([]byte(statusOut), &statusDoc); err != nil {
+		t.Fatalf("decode home status: %v\n%s", err, statusOut)
+	}
+	if statusDoc["mode"] != "home" || statusDoc["effective"] != "home" || statusDoc["prerequisites_valid"] != true ||
+		statusDoc["isolation_probe_verified"] != true {
+		t.Fatalf("home status not usable: %s", statusOut)
+	}
+	if ht, ok := statusDoc["home_target"].(map[string]interface{}); !ok || ht["path"] != home ||
+		int(ht["uid"].(float64)) != uid || int(ht["gid"].(float64)) != gid || ht["valid"] != true {
+		t.Fatalf("home target status = %+v", statusDoc["home_target"])
+	}
+	doctorStatus := func(raw []byte, check string) string {
+		t.Helper()
+		for _, line := range strings.Split(string(raw), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) >= 3 && fields[0] == "CHECK" && fields[1] == check {
+				return fields[2]
+			}
+		}
+		return ""
+	}
+	doctorOK := exec.Command(findReleaseBinary(t, "mpm-gateway"), "doctor", "--config", f.configPath)
+	doctorOK.Env = append(isolatedChildEnv(f.workspace), "MPM_WORKSPACE="+f.workspace, "HOME="+f.workspace)
+	doctorOKRaw, doctorOKErr := doctorOK.CombinedOutput()
+	if doctorStatus(doctorOKRaw, "remote_bash.prerequisites") != "PASS" ||
+		doctorStatus(doctorOKRaw, "remote_bash.mode") != "PASS" ||
+		!strings.Contains(string(doctorOKRaw), "effective=home") ||
+		strings.Contains(string(doctorOKRaw), "remote_bash.prerequisites FAIL") {
+		t.Fatalf("doctor did not report usable home mode: err=%v\n%s", doctorOKErr, doctorOKRaw)
+	}
+
+	// Home mode: distinct identity, disposable home file create/read/modify/
+	// remove, host-observed ownership, and no leftover probe artifacts.
+	suffix := strconv.FormatInt(time.Now().UnixNano(), 10)
+	homeFile := filepath.Join(home, ".mpm-remote-bash-home-regression-"+suffix)
+	t.Cleanup(func() { _ = os.Remove(homeFile) })
+	runHome := func(cmd string) remoteBashHelperResponse {
+		t.Helper()
+		if len(cmd) > 1024 {
+			t.Fatalf("home command is %d bytes, exceeds fixture cap", len(cmd))
+		}
+		r := callRemoteBashHelperSocket(t, sock, remoteBashHelperRequest{
+			Version: 2, Operation: "run", Workspace: "proj", Command: cmd,
+		})
+		if !r.OK || r.Outcome != "success" || r.Mode != "home" {
+			t.Fatalf("home command failed: %+v output=%s", r, r.Output)
+		}
+		return r
+	}
+	create := runHome(fmt.Sprintf(`id -u; id -g; umask 077; printf 'first\n' > %q; stat -c 'HOME_OWNER %%u %%g %%a' %q; cat %q`, homeFile, homeFile, homeFile))
+	if !strings.Contains(create.Output, strconv.Itoa(uid)+"\n"+strconv.Itoa(gid)+"\n") ||
+		!strings.Contains(create.Output, fmt.Sprintf("HOME_OWNER %d %d 600", uid, gid)) ||
+		!strings.Contains(create.Output, "first") {
+		t.Fatalf("home create/read output = %s", create.Output)
+	}
+	info, err := os.Lstat(homeFile)
+	if err != nil {
+		t.Fatalf("host home file missing after create: %v", err)
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || int(stat.Uid) != uid || int(stat.Gid) != gid || info.Mode().Perm() != 0600 {
+		t.Fatalf("home file host owner/mode = %+v %v, want %d:%d 0600", stat, info.Mode().Perm(), uid, gid)
+	}
+	if raw, err := os.ReadFile(homeFile); err != nil || string(raw) != "first\n" {
+		t.Fatalf("home file host content after create = %q %v", raw, err)
+	}
+	modify := runHome(fmt.Sprintf(`printf 'second\n' >> %q; cat %q`, homeFile, homeFile))
+	if !strings.Contains(modify.Output, "first") || !strings.Contains(modify.Output, "second") {
+		t.Fatalf("home modify/read output = %s", modify.Output)
+	}
+	if raw, err := os.ReadFile(homeFile); err != nil || string(raw) != "first\nsecond\n" {
+		t.Fatalf("home file host content after modify = %q %v", raw, err)
+	}
+	remove := runHome(fmt.Sprintf(`rm -- %q; test ! -e %q && echo home-removed`, homeFile, homeFile))
+	if !strings.Contains(remove.Output, "home-removed") {
+		t.Fatalf("home remove output = %s", remove.Output)
+	}
+	if _, err := os.Lstat(homeFile); !os.IsNotExist(err) {
+		t.Fatalf("home file still present after remove: %v", err)
+	}
+	if matches, _ := filepath.Glob(filepath.Join(home, ".mpm-remote-bash-probe-*")); len(matches) != 0 {
+		t.Fatalf("home probe left orphaned files: %v", matches)
+	}
+
+	// Switching back to sandbox restores the dedicated identity, workspace
+	// ownership and home exclusion.
+	_ = gatewayRemoteBashCLI(t, f.workspace, f.helperBin, f.configPath, "mode", "sandbox", "--json")
+	sandbox := callRemoteBashHelperSocket(t, sock, remoteBashHelperRequest{
+		Version: 2, Operation: "run", Workspace: "proj",
+		Command: fmt.Sprintf(`id -u; id -g; test ! -e %q && echo nohome; touch /workspace/sandbox-ok; stat -c 'WS_OWNER %%u %%g' /workspace/sandbox-ok`, home),
+	})
+	if !sandbox.OK || sandbox.Outcome != "success" || sandbox.Mode != "sandbox" ||
+		!strings.Contains(sandbox.Output, "1\n1\n") || !strings.Contains(sandbox.Output, "nohome") ||
+		!strings.Contains(sandbox.Output, "WS_OWNER 1 1") {
+		t.Fatalf("sandbox after home mode = %+v output=%s", sandbox, sandbox.Output)
+	}
+	if got := mustRoot(t, "stat", "-c", "%u %g", filepath.Join(f.approved, "sandbox-ok")); got != "1 1" {
+		t.Fatalf("sandbox workspace file owner = %q, want 1:1", got)
+	}
+
+	statusFailure := func(label string, wantSubstrings ...string) map[string]interface{} {
+		t.Helper()
+		out, err := gatewayRemoteBashCLIAllowErr(t, f.workspace, f.helperBin, f.configPath, "status", "--json")
+		if err != nil {
+			t.Fatalf("%s: status command failed: %v\n%s", label, err, out)
+		}
+		var doc map[string]interface{}
+		if err := json.Unmarshal([]byte(out), &doc); err != nil {
+			t.Fatalf("%s: decode status: %v\n%s", label, err, out)
+		}
+		if doc["prerequisites_valid"] != false || doc["isolation_probe_verified"] != false || doc["effective"] != "disabled" || doc["mode_valid"] != true {
+			t.Fatalf("%s: status reported usable access on failed probe: %s", label, out)
+		}
+		for _, want := range wantSubstrings {
+			if !strings.Contains(out, want) {
+				t.Fatalf("%s: status diagnostic missing %q: %s", label, want, out)
+			}
+		}
+		cmd := exec.Command(findReleaseBinary(t, "mpm-gateway"), "doctor", "--config", f.configPath)
+		cmd.Env = append(isolatedChildEnv(f.workspace), "MPM_WORKSPACE="+f.workspace, "HOME="+f.workspace)
+		docOut, docErr := cmd.CombinedOutput()
+		if doctorStatus(docOut, "remote_bash.prerequisites") != "FAIL" ||
+			!strings.Contains(string(docOut), "effective=disabled") {
+			t.Fatalf("%s: doctor did not fail usable prerequisite status: err=%v\n%s", label, docErr, docOut)
+		}
+		for _, want := range wantSubstrings {
+			if !strings.Contains(string(docOut), want) {
+				t.Fatalf("%s: doctor diagnostic missing %q: %s", label, want, docOut)
+			}
+		}
+		return doc
+	}
+	probeLeftovers := func() string {
+		return strings.TrimSpace(mustRoot(t, "find", f.approved, "-maxdepth", "1", "-name", ".mpm-remote-bash-probe-*", "-print"))
+	}
+
+	// Negative control: inaccessible workspace refuses execution and reports a
+	// workspace diagnostic (not identity mismatch), with no orphan artifacts.
+	rootChmod(t, f.approved, "0000")
+	statusFailure("inaccessible workspace", "workspace probe file could not be created")
+	refused := callRemoteBashHelperSocket(t, sock, remoteBashHelperRequest{
+		Version: 2, Operation: "run", Workspace: "proj", Command: "touch /workspace/must-not-exist",
+	})
+	if refused.OK || refused.Outcome != "refused" || refused.Reason != "isolation_unavailable" || refused.ErrorKind != "workspace" {
+		t.Fatalf("inaccessible workspace run = %+v", refused)
+	}
+	if rootPathExists(t, filepath.Join(f.approved, "must-not-exist")) {
+		t.Fatal("command executed with inaccessible workspace")
+	}
+	if leftovers := probeLeftovers(); leftovers != "" {
+		t.Fatalf("failed workspace probe left files: %s", leftovers)
+	}
+
+	// Negative control: wrong host-observed probe-file owner refuses and
+	// removes the created probe file.
+	_ = mustRoot(t, "chown", "0:0", f.approved)
+	rootChmod(t, f.approved, "2777")
+	statusFailure("wrong probe-file owner", "workspace probe file owner")
+	if leftovers := probeLeftovers(); leftovers != "" {
+		t.Fatalf("ownership-mismatch probe left files: %s", leftovers)
+	}
+	refused = callRemoteBashHelperSocket(t, sock, remoteBashHelperRequest{
+		Version: 2, Operation: "run", Workspace: "proj", Command: "touch /workspace/owner-must-not-exist",
+	})
+	if refused.OK || refused.Outcome != "refused" || refused.ErrorKind != "workspace" {
+		t.Fatalf("ownership-mismatch run = %+v", refused)
+	}
+	if rootPathExists(t, filepath.Join(f.approved, "owner-must-not-exist")) {
+		t.Fatal("command executed after probe ownership mismatch")
+	}
+	_ = mustRoot(t, "chown", "1:1", f.approved)
+	rootChmod(t, f.approved, "0700")
+
+	// Negative control: inaccessible home in home mode refuses execution,
+	// reports a home diagnostic, and does not leave probe artifacts.
+	_ = gatewayRemoteBashCLI(t, f.workspace, f.helperBin, f.configPath, "mode", "home", "--json")
+	homeInfo, err := os.Stat(home)
+	if err != nil {
+		t.Fatalf("stat operator home: %v", err)
+	}
+	originalHomeMode := homeInfo.Mode().Perm()
+	if err := os.Chmod(home, 0555); err != nil {
+		t.Fatalf("make operator home read-only: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(home, originalHomeMode) })
+	statusFailure("inaccessible home", "home probe file could not be created")
+	refused = callRemoteBashHelperSocket(t, sock, remoteBashHelperRequest{
+		Version: 2, Operation: "run", Workspace: "proj", Command: "id -u",
+	})
+	if refused.OK || refused.Outcome != "refused" || refused.Reason != "home_access_unavailable" || refused.ErrorKind != "home" {
+		t.Fatalf("inaccessible home run = %+v", refused)
+	}
+	if err := os.Chmod(home, originalHomeMode); err != nil {
+		t.Fatalf("restore operator home mode: %v", err)
+	}
+	if matches, _ := filepath.Glob(filepath.Join(home, ".mpm-remote-bash-probe-*")); len(matches) != 0 {
+		t.Fatalf("failed home probe left orphaned files: %v", matches)
+	}
+	if entries := remoteBashHistoryEntries(t, historyPath); len(entries) == 0 {
+		t.Fatal("remote-bash history disappeared after failed probes")
+	}
+}
