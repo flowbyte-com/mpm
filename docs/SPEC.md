@@ -4947,7 +4947,11 @@ non-symlink home directory owned by that uid:gid, clean absolute path not
 paths. Any failure refuses with `home_access_unavailable` and status/doctor
 blockers; it never executes. Home mode retains the dedicated restricted
 identity config (for sandbox/reversibility), host-kernel `/proc` identity and
-probe-file ownership checks, and nested bubblewrap isolation: same
+mode-appropriate probe-file ownership checks (sandbox mode verifies a
+disposable workspace probe file; home mode verifies a disposable operator-home
+probe file, while the approved workspace remains bound at `/workspace` and may
+be inaccessible when owned by the dedicated sandbox identity), and nested
+bubblewrap isolation: same
 `--unshare-all --die-with-parent --clearenv --new-session`, read-only
 `/usr`,`/lib`,`/lib64`,`/etc`,`/bin`,`/sbin`, selected workspace at
 `/workspace`, plus the validated operator home bound read-write at the same
@@ -4960,7 +4964,11 @@ Each history record and gateway audit carries a bounded `mode`
 status/doctor report `enabled`, `mode`, `mode_valid`, `effective`
 (`disabled|sandbox|home`), `mode_updated_at[_rfc3339]`, current mode blockers
 and home target identity, and always run the mode-appropriate real probe even
-while disabled.
+while disabled. `effective` reports `sandbox|home` only when execution is
+enabled and prerequisites plus the real probe are verified; otherwise it
+remains `disabled` while blockers distinguish identity, workspace, home and
+isolation failures. Failed probes clean up their disposable files and report
+bounded diagnostics.
 
 **HOME exposure and indirect-elevation limits.** Home mode intentionally
 grants the remote command read/write access to all operator-user

@@ -408,11 +408,16 @@ work and descendants cancelled on disable. `status` and `doctor` always run
 the read-only runtime identity/isolation/ownership probe, even while disabled,
 and never claim verified readiness or isolation if it was skipped or failed.
 It starts the sandbox under the real host-kernel dedicated UID/GID, verifies
-`/proc/<pid>/status` real/effective UID/GID plus host-observed probe-file
-ownership, and refuses root/nobody, login-shell or gateway-service identities.
-Missing or unverifiable identity, helper socket, trusted path/mode/owner,
-isolation or workspace fails closed in run, status and doctor with no fallback
-to the host/gateway user. See MPM SPEC §6.25.
+`/proc/<pid>/status` real/effective UID/GID plus mode-appropriate
+host-observed probe-file ownership (sandbox: approved workspace; home: operator
+home directory), and refuses root/nobody, login-shell or gateway-service
+identities. Diagnostics distinguish `identity`, `workspace`, `home` and
+`isolation` failures, failed probes remove their disposable files, and
+`effective` reports `sandbox|home` only when enabled and prerequisites plus the
+real probe are verified (otherwise `disabled`). Missing or unverifiable
+identity, helper socket, trusted path/mode/owner, isolation or workspace fails
+closed in run, status and doctor with no fallback to the host/gateway user.
+See MPM SPEC §6.25.
 
 Local operator-only control is separate from `mpm bash on|off` and requires
 root/sudo in helper-managed mode because state and durable history are
@@ -469,10 +474,14 @@ isolation, read-only system paths, approved workspace `/workspace`, limits and
 root redacted history, and adds the validated operator home bound read-write
 at the same path running under the validated operator UID/GID (no network, no
 `/run`/privileged IPC, no inherited credentials, `no_new_privs`, zero
-capabilities, no root/setuid elevation). Status/doctor show `enabled`, `mode`,
-`mode_valid`, `effective`, `mode_updated_at[_rfc3339]`, mode blockers and home
-target identity, and always run the mode-appropriate real probe even when
-disabled. History records and gateway audit carry a bounded `mode` where
+capabilities, no root/setuid elevation). The home-mode probe verifies identity
+and a disposable operator-home file/ownership; the approved workspace remains
+bound but may be inaccessible to the operator identity when it is owned
+exclusively by the dedicated sandbox identity (sandbox mode verifies its
+workspace probe instead). Status/doctor show `enabled`, `mode`, `mode_valid`,
+`effective`, `mode_updated_at[_rfc3339]`, mode blockers and home target
+identity, and always run the mode-appropriate real probe even when disabled;
+`effective` is `disabled` whenever prerequisites or the probe are not verified. History records and gateway audit carry a bounded `mode` where
 known.
 
 **EXPOSURE WARNING:** home mode intentionally grants Omega read/write access
