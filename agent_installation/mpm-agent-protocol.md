@@ -595,11 +595,13 @@ mutate a database.
 registered JSON input schema under `input_schema` — the action
 vocabulary, the required fields and the nested `params` properties, as
 a JSON object rather than a string. Read the schema before you call an
-unfamiliar operation: a description says what a tool is for, but only
-the schema says which actions and fields are actually accepted.
+unfamiliar operation: a description says what a tool is for, while the
+schema documents the contract's actions and fields. The schema is
+discovery, not runtime enforcement: handlers validate payloads and
+remain authoritative at call time.
 
 `input_schema` is the tool's **registered** schema — the CLI and
-substrate vocabulary that this path enforces. It is not a claim that
+substrate vocabulary for this path. It is not a claim that
 every tool's registered schema is the schema its native compact MCP
 wrapper publishes: those wrappers publish simplified schemas of their
 own, and a compact wrapper may accept transport-specific actions the

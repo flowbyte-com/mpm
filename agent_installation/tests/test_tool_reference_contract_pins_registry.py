@@ -84,10 +84,13 @@ def _registry_actions() -> dict[str, set[str] | None]:
     """
     src = REGISTRY.read_text(encoding="utf-8")
     out: dict[str, set[str] | None] = {}
-    for m in re.finditer(r'\{\n\t\tName: "([^"]+)",', src):
-        end = src.find("\n\t},\n", m.end())
-        if end < 0:
-            continue
+    # Match the entry opener with arbitrary whitespace: some entries align
+    # the struct field (`Name:        "mpm_orientation"`), and a rigid
+    # `\t\tName: "` pattern silently skipped them, making the coverage
+    # checks below pass vacuously for real tools.
+    starts = list(re.finditer(r'\{\s*Name:\s*"([^"]+)",', src))
+    for i, m in enumerate(starts):
+        end = starts[i + 1].start() if i + 1 < len(starts) else len(src)
         body = src[m.start():end]
         a = re.search(
             r'"action"\s*:\s*\{[^{}]*?"enum"\s*:\s*\[([^\]]*)\]', body, re.S
@@ -173,6 +176,20 @@ class ToolReferenceContractPinsRegistry(unittest.TestCase):
 
     def test_registry_parses(self) -> None:
         """The registry parse must not be vacuous."""
+        # Count the registry entries independently of the parser's field
+        # alignment, then require the parser to see every one of them.
+        raw_count = len(re.findall(r'\bName:\s*"mpm_[a-z_]+"', REGISTRY.read_text(encoding="utf-8")))
+        self.assertEqual(
+            len(self.registry), raw_count,
+            f"parser saw {len(self.registry)} tools but the registry names "
+            f"{raw_count} — whitespace/alignment drift would hide tools",
+        )
+        for required in ("mpm_orientation", "mpm_activation", "mpm_continuity"):
+            self.assertIn(
+                required, self.registry,
+                f"{required} was not parsed from {REGISTRY}; it is a real "
+                f"registered tool and must be covered by the contract guard",
+            )
         self.assertGreaterEqual(
             len(self.registry), 20,
             f"only {len(self.registry)} tools parsed from {REGISTRY} — the "

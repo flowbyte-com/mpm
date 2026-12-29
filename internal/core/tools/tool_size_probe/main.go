@@ -5,6 +5,12 @@
 // behaviour and is excluded from the normal `make test` traversal (the
 // internal/core/tools module has its own go.mod — see CLAUDE.md §3).
 //
+// NON-AUTHORITATIVE SNAPSHOT: the compact-core specs and mpm_help
+// description/schema below are hardcoded snapshots for measurement. The
+// production definitions live in cmd/mpm-mcp (RegisterAllTools and friends);
+// this probe does not import them and does not include mpm_route. Treat its
+// compact-surface numbers as estimates, not as the live MCP wire surface.
+//
 // Usage: go run ./internal/core/tools/tool_size_probe
 //
 // The probe also computes the filtered "default core" surface that
@@ -25,9 +31,11 @@ import (
 
 // defaultCoreTools mirrors cmd/mpm-mcp/main.go defaultCoreTools.
 // 3-tool compact surface (post Sept-2026 final polish):
-//   mpm_memory  persist/recall/show/shred (and reinforce/weaken/...)
-//   mpm_context wake/directives/route/handoff (write/read)
-//   mpm_help    capability discovery
+//
+//	mpm_memory  persist/recall/show/shred (and reinforce/weaken/...)
+//	mpm_context wake/directives/route/handoff (write/read)
+//	mpm_help    capability discovery
+//
 // Keep in sync — drift here misrepresents the actual filtered surface.
 var defaultCoreTools = map[string]bool{
 	"mpm_memory":  true,
@@ -51,9 +59,10 @@ const mpmHelpSchema = `{"type":"object","properties":{"action":{"type":"string",
 // versions via closures. Keep in sync with cmd/mpm-mcp/tools.go.
 //
 // 3-tool surface (post Sept-2026 final polish):
-//   mpm_memory  persist/recall/show/shred
-//   mpm_context wake/directives/route + write_handoff/read_handoff
-//   mpm_help    capability discovery (registered separately)
+//
+//	mpm_memory  persist/recall/show/shred
+//	mpm_context wake/directives/route + write_handoff/read_handoff
+//	mpm_help    capability discovery (registered separately)
 var compactCoreToolSpecs = []struct {
 	name, description, schema string
 }{
@@ -152,8 +161,9 @@ func main() {
 		}
 	}
 	coreBytes, _ := json.MarshalIndent(coreWire, "", "  ")
-	fmt.Printf("\n=== DEFAULT CORE (filtered + compact) ===\n")
-	fmt.Printf("tools: %d (filtered from %d)\n", len(coreEntries), len(entries))
+	fmt.Printf("\n=== DEFAULT CORE (filtered + compact; NON-AUTHORITATIVE snapshot) ===\n")
+	fmt.Printf("NOTE: compact specs and mpm_help are hardcoded snapshots; production lives in cmd/mpm-mcp and includes mpm_route (excluded here).\n")
+	fmt.Printf("tools: %d (filtered from snapshot total %d = Registry %d + hardcoded mpm_help)\n", len(coreEntries), len(entries), len(tools.Registry))
 	fmt.Printf("desc+schema bytes: %d\n", coreDesc+coreSchema)
 	fmt.Printf("approximate JSON wire payload: %d bytes / ~%d cl100k tokens\n",
 		len(coreBytes), len(coreBytes)/4)

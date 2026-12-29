@@ -40,8 +40,8 @@ func TestMpmHandoffSchema_DeclaresTopLevelParams(t *testing.T) {
 	// Decode the top-level schema shape.
 	var schema struct {
 		Properties map[string]json.RawMessage `json:"properties"`
-		Required   []string                  `json:"required"`
-		OneOf      []json.RawMessage         `json:"oneOf"`
+		Required   []string                   `json:"required"`
+		OneOf      []json.RawMessage          `json:"oneOf"`
 	}
 	if err := json.Unmarshal(tool.Schema, &schema); err != nil {
 		t.Fatalf("mpm_handoff schema is not valid JSON: %v", err)
@@ -82,8 +82,9 @@ func TestMpmHandoffSchema_DeclaresTopLevelParams(t *testing.T) {
 // TestMpmHandoffSchema_PerActionShapesPreserved pins that adding the
 // top-level `params` declaration did not regress the per-action shapes
 // declared inside the oneOf branches. The `write` branch must still
-// mark `summary` as required; the `shred` branch must still mark
-// `handoff_id` as required.
+// mark `summary` as required; the `shred` branch must still require an
+// identity, but via anyOf over its advertised aliases
+// (handoff_id / id / session_id) rather than a single canonical key.
 func TestMpmHandoffSchema_PerActionShapesPreserved(t *testing.T) {
 	tool, ok := ByName("mpm_handoff")
 	if !ok {
@@ -102,8 +103,9 @@ func TestMpmHandoffSchema_PerActionShapesPreserved(t *testing.T) {
 		"write": {"summary"},
 		"read":  {},
 		"list":  {},
-		"shred": {"handoff_id"},
+		"shred": {},
 	}
+	wantShredAnyOf := map[string]bool{"handoff_id": true, "id": true, "session_id": true}
 	for _, branch := range schema.OneOf {
 		var b struct {
 			Properties struct {
@@ -112,6 +114,9 @@ func TestMpmHandoffSchema_PerActionShapesPreserved(t *testing.T) {
 				} `json:"action"`
 				Params struct {
 					Required []string `json:"required"`
+					AnyOf    []struct {
+						Required []string `json:"required"`
+					} `json:"anyOf"`
 				} `json:"params"`
 			} `json:"properties"`
 		}
@@ -140,6 +145,22 @@ func TestMpmHandoffSchema_PerActionShapesPreserved(t *testing.T) {
 		for _, w := range want {
 			if !seen[w] {
 				t.Errorf("mpm_handoff.%s required keys: got %v, want %v (missing %q)", action, got, want, w)
+			}
+		}
+		if action == "shred" {
+			gotAnyOf := map[string]bool{}
+			for _, clause := range b.Properties.Params.AnyOf {
+				for _, r := range clause.Required {
+					gotAnyOf[r] = true
+				}
+			}
+			if len(gotAnyOf) != len(wantShredAnyOf) {
+				t.Errorf("mpm_handoff.shred anyOf identity keys: got %v, want %v", gotAnyOf, wantShredAnyOf)
+			}
+			for k := range wantShredAnyOf {
+				if !gotAnyOf[k] {
+					t.Errorf("mpm_handoff.shred anyOf missing identity key %q (got %v)", k, gotAnyOf)
+				}
 			}
 		}
 	}

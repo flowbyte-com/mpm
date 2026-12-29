@@ -34,13 +34,13 @@ production numbers come from the implementation commit. The earlier
 
 ```
 Default initial surface (MPM_EXPOSE_ALL_TOOLS unset):
-  3 tools (filtered from the 24-entry Registry)
+  3 tools (filtered from the 26-entry Registry)
   desc+schema bytes (raw):     1,650        [Sept 2026 measurement]
   JSON wire payload:           2,268 bytes  [Sept 2026 measurement]
   cl100k_base tokens (est):     ~567         [Sept 2026 measurement]
 
 Full surface (MPM_EXPOSE_ALL_TOOLS=1) — compatibility mode:
-  26 tools on the wire = 24 Registry + mpm_help + mpm_route
+  28 tools on the wire = 26 Registry + mpm_help + mpm_route
   desc+schema bytes (raw):     ~43,127      [Sept 2026 measurement]
   JSON wire payload:           ~66,359 bytes[Sept 2026 measurement]
   cl100k_base tokens (est):     ~16,600      [Sept 2026 measurement]
@@ -51,14 +51,17 @@ Reduction from baseline to default initial surface: ~97%  [Sept 2026]
 **Counting conventions — do not mix them.** Three different numbers are
 in use, and all three are correct for what they count:
 
-| convention | before P003 | after P003 | what it counts |
+| convention | before P003 | current tree | what it counts |
 |---|---:|---:|---|
-| `len(tools.Registry)` | 22 | **24** | substrate entries only (`mpm_pigeonhole`, `mpm_orientation` added; no `mpm_help`, no `mpm_route`) |
-| Registry + `mpm_help` | 23 | **25** | the count used by the compact-surface policy helper; excludes `mpm_route` |
-| full MCP `tools/list` with `MPM_EXPOSE_ALL_TOOLS=1` | 25 | **26** | measured over stdio JSON-RPC: 24 Registry entries plus the `mpm_help` and `mpm_route` closures registered at server init |
+| `len(tools.Registry)` | 22 | **26** | substrate entries only (no `mpm_help`, no `mpm_route`) |
+| Registry + `mpm_help` | 23 | **27** | the count used by the compact-surface policy helper; excludes `mpm_route` |
+| full MCP `tools/list` with `MPM_EXPOSE_ALL_TOOLS=1` | 25 | **28** | measured over stdio JSON-RPC: 26 Registry entries plus the `mpm_help` and `mpm_route` closures registered at server init |
+| default compact surface (`MPM_EXPOSE_ALL_TOOLS` unset) | 3 | **3** | `mpm_memory`, `mpm_context`, `mpm_help` — intentionally fixed |
 
 The byte and token figures above are the Sept 2026 measurements and are
-not extrapolated to the new tool; only the counts were corrected.
+not extrapolated to newly added tools; only the counts were corrected.
+`internal/core/tools/tool_size_probe` is a non-authoritative source probe
+for the compact surface, not a live-wire measurement.
 
 **Target (final compression)**: ~500 tokens, acceptable ≤ 750,
 warning > 1,000.
@@ -94,7 +97,7 @@ hatch contract.
 
 The launch-block target required an architecture that:
 
-1. Keeps the **full internal Registry** unchanged (24 tools after P003) so the
+1. Keeps the **full internal Registry** unchanged (24 tools after P003; 26 in the current tree) so the
    CLI `mpm call <tool>` and the substrate remain complete.
 2. Exposes a **compact initial surface** at `tools/list` time so the
    model sees a small, decision-relevant subset.
@@ -106,7 +109,7 @@ The launch-block target required an architecture that:
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
-│ Layer 1 — Internal Registry (canonical, 24 tools after P003) │
+│ Layer 1 — Internal Registry (canonical; 24 after P003, 26 current) │
 │   tools.Registry []Tool — full schemas, full descriptions   │
 │   Used by: `mpm call` CLI, substrate, full-handler tests.    │
 │   No entry is removed; this is the substrate surface.        │
@@ -370,7 +373,7 @@ operator's real `~/.mpm`.
 ```bash
 MPM_EXPOSE_ALL_TOOLS=1 mpm-mcp &
 # … in another shell, run an MCP client that does tools/list — should
-# see all 26 tools on the wire (24 Registry + mpm_help + mpm_route).
+# see all 28 tools on the wire (26 Registry + mpm_help + mpm_route).
 ```
 
 ---
