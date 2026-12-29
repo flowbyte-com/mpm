@@ -342,6 +342,7 @@ func (m *Manager) PrerequisiteReport() PrerequisiteReport {
 	}
 	probeInfoKnown := false
 	probeVerified := false
+	enabled := false
 	if len(blockers) == 0 && firstWorkspace != "" {
 		if m.runner == nil {
 			blockers = append(blockers, "isolation: sandbox probe runner is unavailable")
@@ -382,6 +383,8 @@ func (m *Manager) PrerequisiteReport() PrerequisiteReport {
 				case errors.Is(err, ErrHomeAccessUnavailable):
 					blockers = append(blockers, "home: "+err.Error())
 					modeBlockers = append(modeBlockers, "home: "+err.Error())
+				case errors.Is(err, ErrWorkspaceAccessUnavailable):
+					blockers = append(blockers, "workspace: "+err.Error())
 				case errors.Is(err, ErrHostIdentityUnavailable):
 					blockers = append(blockers, "identity: "+err.Error())
 				default:
@@ -390,9 +393,7 @@ func (m *Manager) PrerequisiteReport() PrerequisiteReport {
 			} else {
 				probeVerified = true
 			}
-			if info.Enabled && report.ModeValid && report.Mode != "" {
-				report.Effective = report.Mode
-			}
+			enabled = info.Enabled
 		}
 	}
 	if !directModeRead && !probeInfoKnown {
@@ -407,6 +408,9 @@ func (m *Manager) PrerequisiteReport() PrerequisiteReport {
 		report.ModeBlockers = []string{}
 	}
 	report.ModeBlockers = append(report.ModeBlockers, modeBlockers...)
+	if enabled && report.ModeValid && report.Mode != "" && probeVerified && len(blockers) == 0 && len(report.ModeBlockers) == 0 {
+		report.Effective = report.Mode
+	}
 	return report
 }
 

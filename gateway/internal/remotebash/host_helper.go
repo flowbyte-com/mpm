@@ -40,6 +40,10 @@ var ErrHostIdentityUnavailable = errors.New("dedicated host identity unverified"
 // for home mode. Callers map it to home_access_unavailable.
 var ErrHomeAccessUnavailable = errors.New("operator home access unavailable")
 
+// ErrWorkspaceAccessUnavailable marks a failed workspace write/ownership
+// probe under the dedicated sandbox identity.
+var ErrWorkspaceAccessUnavailable = errors.New("remote bash workspace unavailable")
+
 // ErrModeInvalid marks invalid/corrupt/unsafe remote-bash mode state.
 var ErrModeInvalid = errors.New("remote bash mode state invalid")
 
@@ -160,6 +164,9 @@ func (helperRunner) Probe(ctx context.Context, m *Manager, id config.RemoteBashI
 	if !resp.OK {
 		if resp.ErrorKind == "home" {
 			return info, fmt.Errorf("%w: %s", ErrHomeAccessUnavailable, helperErrText(resp))
+		}
+		if resp.ErrorKind == "workspace" {
+			return info, fmt.Errorf("%w: %s", ErrWorkspaceAccessUnavailable, helperErrText(resp))
 		}
 		if resp.ErrorKind == "identity" || resp.ErrorKind == "trust" || resp.ErrorKind == "config" || resp.ErrorKind == "state" || resp.ErrorKind == "audit" || resp.ErrorKind == "history" {
 			return info, fmt.Errorf("%w: helper probe failed: %s", ErrHostIdentityUnavailable, helperErrText(resp))
