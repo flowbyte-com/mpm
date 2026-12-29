@@ -605,7 +605,7 @@ func (m *Manager) Status() (Status, error) {
 	if report.HomeTarget != nil {
 		status.HomeTarget = report.HomeTarget
 	}
-	if st.Enabled && stateErr == nil && status.ModeValid {
+	if st.Enabled && stateErr == nil && status.ModeValid && status.PrerequisitesValid && status.IsolationProbeVerified && len(status.ModeBlockers) == 0 {
 		status.Effective = status.Mode
 	}
 	if status.Mode == ModeHome && status.ModeValid {
