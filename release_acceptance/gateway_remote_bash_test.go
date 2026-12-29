@@ -1701,13 +1701,8 @@ func TestGatewayRemoteBashHomeModeDedicatedWorkspaceAcceptance(t *testing.T) {
 		!strings.Contains(sandbox.Output, "WS_OWNER 1 1") {
 		t.Fatalf("sandbox after home mode = %+v output=%s", sandbox, sandbox.Output)
 	}
-	wsInfo, err := os.Lstat(filepath.Join(f.approved, "sandbox-ok"))
-	if err != nil {
-		t.Fatalf("sandbox workspace marker missing: %v", err)
-	}
-	wsStat, ok := wsInfo.Sys().(*syscall.Stat_t)
-	if !ok || int(wsStat.Uid) != 1 || int(wsStat.Gid) != 1 {
-		t.Fatalf("sandbox workspace file owner = %+v, want 1:1", wsStat)
+	if got := mustRoot(t, "stat", "-c", "%u %g", filepath.Join(f.approved, "sandbox-ok")); got != "1 1" {
+		t.Fatalf("sandbox workspace file owner = %q, want 1:1", got)
 	}
 
 	statusFailure := func(label string, wantSubstrings ...string) map[string]interface{} {
