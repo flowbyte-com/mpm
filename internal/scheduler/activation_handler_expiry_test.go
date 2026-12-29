@@ -93,6 +93,23 @@ func TestActivationTickHandlerNullAndAmbiguousSettingsRefuseClaim(t *testing.T) 
 				seedHandlerTimeBoundSettings(t, dm, time.Now().Add(time.Hour).Unix(), false, 0)
 			},
 		},
+		{
+			name: "enabled_zero_count_no_expiry",
+			apply: func(t *testing.T, dm *core.DatabaseManager) {
+				seedHandlerTimeBoundSettings(t, dm, 0, false, 0)
+			},
+		},
+		{
+			name: "enabled_zero_count_expiry_absent",
+			apply: func(t *testing.T, dm *core.DatabaseManager) {
+				seedHandlerTimeBoundSettings(t, dm, 0, false, 0)
+				if _, err := dm.SQLDB().Exec(
+					`DELETE FROM system_config WHERE key = ?`, activationlaunch.ConfigKeyExpiresAt,
+				); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -129,10 +129,11 @@ func ActivationTimeRemainingSeconds(s PilotSettings, nowUnix int64) int64 {
 // ValidatePilotSettings refuses ambiguous or unsafe policy combinations.
 // Legacy zero max_total_launches remains loadable for unarmed fixtures; the
 // production handler/arm paths separately require an explicit budget or an
-// explicit unlimited-count time window. An enabled finite-window policy with
-// neither a positive count ceiling nor the explicit unlimited opt-in is
-// ambiguous (status would look enabled while dispatch refuses to claim), so
-// it fails closed at validation rather than being reported as effective.
+// explicit unlimited-count time window. An enabled policy with neither a
+// positive count ceiling nor the explicit unlimited opt-in is ambiguous
+// (status would look enabled while dispatch refuses to claim), regardless of
+// whether an expiry is configured, so it fails closed at validation rather
+// than being reported as effective.
 func ValidatePilotSettings(s PilotSettings) error {
 	if s.ExpiresAt < 0 {
 		return errors.New("activation settings: expires_at must not be negative")
@@ -146,8 +147,8 @@ func ValidatePilotSettings(s PilotSettings) error {
 	if s.UnlimitedLaunches && s.MaxTotalLaunches != 0 {
 		return errors.New("activation settings: unlimited launches conflict with max_total_launches")
 	}
-	if s.Enabled && s.ExpiresAt > 0 && !s.UnlimitedLaunches && s.MaxTotalLaunches == 0 {
-		return errors.New("activation settings: enabled time-bound policy requires max_total_launches or unlimited_launches")
+	if s.Enabled && !s.UnlimitedLaunches && s.MaxTotalLaunches == 0 {
+		return errors.New("activation settings: enabled policy requires max_total_launches or unlimited_launches")
 	}
 	return nil
 }

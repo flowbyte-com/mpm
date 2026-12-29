@@ -129,6 +129,7 @@ func TestActivationNullAndAmbiguousSettingsFailClosed(t *testing.T) {
 	cases := []struct {
 		name   string
 		mutate map[string]string
+		remove []string
 	}{
 		{
 			name:   "null_expiry",
@@ -147,6 +148,24 @@ func TestActivationNullAndAmbiguousSettingsFailClosed(t *testing.T) {
 				activationlaunch.ConfigKeyUnlimitedLaunches: "0",
 			},
 		},
+		{
+			name: "enabled_zero_count_no_expiry",
+			mutate: map[string]string{
+				activationlaunch.ConfigKeyEnabled:           "1",
+				activationlaunch.ConfigKeyExpiresAt:         "0",
+				activationlaunch.ConfigKeyMaxTotalLaunches:  "0",
+				activationlaunch.ConfigKeyUnlimitedLaunches: "0",
+			},
+		},
+		{
+			name: "enabled_zero_count_expiry_absent",
+			mutate: map[string]string{
+				activationlaunch.ConfigKeyEnabled:           "1",
+				activationlaunch.ConfigKeyMaxTotalLaunches:  "0",
+				activationlaunch.ConfigKeyUnlimitedLaunches: "0",
+			},
+			remove: []string{activationlaunch.ConfigKeyExpiresAt},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -158,6 +177,13 @@ func TestActivationNullAndAmbiguousSettingsFailClosed(t *testing.T) {
 			for key, raw := range tc.mutate {
 				if _, err := dm.SQLDB().Exec(
 					`UPDATE system_config SET raw_json = ? WHERE key = ?`, raw, key,
+				); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, key := range tc.remove {
+				if _, err := dm.SQLDB().Exec(
+					`DELETE FROM system_config WHERE key = ?`, key,
 				); err != nil {
 					t.Fatal(err)
 				}

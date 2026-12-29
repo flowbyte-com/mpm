@@ -228,6 +228,21 @@ func TestPilotSettingsMalformedExpiryFailsClosed(t *testing.T) {
 			"activation.enabled":    "1",
 			"activation.expires_at": "1900000000",
 		},
+		"enabled_zero_budget_no_expiry": {
+			"activation.enabled":            "1",
+			"activation.max_total_launches": "0",
+			"activation.unlimited_launches": "0",
+		},
+		"enabled_zero_budget_missing_expiry": {
+			"activation.enabled":            "1",
+			"activation.max_total_launches": "0",
+		},
+		"enabled_zero_budget_zero_expiry": {
+			"activation.enabled":            "1",
+			"activation.expires_at":         "0",
+			"activation.max_total_launches": "0",
+			"activation.unlimited_launches": "0",
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dm := core.NewTestDM(t)
@@ -258,6 +273,15 @@ func TestValidatePilotSettingsRejectsAmbiguousFiniteWindow(t *testing.T) {
 		"enabled_finite_negative_count": {
 			Enabled: true, ExpiresAt: now.Add(time.Hour).Unix(),
 			MaxTotalLaunches: -1, UnlimitedLaunches: false,
+		},
+		"enabled_no_expiry_zero_count": {
+			Enabled: true, MaxTotalLaunches: 0, UnlimitedLaunches: false,
+		},
+		"enabled_zero_expiry_zero_count": {
+			Enabled: true, ExpiresAt: 0, MaxTotalLaunches: 0, UnlimitedLaunches: false,
+		},
+		"enabled_no_expiry_negative_count": {
+			Enabled: true, MaxTotalLaunches: -1, UnlimitedLaunches: false,
 		},
 	} {
 		if err := ValidatePilotSettings(s); err == nil {

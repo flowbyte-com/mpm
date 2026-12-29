@@ -4080,11 +4080,11 @@ never silently extended; re-arming an already expired window requires a fresh
 so `null`, empty, string, boolean, float or overflowing stored values fail
 closed rather than behaving like an absent/zero legacy no-expiry value; an
 environment override consulted only when the stored key is absent also fails
-closed when malformed. An enabled finite-window policy with both
-`max_total_launches=0` and `unlimited_launches=0` is ambiguous and fails
-closed consistently at validation, request admission, status/readback and
-scheduler dispatch/pre-spawn (never reporting `effective_enabled=true` while
-dispatch refuses to claim). Expiry is enforced at request admission (inside the admission
+closed when malformed. An enabled policy with both `max_total_launches=0`
+and `unlimited_launches=0` is ambiguous, whether or not an expiry window is
+configured, and fails closed consistently at validation, request admission,
+status/readback and scheduler dispatch/pre-spawn (never reporting
+`effective_enabled=true` while dispatch refuses to claim). Expiry is enforced at request admission (inside the admission
 transaction before any request/epoch write) and at scheduler dispatch/claim
 and again in the pre-spawn fence; a boundary race cannot admit or dispatch
 after `now >= expires_at`. Already-running sessions are not killed by expiry
