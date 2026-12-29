@@ -386,7 +386,14 @@ absolute UTC expiry) that is enforced at admission, dispatch/claim and
 pre-spawn, while `--unlimited-launches` explicitly removes the cumulative
 count ceiling only inside that finite window. Expired queued requests become
 unavailable (`expired`) and are not silently replayed on re-arm; running
-sessions may finish. On re-arm omitted limit flags preserve currently armed
+sessions may finish. Within a valid standing grant Omega plans allocation,
+duration and effective concurrency up to the armed ceiling automatically;
+its shorter plan is discretionary and never extends or renews the operator's
+hard expiry (only local operator re-arm or disarm changes it). Malformed or
+ambiguous stored settings (including null/empty/non-integer expiry or an
+enabled finite-window policy with neither a count ceiling nor explicit
+unlimited opt-in) fail closed for validation, admission, status and
+dispatch. On re-arm omitted limit flags preserve currently armed
 limits, the existing expiry is preserved unless `--expires-in` is supplied
 (never silently extended), explicit flags override, and `--max-launches`
 re-baselines the finite budget. Target keys may

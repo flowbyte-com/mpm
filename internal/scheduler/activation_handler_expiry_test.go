@@ -64,6 +64,71 @@ func TestActivationTickHandlerExpiredWindowExpiresQueuedAndNeverClaims(t *testin
 	}
 }
 
+func TestActivationTickHandlerNullAndAmbiguousSettingsRefuseClaim(t *testing.T) {
+	cases := []struct {
+		name  string
+		apply func(t *testing.T, dm *core.DatabaseManager)
+	}{
+		{
+			name: "null_expiry",
+			apply: func(t *testing.T, dm *core.DatabaseManager) {
+				seedHandlerTimeBoundSettings(t, dm, time.Now().Add(time.Hour).Unix(), true, 0)
+				if _, err := dm.SaveSystemConfig(activationlaunch.ConfigKeyExpiresAt, "null", "null", ""); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "empty_expiry",
+			apply: func(t *testing.T, dm *core.DatabaseManager) {
+				seedHandlerTimeBoundSettings(t, dm, time.Now().Add(time.Hour).Unix(), true, 0)
+				if _, err := dm.SaveSystemConfig(activationlaunch.ConfigKeyExpiresAt, "", "", ""); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "enabled_finite_window_zero_count",
+			apply: func(t *testing.T, dm *core.DatabaseManager) {
+				seedHandlerTimeBoundSettings(t, dm, time.Now().Add(time.Hour).Unix(), false, 0)
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dm := core.NewTestDM(t)
+			_, reqID := seedSchedulerActivationFixture(t, dm)
+			tc.apply(t, dm)
+			calls := 0
+			h := NewActivationTickHandler(dm, testLogger())
+			h.launcher = core.ActivationLauncherFunc(func(context.Context, core.ActivationLaunchRequest) (core.ActivationLaunchResult, error) {
+				calls++
+				return core.ActivationLaunchResult{State: core.ActivationLaunchSucceeded}, nil
+			})
+			if err := h.TickHandler()(context.Background()); err != nil {
+				t.Fatalf("tick: %v", err)
+			}
+			if calls != 0 {
+				t.Fatalf("ambiguous/null settings invoked launcher %d times", calls)
+			}
+			var state string
+			if err := dm.SQLDB().QueryRow(`SELECT state FROM activation_requests WHERE id = ?`, reqID).Scan(&state); err != nil {
+				t.Fatal(err)
+			}
+			if state != core.ActivationStateQueued {
+				t.Fatalf("request state=%s, want queued", state)
+			}
+			var attempts int
+			if err := dm.SQLDB().QueryRow(`SELECT COUNT(*) FROM activation_attempts`).Scan(&attempts); err != nil {
+				t.Fatal(err)
+			}
+			if attempts != 0 {
+				t.Fatalf("ambiguous/null settings wrote %d attempts", attempts)
+			}
+		})
+	}
+}
+
 func TestActivationTickHandlerUnlimitedWindowDispatchesAndMalformedExpiryFailsClosed(t *testing.T) {
 	t.Run("unlimited_window", func(t *testing.T) {
 		dm := core.NewTestDM(t)

@@ -125,6 +125,66 @@ func TestActivationTimeBoundUnlimitedAdmissionStatusAndExpiryRefusals(t *testing
 	}
 }
 
+func TestActivationNullAndAmbiguousSettingsFailClosed(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate map[string]string
+	}{
+		{
+			name:   "null_expiry",
+			mutate: map[string]string{activationlaunch.ConfigKeyExpiresAt: "null"},
+		},
+		{
+			name:   "empty_expiry",
+			mutate: map[string]string{activationlaunch.ConfigKeyExpiresAt: ""},
+		},
+		{
+			name: "enabled_finite_window_zero_count",
+			mutate: map[string]string{
+				activationlaunch.ConfigKeyEnabled:           "1",
+				activationlaunch.ConfigKeyExpiresAt:         strconv.FormatInt(time.Now().UTC().Add(time.Hour).Unix(), 10),
+				activationlaunch.ConfigKeyMaxTotalLaunches:  "0",
+				activationlaunch.ConfigKeyUnlimitedLaunches: "0",
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now().UTC()
+			dm, messageID, _ := armedActivationFixture(t, activationlaunch.ArmParams{
+				UnlimitedLaunches: true, ExpiresAt: now.Add(time.Hour).Unix(),
+				MaxInflight: 2, MinIntervalSeconds: 0, MaxQueue: 5,
+			})
+			for key, raw := range tc.mutate {
+				if _, err := dm.SQLDB().Exec(
+					`UPDATE system_config SET raw_json = ? WHERE key = ?`, raw, key,
+				); err != nil {
+					t.Fatal(err)
+				}
+			}
+			status := activationCall(t, dm, "status", map[string]interface{}{})
+			if status["success"] != false || status["reason"] != "settings_unavailable" {
+				t.Fatalf("status = %+v", status)
+			}
+			var before int
+			if err := dm.QueryRowTracked(`SELECT COUNT(*) FROM activation_requests`).Scan(&before); err != nil {
+				t.Fatal(err)
+			}
+			req := activationCall(t, dm, "request", activationParams(messageID, "ambiguous-or-null-key"))
+			if req["success"] != false {
+				t.Fatalf("request accepted under ambiguous/null settings: %+v", req)
+			}
+			var after int
+			if err := dm.QueryRowTracked(`SELECT COUNT(*) FROM activation_requests`).Scan(&after); err != nil {
+				t.Fatal(err)
+			}
+			if after != before {
+				t.Fatalf("refused admission wrote rows: before=%d after=%d", before, after)
+			}
+		})
+	}
+}
+
 func jsonInt(n int64) string {
 	return strconv.FormatInt(n, 10)
 }

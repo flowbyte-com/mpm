@@ -203,6 +203,13 @@ func TestPilotSettingsMalformedExpiryFailsClosed(t *testing.T) {
 	for name, kv := range map[string]map[string]string{
 		"malformed_expiry":         {"activation.expires_at": `"not-a-number"`},
 		"negative_expiry":          {"activation.expires_at": "-1"},
+		"null_expiry":              {"activation.expires_at": "null"},
+		"empty_expiry":             {"activation.expires_at": ""},
+		"string_expiry":            {"activation.expires_at": `"1900000000"`},
+		"float_expiry":             {"activation.expires_at": "1900000000.5"},
+		"bool_expiry":              {"activation.expires_at": "true"},
+		"null_unlimited":           {"activation.unlimited_launches": "null"},
+		"empty_unlimited":          {"activation.unlimited_launches": ""},
 		"malformed_unlimited":      {"activation.unlimited_launches": `"yes"`},
 		"out_of_range_unlimited":   {"activation.unlimited_launches": "2"},
 		"unlimited_without_expiry": {"activation.unlimited_launches": "1"},
@@ -210,6 +217,16 @@ func TestPilotSettingsMalformedExpiryFailsClosed(t *testing.T) {
 			"activation.unlimited_launches": "1",
 			"activation.expires_at":         "1900000000",
 			"activation.max_total_launches": "2",
+		},
+		"enabled_finite_window_without_budget": {
+			"activation.enabled":            "1",
+			"activation.expires_at":         "1900000000",
+			"activation.max_total_launches": "0",
+			"activation.unlimited_launches": "0",
+		},
+		"enabled_finite_window_missing_budget": {
+			"activation.enabled":    "1",
+			"activation.expires_at": "1900000000",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -226,6 +243,69 @@ func TestPilotSettingsMalformedExpiryFailsClosed(t *testing.T) {
 			}
 			if _, err := BuildPilotStatus(dm, "", ApprovedPolicy{}, ""); err == nil {
 				t.Fatalf("malformed settings %v built status", kv)
+			}
+		})
+	}
+}
+
+func TestValidatePilotSettingsRejectsAmbiguousFiniteWindow(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0).UTC()
+	for name, s := range map[string]PilotSettings{
+		"enabled_finite_zero_count": {
+			Enabled: true, ExpiresAt: now.Add(time.Hour).Unix(),
+			MaxTotalLaunches: 0, UnlimitedLaunches: false,
+		},
+		"enabled_finite_negative_count": {
+			Enabled: true, ExpiresAt: now.Add(time.Hour).Unix(),
+			MaxTotalLaunches: -1, UnlimitedLaunches: false,
+		},
+	} {
+		if err := ValidatePilotSettings(s); err == nil {
+			t.Fatalf("%s accepted: %+v", name, s)
+		}
+	}
+	// Legacy unarmed fixtures remain loadable; valid legacy finite, bounded
+	// time-bound and explicit unlimited time-bound policies remain valid.
+	for name, s := range map[string]PilotSettings{
+		"unarmed_legacy_zero": {
+			Enabled: false, MaxTotalLaunches: 0,
+		},
+		"legacy_finite": {
+			Enabled: true, MaxTotalLaunches: 2,
+		},
+		"bounded_time_window": {
+			Enabled: true, ExpiresAt: now.Add(time.Hour).Unix(), MaxTotalLaunches: 2,
+		},
+		"unlimited_time_window": {
+			Enabled: true, ExpiresAt: now.Add(time.Hour).Unix(),
+			MaxTotalLaunches: 0, UnlimitedLaunches: true,
+		},
+		"disabled_finite_zero_count": {
+			Enabled: false, ExpiresAt: now.Add(time.Hour).Unix(),
+			MaxTotalLaunches: 0, UnlimitedLaunches: false,
+		},
+	} {
+		if err := ValidatePilotSettings(s); err != nil {
+			t.Fatalf("%s rejected: %v", name, err)
+		}
+	}
+}
+
+func TestStrictSettingsMalformedEnvFallbackFailsClosed(t *testing.T) {
+	for name, envVal := range map[string]string{
+		"malformed": "not-a-number",
+		"empty":     "",
+		"float":     "1.5",
+		"overflow":  "999999999999999999999999999999",
+	} {
+		t.Run(name, func(t *testing.T) {
+			dm := core.NewTestDM(t)
+			t.Setenv("MPM_ACTIVATION_EXPIRES_AT", envVal)
+			if _, err := LoadPilotSettingsChecked(dm); err == nil {
+				t.Fatalf("malformed env expiry %q loaded successfully", envVal)
+			}
+			if _, err := BuildPilotStatus(dm, "", ApprovedPolicy{}, ""); err == nil {
+				t.Fatalf("malformed env expiry %q built status", envVal)
 			}
 		})
 	}

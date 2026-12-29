@@ -4075,7 +4075,16 @@ either a bounded count ceiling (`--expires-in D --max-launches N`) or the
 explicit unlimited opt-in (`--expires-in D --unlimited-launches`). On re-arm
 without `--expires-in`, the currently armed absolute expiry is preserved and
 never silently extended; re-arming an already expired window requires a fresh
-`--expires-in`. Expiry is enforced at request admission (inside the admission
+`--expires-in`. Stored policy integers are parsed strictly: a present
+`raw_json` for expiry/unlimited/policy integer keys must be a JSON integer,
+so `null`, empty, string, boolean, float or overflowing stored values fail
+closed rather than behaving like an absent/zero legacy no-expiry value; an
+environment override consulted only when the stored key is absent also fails
+closed when malformed. An enabled finite-window policy with both
+`max_total_launches=0` and `unlimited_launches=0` is ambiguous and fails
+closed consistently at validation, request admission, status/readback and
+scheduler dispatch/pre-spawn (never reporting `effective_enabled=true` while
+dispatch refuses to claim). Expiry is enforced at request admission (inside the admission
 transaction before any request/epoch write) and at scheduler dispatch/claim
 and again in the pre-spawn fence; a boundary race cannot admit or dispatch
 after `now >= expires_at`. Already-running sessions are not killed by expiry
@@ -4100,6 +4109,18 @@ gateway) reports `expires_at`, `expired`, `time_remaining_seconds`,
 truthfully; CI/local operator fixtures verify at least four concurrent, six
 queued and a lower interval are supported without changing live defaults
 (`max_inflight` 1..32, `max_queue` 1..1000, `min_interval_seconds` 0..86400).
+**Operator hard boundary versus Omega planning.** The locally armed expiry,
+limits, approved targets/models and other gates are the operator's
+enforceable authority boundary. Inside a valid standing grant Omega
+coordinates automatically as the trusted coordinator: it chooses work
+allocation, planned operating duration and effective concurrency up to the
+standing operator-authorised ceilings without per-task operator approval.
+Explicit operator limits override Omega's plan. Omega's shorter self-imposed
+plan is discretionary and is not represented by a new remote policy
+mutation/arming mechanism; it never renews or extends the armed expiry on
+its own, and only a local operator re-arm (or `disarm`) changes the hard
+boundary.
+
 Target keys may
 be any syntactically valid bounded agent label matching the existing
 activation/gateway identifier grammar (1..64 bytes, `[A-Za-z0-9]` followed by

@@ -129,10 +129,16 @@ func ActivationTimeRemainingSeconds(s PilotSettings, nowUnix int64) int64 {
 // ValidatePilotSettings refuses ambiguous or unsafe policy combinations.
 // Legacy zero max_total_launches remains loadable for unarmed fixtures; the
 // production handler/arm paths separately require an explicit budget or an
-// explicit unlimited-count time window.
+// explicit unlimited-count time window. An enabled finite-window policy with
+// neither a positive count ceiling nor the explicit unlimited opt-in is
+// ambiguous (status would look enabled while dispatch refuses to claim), so
+// it fails closed at validation rather than being reported as effective.
 func ValidatePilotSettings(s PilotSettings) error {
 	if s.ExpiresAt < 0 {
 		return errors.New("activation settings: expires_at must not be negative")
+	}
+	if s.MaxTotalLaunches < 0 {
+		return errors.New("activation settings: max_total_launches must not be negative")
 	}
 	if s.UnlimitedLaunches && s.ExpiresAt <= 0 {
 		return errors.New("activation settings: unlimited launches require a time-bound expiry")
@@ -140,8 +146,8 @@ func ValidatePilotSettings(s PilotSettings) error {
 	if s.UnlimitedLaunches && s.MaxTotalLaunches != 0 {
 		return errors.New("activation settings: unlimited launches conflict with max_total_launches")
 	}
-	if s.MaxTotalLaunches < 0 {
-		return errors.New("activation settings: max_total_launches must not be negative")
+	if s.Enabled && s.ExpiresAt > 0 && !s.UnlimitedLaunches && s.MaxTotalLaunches == 0 {
+		return errors.New("activation settings: enabled time-bound policy requires max_total_launches or unlimited_launches")
 	}
 	return nil
 }
@@ -208,31 +214,43 @@ func activationConfigRaw(q activationConfigQuerier, key string) (string, bool, e
 	return raw, true, nil
 }
 
-func activationEnvInt64(key string, defaultValue int64) int64 {
+func activationEnvInt64Strict(key string, defaultValue int64) (int64, error) {
 	envKey := "MPM_" + strings.ToUpper(strings.ReplaceAll(key, ".", "_"))
-	if v := os.Getenv(envKey); v != "" {
-		if parsed, err := strconv.ParseInt(v, 10, 64); err == nil {
-			return parsed
-		}
+	v, present := os.LookupEnv(envKey)
+	if !present {
+		return defaultValue, nil
 	}
-	return defaultValue
+	parsed, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("activation settings: %s environment override is malformed", key)
+	}
+	return parsed, nil
 }
 
 // activationNodeInt64Strict refuses malformed stored values for policy keys
 // where a silent fallback would weaken or ambiguously reinterpret authority.
+// A present key must contain a JSON integer: null, empty raw_json, strings,
+// booleans, floats and overflow all fail closed instead of behaving like an
+// absent/zero legacy no-expiry value. Only an absent key consults the
+// environment override, and a present-but-malformed environment value also
+// fails closed.
 func activationNodeInt64Strict(q activationConfigQuerier, key string, defaultValue int64) (int64, error) {
 	raw, present, err := activationConfigRaw(q, key)
 	if err != nil {
 		return 0, err
 	}
-	if present && raw != "" {
+	if present {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || trimmed == "null" {
+			return 0, fmt.Errorf("activation settings: %s is malformed", key)
+		}
 		var val int64
-		if err := json.Unmarshal([]byte(raw), &val); err != nil {
+		if err := json.Unmarshal([]byte(trimmed), &val); err != nil {
 			return 0, fmt.Errorf("activation settings: %s is malformed", key)
 		}
 		return val, nil
 	}
-	return activationEnvInt64(key, defaultValue), nil
+	return activationEnvInt64Strict(key, defaultValue)
 }
 
 func activationNodeIntStrict(q activationConfigQuerier, key string, defaultValue int) (int, error) {

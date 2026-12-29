@@ -192,7 +192,13 @@ fail closed), and `--unlimited-launches` explicitly opts out of the
 cumulative count ceiling only within that finite window. Expiry is enforced
 at admission, scheduler claim/dispatch and pre-spawn; already-running
 sessions may finish, and queued requests left at expiry become unavailable
-(`expired`) rather than replayable after re-arm. The host scheduler still reads the live launch config on
+(`expired`) rather than replayable after re-arm. Stored policy parsing is
+strict and fails closed on null/empty/non-integer values and on an enabled
+finite-window policy with neither a count ceiling nor explicit unlimited
+opt-in (validation, admission, status and dispatch agree). Within the armed
+standing boundary Omega plans allocation/duration/effective concurrency
+automatically; its shorter plan is discretionary and never extends or
+renews the operator expiry. The host scheduler still reads the live launch config on
 each tick and refuses to claim if its approved policy or complete operator
 config digest differs from the armed snapshot (or if no arm snapshot exists);
 re-run `arm` after an intentional config change. Omitted
