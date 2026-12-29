@@ -147,12 +147,24 @@ func containsAny(slice []string, want string) bool {
 func TestOnboardingDrift_mpm_work(t *testing.T) {
 	entry := toolByName(t, "mpm_work")
 
-	// (1) Schema: action=complete requires work_id.
+	// (1) Schema: action=complete requires an identity — work_id, or its
+	// documented id alias (anyOf), never silently optional.
 	t.Run("schema_complete_requires_work_id", func(t *testing.T) {
 		params := findAction(t, entry.Schema, "complete")
 		req := requiredFromParams(t, params)
-		if !containsAny(req, "work_id") {
-			t.Errorf("mpm_work.complete schema must require work_id; required=%v", req)
+		anyOf, _ := params["anyOf"].([]interface{})
+		identities := map[string]bool{}
+		for _, raw := range anyOf {
+			clause, _ := raw.(map[string]interface{})
+			clauseReq, _ := clause["required"].([]interface{})
+			for _, v := range clauseReq {
+				if s, ok := v.(string); ok {
+					identities[s] = true
+				}
+			}
+		}
+		if !containsAny(req, "work_id") && !(identities["work_id"] && identities["id"]) {
+			t.Errorf("mpm_work.complete schema must require work_id (or anyOf work_id/id); required=%v anyOf=%v", req, identities)
 		}
 	})
 

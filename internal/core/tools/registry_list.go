@@ -758,9 +758,13 @@ Optional commitments and open_questions are persisted and round-tripped: open_qu
 							"properties": {
 								"handoff_id": {"type": "string", "description": "The id of the handoff to delete permanently."},
 								"id":         {"type": "string", "description": "Alias for handoff_id."},
-								"session_id": {"type": "string", "description": "Alias: resolve the handoff by session id when no id is supplied."}
+								"session_id": {"type": "string", "description": "Alias for handoff_id: resolve the handoff by session id when no id is supplied."}
 							},
-							"required": ["handoff_id"],
+							"anyOf": [
+								{"required": ["handoff_id"]},
+								{"required": ["id"]},
+								{"required": ["session_id"]}
+							],
 							"additionalProperties": true
 						}
 					},
@@ -1263,7 +1267,10 @@ Do not use when: you just want to store a fact or insight (mpm_memory save).`,
 								"id":      {"type": "string", "description": "Alias for work_id."},
 								"note":    {"type": "string"}
 							},
-							"required": ["work_id"],
+							"anyOf": [
+								{"required": ["work_id"]},
+								{"required": ["id"]}
+							],
 							"additionalProperties": true
 						}
 					},
@@ -1327,7 +1334,10 @@ Do not use when: you just want to store a fact or insight (mpm_memory save).`,
 								"id":      {"type": "string", "description": "Alias for work_id."},
 								"note":    {"type": "string"}
 							},
-							"required": ["work_id"],
+							"anyOf": [
+								{"required": ["work_id"]},
+								{"required": ["id"]}
+							],
 							"additionalProperties": true
 						}
 					},
@@ -1343,7 +1353,10 @@ Do not use when: you just want to store a fact or insight (mpm_memory save).`,
 								"id":      {"type": "string", "description": "Alias for work_id."},
 								"note":    {"type": "string"}
 							},
-							"required": ["work_id"],
+							"anyOf": [
+								{"required": ["work_id"]},
+								{"required": ["id"]}
+							],
 							"additionalProperties": true
 						}
 					},

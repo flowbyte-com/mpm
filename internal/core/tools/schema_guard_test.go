@@ -7,7 +7,9 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"unicode"
@@ -1316,6 +1318,8 @@ func TestSchemaGuard_F1PayloadVerdicts(t *testing.T) {
 		"mpm_scratchpad": compileGuardSchema(t, "mpm_scratchpad"),
 		"mpm_system":     compileGuardSchema(t, "mpm_system"),
 		"mpm_confidence": compileGuardSchema(t, "mpm_confidence"),
+		"mpm_handoff":    compileGuardSchema(t, "mpm_handoff"),
+		"mpm_work":       compileGuardSchema(t, "mpm_work"),
 	}
 	cases := []struct {
 		name    string
@@ -1354,6 +1358,25 @@ func TestSchemaGuard_F1PayloadVerdicts(t *testing.T) {
 		// confidence: declares the previously omitted fields.
 		{"confidence changes filters", "mpm_confidence", map[string]any{"action": "changes", "params": map[string]any{"artifact_id": "m1", "artifact_type": "memory", "since": 1, "limit": 5}}, true},
 		{"confidence trend window", "mpm_confidence", map[string]any{"action": "trend", "params": map[string]any{"artifact_id": "m1", "artifact_type": "memory", "window_days": 7}}, true},
+
+		// handoff shred: every advertised identity key is accepted alone,
+		// and omitting all identity keys is rejected.
+		{"handoff shred handoff_id", "mpm_handoff", map[string]any{"action": "shred", "params": map[string]any{"handoff_id": "h-1"}}, true},
+		{"handoff shred id alias", "mpm_handoff", map[string]any{"action": "shred", "params": map[string]any{"id": "h-1"}}, true},
+		{"handoff shred session_id alias", "mpm_handoff", map[string]any{"action": "shred", "params": map[string]any{"session_id": "s-1"}}, true},
+		{"handoff shred missing identity", "mpm_handoff", map[string]any{"action": "shred", "params": map[string]any{}}, false},
+
+		// work complete/archive/unarchive: canonical work_id and id alias
+		// are both accepted alone; omitting both is rejected.
+		{"work complete work_id", "mpm_work", map[string]any{"action": "complete", "params": map[string]any{"work_id": "w-1"}}, true},
+		{"work complete id alias", "mpm_work", map[string]any{"action": "complete", "params": map[string]any{"id": "w-1"}}, true},
+		{"work complete missing identity", "mpm_work", map[string]any{"action": "complete", "params": map[string]any{}}, false},
+		{"work archive work_id", "mpm_work", map[string]any{"action": "archive", "params": map[string]any{"work_id": "w-1"}}, true},
+		{"work archive id alias", "mpm_work", map[string]any{"action": "archive", "params": map[string]any{"id": "w-1"}}, true},
+		{"work archive missing identity", "mpm_work", map[string]any{"action": "archive", "params": map[string]any{}}, false},
+		{"work unarchive work_id", "mpm_work", map[string]any{"action": "unarchive", "params": map[string]any{"work_id": "w-1"}}, true},
+		{"work unarchive id alias", "mpm_work", map[string]any{"action": "unarchive", "params": map[string]any{"id": "w-1"}}, true},
+		{"work unarchive missing identity", "mpm_work", map[string]any{"action": "unarchive", "params": map[string]any{}}, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1366,6 +1389,94 @@ func TestSchemaGuard_F1PayloadVerdicts(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestSchemaGuard_NoFalseRequiredAliases prevents the F1 alias-drift class
+// from recurring: whenever a schema object declares a property as an
+// "alias for <canonical>" and also requires <canonical>, it must provide an
+// anyOf/allOf alternative that accepts the alias alone (a real JSON-Schema
+// validator would otherwise reject the advertised alias-only payload).
+func TestSchemaGuard_NoFalseRequiredAliases(t *testing.T) {
+	aliasRe := regexp.MustCompile(`(?i)\balias for ([a-z_][a-z0-9_]*)`)
+	var walk func(v any, toolName string, path string)
+	walk = func(v any, toolName string, path string) {
+		switch node := v.(type) {
+		case map[string]any:
+			if props, ok := node["properties"].(map[string]any); ok && len(props) > 0 {
+				req := stringSlice(node["required"])
+				for key, rawProp := range props {
+					pm, ok := rawProp.(map[string]any)
+					if !ok {
+						continue
+					}
+					desc, _ := pm["description"].(string)
+					m := aliasRe.FindStringSubmatch(desc)
+					if m == nil {
+						continue
+					}
+					canonical := m[1]
+					if canonical == key {
+						continue
+					}
+					if _, exists := props[canonical]; !exists {
+						continue
+					}
+					if !hasExactString(req, canonical) {
+						continue
+					}
+					if !hasAliasOnlyRequiredClause(node, key, canonical) {
+						t.Errorf("%s %s: property %q is documented as an alias for %q, but %q is in required with no anyOf/allOf clause accepting %q alone",
+							toolName, path, key, canonical, canonical, key)
+					}
+				}
+			}
+			for k, child := range node {
+				walk(child, toolName, path+"/"+k)
+			}
+		case []any:
+			for i, child := range node {
+				walk(child, toolName, path+"/"+strconv.Itoa(i))
+			}
+		}
+	}
+	for _, tool := range Registry {
+		var schema any
+		if err := json.Unmarshal(tool.Schema, &schema); err != nil {
+			t.Fatalf("%s: schema is not valid JSON: %v", tool.Name, err)
+		}
+		walk(schema, tool.Name, "")
+	}
+}
+
+func hasExactString(s []string, v string) bool {
+	for _, x := range s {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+// hasAliasOnlyRequiredClause reports whether node contains an anyOf/allOf
+// clause whose required list needs aliasKey without also needing canonical.
+func hasAliasOnlyRequiredClause(node map[string]any, aliasKey, canonical string) bool {
+	for _, combiner := range []string{"anyOf", "allOf"} {
+		clauses, _ := node[combiner].([]any)
+		for _, raw := range clauses {
+			clause, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			req := stringSlice(clause["required"])
+			if hasExactString(req, aliasKey) && !hasExactString(req, canonical) {
+				return true
+			}
+			if hasAliasOnlyRequiredClause(clause, aliasKey, canonical) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // TestSchemaGuard_OpenCodeDescriptions pins the F6 description corrections in
