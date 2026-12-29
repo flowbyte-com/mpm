@@ -167,21 +167,131 @@ Do not use when: the choice is trivial or easily reversible; you just want to st
 			"type": "object",
 			"properties": {
 				"action": {"type": "string", "enum": ["record","supersede","invalidate","show","list","query"]},
-				"params": {
-					"type": "object",
-					"properties": {
-						"choice":    {"type": "string"},
-						"context":   {"type": "string"},
-						"rationale": {"type": "string"},
-						"outcome":   {"type": "string"},
-						"tags":     {"type": "array", "items": {"type": "string"}},
-						"source_ids": {"type": "array", "items": {"type": "string"}}
-					},
-					"required": ["choice"],
-					"additionalProperties": true
-				}
+				"params": {"type": "object", "description": "Action-specific params envelope. Per-action shape is constrained by the oneOf branches below; the top-level declaration here exists so the schema accurately reflects what handleMpmDecisions reads (via extractParamsOrFail)."}
 			},
-			"required": ["action"]
+			"required": ["action"],
+			"oneOf": [
+				{
+					"description": "State-changing: record a new decision. Required: params.choice. Optional: params.context, params.rationale, params.outcome, params.tags, params.source_ids.",
+					"x-mpm-effect": "state-changing",
+					"properties": {
+						"action": {"const": "record"},
+						"params": {
+							"type": "object",
+							"properties": {
+								"choice":    {"type": "string"},
+								"context":   {"type": "string"},
+								"rationale": {"type": "string"},
+								"outcome":   {"type": "string"},
+								"tags":      {"type": "array", "items": {"type": "string"}},
+								"source_ids": {"type": "array", "items": {"type": "string"}}
+							},
+							"required": ["choice"],
+							"additionalProperties": true
+						}
+					},
+					"required": ["params"]
+				},
+				{
+					"description": "State-changing: supersede a decision with a replacement. Required: params.id (alias params.original_id) and params.choice. Optional: params.context, params.rationale, params.outcome, params.tags, params.source_ids.",
+					"x-mpm-effect": "state-changing",
+					"properties": {
+						"action": {"const": "supersede"},
+						"params": {
+							"type": "object",
+							"properties": {
+								"id":          {"type": "string", "description": "Canonical id of the decision being superseded."},
+								"original_id": {"type": "string", "description": "Backward-compat alias for id."},
+								"choice":    {"type": "string"},
+								"context":   {"type": "string"},
+								"rationale": {"type": "string"},
+								"outcome":   {"type": "string"},
+								"tags":      {"type": "array", "items": {"type": "string"}},
+								"source_ids": {"type": "array", "items": {"type": "string"}}
+							},
+							"required": ["choice"],
+							"anyOf": [
+								{"required": ["id"]},
+								{"required": ["original_id"]}
+							],
+							"additionalProperties": true
+						}
+					},
+					"required": ["params"]
+				},
+				{
+					"description": "State-changing: invalidate a decision without a replacement. Required: params.id (alias params.decision_id). Optional: params.reason.",
+					"x-mpm-effect": "state-changing",
+					"properties": {
+						"action": {"const": "invalidate"},
+						"params": {
+							"type": "object",
+							"properties": {
+								"id":          {"type": "string", "description": "Canonical id of the decision being invalidated."},
+								"decision_id": {"type": "string", "description": "Backward-compat alias for id."},
+								"reason":      {"type": "string"}
+							},
+							"anyOf": [
+								{"required": ["id"]},
+								{"required": ["decision_id"]}
+							],
+							"additionalProperties": true
+						}
+					},
+					"required": ["params"]
+				},
+				{
+					"description": "Read-only: return one decision by params.id.",
+					"x-mpm-effect": "read-only",
+					"properties": {
+						"action": {"const": "show"},
+						"params": {
+							"type": "object",
+							"properties": {
+								"id": {"type": "string"}
+							},
+							"required": ["id"],
+							"additionalProperties": true
+						}
+					},
+					"required": ["params"]
+				},
+				{
+					"description": "Read-only: list decisions. Optional: params.status (active|all|superseded|invalidated), params.limit, params.tags.",
+					"x-mpm-effect": "read-only",
+					"properties": {
+						"action": {"const": "list"},
+						"params": {
+							"type": "object",
+							"properties": {
+								"status": {"type": "string"},
+								"limit":  {"type": "number"},
+								"tags":   {"type": "array", "items": {"type": "string"}}
+							},
+							"additionalProperties": true
+						}
+					},
+					"required": ["params"]
+				},
+				{
+					"description": "Read-only: free-text FTS query over decisions. Required: params.query. Optional: params.status (active|all|superseded|invalidated), params.limit.",
+					"x-mpm-effect": "read-only",
+					"properties": {
+						"action": {"const": "query"},
+						"params": {
+							"type": "object",
+							"properties": {
+								"query":  {"type": "string"},
+								"status": {"type": "string"},
+								"limit":  {"type": "number"}
+							},
+							"required": ["query"],
+							"additionalProperties": true
+						}
+					},
+					"required": ["params"]
+				}
+			]
 		}`),
 		Handler: handleMpmDecisions,
 	},
@@ -348,7 +458,25 @@ Per-action requirements: list requires BOTH artifact_id and artifact_type (an ar
 		Description: `Inspect and reason about the system's certainty regarding any stored artifact.
 Use when: you need to understand how reliable a piece of information is before acting on it; you want to see the evidence weight behind a memory, theory, or decision; you suspect memory degradation and want to audit the system's confidence signal.
 Do not use when: you just want to store a fact (mpm_memory save).`,
-		Schema:  json.RawMessage(`{"type":"object","properties":{"action":{"type":"string","enum":["show","recompute","explain","history","changes","trend","quality"]},"params":{"type":"object","additionalProperties":true}},"required":["action"]}`),
+		Schema: json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"action": {"type": "string", "enum": ["show","recompute","explain","history","changes","trend","quality"]},
+				"params": {
+					"type": "object",
+					"properties": {
+						"artifact_id":      {"type": "string", "description": "Artifact id for show, recompute, explain, history, trend, and optional changes filter."},
+						"artifact_type":    {"type": "string", "description": "Artifact type (memory, theory, decision, lesson, work) for show, recompute, explain, history, trend, and optional changes filter."},
+						"limit":            {"type": "number", "description": "Maximum rows for history or changes."},
+						"since":            {"type": "number", "description": "changes only: absolute epoch-seconds lower bound."},
+						"since_seconds_ago": {"type": "number", "description": "changes only: relative lookback window in seconds (wins over since when present)."},
+						"window_days":      {"type": "number", "description": "trend only: lookback window in days (default 30)."}
+					},
+					"additionalProperties": true
+				}
+			},
+			"required": ["action"]
+		}`),
 		Handler: handleMpmConfidence,
 	},
 	{
@@ -591,6 +719,7 @@ Optional commitments and open_questions are persisted and round-tripped: open_qu
 							"type": "object",
 							"properties": {
 								"handoff_id": {"type": "string", "description": "Read this specific handoff. Omit to read the latest handoff (or the latest unread when unread=true)."},
+								"id":         {"type": "string", "description": "Alias for handoff_id."},
 								"unread":     {"type": "boolean", "description": "Only consider unread handoffs. Default false (latest regardless of read state)."},
 								"mark_read":  {"type": "boolean", "description": "Mark the returned handoff read after returning. Default false."}
 							},
@@ -620,17 +749,22 @@ Optional commitments and open_questions are persisted and round-tripped: open_qu
 					]
 				},
 				{
-					"description": "State-changing: permanently delete one handoff by params.handoff_id. Idempotent on an unknown id; cannot be undone.",
+					"description": "State-changing: permanently delete one handoff by params.handoff_id (aliases params.id, or params.session_id for the session's handoff). Idempotent on an unknown id; cannot be undone.",
 					"x-mpm-effect": "state-changing",
 					"properties": {
 						"action": {"const": "shred"},
 						"params": {
 							"type": "object",
 							"properties": {
-								"handoff_id": {"type": "string", "description": "Required. The id of the handoff to delete permanently."},
-								"confirm":    {"type": "boolean"}
+								"handoff_id": {"type": "string", "description": "The id of the handoff to delete permanently."},
+								"id":         {"type": "string", "description": "Alias for handoff_id."},
+								"session_id": {"type": "string", "description": "Alias for handoff_id: resolve the handoff by session id when no id is supplied."}
 							},
-							"required": ["handoff_id"],
+							"anyOf": [
+								{"required": ["handoff_id"]},
+								{"required": ["id"]},
+								{"required": ["session_id"]}
+							],
 							"additionalProperties": true
 						}
 					},
@@ -651,7 +785,73 @@ Optional commitments and open_questions are persisted and round-tripped: open_qu
 		Description: `Intra-session volatile working memory for thoughts, partial conclusions, and working context that may not survive to the next session.
 Use when: you are mid-thought on something complex and need to externalize your working state so you can recover if the session crashes; you want to capture a partial result that is not yet ready to be a proper memory; you need to preserve a chain of reasoning that spans multiple turns.
 Promote to memory when the thought is complete and worth preserving. Discard when the thread is abandoned. Scratchpads are not cross-session — they are for within-session resilience only.`,
-		Schema:  json.RawMessage(`{"type":"object","properties":{"action":{"type":"string","enum":["flush","read","discard","promote"]},"params":{"type":"object","properties":{"session_id":{"type":"string"},"thesis":{"type":"string"},"supporting":{"type":"string"}},"additionalProperties":false}},"required":["action"]}`),
+		Schema: json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"action": {"type": "string", "enum": ["flush","read","discard","promote"]},
+				"params": {"type": "object", "description": "Action-specific params envelope. Per-action shape is constrained by the oneOf branches below; session_id is optional when the canonical MPM session is already resolved in context."}
+			},
+			"required": ["action"],
+			"oneOf": [
+				{
+					"description": "State-changing: overwrite the scratchpad for a session. Required: params.thesis. Optional: params.session_id, params.supporting.",
+					"x-mpm-effect": "state-changing",
+					"properties": {
+						"action": {"const": "flush"},
+						"params": {
+							"type": "object",
+							"properties": {
+								"session_id": {"type": "string"},
+								"thesis":     {"type": "string"},
+								"supporting": {"type": "string"}
+							},
+							"required": ["thesis"],
+							"additionalProperties": true
+						}
+					},
+					"required": ["params"]
+				},
+				{
+					"description": "Read-only: read the scratchpad for a session. Optional: params.session_id.",
+					"x-mpm-effect": "read-only",
+					"properties": {
+						"action": {"const": "read"},
+						"params": {
+							"type": "object",
+							"properties": {"session_id": {"type": "string"}},
+							"additionalProperties": true
+						}
+					},
+					"required": ["params"]
+				},
+				{
+					"description": "State-changing: delete the scratchpad for a session. Optional: params.session_id.",
+					"x-mpm-effect": "state-changing",
+					"properties": {
+						"action": {"const": "discard"},
+						"params": {
+							"type": "object",
+							"properties": {"session_id": {"type": "string"}},
+							"additionalProperties": true
+						}
+					},
+					"required": ["params"]
+				},
+				{
+					"description": "State-changing: promote the scratchpad to a memory, then delete it. Optional: params.session_id.",
+					"x-mpm-effect": "state-changing",
+					"properties": {
+						"action": {"const": "promote"},
+						"params": {
+							"type": "object",
+							"properties": {"session_id": {"type": "string"}},
+							"additionalProperties": true
+						}
+					},
+					"required": ["params"]
+				}
+			]
+		}`),
 		Handler: handleMpmScratchpad,
 	},
 
@@ -734,10 +934,11 @@ Per-action semantics:
 								"commit_batch": {"type": "string",  "description": "Promote a previously-staged batch by id. Mutually exclusive with from_path / undo_batch."},
 								"undo_batch":   {"type": "string",  "description": "Tombstone a previously-staged batch by id. Mutually exclusive with from_path / commit_batch."}
 							},
+							"required": ["confirm"],
 							"additionalProperties": false
 						}
 					},
-					"required": ["params", "confirm"]
+					"required": ["params"]
 				},
 				{
 					"properties": {
@@ -1063,13 +1264,14 @@ Do not use when: you just want to store a fact or insight (mpm_memory save).`,
 						"params": {
 							"type": "object",
 							"properties": {
-								"work_id":    {"type": "string"},
-								"title":       {"type": "string"},
-								"content":     {"type": "string"},
-								"session_id":  {"type": "string"},
-								"note":        {"type": "string"}
+								"work_id": {"type": "string", "description": "Canonical id."},
+								"id":      {"type": "string", "description": "Alias for work_id."},
+								"note":    {"type": "string"}
 							},
-							"required": ["work_id"],
+							"anyOf": [
+								{"required": ["work_id"]},
+								{"required": ["id"]}
+							],
 							"additionalProperties": true
 						}
 					},
@@ -1116,7 +1318,7 @@ Do not use when: you just want to store a fact or insight (mpm_memory save).`,
 						"action": {"const": "reopen"},
 						"params": {
 							"type": "object",
-							"properties": {"work_id": {"type": "string"}, "note": {"type": "string"}},
+							"properties": {"work_id": {"type": "string"}},
 							"required": ["work_id"],
 							"additionalProperties": true
 						}
@@ -1133,7 +1335,10 @@ Do not use when: you just want to store a fact or insight (mpm_memory save).`,
 								"id":      {"type": "string", "description": "Alias for work_id."},
 								"note":    {"type": "string"}
 							},
-							"required": ["work_id"],
+							"anyOf": [
+								{"required": ["work_id"]},
+								{"required": ["id"]}
+							],
 							"additionalProperties": true
 						}
 					},
@@ -1149,7 +1354,10 @@ Do not use when: you just want to store a fact or insight (mpm_memory save).`,
 								"id":      {"type": "string", "description": "Alias for work_id."},
 								"note":    {"type": "string"}
 							},
-							"required": ["work_id"],
+							"anyOf": [
+								{"required": ["work_id"]},
+								{"required": ["id"]}
+							],
 							"additionalProperties": true
 						}
 					},
@@ -1161,10 +1369,8 @@ Do not use when: you just want to store a fact or insight (mpm_memory save).`,
 						"params": {
 							"type": "object",
 							"properties": {
-								"work_id":       {"type": "string"},
-								"winner_id":      {"type": "string"},
-								"winner_outcome": {"type": "string", "enum": ["open","done","cancelled"]},
-								"reason":         {"type": "string", "minLength": 1, "description": "Required audit-trail explanation for resolving the contradiction. Enforced by handleResolveContradictionWork at work_handlers.go:343-345."}
+								"work_id": {"type": "string"},
+								"reason":  {"type": "string", "minLength": 1, "description": "Required audit-trail explanation for resolving the contradiction. Enforced by handleResolveContradictionWork."}
 							},
 							"required": ["work_id", "reason"],
 							"additionalProperties": true

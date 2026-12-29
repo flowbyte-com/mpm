@@ -153,8 +153,23 @@ func TestMpmWork_ArchiveParamsRequireWorkID(t *testing.T) {
 					hasWorkID = true
 				}
 			}
-			if !hasWorkID {
-				t.Errorf("mpm_work %s params do not require work_id", want)
+			// The identity may be required via anyOf over work_id / id;
+			// both clauses must be present so canonical and alias alone
+			// each satisfy real JSON-Schema validation.
+			anyOfIdentities := map[string]bool{}
+			if anyOf, ok := params["anyOf"].([]any); ok {
+				for _, raw := range anyOf {
+					clause, _ := raw.(map[string]any)
+					clauseReq, _ := clause["required"].([]any)
+					for _, r := range clauseReq {
+						if s, ok := r.(string); ok {
+							anyOfIdentities[s] = true
+						}
+					}
+				}
+			}
+			if !hasWorkID && !(anyOfIdentities["work_id"] && anyOfIdentities["id"]) {
+				t.Errorf("mpm_work %s params do not require an identity (work_id, or anyOf work_id/id); required=%v anyOf=%v", want, required, anyOfIdentities)
 			}
 			paramProps, _ := params["properties"].(map[string]any)
 			for _, key := range []string{"work_id", "id", "note"} {

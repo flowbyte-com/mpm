@@ -2,10 +2,10 @@
 // REGISTERED schema and the native COMPACT MCP wrapper's schema.
 //
 // `mpm_help show <tool>` returns the tool's REGISTERED schema: the
-// registry entry's own `Tool.Schema`, which is what the `mpm call`
-// path and the runtime dispatcher validate a payload against. It is not
-// the schema the native compact MCP wrapper for the same tool
-// publishes.
+// registry entry's own `Tool.Schema`, the published contract that discovery
+// reports. It is NOT runtime-validated by `mpm call` or the runtime
+// dispatcher — handlers remain authoritative. It is not the schema the
+// native compact MCP wrapper for the same tool publishes.
 //
 // The distinction is not academic. The compact `mpm_context` wrapper
 // accepts `write_handoff` and `read_handoff` — the session-continuity
