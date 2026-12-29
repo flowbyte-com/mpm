@@ -233,7 +233,240 @@ func (r *hugeMetadataResolver) Resolve(_ context.Context, p Pointer, _ ResolveOp
 	}, nil
 }
 
-func TestResolveDropsOversizedMetadataToPreserveContentProgress(t *testing.T) {
+func TestResolveTinyMaxBytesAdvancesAtLeastOneRune(t *testing.T) {
+	cases := []struct {
+		name     string
+		content  string
+		maxBytes int
+	}{
+		{"2-byte rune with 1-byte cap", strings.Repeat("é", 10), 1},
+		{"3-byte rune with 2-byte cap", strings.Repeat("界", 10), 2},
+		{"4-byte rune with 3-byte cap", strings.Repeat("😀", 10), 3},
+		{"ascii then 3-byte runes with 1-byte cap", "a" + strings.Repeat("界", 5), 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			saved := globalResolver
+			globalResolver = &largeContentResolver{content: tc.content}
+			t.Cleanup(func() { globalResolver = saved })
+
+			const uri = "mpm://blob/66666666-2222-3333-4444-555555555555"
+			offset := int64(0)
+			var assembled strings.Builder
+			for page := 0; ; page++ {
+				if page > 100 {
+					t.Fatalf("pagination did not converge at offset %d", offset)
+				}
+				resp := resolveMapForTest(t, map[string]interface{}{
+					"uri":       uri,
+					"offset":    float64(offset),
+					"max_bytes": float64(tc.maxBytes),
+				})
+				assertResolveBelowSpillThreshold(t, resp)
+				got, _ := resp["content"].(string)
+				if !utf8.ValidString(got) {
+					t.Fatalf("page %d content is not valid UTF-8: %q", page, got)
+				}
+				if got == "" {
+					t.Fatalf("page %d returned empty content at offset %d", page, offset)
+				}
+				assembled.WriteString(got)
+				hasMore := resolveBoolField(t, resp, "has_more")
+				next := resolveInt64Field(t, resp, "next_offset")
+				if next != offset+int64(len(got)) {
+					t.Fatalf("next_offset = %d, want %d", next, offset+int64(len(got)))
+				}
+				if hasMore && next <= offset {
+					t.Fatalf("has_more=true but next_offset=%d did not advance from %d", next, offset)
+				}
+				if !hasMore {
+					break
+				}
+				offset = next
+			}
+			if assembled.String() != tc.content {
+				t.Fatalf("reassembled content mismatch: got %d bytes, want %d", assembled.Len(), len(tc.content))
+			}
+		})
+	}
+}
+
+// resolvePaginationRun follows next_offset until has_more is false, asserting
+// the bounded/progress invariants, and returns the reassembled content plus
+// the page responses for extra assertions.
+func resolvePaginationRun(t *testing.T, payload map[string]interface{}, content string, maxPages int) (string, []map[string]interface{}) {
+	t.Helper()
+	var assembled strings.Builder
+	var pages []map[string]interface{}
+	offset := int64(0)
+	for page := 0; ; page++ {
+		if page >= maxPages {
+			t.Fatalf("pagination did not converge after %d pages at offset %d", maxPages, offset)
+		}
+		p := map[string]interface{}{}
+		for k, v := range payload {
+			p[k] = v
+		}
+		p["offset"] = float64(offset)
+		resp := resolveMapForTest(t, p)
+		assertResolveBelowSpillThreshold(t, resp)
+		got, _ := resp["content"].(string)
+		if !utf8.ValidString(got) {
+			t.Fatalf("page %d content is not valid UTF-8", page)
+		}
+		if resolveInt64Field(t, resp, "offset") != offset {
+			t.Fatalf("page %d offset = %v, want %d", page, resp["offset"], offset)
+		}
+		if resolveInt64Field(t, resp, "total_bytes") != int64(len(content)) {
+			t.Fatalf("page %d total_bytes = %v, want %d", page, resp["total_bytes"], len(content))
+		}
+		assembled.WriteString(got)
+		pages = append(pages, resp)
+		hasMore := resolveBoolField(t, resp, "has_more")
+		next := resolveInt64Field(t, resp, "next_offset")
+		if next != offset+int64(len(got)) {
+			t.Fatalf("page %d next_offset = %d, want %d", page, next, offset+int64(len(got)))
+		}
+		if hasMore && next <= offset {
+			t.Fatalf("page %d has_more=true but next_offset=%d did not advance from %d", page, next, offset)
+		}
+		if !hasMore {
+			break
+		}
+		offset = next
+	}
+	if assembled.String() != content {
+		t.Fatalf("reassembled content mismatch: got %d bytes, want %d", assembled.Len(), len(content))
+	}
+	return assembled.String(), pages
+}
+
+func TestResolveMetadataNearBudgetStillMakesProgress(t *testing.T) {
+	content := strings.Repeat("payload-", 200) // 1600 bytes
+	metadata := map[string]interface{}{"id": "m1", "blob_metadata": strings.Repeat("M", 19199)}
+	metaJSON, err := json.Marshal(metadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := globalResolver
+	globalResolver = &hugeMetadataResolver{content: content, metadata: metadata}
+	t.Cleanup(func() { globalResolver = saved })
+
+	_, pages := resolvePaginationRun(t, map[string]interface{}{
+		"uri":  "mpm://memory/5555555555555555",
+		"full": true,
+	}, content, 200)
+	for i, resp := range pages {
+		_, hasMeta := resp["metadata"]
+		truncated, hasMarker := resp["metadata_truncated"].(bool)
+		if hasMeta && hasMarker {
+			t.Fatalf("page %d reported both metadata and metadata_truncated", i)
+		}
+		if !hasMeta {
+			if !hasMarker || !truncated {
+				t.Fatalf("page %d dropped metadata without truthful marker", i)
+			}
+			if got, _ := resp["metadata_bytes"].(int); got != len(metaJSON) {
+				t.Fatalf("page %d metadata_bytes = %v, want %d", i, resp["metadata_bytes"], len(metaJSON))
+			}
+		}
+	}
+}
+
+func TestResolveOversizedMetadataBoundedAtEmptyAndEndOffsets(t *testing.T) {
+	metadata := map[string]interface{}{"id": "m1", "blob_metadata": strings.Repeat("M", 30000)}
+	metaJSON, err := json.Marshal(metadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := globalResolver
+	globalResolver = &hugeMetadataResolver{content: "payload-content", metadata: metadata}
+	t.Cleanup(func() { globalResolver = saved })
+
+	assertMetadataMarker := func(t *testing.T, resp map[string]interface{}) {
+		t.Helper()
+		if _, ok := resp["metadata"]; ok {
+			t.Fatal("oversized metadata was retained in an over-budget response")
+		}
+		if truncated, _ := resp["metadata_truncated"].(bool); !truncated {
+			t.Fatal("oversized metadata drop was not marked metadata_truncated")
+		}
+		if got, _ := resp["metadata_bytes"].(int); got != len(metaJSON) {
+			t.Fatalf("metadata_bytes = %v, want %d", resp["metadata_bytes"], len(metaJSON))
+		}
+	}
+
+	for name, payload := range map[string]map[string]interface{}{
+		"content start": {"uri": "mpm://memory/5555555555555555", "full": true},
+		"end offset":    {"uri": "mpm://memory/5555555555555555", "full": true, "offset": float64(len("payload-content"))},
+	} {
+		t.Run(name, func(t *testing.T) {
+			resp := resolveMapForTest(t, payload)
+			assertResolveBelowSpillThreshold(t, resp)
+			assertMetadataMarker(t, resp)
+			if resolveBoolField(t, resp, "has_more") {
+				t.Fatal("single-page content reported has_more")
+			}
+		})
+	}
+
+	t.Run("empty content", func(t *testing.T) {
+		saved := globalResolver
+		globalResolver = &hugeMetadataResolver{content: "", metadata: metadata}
+		t.Cleanup(func() { globalResolver = saved })
+		resp := resolveMapForTest(t, map[string]interface{}{
+			"uri":  "mpm://memory/5555555555555555",
+			"full": true,
+		})
+		assertResolveBelowSpillThreshold(t, resp)
+		assertMetadataMarker(t, resp)
+		resolveBoolField(t, resp, "has_more") // has_more must be a bool
+	})
+
+	t.Run("oversized metadata pages without recursive spill", func(t *testing.T) {
+		long := strings.Repeat("abc", 8000)
+		saved := globalResolver
+		globalResolver = &hugeMetadataResolver{content: long, metadata: metadata}
+		t.Cleanup(func() { globalResolver = saved })
+		_, pages := resolvePaginationRun(t, map[string]interface{}{
+			"uri":  "mpm://memory/5555555555555555",
+			"full": true,
+		}, long, 50)
+		for i, resp := range pages {
+			assertMetadataMarker(t, resp)
+			if len(pages) > 1 && i == 0 {
+				if !resolveBoolField(t, resp, "has_more") || !resolveBoolField(t, resp, "bounded") {
+					t.Fatalf("page 0 not marked bounded/has_more")
+				}
+			}
+		}
+	})
+}
+
+func TestResolveMetadataNearBudgetEmptyContentBounded(t *testing.T) {
+	metadata := map[string]interface{}{"id": "m1", "blob_metadata": strings.Repeat("M", 19199)}
+	saved := globalResolver
+	globalResolver = &hugeMetadataResolver{content: "", metadata: metadata}
+	t.Cleanup(func() { globalResolver = saved })
+
+	resp := resolveMapForTest(t, map[string]interface{}{
+		"uri":  "mpm://memory/5555555555555555",
+		"full": true,
+	})
+	assertResolveBelowSpillThreshold(t, resp)
+	if resolveBoolField(t, resp, "has_more") {
+		t.Fatal("empty content reported has_more")
+	}
+	if _, ok := resp["metadata"]; ok {
+		if truncated, _ := resp["metadata_truncated"].(bool); truncated {
+			t.Fatal("metadata retained but marked metadata_truncated")
+		}
+	} else if truncated, _ := resp["metadata_truncated"].(bool); !truncated {
+		t.Fatal("metadata omitted without truthful marker")
+	}
+}
+
+func TestResolveOversizedMetadataPreservesContentProgress(t *testing.T) {
 	saved := globalResolver
 	globalResolver = &hugeMetadataResolver{
 		content:  "payload-content",
@@ -250,7 +483,10 @@ func TestResolveDropsOversizedMetadataToPreserveContentProgress(t *testing.T) {
 		t.Fatalf("content = %q, want payload-content", got)
 	}
 	if _, ok := resp["metadata"]; ok {
-		t.Fatal("oversized metadata was not dropped to preserve bounded progress")
+		t.Fatal("oversized metadata was not omitted to preserve bounded progress")
+	}
+	if truncated, _ := resp["metadata_truncated"].(bool); !truncated {
+		t.Fatal("oversized metadata drop was not marked metadata_truncated")
 	}
 	if resolveBoolField(t, resp, "has_more") {
 		t.Fatal("single-page content reported has_more")

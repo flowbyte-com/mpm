@@ -8289,14 +8289,19 @@ func applyResolvePageFields(resp map[string]interface{}, start int, page string,
 
 // fitResolveResponseBudget trims the page content to fit the inline response
 // budget (JSON escaping can make raw bytes much larger than the payload), and
-// updates pagination fields so the caller can fetch the remainder. It keeps
-// at least one content byte whenever progress is possible; only an
-// inexplicably huge envelope with no metadata left to drop can stall.
+// updates pagination fields so the caller can fetch the remainder.
+//
+// Two invariants hold for every returned response:
+//   - the marshalled response is <= budget, and
+//   - while content remains (start < total), the page carries at least one
+//     whole UTF-8 rune, so next_offset strictly advances and paging converges.
+//
+// Metadata competes with content for the same budget. When it cannot coexist
+// with the minimum progress page (or does not fit at all at the end offset),
+// it is replaced by a truthful marker — metadata_truncated: true plus
+// metadata_bytes (the original metadata JSON size) — instead of being silently
+// dropped or allowed to overflow the response bound.
 func fitResolveResponseBudget(resp map[string]interface{}, budget, start, total int) map[string]interface{} {
-	raw, err := json.Marshal(resp)
-	if err == nil && len(raw) <= budget {
-		return resp
-	}
 	baseContent, _ := resp["content"].(string)
 	makeCandidate := func(c string) map[string]interface{} {
 		out := make(map[string]interface{}, len(resp))
@@ -8314,13 +8319,27 @@ func fitResolveResponseBudget(resp map[string]interface{}, budget, start, total 
 		out["bounded"] = hasMore
 		return out
 	}
+	// minContent is the smallest prefix of baseContent that still preserves
+	// forward progress: one whole rune while content remains, nothing at end.
+	minContent := 0
+	if start < total {
+		_, size := utf8.DecodeRuneInString(baseContent)
+		if size <= 0 {
+			size = 1
+		}
+		minContent = size
+	}
 	search := func() (map[string]interface{}, bool) {
-		lo, hi := 0, len(baseContent)
+		lo, hi := minContent, len(baseContent)
 		var best map[string]interface{}
 		bestFits := false
 		for lo <= hi {
 			mid := (lo + hi) / 2
 			cand := makeCandidate(utf8SafePrefix(baseContent, mid))
+			if len(cand["content"].(string)) < minContent {
+				hi = mid - 1
+				continue
+			}
 			b, mErr := json.Marshal(cand)
 			if mErr == nil && len(b) <= budget {
 				best = cand
@@ -8330,20 +8349,28 @@ func fitResolveResponseBudget(resp map[string]interface{}, budget, start, total 
 				hi = mid - 1
 			}
 		}
-		if best == nil {
-			best = makeCandidate("")
-		}
 		return best, bestFits
 	}
 	best, bestFits := search()
-	if !bestFits && start < total {
-		// Even an empty page with metadata overflows the envelope: drop the
-		// non-essential metadata projection so the caller can still recover
-		// content via bounded pages.
-		if _, ok := resp["metadata"]; ok {
+	if !bestFits {
+		if metaRaw, ok := resp["metadata"]; ok {
+			// Metadata cannot fit alongside a progress-making page (or at all
+			// when no content remains): omit it and say so explicitly rather
+			// than silently dropping it or letting it overflow the envelope.
 			delete(resp, "metadata")
+			metaJSON, mErr := json.Marshal(metaRaw)
+			if mErr != nil {
+				metaJSON = []byte("null")
+			}
+			resp["metadata_truncated"] = true
+			resp["metadata_bytes"] = len(metaJSON)
 			best, bestFits = search()
 		}
+	}
+	if !bestFits {
+		// No full page fits even without metadata; fall back to the smallest
+		// legal page so the safety loop below can bound whatever remains.
+		best = makeCandidate(utf8SafePrefix(baseContent, minContent))
 	}
 	for k, v := range best {
 		resp[k] = v
@@ -8405,7 +8432,21 @@ func resolvePageResponse(rawContent string, full bool, maxBytes, offset int64, d
 		end = start + contentLimit
 	}
 	if end < total {
-		end = utf8SafeEnd(rawContent, start, end)
+		safeEnd := utf8SafeEnd(rawContent, start, end)
+		if safeEnd == start && start < total {
+			// max_bytes is smaller than the leading rune: include that one
+			// whole rune (a soft ceiling) so the page makes progress instead
+			// of returning an empty page with has_more=true and no advance.
+			_, size := utf8.DecodeRuneInString(rawContent[start:])
+			if size <= 0 {
+				size = 1
+			}
+			safeEnd = start + size
+			if safeEnd > total {
+				safeEnd = total
+			}
+		}
+		end = safeEnd
 	}
 	page := rawContent[start:end]
 	resp["content"] = page
