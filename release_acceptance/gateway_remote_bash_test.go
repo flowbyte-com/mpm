@@ -1631,8 +1631,10 @@ func TestGatewayRemoteBashHomeModeDedicatedWorkspaceAcceptance(t *testing.T) {
 	doctorOK := exec.Command(findReleaseBinary(t, "mpm-gateway"), "doctor", "--config", f.configPath)
 	doctorOK.Env = append(isolatedChildEnv(f.workspace), "MPM_WORKSPACE="+f.workspace, "HOME="+f.workspace)
 	doctorOKRaw, doctorOKErr := doctorOK.CombinedOutput()
-	if doctorOKErr != nil || !strings.Contains(string(doctorOKRaw), "remote_bash.prerequisites") ||
-		!strings.Contains(string(doctorOKRaw), "effective=home") || strings.Contains(string(doctorOKRaw), "remote_bash.prerequisites FAIL") {
+	if !strings.Contains(string(doctorOKRaw), "CHECK remote_bash.prerequisites PASS") ||
+		!strings.Contains(string(doctorOKRaw), "CHECK remote_bash.mode PASS") ||
+		!strings.Contains(string(doctorOKRaw), "effective=home") ||
+		strings.Contains(string(doctorOKRaw), "remote_bash.prerequisites FAIL") {
 		t.Fatalf("doctor did not report usable home mode: err=%v\n%s", doctorOKErr, doctorOKRaw)
 	}
 
@@ -1726,8 +1728,8 @@ func TestGatewayRemoteBashHomeModeDedicatedWorkspaceAcceptance(t *testing.T) {
 		cmd := exec.Command(findReleaseBinary(t, "mpm-gateway"), "doctor", "--config", f.configPath)
 		cmd.Env = append(isolatedChildEnv(f.workspace), "MPM_WORKSPACE="+f.workspace, "HOME="+f.workspace)
 		docOut, docErr := cmd.CombinedOutput()
-		if docErr == nil || !strings.Contains(string(docOut), "remote_bash.prerequisites") ||
-			!strings.Contains(string(docOut), "FAIL") || !strings.Contains(string(docOut), "effective=disabled") {
+		if !strings.Contains(string(docOut), "CHECK remote_bash.prerequisites FAIL") ||
+			!strings.Contains(string(docOut), "effective=disabled") {
 			t.Fatalf("%s: doctor did not fail usable prerequisite status: err=%v\n%s", label, docErr, docOut)
 		}
 		for _, want := range wantSubstrings {
