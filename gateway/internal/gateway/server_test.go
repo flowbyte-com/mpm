@@ -139,6 +139,9 @@ func TestListToolsExactlyFive(t *testing.T) {
 	}
 	want := map[string]bool{}
 	for _, op := range policy.Ops {
+		if op.Name == "omega_pigeonhole_ack" {
+			continue // explicit operator opt-in; not in the default allowlist
+		}
 		want[op.Name] = false
 	}
 	for _, tl := range res.Tools {

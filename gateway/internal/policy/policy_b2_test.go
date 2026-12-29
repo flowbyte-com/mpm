@@ -118,15 +118,22 @@ func TestPigeonholeBoundsAndRequiredFields(t *testing.T) {
 
 func TestPigeonholeInboxReadReplyAndCheck(t *testing.T) {
 	cfg := correspondenceConfig()
-	check, err := ValidateAndTranslate("omega_pigeonhole_check", map[string]interface{}{"limit": float64(30), "cursor": "opaque"}, cfg)
+	check, err := ValidateAndTranslate("omega_pigeonhole_check", map[string]interface{}{"limit": float64(25), "cursor": "opaque", "state": "unread"}, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if check.Action != "check" || check.Params["project_id"] != cfg.Identity.ProjectID || check.Params["address"] != "omega" || check.Params["cursor"] != "opaque" {
+	if check.Action != "check" || check.Params["project_id"] != cfg.Identity.ProjectID || check.Params["address"] != "omega" ||
+		check.Params["cursor"] != "opaque" || check.Params["state"] != "unread" {
 		t.Fatalf("check routing not fixed: %+v", check.Params)
+	}
+	if _, err := ValidateAndTranslate("omega_pigeonhole_check", map[string]interface{}{"limit": float64(26)}, cfg); err == nil {
+		t.Fatal("check limit above configured max_limit accepted")
 	}
 	if _, err := ValidateAndTranslate("omega_pigeonhole_check", map[string]interface{}{"limit": float64(101)}, cfg); err == nil {
 		t.Fatal("check limit above 100 accepted")
+	}
+	if _, err := ValidateAndTranslate("omega_pigeonhole_check", map[string]interface{}{"state": "deleted"}, cfg); err == nil {
+		t.Fatal("unknown check state accepted")
 	}
 	read, err := ValidateAndTranslate("omega_pigeonhole_read", map[string]interface{}{"message_id": "msg-0123456789abcdef"}, cfg)
 	if err != nil {
@@ -169,5 +176,49 @@ func TestPigeonholeNoPassthrough(t *testing.T) {
 	}
 	if _, err := ValidateAndTranslate("omega_pigeonhole_ack", nil, correspondenceConfig()); err == nil {
 		t.Fatal("unapproved pigeonhole action accepted")
+	}
+}
+
+// TestPigeonholeAckRequiresExplicitOptInAndFixedScope pins the operator
+// opt-in and fixed project/recipient scope for exact-message acknowledgement.
+func TestPigeonholeAckRequiresExplicitOptInAndFixedScope(t *testing.T) {
+	cfg := correspondenceConfig()
+	args := map[string]interface{}{"message_id": "msg-0123456789abcdef"}
+	if _, err := ValidateAndTranslate("omega_pigeonhole_ack", args, cfg); err == nil {
+		t.Fatal("ack accepted without explicit operator opt-in")
+	}
+	cfg.Operations = []string{"omega_pigeonhole_ack"}
+	call, err := ValidateAndTranslate("omega_pigeonhole_ack", args, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if call.Tool != "mpm_pigeonhole" || call.Action != "ack" ||
+		call.Params["message_id"] != "msg-0123456789abcdef" ||
+		call.Params["project_id"] != cfg.Identity.ProjectID ||
+		call.Params["address"] != "omega" {
+		t.Fatalf("ack routing not fixed: %+v", call)
+	}
+	for _, bad := range []interface{}{"msg-xyz", "other-0123456789abcdef", "msg-0123456789ABCDEF", float64(1)} {
+		if _, err := ValidateAndTranslate("omega_pigeonhole_ack", map[string]interface{}{"message_id": bad}, cfg); err == nil {
+			t.Fatalf("invalid message id %v accepted", bad)
+		}
+	}
+	for _, field := range []string{"sender", "project_id", "address", "recipient"} {
+		mut := map[string]interface{}{"message_id": "msg-0123456789abcdef", field: "attacker"}
+		if _, err := ValidateAndTranslate("omega_pigeonhole_ack", mut, cfg); err == nil {
+			t.Fatalf("caller-supplied %s accepted", field)
+		}
+	}
+	if _, err := ValidateAndTranslate("omega_pigeonhole_ack", map[string]interface{}{
+		"message_id": "msg-0123456789abcdef", "bogus": true,
+	}, cfg); err == nil {
+		t.Fatal("unknown field accepted")
+	}
+	// The fixed identity must remain Omega/fixed-project scoped.
+	bad := correspondenceConfig()
+	bad.Operations = []string{"omega_pigeonhole_ack"}
+	bad.Identity.Address = "delta"
+	if _, err := ValidateAndTranslate("omega_pigeonhole_ack", args, bad); err == nil {
+		t.Fatal("ack accepted for non-Omega fixed identity")
 	}
 }

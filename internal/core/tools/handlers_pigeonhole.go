@@ -13,6 +13,7 @@
 package tools
 
 import (
+	"encoding/json"
 	"fmt"
 
 	mpminternal "github.com/flowbyte-com/mpm-core"
@@ -75,31 +76,46 @@ func handleMpmPigeonhole(dm mpminternal.CoreDB, _ mpminternal.ActiveContext, pay
 		if err != nil {
 			return pigeonholeRefusal(err)
 		}
-		messages := make([]interface{}, 0, len(page.Messages))
-		for _, e := range page.Messages {
-			messages = append(messages, map[string]interface{}{
-				"id":              e.ID,
-				"sender":          e.Sender,
-				"subject":         e.Subject,
-				"created_at":      float64(e.CreatedAt),
-				"reply_to":        e.ReplyTo,
-				"read_at":         e.ReadAt,
-				"read_by":         e.ReadBy,
-				"acknowledged_at": e.AcknowledgedAt,
-				"acknowledged_by": e.AcknowledgedBy,
-			})
+		doc := pigeonholeCheckDoc(page)
+		// Keep the serialized mailbox page below the MCP spill threshold so
+		// a large request can never turn into a recursive pointer envelope.
+		// Trimming reduces the page limit and recomputes the cursor through
+		// the same store.Check keyset path (no gaps, duplicates or orphan
+		// continuation). The reserve leaves room for transport/wrapper bytes.
+		budget := DefaultOutputThresholdBytes() - 1024
+		if budget < 1 {
+			budget = DefaultOutputThresholdBytes() / 2
 		}
-		return map[string]interface{}{
-			"success":     true,
-			"project_id":  page.ProjectID,
-			"address":     page.Address,
-			"state":       page.State,
-			"messages":    messages,
-			"count":       float64(page.Count),
-			"next_cursor": page.NextCursor,
-			"truncated":   page.Truncated,
-			"counts":      pigeonholeCountsDoc(page.Counts),
-		}, nil
+		if budget < 1 {
+			budget = 1
+		}
+		for len(page.Messages) > 0 {
+			raw, mErr := json.Marshal(doc)
+			if mErr == nil && len(raw) <= budget {
+				break
+			}
+			if len(page.Messages) == 1 {
+				return nil, fmt.Errorf("mailbox response exceeds bounded output budget")
+			}
+			n := len(page.Messages)
+			next := 1
+			if mErr == nil && len(raw) > 0 {
+				next = n * budget / len(raw)
+			}
+			if next >= n {
+				next = n - 1
+			}
+			if next < 1 {
+				next = 1
+			}
+			p.Limit = next
+			page, err = store.Check(p)
+			if err != nil {
+				return pigeonholeRefusal(err)
+			}
+			doc = pigeonholeCheckDoc(page)
+		}
+		return doc, nil
 
 	case "read":
 		res, err := store.Read(pigeonholeString(params, "message_id"), pigeonholeString(params, "address"))
@@ -120,7 +136,15 @@ func handleMpmPigeonhole(dm mpminternal.CoreDB, _ mpminternal.ActiveContext, pay
 		}, nil
 
 	case "ack":
-		res, err := store.Ack(pigeonholeString(params, "message_id"), pigeonholeString(params, "address"))
+		projectID := ""
+		if raw, present := params["project_id"]; present && raw != nil {
+			v, ok := raw.(string)
+			if !ok || v == "" {
+				return nil, fmt.Errorf("project_id must be a cpj- id")
+			}
+			projectID = v
+		}
+		res, err := store.AckInProject(projectID, pigeonholeString(params, "message_id"), pigeonholeString(params, "address"))
 		if err != nil {
 			return pigeonholeRefusal(err)
 		}
@@ -330,6 +354,34 @@ func handleMpmPigeonhole(dm mpminternal.CoreDB, _ mpminternal.ActiveContext, pay
 
 	default:
 		return nil, fmt.Errorf("unknown action %q for mpm_pigeonhole. Valid actions include send, check, read, ack, reply, address, sent, history, show, conversation, peek", action)
+	}
+}
+
+func pigeonholeCheckDoc(page *pigeonhole.CheckPage) map[string]interface{} {
+	messages := make([]interface{}, 0, len(page.Messages))
+	for _, e := range page.Messages {
+		messages = append(messages, map[string]interface{}{
+			"id":              e.ID,
+			"sender":          e.Sender,
+			"subject":         e.Subject,
+			"created_at":      float64(e.CreatedAt),
+			"reply_to":        e.ReplyTo,
+			"read_at":         e.ReadAt,
+			"read_by":         e.ReadBy,
+			"acknowledged_at": e.AcknowledgedAt,
+			"acknowledged_by": e.AcknowledgedBy,
+		})
+	}
+	return map[string]interface{}{
+		"success":     true,
+		"project_id":  page.ProjectID,
+		"address":     page.Address,
+		"state":       page.State,
+		"messages":    messages,
+		"count":       float64(page.Count),
+		"next_cursor": page.NextCursor,
+		"truncated":   page.Truncated,
+		"counts":      pigeonholeCountsDoc(page.Counts),
 	}
 }
 

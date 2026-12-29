@@ -115,12 +115,19 @@ func New(cfg *config.Config, be *backend.Backend, log *audit.Logger, bearer stri
 		server.WithToolCapabilities(true),
 	)
 	allowed := map[string]bool{}
-	if cfg != nil && len(cfg.Operations) > 0 {
+	explicit := map[string]bool{}
+	if cfg != nil {
 		for _, name := range cfg.Operations {
 			allowed[name] = true
+			explicit[name] = true
 		}
 	}
 	for _, t := range ToolDefs() {
+		// Exact-message acknowledgement is an explicit operator opt-in:
+		// it is never enabled merely by an empty/permissive baseline list.
+		if t.Name == "omega_pigeonhole_ack" && !explicit[t.Name] {
+			continue
+		}
 		if len(allowed) > 0 && !allowed[t.Name] {
 			continue
 		}
@@ -221,7 +228,7 @@ func (s *Server) handle(op string) server.ToolHandlerFunc {
 				false, start, len(rawArgs), 0, "", refusal, "")
 		}
 		messageID := ""
-		if op == "omega_pigeonhole_send" || op == "omega_pigeonhole_reply" {
+		if op == "omega_pigeonhole_send" || op == "omega_pigeonhole_reply" || op == "omega_pigeonhole_ack" {
 			messageID = correspondenceMessageID(res)
 		}
 		out, err := json.Marshal(map[string]interface{}{
@@ -248,6 +255,9 @@ func (s *Server) handle(op string) server.ToolHandlerFunc {
 func unknownOutcomeText(op, prefix string) string {
 	if op == "omega_compaction_dispose" {
 		return prefix + "retry the exact same request with the same wake_id, never a different wake_id"
+	}
+	if op == "omega_pigeonhole_ack" {
+		return prefix + "retry the exact same message_id; acknowledgement is idempotent by message identity, never acknowledge a different message"
 	}
 	if strings.HasPrefix(prefix, "request cancelled") {
 		return prefix + "retry the exact same request with the same idempotency_key; do not mint a new key"
@@ -341,7 +351,7 @@ var correspondenceMessageIDPattern = regexp.MustCompile(`^msg-[0-9a-f]{16}$`)
 // call leaves the outcome unknown: the commit may already have happened.
 func mutatingOperation(op string) bool {
 	switch op {
-	case "omega_pigeonhole_send", "omega_pigeonhole_reply", "omega_activation_request",
+	case "omega_pigeonhole_send", "omega_pigeonhole_reply", "omega_pigeonhole_ack", "omega_activation_request",
 		"omega_working_context_replace", "omega_compaction_dispose":
 		return true
 	}
@@ -404,6 +414,8 @@ func outcomeFor(op string, ok bool) string {
 		return audit.OutcomeCorrespondenceReplied
 	case "omega_pigeonhole_read":
 		return audit.OutcomeCorrespondenceRead
+	case "omega_pigeonhole_ack":
+		return audit.OutcomeCorrespondenceAcknowledged
 	case "omega_pigeonhole_check":
 		return audit.OutcomeCorrespondenceChecked
 	case "omega_pigeonhole_address":

@@ -79,7 +79,7 @@ would reject them today). Implementation is required before use.
 | `mode` | Exactly `synthetic_pilot` or `authorised_live`; operator-approved, never implicit, never caller-selectable. |
 | `workspace_root` / `db_path` | Synthetic mode: disposable pilot root with the accepted `config.Validate` semantics. Live mode: exact root `/home/v/.mpm` and DB `/home/v/.mpm/src/db/mpm.db` (plus WAL/SHM sidecars and the locking directory); no secondary store or replica. |
 | `fixed_identity` | `agent_id=omega`, `project_id=cpj-f2fe1ca0fc4475d6`, `address=omega`; trusted launch configuration, not caller input. |
-| `permitted_operations` | Exact allowlist of gateway operations; unknown operations and backend tool names refused. `setup` writes all 31 reviewed operations (including `omega_activation_request`, `omega_activation_status`, `omega_working_context_read`, `omega_working_context_replace`, `omega_bash_run`, `omega_compaction_status`, `omega_compaction_dispose` and `omega_logs`). An existing explicit allowlist is not widened automatically by `setup --adopt-release`: after an approved release installation the operator adds the new operation names, runs `mpm gateway doctor` and restarts, then refreshes the connector/plugin tool schema from gateway `tools/list` to publish them. |
+| `permitted_operations` | Exact allowlist of gateway operations; unknown operations and backend tool names refused. `setup` writes all 31 reviewed baseline operations (including `omega_activation_request`, `omega_activation_status`, `omega_working_context_read`, `omega_working_context_replace`, `omega_bash_run`, `omega_compaction_status`, `omega_compaction_dispose` and `omega_logs`). An existing explicit allowlist is not widened automatically by `setup --adopt-release`: after an approved release installation the operator adds the new operation names, runs `mpm gateway doctor` and restarts, then refreshes the connector/plugin tool schema from gateway `tools/list` to publish them. `omega_pigeonhole_ack` is an explicit opt-in operation: it is not written by `setup`, is not enabled by an empty allowlist, and becomes available only after the operator deliberately adds it to `permitted_operations` and restarts. |
 | `audit_path` / `log_path` | Metadata-only append-only audit (0600, inside the authorised root) and bounded operational log; no credentials or contents. |
 
 Shared verb flags (target): `--config PATH` required for every operational
@@ -166,6 +166,12 @@ minimal-path checks. Structured/JSON envelope and exit codes 0/1/2. [IMPLEMENTED
 The gateway's two reviewed activation operations (`omega_activation_request`,
 `omega_activation_status`) require no new gateway config keys: Omega identity,
 project and the correspondence recipient allowlist remain the trusted source.
+`omega_pigeonhole_check` accepts optional `state` (`outstanding` default,
+`unread`, or exact read/ack combinations) and caps `limit` at
+`limits.max_limit`; large pages are trimmed below the MCP spill threshold with
+`next_cursor` continuation. `omega_pigeonhole_ack` is opt-in via explicit
+`permitted_operations` membership and is scoped to the fixed Omega project and
+recipient.
 The operator's activation launch config and local arming are separate MPM
 core state:
 

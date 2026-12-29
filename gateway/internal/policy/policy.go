@@ -242,8 +242,13 @@ var Ops = []Op{
 	// RCN-003B2 correspondence slice. Sender, project and mailbox are always
 	// taken from trusted config; no caller-supplied routing is accepted.
 	{Name: "omega_pigeonhole_address", Description: "Verify Omega's registered project mailbox (non-consuming).", BackendTool: "mpm_pigeonhole", BackendAction: "address", Props: map[string]interface{}{}, Required: []string{}},
-	{Name: "omega_pigeonhole_check", Description: "List Omega's own durable inbox envelopes (non-destructive).", BackendTool: "mpm_pigeonhole", BackendAction: "check", Props: map[string]interface{}{"limit": intProp("Page size (1..100).", 1, 100), "cursor": strProp("Opaque operation-scoped cursor.")}, Required: []string{}},
+	{Name: "omega_pigeonhole_check", Description: "List Omega's own durable inbox envelopes (non-destructive). Responses are bounded below the MCP spill threshold; use state=unread (or unread_unacknowledged) to retrieve newest unread mail without scanning the outstanding backlog.", BackendTool: "mpm_pigeonhole", BackendAction: "check", Props: map[string]interface{}{
+		"limit":  intProp("Page size (1..limits.max_limit, at most 50; the backend further trims to stay below the spill threshold).", 1, 50),
+		"cursor": strProp("Opaque operation-scoped cursor."),
+		"state":  enumProp("Inbox view: outstanding (default), unread, or an exact read/ack combination.", "outstanding", "unread", "unread_unacknowledged", "read_unacknowledged", "unread_acknowledged", "read_acknowledged"),
+	}, Required: []string{}},
 	{Name: "omega_pigeonhole_read", Description: "Read one message addressed to Omega (first-read attribution).", BackendTool: "mpm_pigeonhole", BackendAction: "read", Props: map[string]interface{}{"message_id": strProp("Durable msg-<16 hex> identifier.")}, Required: []string{"message_id"}},
+	{Name: "omega_pigeonhole_ack", Description: "Explicitly acknowledge one exact message addressed to fixed Omega in the fixed project. Idempotent by exact message_id; requires operator opt-in by explicitly adding this operation to permitted_operations.", BackendTool: "mpm_pigeonhole", BackendAction: "ack", Props: map[string]interface{}{"message_id": strProp("Durable msg-<16 hex> identifier addressed to Omega in the fixed project.")}, Required: []string{"message_id"}},
 	{Name: "omega_pigeonhole_send", Description: "Send one durable message as fixed Omega to an approved registered recipient.", BackendTool: "mpm_pigeonhole", BackendAction: "send", Props: map[string]interface{}{
 		"recipient":       strProp("Registered recipient address from the trusted allowlist."),
 		"subject":         strProp("Subject (1..200 bytes)."),
@@ -416,6 +421,21 @@ func validatedEnum(args map[string]interface{}, key string, allowed ...string) (
 		}
 	}
 	return "", fmt.Errorf("%s out of range", key)
+}
+
+// operationExplicitlyAllowed reports whether the operator's trusted
+// permitted_operations list explicitly names an opt-in operation. Unlike
+// the baseline read surface, an empty allowlist never enables opt-in writes.
+func operationExplicitlyAllowed(cfg *config.Config, name string) bool {
+	if cfg == nil {
+		return false
+	}
+	for _, n := range cfg.Operations {
+		if n == name {
+			return true
+		}
+	}
+	return false
 }
 
 // noControl refuses hidden characters in every correspondence field.
@@ -1202,11 +1222,15 @@ func ValidateAndTranslate(op string, args map[string]interface{}, cfg *config.Co
 			"project_id": cfg.Identity.ProjectID, "address": cfg.Identity.Address,
 		}}, nil
 	case "omega_pigeonhole_check":
-		a := takeOnly(args, "limit", "cursor")
+		a := takeOnly(args, "limit", "cursor", "state")
 		if err := rejectUnknown(a); err != nil {
 			return BackendCall{}, err
 		}
-		limit, err := validatedLimit(a, cfg, 100)
+		maxLimit := cfg.Limits.MaxLimit
+		if maxLimit <= 0 || maxLimit > 100 {
+			maxLimit = 100
+		}
+		limit, err := validatedLimit(a, cfg, maxLimit)
 		if err != nil {
 			return BackendCall{}, err
 		}
@@ -1214,9 +1238,16 @@ func ValidateAndTranslate(op string, args map[string]interface{}, cfg *config.Co
 		if err != nil {
 			return BackendCall{}, err
 		}
+		state, err := validatedEnum(a, "state", "outstanding", "unread", "unread_unacknowledged", "read_unacknowledged", "unread_acknowledged", "read_acknowledged")
+		if err != nil {
+			return BackendCall{}, err
+		}
 		params := map[string]interface{}{"project_id": cfg.Identity.ProjectID, "address": cfg.Identity.Address, "limit": limit}
 		if cursor != "" {
 			params["cursor"] = cursor
+		}
+		if state != "" {
+			params["state"] = state
 		}
 		return BackendCall{Tool: o.BackendTool, Action: o.BackendAction, Params: params}, nil
 	case "omega_pigeonhole_read":
@@ -1230,6 +1261,29 @@ func ValidateAndTranslate(op string, args map[string]interface{}, cfg *config.Co
 		}
 		return BackendCall{Tool: o.BackendTool, Action: o.BackendAction, Params: map[string]interface{}{
 			"message_id": id, "address": cfg.Identity.Address,
+		}}, nil
+	case "omega_pigeonhole_ack":
+		if !operationExplicitlyAllowed(cfg, "omega_pigeonhole_ack") {
+			return BackendCall{}, fmt.Errorf("omega_pigeonhole_ack requires explicit operator opt-in in permitted_operations")
+		}
+		if cfg.Identity.AgentID != "omega" || cfg.Identity.Address != "omega" || !activationProjectPattern.MatchString(cfg.Identity.ProjectID) {
+			return BackendCall{}, fmt.Errorf("omega_pigeonhole_ack requires the fixed trusted Omega/project identity")
+		}
+		a := takeOnly(args, "message_id", "sender", "project_id", "address", "recipient")
+		for _, k := range []string{"sender", "project_id", "address", "recipient"} {
+			if _, present := a[k]; present {
+				return BackendCall{}, fmt.Errorf("%s is fixed by trusted configuration and cannot be supplied", k)
+			}
+		}
+		if err := rejectUnknown(a); err != nil {
+			return BackendCall{}, err
+		}
+		id, err := validatedMessageID(a, "message_id")
+		if err != nil {
+			return BackendCall{}, err
+		}
+		return BackendCall{Tool: o.BackendTool, Action: o.BackendAction, Params: map[string]interface{}{
+			"message_id": id, "project_id": cfg.Identity.ProjectID, "address": cfg.Identity.Address,
 		}}, nil
 	case "omega_pigeonhole_send":
 		a := takeOnly(args, "recipient", "subject", "body", "reference", "idempotency_key", "sender", "project_id", "address")

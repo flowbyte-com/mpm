@@ -618,3 +618,42 @@ func TestLostResponseRecoversTheDurableReceipt(t *testing.T) {
 		t.Fatalf("ack retry after lost response = %+v, %v", again, err)
 	}
 }
+
+// TestAckInProjectScopesProjectAndRecipient pins explicit exact-message ack
+// scoping: when project_id is supplied the message must belong to both that
+// project and the recipient address. Wrong project or wrong recipient is
+// not_found (never leaks existence), and a repeat ack remains idempotent.
+func TestAckInProjectScopesProjectAndRecipient(t *testing.T) {
+	s, dm := testStore(t)
+	testProject(t, dm, projA)
+	testProject(t, dm, projB)
+
+	msgA := send(t, s, projA, "alpha", "omega", "A", "body", "k-a")
+	msgB := send(t, s, projB, "alpha", "omega", "B", "body", "k-b")
+
+	// Wrong project for the exact message: refused, not acknowledged.
+	if _, err := s.AckInProject(projA, msgB.MessageID, "omega"); !IsCode(err, CodeNotFound) {
+		t.Fatalf("cross-project ack = %v, want %s", err, CodeNotFound)
+	}
+	// Wrong recipient inside the matching project.
+	if _, err := s.AckInProject(projA, msgA.MessageID, "delta"); !IsCode(err, CodeNotFound) {
+		t.Fatalf("wrong-recipient ack = %v, want %s", err, CodeNotFound)
+	}
+	// Malformed project id is invalid, not a silent unscoped ack.
+	if _, err := s.AckInProject("not-a-project", msgA.MessageID, "omega"); !IsCode(err, CodeInvalid) {
+		t.Fatalf("malformed project ack = %v, want %s", err, CodeInvalid)
+	}
+
+	first, err := s.AckInProject(projA, msgA.MessageID, "omega")
+	if err != nil || first.AlreadyAcknowledged {
+		t.Fatalf("scoped ack = %+v, %v", first, err)
+	}
+	repeat, err := s.AckInProject(projA, msgA.MessageID, "omega")
+	if err != nil || !repeat.AlreadyAcknowledged || repeat.AcknowledgedAt != first.AcknowledgedAt {
+		t.Fatalf("repeat scoped ack = %+v, %v", repeat, err)
+	}
+	other, err := s.AckInProject(projB, msgB.MessageID, "omega")
+	if err != nil || other.AlreadyAcknowledged {
+		t.Fatalf("other project ack = %+v, %v", other, err)
+	}
+}

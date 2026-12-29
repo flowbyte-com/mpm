@@ -386,7 +386,7 @@ func pigeonholeReadVerb(store *pigeonhole.Store, f *pigeonholeFlags) (interface{
 }
 
 func pigeonholeAckVerb(store *pigeonhole.Store, f *pigeonholeFlags) (interface{}, error) {
-	res, err := store.Ack(f.messageID, f.address)
+	res, err := store.AckInProject(f.projectID, f.messageID, f.address)
 	if err != nil {
 		return nil, err
 	}

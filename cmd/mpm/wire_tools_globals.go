@@ -152,11 +152,16 @@ func (a *callArtifactResolverAdapter) resolveBlob(ctx context.Context, p tools.P
 	if err != nil {
 		return tools.Resolution{}, err
 	}
+	bounded := false
+	if opts.MaxBytes > 0 && int64(len(content)) > opts.MaxBytes {
+		content = content[:opts.MaxBytes]
+		bounded = true
+	}
 	return tools.Resolution{
 		Pointer:     "mpm://blob/" + p.ID,
 		ContentType: meta.ContentType,
 		Reader:      io.NopCloser(stringsNewReader(string(content))),
-		Bounded:     false,
+		Bounded:     bounded,
 	}, nil
 }
 

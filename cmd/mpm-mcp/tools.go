@@ -118,13 +118,18 @@ func (a *artifactResolverAdapter) resolveBlob(ctx context.Context, p tools.Point
 	if err != nil {
 		return tools.Resolution{}, err
 	}
+	bounded := false
+	if opts.MaxBytes > 0 && int64(len(content)) > opts.MaxBytes {
+		content = content[:opts.MaxBytes]
+		bounded = true
+	}
 
 	return tools.Resolution{
 		Pointer:     "mpm://blob/" + p.ID,
 		ContentType: meta.ContentType,
 		Reader:      io.NopCloser(bytes.NewReader(content)),
 		Metadata:    nil,
-		Bounded:     false,
+		Bounded:     bounded,
 	}, nil
 }
 
@@ -731,6 +736,15 @@ func mcpAdapter(dm *core.DatabaseManager, ac core.ActiveContext, handler tools.H
 		var content []mcp.Content
 
 		if decision == tools.DecisionSpill {
+			// Never spill a resolve result into another pointer: resolving a
+			// pointer must return content, not a pointer to a pointer. The
+			// handler bounds its output below the threshold; this guard is
+			// the fail-closed backstop against recursive indirection (#338).
+			if req.Params.Name == "mpm_resolve" {
+				return mcp.NewToolResultError(fmt.Sprintf(
+					"mpm_resolve result exceeds the inline output threshold (%d > %d bytes); retry with a smaller max_bytes",
+					len(jsonBytes), threshold)), nil
+			}
 			// Spill: store result in blob store and return an envelope.
 			ttl := blobStore.TTL()
 			meta := blobstore.Metadata{

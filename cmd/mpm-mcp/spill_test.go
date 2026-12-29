@@ -11,7 +11,9 @@ import (
 	"testing"
 	"time"
 
+	core "github.com/flowbyte-com/mpm-core"
 	"github.com/flowbyte-com/mpm-core/tools"
+	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -103,4 +105,38 @@ func TestSpillEnvelope_Bounded(t *testing.T) {
 
 	// The payload must not appear in the envelope.
 	assert.NotContains(t, string(envBytes), marker)
+}
+
+// TestMPMResolveNeverSpillsRecursively pins the #338 recursive-spill defect:
+// if a resolve result ever reaches the transport above the threshold, the
+// adapter must refuse with bounded guidance instead of storing another spill
+// blob and returning another mpm://blob pointer.
+func TestMPMResolveNeverSpillsRecursively(t *testing.T) {
+	handler := func(_ core.CoreDB, _ core.ActiveContext, _ map[string]interface{}) (interface{}, error) {
+		return map[string]interface{}{"content": strings.Repeat("X", 30000), "bounded": false}, nil
+	}
+	mockBS := &mockBlobStore{}
+	adapter, restore := mcpAdapterForTest(nil, core.ActiveContext{}, handler, mockBS, &mockOutputPolicy{decision: tools.DecisionSpill})
+	defer restore()
+
+	req := mcp.CallToolRequest{}
+	req.Params.Name = "mpm_resolve"
+	req.Params.Arguments = map[string]interface{}{"uri": "mpm://blob/big"}
+	res, err := adapter(context.Background(), req)
+	if err != nil {
+		t.Fatalf("adapter: %v", err)
+	}
+	if !res.IsError {
+		t.Fatalf("resolve spill was returned as success: %+v", res)
+	}
+	if len(mockBS.putCalls) != 0 {
+		t.Fatalf("resolve spilled recursively into %d new blob(s)", len(mockBS.putCalls))
+	}
+	text := res.Content[0].(mcp.TextContent).Text
+	if strings.Contains(text, "mpm://blob/") || strings.Contains(text, `"status":"spilled"`) {
+		t.Fatalf("resolve result still carries a recursive spill pointer: %s", text)
+	}
+	if !strings.Contains(text, "max_bytes") {
+		t.Fatalf("refusal lacks actionable max_bytes guidance: %s", text)
+	}
 }

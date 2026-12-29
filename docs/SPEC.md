@@ -3566,7 +3566,12 @@ bytes, and reports `body_bytes` (full stored body), `preview_bytes` and
 creates a wake; ordinary `read` and `ack` remain explicit and separate.
 `read` is not completion or acknowledgement; acknowledge according to the
 ICP-001 lifecycle after appropriate disposition, never infer completion from a
-read flag, and never clear a backlog for its own sake.
+read flag, and never clear a backlog for its own sake. An explicit `ack` may
+carry `project_id` to require the exact message belongs to that project as
+well as the recipient address; malformed or mismatched scope is refused as
+not_found/invalid and never silently acknowledged. The MCP check handler
+bounds its serialized response below the MCP output-policy spill threshold,
+trimming pages with `next_cursor` continuation rather than spilling.
 
 `send` and `reply` are idempotent per `(project_id, sender,
 idempotency_key)`. An identical retry returns the existing durable
@@ -3905,8 +3910,8 @@ recovery path if rollback is incomplete). The versioned bundle path, updater
 GoBuilder and tagged release workflow all use the same staging helper. The
 manifest is release provenance checked by packaging validators, not an
 independent approval authority; the gateway keeps its sealed launcher,
-sandbox boundary, fixed Omega identity, exact operation allowlist (31 operations; §6.22 adds the two
-reviewed activation operations, §6.25 adds the one restricted remote Bash
+sandbox boundary, fixed Omega identity, exact operation allowlist (31 baseline operations plus the explicit opt-in
+`omega_pigeonhole_ack`; §6.22 adds the two reviewed activation operations, §6.25 adds the one restricted remote Bash
 operation, §6.26 adds the two fixed-scope working-context operations and §6.27
 adds the two fixed-scope compaction-wake operations), credential
 reference isolation, metadata-only audit and compiled executable pins.
@@ -5076,7 +5081,8 @@ any backend call:
 **Truthful mutating transport outcome.** A transport/backend error or
 post-dispatch cancellation on a mutating call (`omega_working_context_replace`,
 `omega_compaction_dispose`, `omega_pigeonhole_send`, `omega_pigeonhole_reply`,
-`omega_activation_request`) may occur after the commit succeeded. The gateway
+`omega_pigeonhole_ack`, `omega_activation_request`) may occur after the commit
+succeeded. The gateway
 reports these distinctly as an **unknown outcome** (audit category
 `backend_outcome_unknown`) and instructs the caller to retry the exact same
 request with the same idempotency identity (idempotency key, or the same

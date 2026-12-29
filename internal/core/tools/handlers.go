@@ -8232,6 +8232,82 @@ func handleCriticFindings(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, p
 // and mpm://theory/<id>. max_bytes applies a soft ceiling on the amount of
 // content returned; 0 means unlimited (subject to the resolver's own limits).
 func handleMpmResolve(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, payload map[string]interface{}) (interface{}, error) {
+	out, err := handleMpmResolveCore(dm, ac, payload)
+	if err != nil {
+		return nil, err
+	}
+	if resp, ok := out.(map[string]interface{}); ok {
+		return boundResolveResponse(resp), nil
+	}
+	return out, nil
+}
+
+// boundResolveResponse keeps a resolved payload below the MCP spill
+// threshold. Without this, resolving a spilled blob produced a resolve
+// result larger than the threshold, which the transport spilled into yet
+// another blob pointer (recursive indirection: #338). Trimming sets
+// bounded:true; the canonical mpm:// pointer stays addressable and no
+// pointer-to-a-resolve-result is created.
+func boundResolveResponse(resp map[string]interface{}) map[string]interface{} {
+	budget := DefaultOutputThresholdBytes() - 1024
+	if budget < 1 {
+		budget = DefaultOutputThresholdBytes() / 2
+	}
+	if budget < 1 {
+		budget = 1
+	}
+	raw, err := json.Marshal(resp)
+	if err == nil && len(raw) <= budget {
+		return resp
+	}
+	content, ok := resp["content"].(string)
+	if !ok || content == "" {
+		return resp
+	}
+	resp["bounded"] = true
+	clone := func(c string) map[string]interface{} {
+		out := make(map[string]interface{}, len(resp))
+		for k, v := range resp {
+			out[k] = v
+		}
+		out["content"] = c
+		return out
+	}
+	lo, hi := 0, len(content)
+	best := ""
+	for lo <= hi {
+		mid := (lo + hi) / 2
+		cand := strings.ToValidUTF8(content[:mid], "")
+		if b, mErr := json.Marshal(clone(cand)); mErr == nil && len(b) <= budget {
+			best = cand
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	resp["content"] = best
+	for {
+		b, mErr := json.Marshal(resp)
+		if mErr != nil || len(b) <= budget {
+			break
+		}
+		cur, _ := resp["content"].(string)
+		if cur == "" {
+			break
+		}
+		n := len(cur) * 9 / 10
+		if n >= len(cur) {
+			n = len(cur) - 1
+		}
+		if n < 0 {
+			n = 0
+		}
+		resp["content"] = strings.ToValidUTF8(cur[:n], "")
+	}
+	return resp
+}
+
+func handleMpmResolveCore(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, payload map[string]interface{}) (interface{}, error) {
 	uri, _ := payload["uri"].(string)
 	if uri == "" {
 		return nil, fmt.Errorf("uri is required")
