@@ -3556,8 +3556,9 @@ exact, `subject` ASCII case-insensitive substring (literal `%` and `_` are
 escaped), `reference` exact, and `since` an inclusive `created_at` lower
 bound in unix seconds. No subject/reference-based threading is inferred;
 thread membership remains the explicit `reply_to` traversal. Thread
-filtering, batch acknowledgement, split wake counts and operator
-cleanup/retention are deliberately outside this slice.
+filtering, split wake counts and operator deletion/retention are
+deliberately outside this slice; explicit operator batch acknowledgement is
+specified below.
 
 `peek` returns one message's metadata plus a bounded, UTF-8-safe
 `body_preview` without changing any state. It requires the exact `project_id`
@@ -3576,6 +3577,31 @@ not_found/invalid and never silently acknowledged. The MCP check handler
 bounds its serialized response below the MCP output-policy spill threshold,
 trimming pages with `next_cursor` continuation rather than spilling.
 
+The CLI `ack` verb also provides the operator cleanup path for explicitly
+selected completed correspondence. Repeating `--id` selects 1–100 exact
+message ids in one exact `--project`/`--address` mailbox; `--dry-run`
+previews that same selection without mutating. The exact project and address
+are mandatory for preview or more than one id: no implicit current project,
+no prefix/name matching and no filter- or read-state-based selection.
+Duplicate ids collapse in first-seen order (`duplicates_removed`). The
+preview is read-only and returns the exact scope, each selected message's
+current metadata and status (`would_acknowledge` or
+`already_acknowledged`), whole-mailbox `counts_before`, the projected
+`counts_after`, and selected/would/newly/already counts. Apply is atomic and
+read-back verified: any malformed, nonexistent, cross-project or
+wrong-recipient id refuses the entire selection as
+`pigeonhole_invalid`/`pigeonhole_not_found` and changes nothing.
+Already-acknowledged items are idempotent successes with their original
+timestamp preserved, and repeating the applied selection reports
+`already_acknowledged` for every item. Unselected unread/outstanding mail is
+preserved by default. Batch acknowledgement never deletes rows, changes
+`reply_to`/thread edges, or touches another mailbox, and is CLI-only (the
+`mpm_pigeonhole` MCP tool and gateway keep single-id `ack`). A single-id CLI
+acknowledgement keeps its existing wire shape and optional `--project`
+scope. `--dry-run` is accepted only by the `ack` verb; every other pigeonhole
+verb refuses it (`pigeonhole_invalid`) before any write or read-side
+attribution.
+
 `send` and `reply` are idempotent per `(project_id, sender,
 idempotency_key)`. An identical retry returns the existing durable
 receipt with `duplicate: true`; a conflicting retry is refused with
@@ -3588,7 +3614,8 @@ row.
 Surfaces: `mpm pigeonhole
 send|check|read|ack|reply|address|sent|history|show|conversation|peek` and
 the read-only-shape `mpm_pigeonhole` MCP tool with the same eleven actions.
-Both call one service. `check` keeps the original gateway-compatible JSON
+Both call one service; the operator batch acknowledgement/preview flags on
+the CLI `ack` verb are CLI-only and are not MCP or gateway actions. `check` keeps the original gateway-compatible JSON
 fields (`project_id`, `address`, `messages`, `count`, `next_cursor`,
 `truncated`) alongside the additive `state` and `counts`. The human empty
 inbox prints exactly `GTFO`; JSON and MCP return an empty typed `messages`
