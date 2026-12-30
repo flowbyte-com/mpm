@@ -16,6 +16,9 @@
 //	activation.max_inflight            default 1
 //	activation.min_interval_seconds    default 60
 //	activation.max_queue               default 50
+//	activation.expires_at              durable UTC expiry (0 = legacy none)
+//	activation.unlimited_launches      1 = explicit no cumulative count cap
+//	                                   within a finite expiry window
 //
 // The configured target keys are the activation target set; absent or
 // invalid config means no target is allowed. A fault is logged and
@@ -146,9 +149,13 @@ func (h *ActivationTickHandler) workerTickHandler(workers *core.ActivationWorker
 				workspaces[name] = target.Workspace
 			}
 		}
-		settings := activationlaunch.LoadPilotSettings(h.dm)
-		if settings.MaxTotalLaunches <= 0 {
-			h.logger.Error("activation handler is enabled without an explicit bounded lifetime launch budget; run `mpm activation arm`; refusing to claim")
+		settings, settingsErr := activationlaunch.LoadPilotSettingsChecked(h.dm)
+		if settingsErr != nil {
+			h.logger.Error("activation handler settings are malformed or ambiguous; refusing to claim", "err", settingsErr)
+			return nil
+		}
+		if !settings.UnlimitedLaunches && settings.MaxTotalLaunches <= 0 {
+			h.logger.Error("activation handler is enabled without an explicit bounded lifetime launch budget or time-bound unlimited policy; run `mpm activation arm`; refusing to claim")
 			return nil
 		}
 		maxInflight := h.dm.GetConfigInt(ActivationMaxInflightKey, defaultActivationMaxInflight)
@@ -187,6 +194,8 @@ func (h *ActivationTickHandler) workerTickHandler(workers *core.ActivationWorker
 			Launcher:           launcher,
 			SelectionResolver:  selectionResolver,
 			MaxTotalLaunches:   settings.MaxTotalLaunches,
+			UnlimitedLaunches:  settings.UnlimitedLaunches,
+			ExpiresAt:          settings.ExpiresAt,
 			BudgetBaseRequests: settings.BudgetBaseRequests,
 			BudgetBaseLaunches: settings.BudgetBaseLaunches,
 		}

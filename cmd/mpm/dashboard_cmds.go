@@ -360,7 +360,8 @@ provider, scheduler heartbeat and activation budget/ledger status.
 
 Sections: gateway service/connectivity/readiness; scheduler and activation
 monitor health; running agents; current assignments; queued activations;
-activation budget and concurrency utilisation; recent terminal sessions with
+activation budget (expiry, time remaining, optional unlimited-count and
+concurrency utilisation); recent terminal sessions with
 available structured failure reasons; outstanding Omega correspondence
 (metadata only).
 

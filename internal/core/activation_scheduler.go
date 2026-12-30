@@ -68,6 +68,7 @@ const (
 	ActivationReasonDisabled              = "disabled"
 	ActivationReasonSelectionUnavailable  = "selection_unavailable"
 	ActivationReasonBudgetExhausted       = "budget_exhausted"
+	ActivationReasonExpired               = "expired"
 
 	ActivationLaunchRunning   = "running"
 	ActivationLaunchSucceeded = "succeeded"
@@ -164,8 +165,16 @@ type ActivationSchedulerOptions struct {
 	// budget against the durable ledger counts relative to the base counts
 	// captured by the local operator arm step. Zero disables only the
 	// direct-core seam; the production handler always sets an armed budget
-	// and fails closed when it is absent.
-	MaxTotalLaunches   int64
+	// or an explicit time-bound UnlimitedLaunches policy and fails closed
+	// when neither is present.
+	MaxTotalLaunches  int64
+	UnlimitedLaunches bool
+	// ExpiresAt is the durable absolute UTC expiry of the operator-armed
+	// authority window (Unix seconds). Zero means a legacy policy with no
+	// time bound. Expiry is enforced at admission and dispatch/claim; an
+	// expired window refuses new claims and terminates stale queued rows
+	// while already-running sessions are left to finish and reconcile.
+	ExpiresAt          int64
 	BudgetBaseRequests int64
 	BudgetBaseLaunches int64
 }
@@ -281,6 +290,7 @@ type activationClaimedGroup struct {
 }
 
 var errActivationClaimConflict = errors.New("activation: claim conflict")
+var errActivationWindowExpired = errors.New("activation: authority window expired")
 
 // ErrActivationLaunchNotStarted classifies a launcher refusal that happened
 // BEFORE any runtime process was spawned (configuration, identity, workspace
@@ -360,6 +370,15 @@ func RunActivationScheduler(ctx context.Context, dm CoreDB, opts ActivationSched
 	if opts.Launcher == nil {
 		return report, errors.New("activation scheduler: no launcher is configured; refusing to claim")
 	}
+	if opts.ExpiresAt < 0 {
+		return report, errors.New("activation scheduler: expires_at must not be negative")
+	}
+	if opts.UnlimitedLaunches && opts.ExpiresAt <= 0 {
+		return report, errors.New("activation scheduler: unlimited launches require a time-bound expiry")
+	}
+	if opts.UnlimitedLaunches && opts.MaxTotalLaunches != 0 {
+		return report, errors.New("activation scheduler: unlimited launches conflict with max_total_launches")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -376,6 +395,25 @@ func RunActivationScheduler(ctx context.Context, dm CoreDB, opts ActivationSched
 		return report, err
 	}
 	if err := ctx.Err(); err != nil {
+		return report, nil
+	}
+	// The authority window is checked against the durable absolute expiry at
+	// every dispatch pass (including after restart/reboot). Once expired,
+	// no queued row may be claimed: stale queued work is terminally marked
+	// unavailable with reason expired so a later re-arm cannot silently
+	// replay it. Already-running sessions were reconciled above and remain
+	// unaffected by expiry.
+	if opts.ExpiresAt > 0 && opts.Now().UTC().Unix() >= opts.ExpiresAt {
+		expired, err := expireQueuedActivationRequests(dm)
+		if err != nil {
+			return report, err
+		}
+		for _, r := range expired {
+			report.add(ActivationOutcome{
+				ProjectID: r.ProjectID, Target: r.Target, RequestIDs: []string{r.ID},
+				State: ActivationStateUnavailable, Reason: ActivationReasonExpired,
+			})
+		}
 		return report, nil
 	}
 
@@ -463,6 +501,75 @@ func activationAttemptIDs(atts []activationLedgerAttempt) []string {
 		out = append(out, a.ID)
 	}
 	return out
+}
+
+// expireQueuedActivationRequests terminates all queued requests when the
+// armed authority window has expired. It is scheduler-owned and fenced by
+// exact state read-back; claimed/running rows are intentionally untouched so
+// already-running sessions may finish and reconcile normally.
+func expireQueuedActivationRequests(dm CoreDB) ([]activationLedgerRequest, error) {
+	var out []activationLedgerRequest
+	err := dm.WithTx(func(node DBNode) error {
+		out = nil
+		rows, err := node.QueryTracked(
+			`SELECT id, project_id, target, requester, epoch, created_at
+			   FROM activation_requests
+			  WHERE state = 'queued'
+			  ORDER BY created_at ASC, id ASC`)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var r activationLedgerRequest
+			if err := rows.Scan(&r.ID, &r.ProjectID, &r.Target, &r.Requester, &r.Epoch, &r.CreatedAt); err != nil {
+				rows.Close()
+				return err
+			}
+			r.State = ActivationStateQueued
+			out = append(out, r)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+		for _, r := range out {
+			res, err := node.ExecTracked(
+				`UPDATE activation_requests
+				    SET state = 'unavailable', failure_class = 'prelaunch_unavailable',
+				        failure_code = ?, failure_source = 'activation_scheduler',
+				        timeout_status = ?, timeout_evidence = ?
+				  WHERE id = ? AND project_id = ? AND epoch = ? AND state = 'queued'`,
+				5, ActivationReasonExpired, ActivationTimeoutNotConfirmed,
+				"activation_scheduler:"+ActivationReasonExpired,
+				r.ID, r.ProjectID, r.Epoch,
+			)
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n != 1 {
+				return errActivationClaimConflict
+			}
+			var state, code string
+			if err := node.QueryRowTracked(
+				`SELECT state, failure_code FROM activation_requests WHERE id = ?`, r.ID,
+			).Scan(&state, &code); err != nil {
+				return err
+			}
+			if state != ActivationStateUnavailable || code != ActivationReasonExpired {
+				return fmt.Errorf("activation scheduler: expired read-back mismatch for %s", r.ID)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func loadQueuedActivationGroups(dm CoreDB, maxPerGroup int) ([]activationQueuedGroup, error) {
@@ -616,6 +723,22 @@ func liveOccupancyForSession(dm CoreDB, projectID, owner, sessionID string) ([]a
 }
 
 func processActivationGroup(ctx context.Context, dm CoreDB, opts ActivationSchedulerOptions, g activationQueuedGroup, address string, report *ActivationRunReport) (bool, error) {
+	// Boundary re-check: the window may have expired after a previous group
+	// in this same pass. No claim may happen after expiry; queued rows become
+	// terminally unavailable rather than replayable on a later re-arm.
+	if opts.ExpiresAt > 0 && opts.Now().UTC().Unix() >= opts.ExpiresAt {
+		if err := markQueuedRequestsUnavailable(dm, g.Requests, ActivationReasonExpired); err != nil {
+			if errors.Is(err, errActivationClaimConflict) {
+				return false, nil
+			}
+			return false, err
+		}
+		report.add(ActivationOutcome{
+			ProjectID: g.ProjectID, Target: g.Target, RequestIDs: activationRequestIDs(g.Requests),
+			State: ActivationStateUnavailable, Reason: ActivationReasonExpired,
+		})
+		return true, nil
+	}
 	if reason := opts.Workers.barrier(opts, g, address); reason != "" {
 		report.add(ActivationOutcome{ProjectID: g.ProjectID, Target: g.Target, RequestIDs: activationRequestIDs(g.Requests), State: "deferred", Reason: reason})
 		return true, nil
@@ -685,6 +808,19 @@ func processActivationGroup(ctx context.Context, dm CoreDB, opts ActivationSched
 	// Reconcile probe state may release stale occupancy; the claim
 	// transaction re-checks occupancy under the write lock.
 	claimed, handled, reason, err := claimActivationGroupTx(ctx, dm, opts, g, address, nowUnix)
+	if errors.Is(err, errActivationWindowExpired) {
+		if merr := markQueuedRequestsUnavailable(dm, g.Requests, ActivationReasonExpired); merr != nil {
+			if errors.Is(merr, errActivationClaimConflict) {
+				return false, nil
+			}
+			return false, merr
+		}
+		report.add(ActivationOutcome{
+			ProjectID: g.ProjectID, Target: g.Target, RequestIDs: activationRequestIDs(g.Requests),
+			State: ActivationStateUnavailable, Reason: ActivationReasonExpired,
+		})
+		return true, nil
+	}
 	if err != nil {
 		return false, err
 	}
@@ -786,6 +922,23 @@ func processActivationGroup(ctx context.Context, dm CoreDB, opts ActivationSched
 }
 
 func finishActivation(ctx context.Context, dm CoreDB, opts ActivationSchedulerOptions, claimed *activationClaimedGroup, launchReq ActivationLaunchRequest, report *ActivationRunReport, now time.Time) (bool, error) {
+	// Last-moment dispatch fence (including asynchronous worker start): if
+	// the durable window expired after claim and before the launcher was
+	// invoked, release the exact-owner occupancy and mark the unstarted
+	// request/attempt unavailable without invoking the launcher. The
+	// production launcher repeats this check immediately before spawn.
+	if opts.ExpiresAt > 0 && opts.Now().UTC().Unix() >= opts.ExpiresAt {
+		claimed.Diagnostic = schedulerActivationDiagnostic("prelaunch_unavailable", ActivationReasonExpired)
+		if err := activationFinalizeGroup(dm, claimed, ActivationStateUnavailable, ActivationAttemptStateFailed, true, ActivationReasonExpired, opts.Now()); err != nil {
+			return true, err
+		}
+		report.add(ActivationOutcome{
+			ProjectID: claimed.ProjectID, Target: claimed.Target,
+			RequestIDs: activationRequestIDs(claimed.Requests), AttemptIDs: activationAttemptIDs(claimed.Attempts),
+			NativeSessionID: claimed.NativeSessionID, State: ActivationStateUnavailable, Reason: ActivationReasonExpired,
+		})
+		return true, nil
+	}
 	result, launchErr := safeLaunchActivation(ctx, opts.Launcher, launchReq)
 	report.Launched++
 	if launchErr != nil {
@@ -895,6 +1048,11 @@ func claimActivationGroupTx(ctx context.Context, dm CoreDB, opts ActivationSched
 	err := dm.WithTx(func(node DBNode) error {
 		claimed = nil
 		deferredReason = ""
+		// Re-check expiry inside the claim transaction using the current
+		// clock so a race at the boundary cannot admit a new dispatch.
+		if opts.ExpiresAt > 0 && opts.Now().UTC().Unix() >= opts.ExpiresAt {
+			return errActivationWindowExpired
+		}
 		// Re-read queued requests in the write transaction. Coalescing is
 		// bounded by MaxQueue and by the exact selected model/variant pair
 		// so one launch never silently applies one request's selection to a
@@ -937,7 +1095,7 @@ func claimActivationGroupTx(ctx context.Context, dm CoreDB, opts ActivationSched
 			return errActivationClaimConflict
 		}
 
-		if opts.MaxTotalLaunches > 0 {
+		if !opts.UnlimitedLaunches && opts.MaxTotalLaunches > 0 {
 			var totalRequests, totalLaunches int64
 			if err := node.QueryRowTracked(
 				`SELECT COUNT(*) FROM activation_requests`,

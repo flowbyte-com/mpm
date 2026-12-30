@@ -35,6 +35,8 @@ const (
 	ConfigKeyMinIntervalSeconds = "activation.min_interval_seconds"
 	ConfigKeyMaxQueue           = "activation.max_queue"
 	ConfigKeyMaxTotalLaunches   = "activation.max_total_launches"
+	ConfigKeyExpiresAt          = "activation.expires_at"
+	ConfigKeyUnlimitedLaunches  = "activation.unlimited_launches"
 	ConfigKeyBudgetBaseRequests = "activation.budget_base_requests"
 	ConfigKeyBudgetBaseLaunches = "activation.budget_base_launches"
 	ConfigKeyArmedAt            = "activation.armed_at"
@@ -58,6 +60,8 @@ type PilotSettings struct {
 	MinIntervalSeconds int   `json:"min_interval_seconds"`
 	MaxQueue           int   `json:"max_queue"`
 	MaxTotalLaunches   int64 `json:"max_total_launches"`
+	ExpiresAt          int64 `json:"expires_at,omitempty"`
+	UnlimitedLaunches  bool  `json:"unlimited_launches,omitempty"`
 	BudgetBaseRequests int64 `json:"budget_base_requests"`
 	BudgetBaseLaunches int64 `json:"budget_base_launches"`
 	ArmedAt            int64 `json:"armed_at"`
@@ -69,6 +73,7 @@ type PilotSettings struct {
 // coalesced queue nor a retry path can exceed the operator's cap.
 type BudgetStatus struct {
 	MaxTotalLaunches  int64 `json:"max_total_launches"`
+	Unlimited         bool  `json:"unlimited,omitempty"`
 	RequestsAdmitted  int64 `json:"requests_admitted"`
 	LaunchesPerformed int64 `json:"launches_performed"`
 	Used              int64 `json:"used"`
@@ -80,16 +85,86 @@ type BudgetStatus struct {
 // pilot. It omits workspace paths, agent commands, prompts, binaries and
 // environment; only limits, budget and approved choices are exposed.
 type PilotStatus struct {
-	Enabled            bool            `json:"enabled"`
-	PolicySource       string          `json:"policy_source,omitempty"`
-	PolicyValid        bool            `json:"policy_valid"`
-	MaxInflight        int             `json:"max_inflight"`
-	MinIntervalSeconds int             `json:"min_interval_seconds"`
-	MaxQueue           int             `json:"max_queue"`
-	MaxTotalLaunches   int64           `json:"max_total_launches"`
-	ArmedAt            int64           `json:"armed_at,omitempty"`
-	Budget             BudgetStatus    `json:"budget"`
-	ApprovedChoices    *ApprovedPolicy `json:"approved_choices,omitempty"`
+	Enabled              bool            `json:"enabled"`
+	EffectiveEnabled     bool            `json:"effective_enabled"`
+	Expired              bool            `json:"expired"`
+	ExpiresAt            int64           `json:"expires_at,omitempty"`
+	ExpiresAtRFC3339     string          `json:"expires_at_rfc3339,omitempty"`
+	TimeRemainingSeconds int64           `json:"time_remaining_seconds"`
+	UnlimitedLaunches    bool            `json:"unlimited_launches,omitempty"`
+	PolicySource         string          `json:"policy_source,omitempty"`
+	PolicyValid          bool            `json:"policy_valid"`
+	MaxInflight          int             `json:"max_inflight"`
+	MinIntervalSeconds   int             `json:"min_interval_seconds"`
+	MaxQueue             int             `json:"max_queue"`
+	MaxTotalLaunches     int64           `json:"max_total_launches"`
+	ArmedAt              int64           `json:"armed_at,omitempty"`
+	Budget               BudgetStatus    `json:"budget"`
+	ApprovedChoices      *ApprovedPolicy `json:"approved_choices,omitempty"`
+}
+
+func activationExpiresRFC3339(expiresAt int64) string {
+	if expiresAt <= 0 {
+		return ""
+	}
+	return time.Unix(expiresAt, 0).UTC().Format(time.RFC3339)
+}
+
+// IsActivationExpired reports whether a time-bound policy window has reached
+// its durable absolute UTC expiry. Legacy policies without an expiry are
+// never expired by time.
+func IsActivationExpired(s PilotSettings, nowUnix int64) bool {
+	return s.ExpiresAt > 0 && nowUnix >= s.ExpiresAt
+}
+
+// ActivationTimeRemainingSeconds returns the non-negative remaining whole
+// seconds before expiry, or zero for an absent/already-expired window.
+func ActivationTimeRemainingSeconds(s PilotSettings, nowUnix int64) int64 {
+	if s.ExpiresAt <= 0 || nowUnix >= s.ExpiresAt {
+		return 0
+	}
+	return s.ExpiresAt - nowUnix
+}
+
+// ValidatePilotSettings refuses ambiguous or unsafe policy combinations.
+// Legacy zero max_total_launches remains loadable for unarmed fixtures; the
+// production handler/arm paths separately require an explicit budget or an
+// explicit unlimited-count time window. An enabled policy with neither a
+// positive count ceiling nor the explicit unlimited opt-in is ambiguous
+// (status would look enabled while dispatch refuses to claim), regardless of
+// whether an expiry is configured, so it fails closed at validation rather
+// than being reported as effective.
+func ValidatePilotSettings(s PilotSettings) error {
+	if s.ExpiresAt < 0 {
+		return errors.New("activation settings: expires_at must not be negative")
+	}
+	if s.MaxTotalLaunches < 0 {
+		return errors.New("activation settings: max_total_launches must not be negative")
+	}
+	if s.UnlimitedLaunches && s.ExpiresAt <= 0 {
+		return errors.New("activation settings: unlimited launches require a time-bound expiry")
+	}
+	if s.UnlimitedLaunches && s.MaxTotalLaunches != 0 {
+		return errors.New("activation settings: unlimited launches conflict with max_total_launches")
+	}
+	if s.Enabled && !s.UnlimitedLaunches && s.MaxTotalLaunches == 0 {
+		return errors.New("activation settings: enabled policy requires max_total_launches or unlimited_launches")
+	}
+	return nil
+}
+
+// LoadPilotSettingsChecked reads effective pilot settings through the strict
+// config parser and validates the policy combination. Malformed expiry or
+// unlimited-count values fail closed rather than silently falling back.
+func LoadPilotSettingsChecked(dm core.CoreDB) (PilotSettings, error) {
+	if dm == nil {
+		return PilotSettings{}, errors.New("activation settings: database unavailable")
+	}
+	q, ok := any(dm).(activationConfigQuerier)
+	if !ok {
+		return PilotSettings{}, errors.New("activation settings: database handle unavailable")
+	}
+	return loadPilotSettingsFromQuerier(q)
 }
 
 func normalizePilotSettings(s PilotSettings) PilotSettings {
@@ -116,6 +191,8 @@ func LoadPilotSettings(dm core.CoreDB) PilotSettings {
 		MinIntervalSeconds: dm.GetConfigInt(ConfigKeyMinIntervalSeconds, DefaultMinIntervalSeconds),
 		MaxQueue:           dm.GetConfigInt(ConfigKeyMaxQueue, DefaultMaxQueue),
 		MaxTotalLaunches:   dm.GetConfigInt64(ConfigKeyMaxTotalLaunches, 0),
+		ExpiresAt:          dm.GetConfigInt64(ConfigKeyExpiresAt, 0),
+		UnlimitedLaunches:  dm.GetConfigInt(ConfigKeyUnlimitedLaunches, 0) != 0,
 		BudgetBaseRequests: dm.GetConfigInt64(ConfigKeyBudgetBaseRequests, 0),
 		BudgetBaseLaunches: dm.GetConfigInt64(ConfigKeyBudgetBaseLaunches, 0),
 		ArmedAt:            dm.GetConfigInt64(ConfigKeyArmedAt, 0),
@@ -138,52 +215,110 @@ func activationConfigRaw(q activationConfigQuerier, key string) (string, bool, e
 	return raw, true, nil
 }
 
-func activationEnvInt(key string, defaultValue int) int {
+func activationEnvInt64Strict(key string, defaultValue int64) (int64, error) {
 	envKey := "MPM_" + strings.ToUpper(strings.ReplaceAll(key, ".", "_"))
-	if v := os.Getenv(envKey); v != "" {
-		if parsed, err := strconv.Atoi(v); err == nil {
-			return parsed
-		}
+	v, present := os.LookupEnv(envKey)
+	if !present {
+		return defaultValue, nil
 	}
-	return defaultValue
+	parsed, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("activation settings: %s environment override is malformed", key)
+	}
+	return parsed, nil
 }
 
-func activationEnvInt64(key string, defaultValue int64) int64 {
-	envKey := "MPM_" + strings.ToUpper(strings.ReplaceAll(key, ".", "_"))
-	if v := os.Getenv(envKey); v != "" {
-		if parsed, err := strconv.ParseInt(v, 10, 64); err == nil {
-			return parsed
-		}
-	}
-	return defaultValue
-}
-
-func activationNodeInt(q activationConfigQuerier, key string, defaultValue int) (int, error) {
+// activationNodeInt64Strict refuses malformed stored values for policy keys
+// where a silent fallback would weaken or ambiguously reinterpret authority.
+// A present key must contain a JSON integer: null, empty raw_json, strings,
+// booleans, floats and overflow all fail closed instead of behaving like an
+// absent/zero legacy no-expiry value. Only an absent key consults the
+// environment override, and a present-but-malformed environment value also
+// fails closed.
+func activationNodeInt64Strict(q activationConfigQuerier, key string, defaultValue int64) (int64, error) {
 	raw, present, err := activationConfigRaw(q, key)
 	if err != nil {
 		return 0, err
 	}
-	if present && raw != "" {
-		var val int
-		if json.Unmarshal([]byte(raw), &val) == nil {
-			return val, nil
+	if present {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || trimmed == "null" {
+			return 0, fmt.Errorf("activation settings: %s is malformed", key)
 		}
-	}
-	return activationEnvInt(key, defaultValue), nil
-}
-
-func activationNodeInt64(q activationConfigQuerier, key string, defaultValue int64) (int64, error) {
-	raw, present, err := activationConfigRaw(q, key)
-	if err != nil {
-		return 0, err
-	}
-	if present && raw != "" {
 		var val int64
-		if json.Unmarshal([]byte(raw), &val) == nil {
-			return val, nil
+		if err := json.Unmarshal([]byte(trimmed), &val); err != nil {
+			return 0, fmt.Errorf("activation settings: %s is malformed", key)
 		}
+		return val, nil
 	}
-	return activationEnvInt64(key, defaultValue), nil
+	return activationEnvInt64Strict(key, defaultValue)
+}
+
+func activationNodeIntStrict(q activationConfigQuerier, key string, defaultValue int) (int, error) {
+	n, err := activationNodeInt64Strict(q, key, int64(defaultValue))
+	if err != nil {
+		return 0, err
+	}
+	if n < -1<<31 || n > 1<<31-1 {
+		return 0, fmt.Errorf("activation settings: %s is out of range", key)
+	}
+	return int(n), nil
+}
+
+func loadPilotSettingsFromQuerier(q activationConfigQuerier) (PilotSettings, error) {
+	enabled, err := activationNodeIntStrict(q, ConfigKeyEnabled, 0)
+	if err != nil {
+		return PilotSettings{}, fmt.Errorf("activation settings: %w", err)
+	}
+	maxInflight, err := activationNodeIntStrict(q, ConfigKeyMaxInflight, DefaultMaxInflight)
+	if err != nil {
+		return PilotSettings{}, fmt.Errorf("activation settings: %w", err)
+	}
+	minInterval, err := activationNodeIntStrict(q, ConfigKeyMinIntervalSeconds, DefaultMinIntervalSeconds)
+	if err != nil {
+		return PilotSettings{}, fmt.Errorf("activation settings: %w", err)
+	}
+	maxQueue, err := activationNodeIntStrict(q, ConfigKeyMaxQueue, DefaultMaxQueue)
+	if err != nil {
+		return PilotSettings{}, fmt.Errorf("activation settings: %w", err)
+	}
+	maxLaunches, err := activationNodeInt64Strict(q, ConfigKeyMaxTotalLaunches, 0)
+	if err != nil {
+		return PilotSettings{}, fmt.Errorf("activation settings: %w", err)
+	}
+	baseRequests, err := activationNodeInt64Strict(q, ConfigKeyBudgetBaseRequests, 0)
+	if err != nil {
+		return PilotSettings{}, fmt.Errorf("activation settings: %w", err)
+	}
+	baseLaunches, err := activationNodeInt64Strict(q, ConfigKeyBudgetBaseLaunches, 0)
+	if err != nil {
+		return PilotSettings{}, fmt.Errorf("activation settings: %w", err)
+	}
+	armedAt, err := activationNodeInt64Strict(q, ConfigKeyArmedAt, 0)
+	if err != nil {
+		return PilotSettings{}, fmt.Errorf("activation settings: %w", err)
+	}
+	expiresAt, err := activationNodeInt64Strict(q, ConfigKeyExpiresAt, 0)
+	if err != nil {
+		return PilotSettings{}, err
+	}
+	unlimitedRaw, err := activationNodeIntStrict(q, ConfigKeyUnlimitedLaunches, 0)
+	if err != nil {
+		return PilotSettings{}, err
+	}
+	if unlimitedRaw != 0 && unlimitedRaw != 1 {
+		return PilotSettings{}, fmt.Errorf("activation settings: %s must be 0 or 1", ConfigKeyUnlimitedLaunches)
+	}
+	out := normalizePilotSettings(PilotSettings{
+		Enabled: enabled != 0, MaxInflight: maxInflight, MinIntervalSeconds: minInterval,
+		MaxQueue: maxQueue, MaxTotalLaunches: maxLaunches,
+		ExpiresAt: expiresAt, UnlimitedLaunches: unlimitedRaw == 1,
+		BudgetBaseRequests: baseRequests, BudgetBaseLaunches: baseLaunches, ArmedAt: armedAt,
+	})
+	if err := ValidatePilotSettings(out); err != nil {
+		return PilotSettings{}, err
+	}
+	return out, nil
 }
 
 // LoadPilotSettingsNode reads the effective pilot limits/budget baseline
@@ -194,43 +329,56 @@ func LoadPilotSettingsNode(node core.DBNode) (PilotSettings, error) {
 	if node == nil {
 		return PilotSettings{}, errors.New("activation settings: transaction node unavailable")
 	}
-	enabled, err := activationNodeInt(node, ConfigKeyEnabled, 0)
+	return loadPilotSettingsFromQuerier(node)
+}
+
+func expireQueuedActivationRequestsTx(node core.DBNode, source string) error {
+	rows, err := node.QueryTracked(`SELECT id FROM activation_requests WHERE state = 'queued' ORDER BY created_at ASC, id ASC`)
 	if err != nil {
-		return PilotSettings{}, fmt.Errorf("activation settings: %w", err)
+		return err
 	}
-	maxInflight, err := activationNodeInt(node, ConfigKeyMaxInflight, DefaultMaxInflight)
-	if err != nil {
-		return PilotSettings{}, fmt.Errorf("activation settings: %w", err)
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
 	}
-	minInterval, err := activationNodeInt(node, ConfigKeyMinIntervalSeconds, DefaultMinIntervalSeconds)
-	if err != nil {
-		return PilotSettings{}, fmt.Errorf("activation settings: %w", err)
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
 	}
-	maxQueue, err := activationNodeInt(node, ConfigKeyMaxQueue, DefaultMaxQueue)
-	if err != nil {
-		return PilotSettings{}, fmt.Errorf("activation settings: %w", err)
+	rows.Close()
+	for _, id := range ids {
+		res, err := node.ExecTracked(
+			`UPDATE activation_requests
+			    SET state = 'unavailable', failure_class = 'prelaunch_unavailable',
+			        failure_code = 'expired', failure_source = ?, timeout_status = 'not_confirmed',
+			        timeout_evidence = ?
+			  WHERE id = ? AND state = 'queued'`,
+			5, source, source+":expired", id,
+		)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return fmt.Errorf("activation arm: queued request %s changed concurrently", id)
+		}
+		var state, code string
+		if err := node.QueryRowTracked(`SELECT state, failure_code FROM activation_requests WHERE id = ?`, id).Scan(&state, &code); err != nil {
+			return err
+		}
+		if state != "unavailable" || code != "expired" {
+			return fmt.Errorf("activation arm: expired read-back mismatch for %s", id)
+		}
 	}
-	maxLaunches, err := activationNodeInt64(node, ConfigKeyMaxTotalLaunches, 0)
-	if err != nil {
-		return PilotSettings{}, fmt.Errorf("activation settings: %w", err)
-	}
-	baseRequests, err := activationNodeInt64(node, ConfigKeyBudgetBaseRequests, 0)
-	if err != nil {
-		return PilotSettings{}, fmt.Errorf("activation settings: %w", err)
-	}
-	baseLaunches, err := activationNodeInt64(node, ConfigKeyBudgetBaseLaunches, 0)
-	if err != nil {
-		return PilotSettings{}, fmt.Errorf("activation settings: %w", err)
-	}
-	armedAt, err := activationNodeInt64(node, ConfigKeyArmedAt, 0)
-	if err != nil {
-		return PilotSettings{}, fmt.Errorf("activation settings: %w", err)
-	}
-	return normalizePilotSettings(PilotSettings{
-		Enabled: enabled != 0, MaxInflight: maxInflight, MinIntervalSeconds: minInterval,
-		MaxQueue: maxQueue, MaxTotalLaunches: maxLaunches,
-		BudgetBaseRequests: baseRequests, BudgetBaseLaunches: baseLaunches, ArmedAt: armedAt,
-	}), nil
+	return nil
 }
 
 // ReadPilotBudget computes budget usage against the armed baseline.
@@ -265,6 +413,14 @@ func ReadPilotBudget(dm core.CoreDB, s PilotSettings) (BudgetStatus, error) {
 		MaxTotalLaunches:  s.MaxTotalLaunches,
 		RequestsAdmitted:  reqUsed,
 		LaunchesPerformed: launchUsed,
+	}
+	if s.UnlimitedLaunches {
+		out.Unlimited = true
+		out.MaxTotalLaunches = 0
+		out.Used = used
+		out.Remaining = 0
+		out.Exhausted = false
+		return out, nil
 	}
 	if s.MaxTotalLaunches > 0 {
 		out.Used = used
@@ -473,6 +629,8 @@ func ResolvePolicyForRemoteNode(node core.DBNode, configPath string) (ApprovedPo
 // ArmParams are the explicit operator limits captured by `mpm activation arm`.
 type ArmParams struct {
 	MaxTotalLaunches   int64
+	ExpiresAt          int64
+	UnlimitedLaunches  bool
 	MaxInflight        int
 	MinIntervalSeconds int
 	MaxQueue           int
@@ -489,7 +647,17 @@ func ArmPilot(dm core.CoreDB, cfg Config, p ArmParams) (PilotStatus, error) {
 	if err := cfg.Validate(); err != nil {
 		return PilotStatus{}, fmt.Errorf("activation arm: launch config invalid: %w", err)
 	}
-	if p.MaxTotalLaunches < 1 || p.MaxTotalLaunches > MaxPilotLaunches {
+	if p.ExpiresAt < 0 {
+		return PilotStatus{}, errors.New("activation arm: expires_at must not be negative")
+	}
+	if p.UnlimitedLaunches {
+		if p.ExpiresAt <= 0 {
+			return PilotStatus{}, errors.New("activation arm: unlimited launches require a time-bound expiry")
+		}
+		if p.MaxTotalLaunches != 0 {
+			return PilotStatus{}, errors.New("activation arm: unlimited launches conflict with max_launches")
+		}
+	} else if p.MaxTotalLaunches < 1 || p.MaxTotalLaunches > MaxPilotLaunches {
 		return PilotStatus{}, fmt.Errorf("activation arm: max_launches must be 1..%d", MaxPilotLaunches)
 	}
 	if p.MaxInflight == 0 {
@@ -510,6 +678,9 @@ func ArmPilot(dm core.CoreDB, cfg Config, p ArmParams) (PilotStatus, error) {
 	if p.Now.IsZero() {
 		p.Now = time.Now()
 	}
+	if p.ExpiresAt > 0 && p.ExpiresAt <= p.Now.Unix() {
+		return PilotStatus{}, errors.New("activation arm: expiry must be in the future")
+	}
 	policy := canonicalPolicy(cfg.Policy())
 	if err := policy.Validate(); err != nil {
 		return PilotStatus{}, fmt.Errorf("activation arm: approved policy invalid: %w", err)
@@ -520,6 +691,18 @@ func ArmPilot(dm core.CoreDB, cfg Config, p ArmParams) (PilotStatus, error) {
 	}
 
 	err = dm.WithTx(func(node core.DBNode) error {
+		// Re-arming after an expired time window is an explicit operator
+		// action. Stale queued work from the expired window is terminated
+		// here (never silently replayed under the new window).
+		prev, perr := loadPilotSettingsFromQuerier(node)
+		if perr != nil {
+			return fmt.Errorf("activation arm: read previous settings: %w", perr)
+		}
+		if prev.ExpiresAt > 0 && p.Now.Unix() >= prev.ExpiresAt {
+			if err := expireQueuedActivationRequestsTx(node, "activation_arm"); err != nil {
+				return fmt.Errorf("activation arm: expire stale queued requests: %w", err)
+			}
+		}
 		var totalRequests, totalLaunches int64
 		if err := node.QueryRowTracked(`SELECT COUNT(*) FROM activation_requests`).Scan(&totalRequests); err != nil {
 			return fmt.Errorf("activation arm: count requests: %w", err)
@@ -539,11 +722,16 @@ func ArmPilot(dm core.CoreDB, cfg Config, p ArmParams) (PilotStatus, error) {
 			{ConfigKeyMinIntervalSeconds, strconv.Itoa(p.MinIntervalSeconds)},
 			{ConfigKeyMaxQueue, strconv.Itoa(p.MaxQueue)},
 			{ConfigKeyMaxTotalLaunches, strconv.FormatInt(p.MaxTotalLaunches, 10)},
+			{ConfigKeyExpiresAt, strconv.FormatInt(p.ExpiresAt, 10)},
+			{ConfigKeyUnlimitedLaunches, "0"},
 			{ConfigKeyBudgetBaseRequests, strconv.FormatInt(totalRequests, 10)},
 			{ConfigKeyBudgetBaseLaunches, strconv.FormatInt(totalLaunches, 10)},
 			{ConfigKeyArmedAt, strconv.FormatInt(p.Now.Unix(), 10)},
 			{ConfigKeyPolicy, string(policyRaw)},
 			{ConfigKeyConfigDigest, ConfigDigest(cfg)},
+		}
+		if p.UnlimitedLaunches {
+			writes[6].raw = "1"
 		}
 		for _, w := range writes {
 			if err := writeActivationConfigTx(node, w.key, w.raw); err != nil {
@@ -555,7 +743,7 @@ func ArmPilot(dm core.CoreDB, cfg Config, p ArmParams) (PilotStatus, error) {
 	if err != nil {
 		return PilotStatus{}, err
 	}
-	status, err := BuildPilotStatus(dm, "", policy, "armed")
+	status, err := BuildPilotStatusAt(dm, "", policy, "armed", p.Now)
 	if err != nil {
 		return PilotStatus{}, err
 	}
@@ -583,9 +771,19 @@ func DisarmPilot(dm core.CoreDB) (PilotStatus, error) {
 	return BuildPilotStatus(dm, "", policy, source)
 }
 
-// BuildPilotStatus assembles the bounded, remote-safe pilot status.
+// BuildPilotStatus assembles the bounded, remote-safe pilot status using the
+// current UTC clock.
 func BuildPilotStatus(dm core.CoreDB, configPath string, policy ApprovedPolicy, source string) (PilotStatus, error) {
-	s := LoadPilotSettings(dm)
+	return BuildPilotStatusAt(dm, configPath, policy, source, time.Now())
+}
+
+// BuildPilotStatusAt is BuildPilotStatus with an explicit clock for truthful
+// deterministic expiry/time-remaining projection.
+func BuildPilotStatusAt(dm core.CoreDB, configPath string, policy ApprovedPolicy, source string, now time.Time) (PilotStatus, error) {
+	s, serr := LoadPilotSettingsChecked(dm)
+	if serr != nil {
+		return PilotStatus{}, serr
+	}
 	budget, err := ReadPilotBudget(dm, s)
 	if err != nil {
 		return PilotStatus{}, err
@@ -600,22 +798,34 @@ func BuildPilotStatus(dm core.CoreDB, configPath string, policy ApprovedPolicy, 
 			source = "unavailable"
 		}
 	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	nowUnix := now.UTC().Unix()
+	expired := IsActivationExpired(s, nowUnix)
 	out := PilotStatus{
-		Enabled:            s.Enabled,
-		PolicySource:       source,
-		PolicyValid:        false,
-		MaxInflight:        s.MaxInflight,
-		MinIntervalSeconds: s.MinIntervalSeconds,
-		MaxQueue:           s.MaxQueue,
-		MaxTotalLaunches:   s.MaxTotalLaunches,
-		ArmedAt:            s.ArmedAt,
-		Budget:             budget,
+		Enabled:              s.Enabled,
+		EffectiveEnabled:     s.Enabled && !expired,
+		Expired:              expired,
+		ExpiresAt:            s.ExpiresAt,
+		ExpiresAtRFC3339:     activationExpiresRFC3339(s.ExpiresAt),
+		TimeRemainingSeconds: ActivationTimeRemainingSeconds(s, nowUnix),
+		UnlimitedLaunches:    s.UnlimitedLaunches,
+		PolicySource:         source,
+		PolicyValid:          false,
+		MaxInflight:          s.MaxInflight,
+		MinIntervalSeconds:   s.MinIntervalSeconds,
+		MaxQueue:             s.MaxQueue,
+		MaxTotalLaunches:     s.MaxTotalLaunches,
+		ArmedAt:              s.ArmedAt,
+		Budget:               budget,
 	}
 	if policy.Version == 1 && len(policy.Targets) > 0 && policy.Validate() == nil {
 		cp := canonicalPolicy(policy)
 		out.PolicyValid = true
 		out.ApprovedChoices = &cp
 	}
+	out.EffectiveEnabled = s.Enabled && !expired && out.PolicyValid
 	return out, nil
 }
 

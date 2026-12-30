@@ -576,14 +576,22 @@ func (c *Collector) budget(db core.CoreDB, input MonitorInput) ActivationBudgetV
 	out := ActivationBudgetView{Status: StateUnavailable}
 	out.ActiveAttempts, out.ActiveSessions = activeCounts(input)
 
-	status, err := activationlaunch.BuildPilotStatus(db, c.opts.ActivationConfigPath, activationlaunch.ApprovedPolicy{}, "")
+	status, err := activationlaunch.BuildPilotStatusAt(db, c.opts.ActivationConfigPath, activationlaunch.ApprovedPolicy{}, "", c.opts.Now())
 	if err != nil {
 		out.Detail = safeDetail(fmt.Errorf("activation budget: %w", err))
 		return out
 	}
 	out.Enabled = status.Enabled
+	out.EffectiveEnabled = status.EffectiveEnabled
 	out.Armed = status.ArmedAt > 0
 	out.ArmedAt = status.ArmedAt
+	out.ExpiresAt = status.ExpiresAt
+	if status.ExpiresAt > 0 {
+		out.ExpiresAtRFC3339 = time.Unix(status.ExpiresAt, 0).UTC().Format(time.RFC3339)
+	}
+	out.Expired = status.Expired
+	out.TimeRemainingSeconds = status.TimeRemainingSeconds
+	out.UnlimitedLaunches = status.UnlimitedLaunches
 	out.PolicySource = safeText(status.PolicySource, 64)
 	out.PolicyValid = status.PolicyValid
 	out.MaxInflight = status.MaxInflight
@@ -598,13 +606,15 @@ func (c *Collector) budget(db core.CoreDB, input MonitorInput) ActivationBudgetV
 		out.ConcurrencyUtilizationPct = out.ActiveSessions * 100 / out.MaxInflight
 	}
 	switch {
-	case !out.Enabled || !out.Armed:
+	case !out.Armed:
 		out.Status = StateInactive
-		if !out.Armed {
-			out.Detail = "activation pilot is not armed"
-		} else {
-			out.Detail = "activation pilot is disabled"
-		}
+		out.Detail = "activation pilot is not armed"
+	case !out.Enabled:
+		out.Status = StateInactive
+		out.Detail = "activation pilot is disabled"
+	case out.Expired:
+		out.Status = StateExpired
+		out.Detail = "activation authority window is expired"
 	case out.Exhausted:
 		out.Status = StateExhausted
 		out.Detail = "armed lifetime launch budget is exhausted"

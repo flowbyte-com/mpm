@@ -275,7 +275,7 @@ var Ops = []Op{
 		"model":           strProp("Optional operator-approved provider/model from status readback; must be supplied with variant."),
 		"variant":         strProp("Optional operator-approved native OpenCode model variant (e.g. default, low, high, max); must be supplied with model."),
 	}, Required: []string{"message_id", "target", "reason", "idempotency_key"}},
-	{Name: "omega_activation_status", Description: "Read-only bounded activation status: armed pilot limits/budget and approved model+variant choices/defaults, or the exact request/attempt identity, receipt and truthful queued barriers for a req- receipt.", BackendTool: "mpm_activation", BackendAction: "status", Props: map[string]interface{}{
+	{Name: "omega_activation_status", Description: "Read-only bounded activation status: armed pilot limits, authority expiry/time remaining, enabled/expired state, optional count-ceiling budget counters and approved model+variant choices/defaults, or the exact request/attempt identity, receipt and truthful admission/dispatch (including expired) barriers for a req- receipt.", BackendTool: "mpm_activation", BackendAction: "status", Props: map[string]interface{}{
 		"receipt": strProp("Optional exact req-<16 hex> receipt; omit to read armed pilot policy, approved choices/defaults and budget."),
 	}, Required: []string{}},
 	// Issue #336 durable Omega working-context continuity. Fixed identity and

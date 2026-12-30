@@ -4053,6 +4053,7 @@ host launch-config file is visible inside the confined gateway.
 
 ```sh
 mpm activation arm --config <activation-launch.json> --max-launches <N> \
+  [--expires-in <duration>] [--unlimited-launches] \
   [--max-inflight <N>] [--min-interval-seconds <N>] [--max-queue <N>] [--json]
 mpm activation status [--config <activation-launch.json>] [--json]
 mpm activation disarm [--json]
@@ -4060,19 +4061,75 @@ mpm activation disarm [--json]
 
 `arm` validates the config and atomically records `activation.enabled=1`,
 bounded `max_inflight` (default 1, 1..32), `min_interval_seconds` (default 60,
-0..86400), `max_queue` (default 50, 1..1000), the explicit required
-`max_total_launches` (1..1000), the arm timestamp, the current ledger baseline
-counts and the **sanitised approved policy** (target names plus approved
-model+variant pairs/defaults only) in existing `system_config`. Workspace
-paths, agent commands, prompts, binaries and environment are never in the
-sanitised policy snapshot or remote readback. `disarm` is the safe local kill
-switch: it sets `activation.enabled=0` only, preserving limits, armed policy,
-budget baseline and ledger/occupancy rows; new claims stop on the next tick
-and an in-flight session is not killed. Default remains disabled. Re-running
+0..86400), `max_queue` (default 50, 1..1000), the lifetime
+`max_total_launches` (1..1000) for legacy/finite policies, the optional
+durable absolute UTC `expires_at` (Unix seconds; absent/0 = legacy no expiry)
+and explicit `unlimited_launches` flag, the arm timestamp, the current ledger
+baseline counts and the **sanitised approved policy** (target names plus
+approved model+variant pairs/defaults only) in existing `system_config`.
+Workspace paths, agent commands, prompts, binaries and environment are never
+in the sanitised policy snapshot or remote readback. Legacy finite-budget
+policies keep their existing semantics: without `--expires-in`, no expiry is
+recorded and a finite `--max-launches` is still required (old policies are
+never silently made unlimited). `--expires-in <duration>` (for example `12h`
+or `24h`) must be a positive whole-second Go duration; malformed, zero,
+negative or overflowing values fail closed. The durable UTC
+`expires_at` is stored as an absolute instant, not a restart-relative timer,
+so restart/reboot preserves the exact deadline. `--unlimited-launches` is an
+explicit opt-in to no cumulative launch-count ceiling **inside a finite time
+window**: it requires a finite `--expires-in` (or a preserved active finite
+expiry) and conflicts with `--max-launches`. A time-bound policy may use
+either a bounded count ceiling (`--expires-in D --max-launches N`) or the
+explicit unlimited opt-in (`--expires-in D --unlimited-launches`). On re-arm
+without `--expires-in`, the currently armed absolute expiry is preserved and
+never silently extended; re-arming an already expired window requires a fresh
+`--expires-in`. Stored policy integers are parsed strictly: a present
+`raw_json` for expiry/unlimited/policy integer keys must be a JSON integer,
+so `null`, empty, string, boolean, float or overflowing stored values fail
+closed rather than behaving like an absent/zero legacy no-expiry value; an
+environment override consulted only when the stored key is absent also fails
+closed when malformed. An enabled policy with both `max_total_launches=0`
+and `unlimited_launches=0` is ambiguous, whether or not an expiry window is
+configured, and fails closed consistently at validation, request admission,
+status/readback and scheduler dispatch/pre-spawn (never reporting
+`effective_enabled=true` while dispatch refuses to claim). Expiry is enforced at request admission (inside the admission
+transaction before any request/epoch write) and at scheduler dispatch/claim
+and again in the pre-spawn fence; a boundary race cannot admit or dispatch
+after `now >= expires_at`. Already-running sessions are not killed by expiry
+(expiry is an authority-window boundary, not inactivity or cancellation) and
+continue to reconcile/complete normally. Queued requests left at expiry are
+terminated as `unavailable` with reason `expired` rather than left replayable;
+re-arming after an expired window likewise terminates stale queued work
+before capturing the new baseline, so old work is never silently replayed
+under the new window. `disarm` is the safe local kill
+switch: it sets `activation.enabled=0` only, preserving limits, expiry,
+unlimited-count mode, armed policy, budget baseline and ledger/occupancy rows;
+new claims stop on the next tick and an in-flight session is not killed.
+Default remains disabled. Re-running
 `arm` after an intentional config edit is an explicit local operator action:
 when `--max-inflight`, `--min-interval-seconds` or `--max-queue` is omitted on
-re-arm the currently armed limit is preserved (explicit flags override), and
-`--max-launches` remains required and re-baselines the budget. Target keys may
+re-arm the currently armed limit is preserved (explicit flags override), the
+armed expiry/limit mode is preserved unless explicitly changed, and
+`--max-launches` re-baselines the finite budget (or `--unlimited-launches`
+selects the unlimited time-bound mode). Status readback (local CLI and remote
+gateway) reports `expires_at`, `expired`, `time_remaining_seconds`,
+`effective_enabled`, `unlimited_launches`, counters and the optional budget
+truthfully; CI/local operator fixtures verify at least four concurrent, six
+queued and a lower interval are supported without changing live defaults
+(`max_inflight` 1..32, `max_queue` 1..1000, `min_interval_seconds` 0..86400).
+**Operator hard boundary versus Omega planning.** The locally armed expiry,
+limits, approved targets/models and other gates are the operator's
+enforceable authority boundary. Inside a valid standing grant Omega
+coordinates automatically as the trusted coordinator: it chooses work
+allocation, planned operating duration and effective concurrency up to the
+standing operator-authorised ceilings without per-task operator approval.
+Explicit operator limits override Omega's plan. Omega's shorter self-imposed
+plan is discretionary and is not represented by a new remote policy
+mutation/arming mechanism; it never renews or extends the armed expiry on
+its own, and only a local operator re-arm (or `disarm`) changes the hard
+boundary.
+
+Target keys may
 be any syntactically valid bounded agent label matching the existing
 activation/gateway identifier grammar (1..64 bytes, `[A-Za-z0-9]` followed by
 `[A-Za-z0-9_.-]*`); there is no fixed code-level target or pair count. `omega`
@@ -4142,13 +4199,18 @@ snapshot contention). Remaining boundary, stated explicitly: this is a
 pre-spawn fence, not cancellation of already-running processes/sessions.
 Once a runtime session has spawned, `disarm` stops subsequent claims and
 status remains truthful, but the existing session is not killed or claimed to
-be cancelled. The lifetime budget is measured relative to the arm
-baseline and bound to
+be cancelled. For finite-budget (including finite time-bound bounded) policies the lifetime
+budget is measured relative to the arm baseline and bound to
 `max(requests admitted, distinct scheduler launches)` (requests/attempts are
 durable in `activation_requests`/`activation_attempts`); admission refuses
 `budget_exhausted` and `queue_full` atomically inside the request transaction
 without writing an epoch/request row, and the claim transaction independently
-refuses a launch past the budget. Dispatch status mirrors that claim fence:
+refuses a launch past the budget. For explicit `--unlimited-launches`
+time-bound policies there is no cumulative count ceiling: admission/dispatch
+still enforce the finite expiry, remaining queue/concurrency/interval/identity
+bounds still apply, and status still reports `requests_admitted` /
+`launches_performed` counters with `budget.unlimited=true` and
+`exhausted=false`. Dispatch status mirrors the claim fence:
 admission saturation at exactly `requests_admitted == max_total_launches`
 prevents new admission but does not mark the already-admitted last permitted
 launch dispatch-blocked, while queued `budget_exhausted` is reported once
@@ -4227,25 +4289,32 @@ The gateway adds only two reviewed operations to its exact allowlist:
   refused before any backend call.
 - `omega_activation_status` — arguments only optional `receipt` (`req-…`).
   With no receipt it returns bounded pilot readback: enabled/disabled,
-  policy source/validity, limits, budget and approved targets/choices/defaults
+  effective_enabled, expiry (`expires_at`, `expired`, `time_remaining_seconds`),
+  optional `unlimited_launches` count mode, policy source/validity, limits,
+  truthful counters/budget and approved targets/choices/defaults
   (never workspace/agent/prompt/binary/environment). With a receipt it returns
   exact `req-` receipt, target/message/project, epoch, state, requested/
   selected/effective settings, attempt count/records (bounded), latest exact
   attempt id/owner/native session id, honest queued `barriers`/`barrier`, and
   explicit `completion_scope: "native_session_outcome_only"` with
-  `commissioned_work_verified: false`. Pilot enablement (enabled/disabled),
-  gateway refusals and request/attempt states (queued/running/succeeded/
-  failed/stale/unavailable) are exposed honestly. For a queued request,
+  `commissioned_work_verified: false`. Pilot enablement (enabled/disabled, effective_enabled),
+  expiry (`expires_at`, `expired`, `time_remaining_seconds`),
+  `unlimited_launches`, gateway refusals and request/attempt states
+  (queued/running/succeeded/failed/stale/unavailable) are exposed honestly.
+  For a queued request,
   `barriers`/`barrier` are the dispatch barriers of that already-queued
-  request (`disabled`, `occupancy_active`, `target_inflight`,
+  request (`disabled`, `expired`, `occupancy_active`, `target_inflight`,
   `inflight_cap`, `min_interval`, `budget_unset`, `budget_exhausted`,
   `policy_unavailable`, `target_not_allowed`, `selection_unavailable`,
   `not_registered`, and `queue_limit` only when queued rows exceed the
   dispatch batch cap); they do not falsely block dispatch at exactly
   `max_queue`. `admission_barriers`/`admission_barrier` separately report
-  what would refuse a NEW request for that target now, including
+  what would refuse a NEW request for that target now, including `expired`,
   `queue_limit` when queued count is at `>= max_queue`, plus policy/target and
   lifetime budget admission saturation (`requests_admitted >= max_total_launches`).
+  An explicit time-bound unlimited-count policy omits `budget_unset` and
+  `budget_exhausted` barriers (the finite expiry remains the authority bound)
+  while still reporting counters truthfully.
   Dispatch `budget_exhausted` uses the claim-fence predicate
   (`launches_performed >= max_total_launches` or `requests_admitted >
   max_total_launches`), so budget admission saturation alone is not a false
@@ -4590,18 +4659,19 @@ file (`scheduler`); activation monitor snapshot health and background-observer
 lock state (`activation_monitor`); active attempts with agent, model/variant,
 elapsed, session and assignment/commission identity (`running_agents`); live
 durable assignments (`current_assignments`); queued activation requests
-(`queued_activations`); armed pilot limits, lifetime budget, remaining
-launches and concurrency utilisation (`activation_budget`); recent terminal
+(`queued_activations`); armed pilot limits, expiry/time remaining, optional
+unlimited-count mode, lifetime budget, remaining launches and concurrency
+utilisation (`activation_budget`); recent terminal
 sessions with only available structured failure reasons such as
 `terminal_class`, `timeout_status` and `timeout_evidence`
 (`recent_sessions`); and outstanding messages involving `omega` in either
 direction (`omega_correspondence`).
 
 Components report explicit states — `healthy`, `degraded`, `unhealthy`,
-`inactive`, `unknown`, `unavailable`, and `exhausted` for an armed lifetime
-budget — so an absent service, an unreadable heartbeat, a stopped component
-and an unhealthy component are never conflated. Provider failures degrade
-only the affected section.
+`inactive`, `unknown`, `unavailable`, `exhausted` for an armed lifetime
+budget, and `expired` for an elapsed authority window — so an absent service,
+an unreadable heartbeat, a stopped component and an unhealthy component are
+never conflated. Provider failures degrade only the affected section.
 
 The live loop reuses the existing activation monitor event source (inotify on
 the database directory plus watchdog deadlines) and refreshes derived
