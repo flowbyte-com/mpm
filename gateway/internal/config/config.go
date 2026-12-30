@@ -532,10 +532,29 @@ func hasASCIIControl(s string) bool {
 	return false
 }
 
-// validateRemoteBash fails closed on malformed operator remote-bash policy.
-// An absent or empty policy is valid but leaves every remote Bash call refused
-// until an operator provisions identity, workspaces and limits.
-func validateRemoteBash(rb *RemoteBash, maxResponseBytes int) error {
+// ParseTrustedStatePolicy strictly decodes raw without full operator-config
+// validation. It enforces the self-contained remote_bash invariants needed to
+// locate privileged helper state safely (helper/history paths, identity and
+// workspace syntax), while leaving runtime prerequisite checks (workspace
+// existence, canonical config availability) to callers. Full config.Parse
+// remains required before enabling access.
+func ParseTrustedStatePolicy(raw []byte) (*Config, error) {
+	c, err := decodeConfig(raw)
+	if err != nil {
+		return nil, fmt.Errorf("parse config: %w", err)
+	}
+	if c.RemoteBash == nil || strings.TrimSpace(c.RemoteBash.WorkerHelper) == "" {
+		return nil, fmt.Errorf("config: remote_bash.worker_helper is required")
+	}
+	if err := validateRemoteBashStructure(c.RemoteBash); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// validateRemoteBashStructure enforces the self-contained (filesystem-free)
+// remote-bash policy invariants.
+func validateRemoteBashStructure(rb *RemoteBash) error {
 	if rb == nil {
 		return nil
 	}
@@ -602,6 +621,21 @@ func validateRemoteBash(rb *RemoteBash, maxResponseBytes int) error {
 			return fmt.Errorf("config: duplicate remote_bash workspace path %q", ws.Path)
 		}
 		seenPaths[ws.Path] = true
+	}
+	return nil
+}
+
+// validateRemoteBash fails closed on malformed operator remote-bash policy.
+// An absent or empty policy is valid but leaves every remote Bash call refused
+// until an operator provisions identity, workspaces and limits.
+func validateRemoteBash(rb *RemoteBash, maxResponseBytes int) error {
+	if err := validateRemoteBashStructure(rb); err != nil {
+		return err
+	}
+	if rb == nil {
+		return nil
+	}
+	for _, ws := range rb.ApprovedWorkspaces {
 		st, err := os.Lstat(ws.Path)
 		if err != nil {
 			return fmt.Errorf("config: remote_bash workspace %q unavailable: %w", ws.Name, err)

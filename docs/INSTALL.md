@@ -517,8 +517,11 @@ sudo mpm-omega on|off|status [--json]
 (`/etc/mpm-gateway/remote-bash-helper.json`), validates the canonical operator
 config through `managed.config_path`, reuses the existing helper operator
 controls, requires root and a trusted root-owned entrypoint, fails `on` closed
-unless helper lifecycle/mode/prerequisites are verified, and keeps `off` safe
-even when prerequisites fail. Mode remains `remote-bash mode sandbox|home`.
+unless root policy/canonical config, helper lifecycle/mode/prerequisites are
+verified (rolling back to disabled if post-enable verification fails), and
+keeps `off`/`status` safe and truthful even when approved workspaces or the
+canonical config/prerequisites fail. Mode remains `remote-bash mode
+sandbox|home`.
 Missing/stale helper binary, missing/stale `mpm-omega` entry point,
 missing/disabled unit and unit/path mismatch are reported with
 actionable diagnostics by `mpm gateway doctor`, `mpm gateway status`,

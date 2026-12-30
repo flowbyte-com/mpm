@@ -143,14 +143,24 @@ type omegaPolicy struct {
 	Canonical      *config.Config
 	PolicyMatches  bool
 	CanonicalDrift []string
+	// CanonicalError records why the canonical operator config could not be
+	// resolved or validated. It is a reported blocker, never an off/status
+	// abort, so disabling access stays possible when prerequisites degrade.
+	CanonicalError string
+	// PolicyError records a full root-policy validation failure (runtime
+	// prerequisites). on refuses while set; status reports it.
+	PolicyError string
 }
 
 // loadOmegaPolicy reads a trusted root-owned policy/config copy and resolves
 // the canonical operator config through the existing managed.config_path
-// binding. The root policy's remote_bash block remains authoritative for
-// helper state/history paths; the canonical operator config is resolved and
-// validated for binding/drift reporting and never substitutes a different
-// privileged state path.
+// binding. Root trust and the self-contained remote_bash path/identity
+// invariants are enforced here; runtime prerequisite checks (approved
+// workspace availability, canonical config validity) are recorded as blockers
+// so off/status still work when those fail. The root policy's remote_bash
+// block remains authoritative for helper state/history paths; the canonical
+// operator config is resolved for binding/drift reporting and never
+// substitutes a different privileged state path.
 func loadOmegaPolicy(path string, trustedUID int) (*omegaPolicy, error) {
 	if strings.TrimSpace(path) == "" || !filepath.IsAbs(path) || filepath.Clean(path) != path || hasASCIIControl(path) {
 		return nil, fmt.Errorf("policy path must be an absolute clean path without control characters")
@@ -169,39 +179,46 @@ func loadOmegaPolicy(path string, trustedUID int) (*omegaPolicy, error) {
 	if st.Mode().Perm()&0o077 != 0 {
 		return nil, fmt.Errorf("policy %s has insecure mode %04o (want 0600 or stricter)", path, st.Mode().Perm())
 	}
-	cfg, err := config.Parse(raw)
+	cfg, err := config.ParseTrustedStatePolicy(raw)
 	if err != nil {
 		return nil, fmt.Errorf("policy %s: %w", path, err)
-	}
-	if cfg.RemoteBash == nil || strings.TrimSpace(cfg.RemoteBash.WorkerHelper) == "" {
-		return nil, fmt.Errorf("policy %s has no remote_bash.worker_helper configuration", path)
 	}
 	canonicalPath := strings.TrimSpace(cfg.Managed.ConfigPath)
 	if canonicalPath == "" || !filepath.IsAbs(canonicalPath) || filepath.Clean(canonicalPath) != canonicalPath || hasASCIIControl(canonicalPath) {
 		return nil, fmt.Errorf("policy %s has no valid managed.config_path canonical operator config binding; re-provision/refresh the helper from the canonical operator gateway config", path)
 	}
+	pol := &omegaPolicy{Path: path, Config: cfg, CanonicalPath: canonicalPath}
+	if err := cfg.Validate(); err != nil {
+		pol.PolicyError = err.Error()
+	}
+	if err := resolveOmegaCanonicalConfig(pol, canonicalPath); err != nil {
+		pol.CanonicalError = err.Error()
+	} else {
+		pol.PolicyMatches = remoteBashPolicyEqual(cfg.RemoteBash, pol.Canonical.RemoteBash)
+		if !pol.PolicyMatches {
+			pol.CanonicalDrift = append(pol.CanonicalDrift, "root helper policy differs from the canonical operator config remote_bash block; the privileged helper enforces the root policy (sync explicitly or refresh from a verified release)")
+		}
+	}
+	return pol, nil
+}
+
+func resolveOmegaCanonicalConfig(pol *omegaPolicy, canonicalPath string) error {
 	cst, err := os.Lstat(canonicalPath)
 	if err != nil {
-		return nil, fmt.Errorf("canonical operator config %s is unavailable: %w", canonicalPath, err)
+		return fmt.Errorf("canonical operator config %s is unavailable: %w", canonicalPath, err)
 	}
 	if cst.Mode()&os.ModeSymlink != 0 || !cst.Mode().IsRegular() {
-		return nil, fmt.Errorf("canonical operator config %s must be a regular non-symlink file", canonicalPath)
+		return fmt.Errorf("canonical operator config %s must be a regular non-symlink file", canonicalPath)
 	}
 	canonical, err := config.Load(canonicalPath)
 	if err != nil {
-		return nil, fmt.Errorf("canonical operator config %s is invalid: %w", canonicalPath, err)
+		return fmt.Errorf("canonical operator config %s is invalid: %w", canonicalPath, err)
 	}
 	if canonical.Managed.ConfigPath != canonicalPath {
-		return nil, fmt.Errorf("canonical operator config %s managed.config_path binding is %q, want the canonical self-binding", canonicalPath, canonical.Managed.ConfigPath)
+		return fmt.Errorf("canonical operator config %s managed.config_path binding is %q, want the canonical self-binding", canonicalPath, canonical.Managed.ConfigPath)
 	}
-	pol := &omegaPolicy{
-		Path: path, Config: cfg, CanonicalPath: canonicalPath, Canonical: canonical,
-		PolicyMatches: remoteBashPolicyEqual(cfg.RemoteBash, canonical.RemoteBash),
-	}
-	if !pol.PolicyMatches {
-		pol.CanonicalDrift = append(pol.CanonicalDrift, "root helper policy differs from the canonical operator config remote_bash block; the privileged helper enforces the root policy (sync explicitly or refresh from a verified release)")
-	}
-	return pol, nil
+	pol.Canonical = canonical
+	return nil
 }
 
 type omegaRequest struct {
@@ -270,6 +287,8 @@ type omegaStatusDoc struct {
 	ConfigPath                  string                  `json:"config_path,omitempty"`
 	PolicyMatchesOperatorConfig bool                    `json:"policy_matches_operator_config"`
 	PolicyDrift                 []string                `json:"policy_drift,omitempty"`
+	PolicyError                 string                  `json:"policy_error,omitempty"`
+	CanonicalConfigError        string                  `json:"canonical_config_error,omitempty"`
 	HelperLifecycleRequired     bool                    `json:"helper_lifecycle_required"`
 	HelperReady                 bool                    `json:"helper_ready"`
 	HelperLifecycle             *RemoteBashHelperStatus `json:"helper_lifecycle,omitempty"`
@@ -319,11 +338,22 @@ func buildOmegaDoc(req omegaRequest, pol *omegaPolicy, helper *RemoteBashHelperS
 		HelperLifecycleRequired:  helperRequired,
 		HelperReady:              !helperRequired,
 	}
+	policyOK := true
 	if pol != nil {
 		doc.PolicyPath = pol.Path
 		doc.ConfigPath = pol.CanonicalPath
 		doc.PolicyMatchesOperatorConfig = pol.PolicyMatches
 		doc.PolicyDrift = append(doc.PolicyDrift, pol.CanonicalDrift...)
+		doc.PolicyError = pol.PolicyError
+		doc.CanonicalConfigError = pol.CanonicalError
+		if pol.CanonicalError != "" {
+			policyOK = false
+			doc.Actionable = appendUnique(doc.Actionable, "resolve canonical operator config: "+pol.CanonicalError)
+		}
+		if pol.PolicyError != "" {
+			policyOK = false
+			doc.Actionable = appendUnique(doc.Actionable, "resolve root helper policy validation: "+pol.PolicyError)
+		}
 	}
 	if helper != nil {
 		h := *helper
@@ -338,7 +368,7 @@ func buildOmegaDoc(req omegaRequest, pol *omegaPolicy, helper *RemoteBashHelperS
 	if doc.ModeBlockers == nil {
 		doc.ModeBlockers = []string{}
 	}
-	if err == nil && doc.HelperReady && doc.StateValid && doc.ModeValid && len(doc.ModeBlockers) == 0 && doc.PrerequisitesValid && doc.IsolationProbeVerified {
+	if err == nil && policyOK && doc.HelperReady && doc.StateValid && doc.ModeValid && len(doc.ModeBlockers) == 0 && doc.PrerequisitesValid && doc.IsolationProbeVerified {
 		doc.Ready = true
 	}
 	doc.Usable = doc.Ready && doc.Enabled && doc.Effective != "disabled" && doc.Effective != ""
@@ -363,6 +393,12 @@ func buildOmegaDoc(req omegaRequest, pol *omegaPolicy, helper *RemoteBashHelperS
 			doc.Error = "remote Bash state is invalid"
 		case !doc.ModeValid || len(doc.ModeBlockers) > 0:
 			doc.Error = "remote Bash mode state is invalid"
+		case !policyOK:
+			if doc.CanonicalConfigError != "" {
+				doc.Error = doc.CanonicalConfigError
+			} else {
+				doc.Error = doc.PolicyError
+			}
 		case !doc.PrerequisitesValid:
 			doc.Error = "remote Bash prerequisites are not satisfied"
 		case !doc.IsolationProbeVerified:
@@ -412,6 +448,12 @@ func writeOmegaText(out io.Writer, doc omegaStatusDoc) {
 		if !doc.PolicyMatchesOperatorConfig {
 			fmt.Fprintln(out, "  drift        root helper policy differs from the canonical operator config")
 		}
+	}
+	if doc.CanonicalConfigError != "" {
+		fmt.Fprintf(out, "  config error %s\n", doc.CanonicalConfigError)
+	}
+	if doc.PolicyError != "" {
+		fmt.Fprintf(out, "  policy error %s\n", doc.PolicyError)
 	}
 	stateLine := "○ disabled (default off)"
 	if doc.Enabled {
@@ -615,17 +657,39 @@ func runOmega(args []string, deps omegaDeps) int {
 		st2, stErr2 := mgr.Status()
 		doc := buildOmegaDoc(req, pol, helper, helperRequired, st2, stErr2)
 		if !doc.Ready || !doc.Usable || !doc.Enabled || doc.Effective == "disabled" {
-			doc.Success = false
-			if doc.Error == "" {
-				doc.Error = "enabled locally but remote Bash is NOT usable (effective=disabled)"
+			reason := doc.Error
+			if reason == "" {
+				reason = "enabled locally but remote Bash is NOT usable (effective=disabled)"
 			} else {
-				doc.Error = "enabled locally but NOT usable: " + doc.Error
+				reason = "enabled locally but NOT usable: " + reason
+			}
+			// Fail closed: post-enable verification failed, so roll back to
+			// disabled rather than leaving latent enablement for a transient
+			// failure to clear later.
+			if _, rollbackErr := mgr.SetEnabled(false); rollbackErr != nil {
+				doc.Success = false
+				doc.Error = fmt.Sprintf("%s; rollback to disabled FAILED: %v (state may remain enabled)", reason, rollbackErr)
+				if req.jsonOut {
+					writeOmegaJSON(deps.out, doc)
+				} else {
+					writeOmegaText(deps.out, doc)
+					fmt.Fprintf(deps.errOut, "mpm-omega on: %s\n", doc.Error)
+				}
+				return 1
+			}
+			st3, stErr3 := mgr.Status()
+			rolled := buildOmegaDoc(req, pol, helper, helperRequired, st3, stErr3)
+			rolled.Success = false
+			if stErr3 != nil {
+				rolled.Error = fmt.Sprintf("%s; rolled back to disabled (post-rollback status error: %v)", reason, stErr3)
+			} else {
+				rolled.Error = fmt.Sprintf("%s; rolled back to disabled", reason)
 			}
 			if req.jsonOut {
-				writeOmegaJSON(deps.out, doc)
+				writeOmegaJSON(deps.out, rolled)
 			} else {
-				writeOmegaText(deps.out, doc)
-				fmt.Fprintf(deps.errOut, "mpm-omega on: %s\n", doc.Error)
+				writeOmegaText(deps.out, rolled)
+				fmt.Fprintf(deps.errOut, "mpm-omega on: %s\n", rolled.Error)
 			}
 			return 1
 		}
@@ -659,11 +723,18 @@ func runOmega(args []string, deps omegaDeps) int {
 				LocalOperatorControlOnly: true, RootRequired: true,
 				PolicyPath: pol.Path, ConfigPath: pol.CanonicalPath,
 				PolicyMatchesOperatorConfig: pol.PolicyMatches, PolicyDrift: pol.CanonicalDrift,
+				PolicyError: pol.PolicyError, CanonicalConfigError: pol.CanonicalError,
 				HelperLifecycleRequired: helperRequired, HelperReady: !helperRequired,
 				DefaultEnabled: false, StateValid: true, Mode: remotebash.ModeSandbox, ModeValid: true,
 				Effective: "disabled", Readiness: "disabled",
 				PrerequisitesValid: false, PrerequisiteBlockers: []string{"helper worker directory missing; remote Bash is default off"},
 				ModeBlockers: []string{}, WorkerHelper: pol.Config.RemoteBash.WorkerHelper,
+			}
+			if pol.CanonicalError != "" {
+				doc.Actionable = appendUnique(doc.Actionable, "resolve canonical operator config: "+pol.CanonicalError)
+			}
+			if pol.PolicyError != "" {
+				doc.Actionable = appendUnique(doc.Actionable, "resolve root helper policy validation: "+pol.PolicyError)
 			}
 			if helper != nil {
 				doc.HelperLifecycle = helper

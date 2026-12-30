@@ -490,18 +490,25 @@ sudo mpm-omega status  [--json]
   config is reported without trusting the operator-writable copy for
   privileged state paths.
 - `on` reuses the existing helper operator control and fails closed (exit
-  nonzero, state unchanged) unless canonical helper lifecycle readiness, mode
+  nonzero, state unchanged) unless the trusted root policy and canonical
+  operator config validate, canonical helper lifecycle readiness, mode
   validity and the real runtime prerequisites/isolation probe are verified;
   success reports the effective usable mode. It never falsely reports usable
-  access. `off` always writes/confirms disabled state safely even when
+  access, and a post-enable verification failure rolls back to disabled and
+  reports the result (including any rollback failure). `off` always
+  writes/confirms disabled state safely using the trusted root policy's state
+  paths even when approved workspaces, the canonical operator config,
   prerequisites, mode or helper lifecycle fail (or reports already-default-off
   when the volatile helper directory is absent), and leaves mode, policy and
-  durable history untouched. `status` is read-only and reports enabled/mode/
-  mode_valid/effective, `usable`, `ready`, `readiness`, blockers, helper
-  lifecycle diagnostics with actionable fixes, and canonical policy/config
-  paths; it exits nonzero when state/mode/helper-readiness/prerequisites are
-  not healthy. Default behavior remains off and sandbox; mode changes remain
-  the independent `remote-bash mode sandbox|home` control.
+  durable history untouched. `status` is read-only and reports blockers and
+  effective-disabled truthfully even when canonical config/workspace
+  prerequisites fail, plus enabled/mode/mode_valid/effective, `usable`,
+  `ready`, `readiness`, helper lifecycle diagnostics with actionable fixes
+  (including unsafe entrypoint owner/mode or digest failure), and canonical
+  policy/config paths; it exits nonzero when state/mode/helper-readiness/
+  prerequisites/policy binding are not healthy. Default behavior remains off
+  and sandbox; mode changes remain the independent `remote-bash mode
+  sandbox|home` control.
 
 ### Operator-only sandbox|home mode (issue #377)
 

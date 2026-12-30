@@ -204,9 +204,18 @@ func inspectRemoteBashHelperWithPaths(cfg *config.Config, p helperInspectPaths) 
 		} else if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 			st.Issues = append(st.Issues, fmt.Sprintf("mpm-omega entrypoint at %s is not a regular non-symlink file", p.OmegaExecutable))
 			addAction("replace the stable mpm-omega entrypoint from the verified release: " + p.ProvisionCommand)
+		} else if info.Mode()&(os.ModeSetuid|os.ModeSetgid) != 0 || info.Mode().Perm()&0o022 != 0 {
+			st.Issues = append(st.Issues, fmt.Sprintf("mpm-omega entrypoint at %s has unsafe mode %04o", p.OmegaExecutable, info.Mode().Perm()))
+			addAction("replace the stable mpm-omega entrypoint from the verified release: " + p.ProvisionCommand)
+		} else if !helperOwnerMatches(info, p.Executable) {
+			st.Issues = append(st.Issues, fmt.Sprintf("mpm-omega entrypoint at %s owner does not match the installed helper executable %s", p.OmegaExecutable, p.Executable))
+			addAction("replace the stable mpm-omega entrypoint from the verified release: " + p.ProvisionCommand)
 		} else {
 			st.OmegaExecutablePresent = true
-			if sum, err := install.Digest(p.OmegaExecutable); err == nil {
+			if sum, err := install.Digest(p.OmegaExecutable); err != nil {
+				st.Issues = append(st.Issues, fmt.Sprintf("mpm-omega entrypoint digest unavailable: %v", err))
+				addAction("replace the stable mpm-omega entrypoint from the verified release: " + p.ProvisionCommand)
+			} else {
 				st.OmegaExecutableSHA256 = sum
 				if st.ExpectedExecutableSHA256 != "" && sum != st.ExpectedExecutableSHA256 {
 					st.OmegaExecutableStale = true
@@ -815,6 +824,19 @@ func remoteBashPolicyEqual(a, b *config.RemoteBash) bool {
 	ab, err1 := json.Marshal(a)
 	bb, err2 := json.Marshal(b)
 	return err1 == nil && err2 == nil && bytes.Equal(ab, bb)
+}
+
+func helperOwnerMatches(info os.FileInfo, installedPath string) bool {
+	if installedPath == "" {
+		return true
+	}
+	inst, err := os.Lstat(installedPath)
+	if err != nil {
+		return true
+	}
+	uid, _, ok := ownerIDs(info)
+	euid, _, eok := ownerIDs(inst)
+	return !ok || !eok || uid == euid
 }
 
 func ownerIDs(info os.FileInfo) (int, int, bool) {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -15,12 +16,14 @@ import (
 )
 
 type fakeOmegaController struct {
-	state       remotebash.State
-	stateErr    error
-	setErr      error
-	base        remotebash.Status
-	setCalls    []bool
-	statusCalls int
+	state           remotebash.State
+	stateErr        error
+	setErr          error
+	disableErr      error
+	failWhenEnabled bool
+	base            remotebash.Status
+	setCalls        []bool
+	statusCalls     int
 }
 
 func (f *fakeOmegaController) State() (remotebash.State, error) {
@@ -35,6 +38,9 @@ func (f *fakeOmegaController) SetEnabled(enabled bool) (remotebash.State, error)
 	if f.setErr != nil {
 		return remotebash.State{}, f.setErr
 	}
+	if !enabled && f.disableErr != nil {
+		return remotebash.State{}, f.disableErr
+	}
 	f.state = remotebash.State{Version: remotebash.StateVersion, Enabled: enabled}
 	return f.state, nil
 }
@@ -42,6 +48,11 @@ func (f *fakeOmegaController) SetEnabled(enabled bool) (remotebash.State, error)
 func (f *fakeOmegaController) Status() (remotebash.Status, error) {
 	f.statusCalls++
 	st := f.base
+	if f.failWhenEnabled && f.state.Enabled {
+		st.PrerequisitesValid = false
+		st.PrerequisiteBlockers = []string{"probe: injected post-enable probe failure"}
+		st.IsolationProbeVerified = false
+	}
 	st.Enabled = f.state.Enabled
 	st.DefaultEnabled = false
 	st.LocalOperatorControlOnly = true
@@ -335,6 +346,198 @@ func TestOmegaOffAbsentHelperWorkerDirIsSafeAlreadyDisabled(t *testing.T) {
 	}
 }
 
+func TestOmegaOffAndStatusWorkWhenRuntimePrerequisitesFail(t *testing.T) {
+	t.Run("missing approved workspace", func(t *testing.T) {
+		cfgPath, ctrl, deps, out, _ := omegaFixture(t)
+		cfg, err := config.Load(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		missing := filepath.Join(t.TempDir(), "gone")
+		cfg.RemoteBash.ApprovedWorkspaces = append(cfg.RemoteBash.ApprovedWorkspaces,
+			config.RemoteBashWorkspace{Name: "gone", Path: missing})
+		raw, _ := json.MarshalIndent(cfg, "", "  ")
+		if err := os.WriteFile(cfgPath, append(raw, '\n'), 0600); err != nil {
+			t.Fatal(err)
+		}
+		ctrl.state = remotebash.State{Version: remotebash.StateVersion, Enabled: true}
+		ctrl.base.PrerequisitesValid = false
+		ctrl.base.PrerequisiteBlockers = []string{`workspace "gone" unavailable: no such file or directory`}
+		ctrl.base.IsolationProbeVerified = false
+
+		if code := runOmega([]string{"off", "--json"}, deps); code != 0 {
+			t.Fatalf("off with missing workspace failed: %d %s", code, out.String())
+		}
+		if len(ctrl.setCalls) != 1 || ctrl.setCalls[0] != false {
+			t.Fatalf("off set calls with missing workspace = %v", ctrl.setCalls)
+		}
+		var doc map[string]interface{}
+		if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+			t.Fatalf("decode off: %v\n%s", err, out.String())
+		}
+		if doc["success"] != true || doc["enabled"] != false || doc["effective"] != "disabled" || doc["usable"] != false {
+			t.Fatalf("off missing workspace output = %s", out.String())
+		}
+
+		out.Reset()
+		before := len(ctrl.setCalls)
+		if code := runOmega([]string{"status", "--json"}, deps); code == 0 {
+			t.Fatalf("status reported success with missing workspace: %s", out.String())
+		}
+		if len(ctrl.setCalls) != before {
+			t.Fatalf("status changed state with missing workspace: %v", ctrl.setCalls)
+		}
+		doc = nil
+		if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+			t.Fatalf("decode status: %v\n%s", err, out.String())
+		}
+		if doc["ready"] != false || doc["usable"] != false || doc["effective"] != "disabled" || doc["readiness"] != "not_ready" {
+			t.Fatalf("status missing workspace output = %s", out.String())
+		}
+		if !strings.Contains(out.String(), "gone") || !strings.Contains(out.String(), "canonical_config_error") {
+			t.Fatalf("status missing workspace blockers = %s", out.String())
+		}
+
+		out.Reset()
+		if code := runOmega([]string{"on", "--json"}, deps); code == 0 {
+			t.Fatalf("on accepted missing workspace: %s", out.String())
+		}
+		if len(ctrl.setCalls) != before {
+			t.Fatalf("on changed state with missing workspace: %v", ctrl.setCalls)
+		}
+	})
+
+	t.Run("missing canonical config", func(t *testing.T) {
+		cfgPath, ctrl, deps, out, _ := omegaFixture(t)
+		cfg, err := config.Load(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		missing := filepath.Join(t.TempDir(), "missing-canonical.json")
+		cfg.Managed.ConfigPath = missing
+		raw, _ := json.MarshalIndent(cfg, "", "  ")
+		if err := os.WriteFile(cfgPath, append(raw, '\n'), 0600); err != nil {
+			t.Fatal(err)
+		}
+		ctrl.state = remotebash.State{Version: remotebash.StateVersion, Enabled: true}
+
+		if code := runOmega([]string{"off", "--json"}, deps); code != 0 {
+			t.Fatalf("off with missing canonical config failed: %d %s", code, out.String())
+		}
+		if len(ctrl.setCalls) != 1 || ctrl.setCalls[0] != false {
+			t.Fatalf("off set calls with missing canonical config = %v", ctrl.setCalls)
+		}
+		var doc map[string]interface{}
+		if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+			t.Fatalf("decode off: %v\n%s", err, out.String())
+		}
+		if doc["success"] != true || doc["enabled"] != false || doc["effective"] != "disabled" || doc["usable"] != false {
+			t.Fatalf("off missing canonical config output = %s", out.String())
+		}
+		if !strings.Contains(out.String(), "canonical operator config") || !strings.Contains(out.String(), "unavailable") {
+			t.Fatalf("off missing canonical config diagnostic = %s", out.String())
+		}
+
+		before := len(ctrl.setCalls)
+		out.Reset()
+		if code := runOmega([]string{"on", "--json"}, deps); code == 0 {
+			t.Fatalf("on accepted missing canonical config: %s", out.String())
+		}
+		if len(ctrl.setCalls) != before {
+			t.Fatalf("on changed state with missing canonical config: %v", ctrl.setCalls)
+		}
+		if !strings.Contains(out.String(), "canonical operator config") {
+			t.Fatalf("on missing canonical config diagnostic = %s", out.String())
+		}
+
+		out.Reset()
+		if code := runOmega([]string{"status", "--json"}, deps); code == 0 {
+			t.Fatalf("status reported success with missing canonical config: %s", out.String())
+		}
+		if len(ctrl.setCalls) != before {
+			t.Fatalf("status changed state with missing canonical config: %v", ctrl.setCalls)
+		}
+		doc = nil
+		if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+			t.Fatalf("decode status: %v\n%s", err, out.String())
+		}
+		if doc["ready"] != false || doc["usable"] != false || doc["effective"] != "disabled" || doc["readiness"] != "not_ready" {
+			t.Fatalf("status missing canonical config output = %s", out.String())
+		}
+		if doc["canonical_config_error"] == nil ||
+			!strings.Contains(fmt.Sprint(doc["canonical_config_error"]), "canonical operator config") {
+			t.Fatalf("status missing canonical config error field = %s", out.String())
+		}
+	})
+}
+
+func TestOmegaOnPostEnableVerificationFailureRollsBackAndRecovers(t *testing.T) {
+	_, ctrl, deps, out, _ := omegaFixture(t)
+	ctrl.failWhenEnabled = true
+	if code := runOmega([]string{"on", "--json"}, deps); code == 0 {
+		t.Fatalf("on succeeded despite post-enable verification failure: %s", out.String())
+	}
+	if len(ctrl.setCalls) != 2 || ctrl.setCalls[0] != true || ctrl.setCalls[1] != false {
+		t.Fatalf("on post-enable failure set calls = %v, want [true false]", ctrl.setCalls)
+	}
+	if ctrl.state.Enabled {
+		t.Fatal("post-enable verification failure left enabled state on disk")
+	}
+	var doc map[string]interface{}
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+		t.Fatalf("decode failed on: %v\n%s", err, out.String())
+	}
+	if doc["success"] != false || doc["enabled"] != false || doc["usable"] != false {
+		t.Fatalf("failed on output = %s", out.String())
+	}
+	if !strings.Contains(out.String(), "rolled back to disabled") {
+		t.Fatalf("failed on rollback diagnostic = %s", out.String())
+	}
+
+	// Recovery: once the transient probe failure clears, on succeeds.
+	ctrl.failWhenEnabled = false
+	out.Reset()
+	if code := runOmega([]string{"on", "--json"}, deps); code != 0 {
+		t.Fatalf("on recovery failed: %d %s", code, out.String())
+	}
+	if !ctrl.state.Enabled {
+		t.Fatal("recovered on did not enable state")
+	}
+	if len(ctrl.setCalls) != 3 || ctrl.setCalls[2] != true {
+		t.Fatalf("recovery set calls = %v, want trailing true", ctrl.setCalls)
+	}
+	doc = nil
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc["success"] != true || doc["enabled"] != true || doc["usable"] != true || doc["readiness"] != "usable" {
+		t.Fatalf("recovered on output = %s", out.String())
+	}
+}
+
+func TestOmegaOnRollbackFailureReportedTruthfully(t *testing.T) {
+	_, ctrl, deps, out, _ := omegaFixture(t)
+	ctrl.failWhenEnabled = true
+	ctrl.disableErr = errors.New("injected rollback failure")
+	if code := runOmega([]string{"on", "--json"}, deps); code == 0 {
+		t.Fatalf("on succeeded despite post-enable and rollback failure: %s", out.String())
+	}
+	if len(ctrl.setCalls) != 2 || ctrl.setCalls[0] != true || ctrl.setCalls[1] != false {
+		t.Fatalf("set calls = %v, want [true false]", ctrl.setCalls)
+	}
+	var doc map[string]interface{}
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+		t.Fatalf("decode: %v\n%s", err, out.String())
+	}
+	if doc["success"] != false || doc["enabled"] != true {
+		t.Fatalf("rollback failure output not truthful: %s", out.String())
+	}
+	if !strings.Contains(out.String(), "rollback to disabled FAILED") ||
+		!strings.Contains(out.String(), "injected rollback failure") {
+		t.Fatalf("rollback failure diagnostic = %s", out.String())
+	}
+}
+
 func TestOmegaUnauthorizedAndInvalidInvocations(t *testing.T) {
 	_, ctrl, deps, out, errOut := omegaFixture(t)
 
@@ -561,5 +764,12 @@ func TestInspectRemoteBashHelperChecksOmegaEntrypoint(t *testing.T) {
 	st = inspectRemoteBashHelperWithPaths(cfg, paths)
 	if !st.Ready || !st.OmegaExecutablePresent || st.OmegaExecutableStale {
 		t.Fatalf("clean omega entrypoint not ready: %+v", st)
+	}
+	if err := os.Chmod(omegaPath, 0777); err != nil {
+		t.Fatal(err)
+	}
+	st = inspectRemoteBashHelperWithPaths(cfg, paths)
+	if st.Ready || !strings.Contains(strings.Join(st.Issues, "\n"), "unsafe mode") {
+		t.Fatalf("writable omega entrypoint diagnostics = %+v", st)
 	}
 }

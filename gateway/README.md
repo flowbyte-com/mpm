@@ -515,9 +515,11 @@ of the verified release gateway binary) by `remote-bash provision|refresh`,
 survives release upgrades/rollbacks, reuses the existing helper controls and
 canonical root policy `/etc/mpm-gateway/remote-bash-helper.json` plus the
 validated `managed.config_path` operator-config binding, requires root and a
-trusted entrypoint, fails `on` closed unless helper lifecycle, mode and
-prerequisites are verified, and keeps `off` safe even when prerequisites fail.
-Mode selection remains `remote-bash mode sandbox|home`.
+trusted entrypoint, fails `on` closed unless root policy/canonical config,
+helper lifecycle, mode and prerequisites are verified (rolling back to
+disabled if post-enable verification fails), and keeps `off`/`status` safe and
+truthful even when approved workspaces or the canonical config/prerequisites
+fail. Mode selection remains `remote-bash mode sandbox|home`.
 
 In helper-managed mode volatile operator state is root-owned under
 `<worker_helper>/state` and durable redacted history is root-owned under the

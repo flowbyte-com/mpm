@@ -220,6 +220,84 @@ func TestGatewayOmegaCLIOnOffStatusIdempotenceAndBindingAcceptance(t *testing.T)
 	if !strings.Contains(out, "root-owned") && !strings.Contains(out, "owned by uid") {
 		t.Fatalf("untrusted entrypoint refusal = %s", out)
 	}
+
+	// Runtime-prerequisite regression: off/status stay safe and truthful even
+	// when an approved workspace is missing or the canonical config is
+	// unavailable. First enable with the valid policy so off must actively
+	// disable.
+	omegaCLI(t, f.workspace, omegaBin, omegaCfgPath, "on", "--json")
+	missingWS := cloneMap(f.cfgDoc)
+	rb := cloneMap(missingWS["remote_bash"].(map[string]interface{}))
+	rb["approved_workspaces"] = []interface{}{
+		map[string]interface{}{"name": "gone", "path": filepath.Join(f.helperRoot, "missing-workspace")},
+	}
+	missingWS["remote_bash"] = rb
+	missingWSPath := filepath.Join(f.helperRoot, "omega-missing-workspace.json")
+	missingWS["managed"] = map[string]interface{}{
+		"unit_name":   "mpm-gateway.service",
+		"runtime_dir": filepath.Join(f.workspace, "runtime"),
+		"log_path":    filepath.Join(f.workspace, "runtime", "gateway.log"),
+		"config_path": missingWSPath,
+	}
+	writeRootPrivateJSON(t, missingWSPath, missingWS)
+
+	out = omegaCLI(t, f.workspace, omegaBin, missingWSPath, "off", "--json")
+	doc = nil
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatalf("decode omega off missing workspace: %v\n%s", err, out)
+	}
+	if doc["success"] != true || doc["enabled"] != false || doc["effective"] != "disabled" {
+		t.Fatalf("omega off missing workspace = %s", out)
+	}
+	if raw := string(rootReadFile(t, statePath)); strings.Contains(raw, `"enabled": true`) {
+		t.Fatalf("omega off missing workspace left enabled state: %s", raw)
+	}
+	out, err = omegaCLIAllowErr(t, f.workspace, omegaBin, missingWSPath, "on", "--json")
+	if err == nil {
+		t.Fatalf("omega on accepted missing workspace: %s", out)
+	}
+	if !strings.Contains(out, "gone") && !strings.Contains(out, "canonical operator config") {
+		t.Fatalf("omega on missing workspace diagnostic = %s", out)
+	}
+	out, err = omegaCLIAllowErr(t, f.workspace, omegaBin, missingWSPath, "status", "--json")
+	if err == nil {
+		t.Fatalf("omega status reported success with missing workspace: %s", out)
+	}
+	doc = nil
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatalf("decode omega status missing workspace: %v\n%s", err, out)
+	}
+	if doc["ready"] != false || doc["usable"] != false || doc["effective"] != "disabled" || doc["readiness"] != "not_ready" {
+		t.Fatalf("omega status missing workspace = %s", out)
+	}
+
+	missingCanonicalPath := filepath.Join(f.helperRoot, "omega-missing-canonical.json")
+	missingCanonical := cloneMap(f.cfgDoc)
+	missingCanonical["managed"] = map[string]interface{}{
+		"unit_name":   "mpm-gateway.service",
+		"runtime_dir": filepath.Join(f.workspace, "runtime"),
+		"log_path":    filepath.Join(f.workspace, "runtime", "gateway.log"),
+		"config_path": filepath.Join(f.helperRoot, "does-not-exist.json"),
+	}
+	writeRootPrivateJSON(t, missingCanonicalPath, missingCanonical)
+	out, err = omegaCLIAllowErr(t, f.workspace, omegaBin, missingCanonicalPath, "status", "--json")
+	if err == nil {
+		t.Fatalf("omega status reported success with missing canonical config: %s", out)
+	}
+	doc = nil
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatalf("decode omega status missing canonical config: %v\n%s", err, out)
+	}
+	if doc["ready"] != false || doc["effective"] != "disabled" || doc["readiness"] != "not_ready" {
+		t.Fatalf("omega status missing canonical config = %s", out)
+	}
+	if !strings.Contains(out, "canonical operator config") && !strings.Contains(out, "config_error") {
+		t.Fatalf("omega status missing canonical config diagnostic = %s", out)
+	}
+	out = omegaCLI(t, f.workspace, omegaBin, missingCanonicalPath, "off", "--json")
+	if !strings.Contains(out, `"success": true`) || !strings.Contains(out, `"effective": "disabled"`) {
+		t.Fatalf("omega off missing canonical config = %s", out)
+	}
 }
 
 func TestGatewayOmegaCLIEntrypointDispatchAndRootRefusal(t *testing.T) {

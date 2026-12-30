@@ -4830,18 +4830,24 @@ refused). It requires root local-operator authority and a root-owned
 non-writable trusted entrypoint/parent chain (no setuid elevation, no
 passwordless sudo, no remote surface), and reuses the existing helper
 operator controls (no second state implementation). `on` fails closed with
-nonzero exit and unchanged state unless helper lifecycle readiness, mode
-validity and the real runtime prerequisites/isolation probe are verified, and
-reports the effective usable mode; `off` safely writes/confirms disabled
-state even when prerequisites, mode or helper lifecycle fail (or reports
-already-default-off when the volatile helper directory is absent), preserving
-mode, root policy and durable history; `status` is read-only and reports
-enabled/mode/mode_valid/effective, usable/ready/readiness, blockers and
-actionable helper-lifecycle remediation. Default off+sandbox behavior and the
-independent `remote-bash mode sandbox|home` control are preserved. Upgrade and
-rollback refresh both the helper binary and stable `mpm-omega` entry point
-through the existing verified `remote-bash provision|refresh` workflow;
-missing/stale helper or `mpm-omega` entrypoint is an actionable diagnostic.
+nonzero exit and unchanged state unless the trusted root policy and canonical
+operator config validate, helper lifecycle readiness, mode validity and the
+real runtime prerequisites/isolation probe are verified, and reports the
+effective usable mode; if post-enable verification fails it rolls back to
+disabled and reports the result (including any rollback failure). `off`
+safely writes/confirms disabled state using the trusted root policy's state
+paths even when approved workspaces, the canonical operator config,
+prerequisites, mode or helper lifecycle fail (or reports already-default-off
+when the volatile helper directory is absent), preserving mode, root policy
+and durable history; `status` is read-only and reports blockers and
+effective-disabled truthfully even when canonical config/workspace
+prerequisites fail, along with enabled/mode/mode_valid/effective,
+usable/ready/readiness and actionable helper-lifecycle remediation. Default
+off+sandbox behavior and the independent `remote-bash mode sandbox|home`
+control are preserved. Upgrade and rollback refresh both the helper binary and
+stable `mpm-omega` entry point through the existing verified `remote-bash
+provision|refresh` workflow; missing/stale helper or `mpm-omega` entrypoint
+(including unsafe owner/mode or digest failure) is an actionable diagnostic.
 
 The operator owns a strict optional gateway config block
 (`remote_bash`) containing the dedicated restricted OS identity, the

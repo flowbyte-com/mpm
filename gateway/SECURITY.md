@@ -103,8 +103,10 @@ auto-retried.
   [--json]`) installed from the verified release by `remote-bash
   provision|refresh`; it reuses the same helper controls and canonical root
   policy plus validated `managed.config_path` operator-config binding, fails
-  `on` closed unless helper lifecycle/mode/prerequisites are verified, and
-  keeps `off` safe even when prerequisites fail. Volatile authorization and mode state are root-owned
+  `on` closed unless root policy/canonical config, helper lifecycle, mode and
+  prerequisites are verified (rolling back to disabled if post-enable
+  verification fails), and keeps `off`/`status` safe and truthful even when
+  approved workspaces or the canonical config/prerequisites fail. Volatile authorization and mode state are root-owned
   under `worker_helper/state` (0700/0600; missing state = off, missing mode =
   sandbox); missing, corrupt or insecure state/mode is fail-closed, default
   off+sandbox including after restart and after host reboot or loss of the
