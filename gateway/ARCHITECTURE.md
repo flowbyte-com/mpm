@@ -4,7 +4,7 @@
 MCP client (local tool / tunnel-client / curl)
   │  stdio  OR  Streamable HTTP on 127.0.0.1 (bearer)
   ▼
-internal/gateway — exact 31-operation allowlist, one handler path:
+internal/gateway — exact allowlist (31 baseline operations + explicit opt-in omega_pigeonhole_ack), one handler path:
   size-check → strict unmarshal → policy translate → backend call
   (or gateway-local restricted remote Bash) → size-check → audit → respond.
   Anything else: refused.

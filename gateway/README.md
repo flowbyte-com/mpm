@@ -320,20 +320,27 @@ backend because it performs no preflight.
 
 In addition to the 18 institutional read operations, the two bounded
 activation operations, the two durable working-context operations and the one
-restricted remote Bash operation in the following sections, the gateway exposes five
+restricted remote Bash operation in the following sections, the gateway exposes six
 narrowly typed correspondence operations through the same allowlist mechanism:
 
 | Operation | Purpose |
 |---|---|
 | `omega_pigeonhole_address` | Verify Omega's registered project mailbox (non-consuming). |
-| `omega_pigeonhole_check` | Page Omega's own inbox envelopes without consuming them. |
+| `omega_pigeonhole_check` | Page Omega's own inbox envelopes without consuming them. Supports `state` (`outstanding` default, `unread`, or exact read/ack combinations) for efficient newest-unread retrieval; page responses are bounded below the MCP spill threshold. |
 | `omega_pigeonhole_read` | Read one message addressed to Omega; records first-read only. |
+| `omega_pigeonhole_ack` | Explicitly acknowledge one exact message addressed to Omega in the fixed project (idempotent by message identity). Requires explicit operator opt-in: the operation must be named in `permitted_operations`; default generated configs omit it. |
 | `omega_pigeonhole_send` | Send one durable message as fixed Omega to an approved recipient. |
 | `omega_pigeonhole_reply` | Reply in a thread whose original is addressed to Omega. |
 
 Sender, project and mailbox are always taken from trusted launch configuration.
 A caller-supplied `sender`, `project_id`, `address` or `recipient` override is
-refused. `--allowed-recipients charlie,bravo` (repeatable via comma separation)
+refused. `omega_pigeonhole_check` limits are capped at `limits.max_limit`, and
+oversized pages are trimmed below the MCP spill threshold with `next_cursor`
+continuation instead of spilling into a recursive pointer. Exact-message
+acknowledgement requires operator opt-in by explicitly adding
+`omega_pigeonhole_ack` to `permitted_operations`; it is scoped to the fixed
+Omega project and recipient at the backend and remains idempotent on retry.
+`--allowed-recipients charlie,bravo` (repeatable via comma separation)
 sets the operator-controlled recipient allowlist at setup; with no recipients
 configured, no send is possible. Bodies (≤16 KiB), subjects (≤200 B), keys
 (≤128 B) and references are bounded; references must be allowlisted `mpm://`
@@ -484,7 +491,11 @@ elevation remains kernel-blocked but indirect elevation via later root actions
 on user-writable files cannot be structurally guaranteed, so privileged
 commands require a root-owned staged executable under sudo. Status/doctor show
 enabled, mode, mode_valid, effective, mode timestamps, blockers and home
-target.
+target; effective reports sandbox/home only while enabled and the
+mode-appropriate probe and prerequisites are verified, otherwise disabled.
+Home mode verifies identity and a disposable home file (the approved workspace
+stays bound but may be inaccessible under dedicated sandbox ownership);
+sandbox mode verifies its workspace probe.
 
 Local operator-only control is separate from the local Bash switch:
 

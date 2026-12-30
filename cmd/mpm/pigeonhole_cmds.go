@@ -386,7 +386,7 @@ func pigeonholeReadVerb(store *pigeonhole.Store, f *pigeonholeFlags) (interface{
 }
 
 func pigeonholeAckVerb(store *pigeonhole.Store, f *pigeonholeFlags) (interface{}, error) {
-	res, err := store.Ack(f.messageID, f.address)
+	res, err := store.AckInProject(f.projectID, f.messageID, f.address)
 	if err != nil {
 		return nil, err
 	}
@@ -673,8 +673,10 @@ a runtime or triggers execution.
            fresh check without --cursor.
   read     fetch one message and record first-read attribution
              --id <msg-id> --address <addr> [--json]
-  ack      explicitly confirm receipt (once)
-             --id <msg-id> --address <addr> [--json]
+  ack      explicitly confirm receipt of one exact message (idempotent)
+             --id <msg-id> --address <addr> [--project <cpj-id>] [--json]
+           --project scopes acknowledgement to that project mailbox; omitting
+           it preserves legacy unscoped acknowledgement.
   reply    send a correlated reply from the original recipient to the sender
              --id <msg-id> --from <addr> [--subject <text>]
              [--body <text> | --body-file <path>] [--reference <ptr>]

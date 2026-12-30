@@ -375,3 +375,91 @@ func TestHelperClientValidatesModeAndHomeEvidence(t *testing.T) {
 		t.Fatal("run response without mode accepted")
 	}
 }
+
+type failingHomeProbeRunner struct {
+	err error
+}
+
+func (f failingHomeProbeRunner) Probe(ctx context.Context, m *Manager, id config.RemoteBashIdentity, workspaceLabel, workspacePath string, lim config.RemoteBashLimits) (ProbeInfo, error) {
+	return ProbeInfo{
+		Mode: ModeHome, ModeValid: true, ModeKnown: true,
+		HomeTarget: &HomeTarget{Name: "operator", UID: 1000, GID: 1000, Path: "/home/operator", Valid: true},
+	}, f.err
+}
+
+func (f failingHomeProbeRunner) Execute(ctx context.Context, m *Manager, id config.RemoteBashIdentity, workspaceLabel, workspacePath, command string, lim config.RemoteBashLimits, out *outputCapture) (sandboxExecResult, error) {
+	return sandboxExecResult{}, f.err
+}
+
+func TestStatusDoesNotReportEffectiveHomeWhenProbeFails(t *testing.T) {
+	m, _ := newTestManager(t)
+	if _, err := m.SetEnabled(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(m.stateDirPath(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(m.modePath(), []byte(`{"version":1,"mode":"home","updated_at":1798536475,"updated_at_rfc3339":"2026-12-29T10:00:00Z"}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m.runner = failingHomeProbeRunner{err: ErrHostIdentityUnavailable}
+	status, err := m.Status()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !status.Enabled || status.Mode != ModeHome || !status.ModeValid {
+		t.Fatalf("configured home mode state lost: %+v", status)
+	}
+	if status.PrerequisitesValid || status.IsolationProbeVerified {
+		t.Fatalf("failed probe reported usable prerequisites: %+v", status)
+	}
+	if status.Effective != "disabled" {
+		t.Fatalf("effective = %q, want disabled when prerequisites fail: %+v", status.Effective, status)
+	}
+	if len(status.PrerequisiteBlockers) == 0 {
+		t.Fatalf("missing prerequisite blocker: %+v", status)
+	}
+	report := m.PrerequisiteReport()
+	if report.Effective != "disabled" {
+		t.Fatalf("prerequisite report effective = %q, want disabled", report.Effective)
+	}
+}
+
+func TestHelperProbeScriptsUseModeAppropriateTarget(t *testing.T) {
+	homeScript := helperProbeScript(ModeHome, "probe-name")
+	if !strings.Contains(homeScript, `"$HOME/probe-name"`) || strings.Contains(homeScript, "/workspace/") {
+		t.Fatalf("home probe script targets wrong path: %q", homeScript)
+	}
+	sandboxScript := helperProbeScript(ModeSandbox, "probe-name")
+	if !strings.Contains(sandboxScript, "/workspace/probe-name") || strings.Contains(sandboxScript, "$HOME/") {
+		t.Fatalf("sandbox probe script targets wrong path: %q", sandboxScript)
+	}
+	argv := []string{"/usr/bin/bwrap", "--tmpfs", "/tmp", "--chdir", "/workspace", "--uid", "1"}
+	got := probeBwrapArgv(argv)
+	if len(got) < 5 || got[3] != "--chdir" || got[4] != "/tmp" {
+		t.Fatalf("probe bwrap argv did not move chdir to /tmp: %v", got)
+	}
+	if argv[4] != "/workspace" {
+		t.Fatalf("probe bwrap helper mutated original argv: %v", argv)
+	}
+}
+
+func TestWorkspaceProbeFailureIsDistinctDiagnostic(t *testing.T) {
+	m := helperModeSocketFixture(t, helperResponse{
+		Version: helperProtocolVersion, OK: false, Kind: "probe",
+		Mode: ModeSandbox, ModeValid: true,
+		ErrorKind: "workspace", Reason: ReasonIsolation,
+		Error: "workspace probe file could not be created by the restricted identity",
+	})
+	report := m.PrerequisiteReport()
+	if report.ProbeVerified || report.Effective != "disabled" {
+		t.Fatalf("workspace probe failure reported usable access: %+v", report)
+	}
+	joined := strings.Join(report.Blockers, "\n")
+	if !strings.Contains(joined, "workspace:") || !strings.Contains(joined, "workspace probe file could not be created") {
+		t.Fatalf("workspace probe failure diagnostic not distinct: %v", report.Blockers)
+	}
+	if strings.Contains(joined, "identity:") {
+		t.Fatalf("workspace write failure mislabeled as identity: %v", report.Blockers)
+	}
+}

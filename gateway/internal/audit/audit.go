@@ -37,19 +37,20 @@ const (
 
 // Correspondence outcomes are allowlisted metadata, never message content.
 const (
-	OutcomeCorrespondenceSent     = "correspondence_sent"
-	OutcomeCorrespondenceReplied  = "correspondence_replied"
-	OutcomeCorrespondenceRead     = "correspondence_read"
-	OutcomeCorrespondenceChecked  = "correspondence_checked"
-	OutcomeCorrespondenceAddress  = "correspondence_address"
-	OutcomeActivationRequested    = "activation_requested"
-	OutcomeActivationStatus       = "activation_status"
-	OutcomeWorkingContextRead     = "working_context_read"
-	OutcomeWorkingContextReplaced = "working_context_replaced"
-	OutcomeRemoteBashRun          = "remote_bash_run"
-	OutcomeCompactionStatus       = "compaction_status"
-	OutcomeCompactionDisposed     = "compaction_disposed"
-	OutcomeLogsRead               = "logs_read"
+	OutcomeCorrespondenceSent         = "correspondence_sent"
+	OutcomeCorrespondenceReplied      = "correspondence_replied"
+	OutcomeCorrespondenceRead         = "correspondence_read"
+	OutcomeCorrespondenceAcknowledged = "correspondence_acknowledged"
+	OutcomeCorrespondenceChecked      = "correspondence_checked"
+	OutcomeCorrespondenceAddress      = "correspondence_address"
+	OutcomeActivationRequested        = "activation_requested"
+	OutcomeActivationStatus           = "activation_status"
+	OutcomeWorkingContextRead         = "working_context_read"
+	OutcomeWorkingContextReplaced     = "working_context_replaced"
+	OutcomeRemoteBashRun              = "remote_bash_run"
+	OutcomeCompactionStatus           = "compaction_status"
+	OutcomeCompactionDisposed         = "compaction_disposed"
+	OutcomeLogsRead                   = "logs_read"
 )
 
 var categories = map[string]struct{}{
@@ -216,7 +217,8 @@ func (l *Logger) Record(e Entry) error {
 	e.Error = category(e.Error)
 	if _, ok := map[string]bool{
 		OutcomeCorrespondenceSent: true, OutcomeCorrespondenceReplied: true,
-		OutcomeCorrespondenceRead: true, OutcomeCorrespondenceChecked: true,
+		OutcomeCorrespondenceRead: true, OutcomeCorrespondenceAcknowledged: true,
+		OutcomeCorrespondenceChecked:  true,
 		OutcomeCorrespondenceAddress:  true,
 		OutcomeActivationRequested:    true,
 		OutcomeActivationStatus:       true,

@@ -68,6 +68,12 @@ type SetupOptions struct {
 func allowedOperationNames() []string {
 	names := make([]string, 0, len(policy.Ops))
 	for _, op := range policy.Ops {
+		// Exact-message acknowledgement requires explicit operator opt-in:
+		// generated configs retain the baseline surface and never enable it
+		// silently.
+		if op.Name == "omega_pigeonhole_ack" {
+			continue
+		}
 		names = append(names, op.Name)
 	}
 	return names

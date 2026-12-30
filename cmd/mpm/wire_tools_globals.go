@@ -152,11 +152,16 @@ func (a *callArtifactResolverAdapter) resolveBlob(ctx context.Context, p tools.P
 	if err != nil {
 		return tools.Resolution{}, err
 	}
+	bounded := false
+	if !opts.Full && opts.MaxBytes > 0 && int64(len(content)) > opts.MaxBytes {
+		content = content[:opts.MaxBytes]
+		bounded = true
+	}
 	return tools.Resolution{
 		Pointer:     "mpm://blob/" + p.ID,
 		ContentType: meta.ContentType,
 		Reader:      io.NopCloser(stringsNewReader(string(content))),
-		Bounded:     false,
+		Bounded:     bounded,
 	}, nil
 }
 
@@ -166,14 +171,17 @@ func (a *callArtifactResolverAdapter) resolveMemory(ctx context.Context, p tools
 		return tools.Resolution{}, err
 	}
 	content, _ := mem["content"].(string)
-	maxBytes := int(opts.MaxBytes)
-	if maxBytes <= 0 {
-		maxBytes = 512
-	}
-	bounded := len(content) > maxBytes
+	bounded := false
 	readerContent := content
-	if bounded {
-		readerContent = mpminternal.SummarizeBounded(content, maxBytes)
+	if !opts.Full {
+		maxBytes := int(opts.MaxBytes)
+		if maxBytes <= 0 {
+			maxBytes = 512
+		}
+		bounded = len(content) > maxBytes
+		if bounded {
+			readerContent = mpminternal.SummarizeBounded(content, maxBytes)
+		}
 	}
 	_ = a.dm.RecordRetrieval(p.ID, "memory")
 	return tools.Resolution{
@@ -195,18 +203,22 @@ func (a *callArtifactResolverAdapter) resolveLesson(ctx context.Context, p tools
 	// max_bytes by computing bounded from content length, matching
 	// the MCP resolver path (cmd/mpm-mcp/tools.go) and the CLI
 	// fallback path (handlers.go).
-	maxBytes := int(opts.MaxBytes)
-	if maxBytes <= 0 {
-		maxBytes = 512
-	}
-	bounded := len(lesson.Content) > maxBytes
-	if bounded {
-		lesson.Content = lesson.Content[:maxBytes]
+	content := lesson.Content
+	bounded := false
+	if !opts.Full {
+		maxBytes := int(opts.MaxBytes)
+		if maxBytes <= 0 {
+			maxBytes = 512
+		}
+		bounded = len(content) > maxBytes
+		if bounded {
+			content = content[:maxBytes]
+		}
 	}
 	return tools.Resolution{
 		Pointer:     "mpm://lesson/" + p.ID,
 		ContentType: "text/plain",
-		Reader:      io.NopCloser(stringsNewReader(lesson.Content)),
+		Reader:      io.NopCloser(stringsNewReader(content)),
 		Metadata: map[string]interface{}{
 			"id":                  lesson.ID,
 			"type":                string(lesson.Type),
@@ -227,6 +239,17 @@ func (a *callArtifactResolverAdapter) resolveWork(ctx context.Context, p tools.P
 	if w.Content != "" {
 		content = w.Title + "\n\n" + w.Content
 	}
+	bounded := false
+	if !opts.Full {
+		maxBytes := int(opts.MaxBytes)
+		if maxBytes <= 0 {
+			maxBytes = 512
+		}
+		bounded = len(content) > maxBytes
+		if bounded {
+			content = mpminternal.SummarizeBounded(content, maxBytes)
+		}
+	}
 	_ = a.dm.RecordRetrieval(p.ID, "work")
 	return tools.Resolution{
 		Pointer:     "mpm://work/" + p.ID,
@@ -240,7 +263,7 @@ func (a *callArtifactResolverAdapter) resolveWork(ctx context.Context, p tools.P
 			"created_at":   w.CreatedAt,
 			"updated_at":   w.UpdatedAt,
 		},
-		Bounded: false,
+		Bounded: bounded,
 	}, nil
 }
 
@@ -257,13 +280,16 @@ func (a *callArtifactResolverAdapter) resolveTheory(ctx context.Context, p tools
 	_ = a.dm.RecordRetrieval(p.ID, "theory")
 	// 2026-09-05 audit remediation pass 3 defect C.12 (P2): honour
 	// max_bytes — see resolveLesson for the symmetric treatment.
-	maxBytes := int(opts.MaxBytes)
-	if maxBytes <= 0 {
-		maxBytes = 512
-	}
-	bounded := len(content) > maxBytes
-	if bounded {
-		content = content[:maxBytes]
+	bounded := false
+	if !opts.Full {
+		maxBytes := int(opts.MaxBytes)
+		if maxBytes <= 0 {
+			maxBytes = 512
+		}
+		bounded = len(content) > maxBytes
+		if bounded {
+			content = content[:maxBytes]
+		}
 	}
 	return tools.Resolution{
 		Pointer:     "mpm://theory/" + p.ID,

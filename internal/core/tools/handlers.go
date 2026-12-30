@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/flowbyte-com/mpm-core"
 	mpminternal "github.com/flowbyte-com/mpm-core"
@@ -8227,10 +8228,237 @@ func handleCriticFindings(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, p
 
 // ── Pointer / Blob tools (Phase 1) ────────────────────────────────────────
 
+// resolveResponseBudget keeps a resolved payload below the MCP spill
+// threshold, reserving room for the response envelope so the transport never
+// recursively spills a pointer resolution (#338).
+func resolveResponseBudget() int {
+	budget := DefaultOutputThresholdBytes() - 1024
+	if budget < 1 {
+		budget = DefaultOutputThresholdBytes() / 2
+	}
+	if budget < 1 {
+		budget = 1
+	}
+	return budget
+}
+
+// utf8SafeEnd returns the largest end <= limit at a valid UTF-8 rune
+// boundary, without moving before start.
+func utf8SafeEnd(s string, start, limit int) int {
+	if limit >= len(s) {
+		return len(s)
+	}
+	if limit <= start {
+		return start
+	}
+	n := limit
+	for n > start && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	if n < start {
+		return start
+	}
+	return n
+}
+
+// utf8SafePrefix returns at most maxBytes from s without splitting a rune.
+func utf8SafePrefix(s string, maxBytes int) string {
+	if maxBytes >= len(s) {
+		return s
+	}
+	if maxBytes <= 0 {
+		return ""
+	}
+	return s[:utf8SafeEnd(s, 0, maxBytes)]
+}
+
+// applyResolvePageFields sets the bounded/pagination metadata for the slice
+// returned in this response. The content is always a byte-range prefix from
+// offset, so concatenating pages keyed by next_offset reconstructs the full
+// resolved payload without gaps or duplicates.
+func applyResolvePageFields(resp map[string]interface{}, start int, page string, total int) {
+	next := int64(start + len(page))
+	hasMore := next < int64(total)
+	resp["offset"] = int64(start)
+	resp["bytes_returned"] = len(page)
+	resp["next_offset"] = next
+	resp["total_bytes"] = int64(total)
+	resp["has_more"] = hasMore
+	resp["bounded"] = hasMore
+}
+
+// fitResolveResponseBudget trims the page content to fit the inline response
+// budget (JSON escaping can make raw bytes much larger than the payload), and
+// updates pagination fields so the caller can fetch the remainder.
+//
+// Two invariants hold for every returned response:
+//   - the marshalled response is <= budget, and
+//   - while content remains (start < total), the page carries at least one
+//     whole UTF-8 rune, so next_offset strictly advances and paging converges.
+//
+// Metadata competes with content for the same budget. When it cannot coexist
+// with the minimum progress page (or does not fit at all at the end offset),
+// it is replaced by a truthful marker — metadata_truncated: true plus
+// metadata_bytes (the original metadata JSON size) — instead of being silently
+// dropped or allowed to overflow the response bound.
+func fitResolveResponseBudget(resp map[string]interface{}, budget, start, total int) map[string]interface{} {
+	baseContent, _ := resp["content"].(string)
+	makeCandidate := func(c string) map[string]interface{} {
+		out := make(map[string]interface{}, len(resp))
+		for k, v := range resp {
+			out[k] = v
+		}
+		out["content"] = c
+		next := int64(start + len(c))
+		hasMore := next < int64(total)
+		out["offset"] = int64(start)
+		out["bytes_returned"] = len(c)
+		out["next_offset"] = next
+		out["total_bytes"] = int64(total)
+		out["has_more"] = hasMore
+		out["bounded"] = hasMore
+		return out
+	}
+	// minContent is the smallest prefix of baseContent that still preserves
+	// forward progress: one whole rune while content remains, nothing at end.
+	minContent := 0
+	if start < total {
+		_, size := utf8.DecodeRuneInString(baseContent)
+		if size <= 0 {
+			size = 1
+		}
+		minContent = size
+	}
+	search := func() (map[string]interface{}, bool) {
+		lo, hi := minContent, len(baseContent)
+		var best map[string]interface{}
+		bestFits := false
+		for lo <= hi {
+			mid := (lo + hi) / 2
+			cand := makeCandidate(utf8SafePrefix(baseContent, mid))
+			if len(cand["content"].(string)) < minContent {
+				hi = mid - 1
+				continue
+			}
+			b, mErr := json.Marshal(cand)
+			if mErr == nil && len(b) <= budget {
+				best = cand
+				bestFits = true
+				lo = mid + 1
+			} else {
+				hi = mid - 1
+			}
+		}
+		return best, bestFits
+	}
+	best, bestFits := search()
+	if !bestFits {
+		if metaRaw, ok := resp["metadata"]; ok {
+			// Metadata cannot fit alongside a progress-making page (or at all
+			// when no content remains): omit it and say so explicitly rather
+			// than silently dropping it or letting it overflow the envelope.
+			delete(resp, "metadata")
+			metaJSON, mErr := json.Marshal(metaRaw)
+			if mErr != nil {
+				metaJSON = []byte("null")
+			}
+			resp["metadata_truncated"] = true
+			resp["metadata_bytes"] = len(metaJSON)
+			best, bestFits = search()
+		}
+	}
+	if !bestFits {
+		// No full page fits even without metadata; fall back to the smallest
+		// legal page so the safety loop below can bound whatever remains.
+		best = makeCandidate(utf8SafePrefix(baseContent, minContent))
+	}
+	for k, v := range best {
+		resp[k] = v
+	}
+	// Safety net for any non-content overhead drift in the binary search.
+	for {
+		b, mErr := json.Marshal(resp)
+		if mErr != nil || len(b) <= budget {
+			break
+		}
+		cur, _ := resp["content"].(string)
+		if cur == "" {
+			break
+		}
+		n := len(cur) * 9 / 10
+		if n >= len(cur) {
+			n = len(cur) - 1
+		}
+		if n < 0 {
+			n = 0
+		}
+		resp["content"] = utf8SafePrefix(cur, n)
+		applyResolvePageFields(resp, start, resp["content"].(string), total)
+	}
+	return resp
+}
+
+// resolvePageResponse builds one bounded, page-addressable mpm_resolve
+// response from the complete raw content. full=true ignores max_bytes and
+// defaultCap, but the response itself is still delivered in pages below the
+// MCP spill threshold; callers follow next_offset until has_more is false.
+func resolvePageResponse(rawContent string, full bool, maxBytes, offset int64, defaultCap int, resp map[string]interface{}) map[string]interface{} {
+	budget := resolveResponseBudget()
+	total := len(rawContent)
+	start := int(offset)
+	if start < 0 {
+		start = 0
+	}
+	if start > total {
+		start = total
+	}
+	// Align an arbitrary mid-rune offset forward so pages remain valid UTF-8
+	// and no byte is repeated or skipped.
+	for start < total && !utf8.RuneStart(rawContent[start]) {
+		start++
+	}
+	contentLimit := budget
+	if !full {
+		limit := maxBytes
+		if limit <= 0 {
+			limit = int64(defaultCap)
+		}
+		if limit > 0 && limit < int64(contentLimit) {
+			contentLimit = int(limit)
+		}
+	}
+	end := total
+	if start+contentLimit < end {
+		end = start + contentLimit
+	}
+	if end < total {
+		safeEnd := utf8SafeEnd(rawContent, start, end)
+		if safeEnd == start && start < total {
+			// max_bytes is smaller than the leading rune: include that one
+			// whole rune (a soft ceiling) so the page makes progress instead
+			// of returning an empty page with has_more=true and no advance.
+			_, size := utf8.DecodeRuneInString(rawContent[start:])
+			if size <= 0 {
+				size = 1
+			}
+			safeEnd = start + size
+			if safeEnd > total {
+				safeEnd = total
+			}
+		}
+		end = safeEnd
+	}
+	page := rawContent[start:end]
+	resp["content"] = page
+	applyResolvePageFields(resp, start, page, total)
+	return fitResolveResponseBudget(resp, budget, start, total)
+}
+
 // handleMpmResolve resolves a mpm:// URI to its content via the global resolver.
-// Phase 2 supports mpm://blob/<id>, mpm://memory/<id>, mpm://lesson/<id>,
-// and mpm://theory/<id>. max_bytes applies a soft ceiling on the amount of
-// content returned; 0 means unlimited (subject to the resolver's own limits).
+// Phase 2 supports mpm://blob/<id>, mpm://work/<id>, mpm://memory/<id>,
+// mpm://lesson/<id>, and mpm://theory/<id>. Responses are always bounded below
+// the MCP spill threshold; offset/next_offset/has_more page oversized content.
+// full=true requests complete content (ignoring max_bytes) across bounded pages.
 func handleMpmResolve(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, payload map[string]interface{}) (interface{}, error) {
 	uri, _ := payload["uri"].(string)
 	if uri == "" {
@@ -8238,6 +8466,10 @@ func handleMpmResolve(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, paylo
 	}
 	maxBytes, _ := payload["max_bytes"].(float64) // JSON numbers are float64
 	full, _ := payload["full"].(bool)
+	offset, err := parseBlobOffset(payload["offset"])
+	if err != nil {
+		return nil, err
+	}
 
 	// Parse the mpm:// URI locally (mpm-core cannot import main module's pointer).
 	ptr, err := parsePointerURI(uri)
@@ -8269,38 +8501,10 @@ func handleMpmResolve(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, paylo
 				return nil, err
 			}
 			content, _ := mem["content"].(string)
-			// Final release-pass contract (defect C): ordinary pointer
-			// resolution is bounded to the inline save-echo cap so
-			// agent-facing responses stay compact. Callers that want
-			// the complete payload pass full=true (handled upstream
-			// at line 6435) or a large max_bytes. Without either,
-			// this is the safe default — bounded projection.
-			//
-			// full=true is an EXPLICIT opt-in to unbounded retrieval
-			// — the bounded fallback must NOT fire, or the caller's
-			// intent is silently dropped. Use a sentinel (full) rather
-			// than overloading maxB=0 (which is also the unset default).
-			var bounded bool
-			if full {
-				// full=true: explicit opt-in to unbounded content.
-				// Caller accepts that the payload may be large.
-				bounded = false
-			} else {
-				maxB := int(maxBytes)
-				if maxB <= 0 {
-					maxB = mpminternal.DefaultMaxInlineContentBytes
-				}
-				bounded = len(content) > maxB
-				if bounded {
-					content = content[:maxB]
-				}
-			}
 			_ = dm.RecordRetrieval(ptr.ID, "memory")
 			resp := map[string]interface{}{
-				"content":      content,
 				"content_type": "text/plain",
 				"pointer":      "mpm://memory/" + ptr.ID,
-				"bounded":      bounded,
 			}
 			// resolveMetadataFor strips the unbounded `content` field so
 			// the bounded top-level content is the only place the full
@@ -8321,7 +8525,7 @@ func handleMpmResolve(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, paylo
 			isChallenged, banner := deriveChallengeFields(metaForChallenge)
 			resp["is_challenged"] = isChallenged
 			resp["banner"] = banner
-			return resp, nil
+			return resolvePageResponse(content, full, int64(maxBytes), offset, mpminternal.DefaultMaxInlineContentBytes, resp), nil
 		case "lesson":
 			lesson, err := dm.GetLesson(ptr.ID)
 			if err != nil {
@@ -8337,20 +8541,14 @@ func handleMpmResolve(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, paylo
 			if lessonMaxB <= 0 {
 				lessonMaxB = mpminternal.DefaultMaxInlineContentBytes
 			}
-			lessonBounded := len(lessonContent) > lessonMaxB
-			if lessonBounded {
-				lessonContent = lessonContent[:lessonMaxB]
-			}
-			return map[string]interface{}{
-				"content":      lessonContent,
+			return resolvePageResponse(lessonContent, full, int64(maxBytes), offset, lessonMaxB, map[string]interface{}{
 				"content_type": "text/plain",
 				"pointer":      "mpm://lesson/" + ptr.ID,
-				"bounded":      lessonBounded,
 				"metadata": map[string]interface{}{
 					"id":   lesson.ID,
 					"type": string(lesson.Type),
 				},
-			}, nil
+			}), nil
 		case "theory":
 			mem, err := dm.GetMemory(ptr.ID)
 			if err != nil {
@@ -8362,27 +8560,14 @@ func handleMpmResolve(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, paylo
 			}
 			content, _ := mem["content"].(string)
 			_ = dm.RecordRetrieval(ptr.ID, "theory")
-			// Final release-pass contract (defect C): bounded
-			// projection by default; full content via full=true or
-			// large max_bytes.
-			theoryMaxB := int(maxBytes)
-			if theoryMaxB <= 0 {
-				theoryMaxB = mpminternal.DefaultMaxInlineContentBytes
-			}
-			theoryBounded := len(content) > theoryMaxB
-			if theoryBounded {
-				content = content[:theoryMaxB]
-			}
-			return map[string]interface{}{
-				"content":      content,
+			// resolveMetadataFor strips the unbounded `content` field
+			// so the bounded top-level content is the only place the
+			// full payload can appear in the response.
+			return resolvePageResponse(content, full, int64(maxBytes), offset, mpminternal.DefaultMaxInlineContentBytes, map[string]interface{}{
 				"content_type": "text/plain",
 				"pointer":      "mpm://theory/" + ptr.ID,
-				"bounded":      theoryBounded,
-				// resolveMetadataFor strips the unbounded `content` field
-				// so the bounded top-level content is the only place the
-				// full payload can appear in the response.
-				"metadata": resolveMetadataFor(mem),
-			}, nil
+				"metadata":     resolveMetadataFor(mem),
+			}), nil
 		case "work":
 			work, err := dm.GetWork(ptr.ID)
 			if err != nil {
@@ -8392,33 +8577,11 @@ func handleMpmResolve(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, paylo
 			if work.Content != "" {
 				content = work.Title + "\n\n" + work.Content
 			}
-			// Final release-pass contract (defect C): bounded
-			// projection by default; full content via full=true or
-			// large max_bytes.
-			//
-			// full=true must bypass the bounded fallback so the
-			// caller's explicit opt-in is honoured — see the
-			// matching fix on the memory branch above.
-			var bounded bool
-			if full {
-				bounded = false
-			} else {
-				maxB := int(maxBytes)
-				if maxB <= 0 {
-					maxB = mpminternal.DefaultMaxInlineContentBytes
-				}
-				bounded = len(content) > maxB
-				if bounded {
-					content = content[:maxB]
-				}
-			}
 			_ = dm.RecordRetrieval(ptr.ID, "work")
-			return map[string]interface{}{
-				"content":      content,
+			return resolvePageResponse(content, full, int64(maxBytes), offset, mpminternal.DefaultMaxInlineContentBytes, map[string]interface{}{
 				"content_type": "text/plain",
 				"pointer":      "mpm://work/" + ptr.ID,
-				"bounded":      bounded,
-			}, nil
+			}), nil
 		case "blob":
 			return nil, fmt.Errorf("blob store not initialized; SetBlobStore was not called at boot")
 		default:
@@ -8426,7 +8589,10 @@ func handleMpmResolve(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, paylo
 		}
 	}
 
-	result, err := globalResolver.Resolve(context.Background(), ptr, ResolveOptions{MaxBytes: int64(maxBytes)})
+	// Ask the resolver for the complete raw content. Projection caps and
+	// transport-safe pagination are applied at this single response boundary
+	// so globalResolver and fallback routes share identical semantics.
+	result, err := globalResolver.Resolve(context.Background(), ptr, ResolveOptions{Full: true})
 	if err != nil {
 		return nil, err
 	}
@@ -8438,10 +8604,8 @@ func handleMpmResolve(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, paylo
 	}
 
 	resp := map[string]interface{}{
-		"content":      string(content),
 		"content_type": result.ContentType,
 		"pointer":      result.Pointer,
-		"bounded":      result.Bounded,
 	}
 	// resolveMetadataFor strips the unbounded `content` field so the
 	// bounded top-level content is the only place the full payload can
@@ -8470,7 +8634,11 @@ func handleMpmResolve(dm mpminternal.CoreDB, ac mpminternal.ActiveContext, paylo
 	isChallenged, banner := deriveChallengeFields(metaForChallenge)
 	resp["is_challenged"] = isChallenged
 	resp["banner"] = banner
-	return resp, nil
+	defaultCap := 512
+	if ptr.Kind == "blob" {
+		defaultCap = 0
+	}
+	return resolvePageResponse(string(content), full, int64(maxBytes), offset, defaultCap, resp), nil
 }
 
 // parsePointerURI parses a mpm:// URI into a Pointer.

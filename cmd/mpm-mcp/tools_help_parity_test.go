@@ -283,7 +283,7 @@ func TestHelpHandler_ParityWithCLIShow(t *testing.T) {
 //
 // The comparison is against the registry definition, not against a
 // hand-written expectation, so a second copy of the schema cannot
-// quietly diverge from the one the dispatcher validates against.
+// quietly diverge from the published contract discovery reports.
 func TestHelpHandler_ShowSchemaParityWithCLI(t *testing.T) {
 	bin := buildMPMBinForHelpParity(t)
 

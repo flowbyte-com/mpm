@@ -886,16 +886,43 @@ func exitCodeValue(code *int) int {
 	return *code
 }
 
+const (
+	probeExitWorkspaceWrite = 41
+	probeExitHomeWrite      = 42
+	probeExitIdentityQuery  = 43
+)
+
+// probeBwrapArgv keeps the probe's working directory at /tmp so a missing
+// workspace/home permission reports the specific probe-file write failure
+// instead of bwrap failing at --chdir. The probe script uses absolute paths.
+func probeBwrapArgv(argv []string) []string {
+	out := append([]string(nil), argv...)
+	for i := 0; i+1 < len(out); i++ {
+		if out[i] == "--chdir" {
+			out[i+1] = "/tmp"
+			break
+		}
+	}
+	return out
+}
+
+func helperProbeScript(mode, name string) string {
+	if mode == ModeHome {
+		return fmt.Sprintf(`umask 077; set -C; : > "$HOME/%s" || exit %d; /usr/bin/id -u || exit %d; /usr/bin/id -g || exit %d`,
+			name, probeExitHomeWrite, probeExitIdentityQuery, probeExitIdentityQuery)
+	}
+	return fmt.Sprintf(`umask 077; set -C; : > /workspace/%s || exit %d; /usr/bin/id -u || exit %d; /usr/bin/id -g || exit %d`,
+		name, probeExitWorkspaceWrite, probeExitIdentityQuery, probeExitIdentityQuery)
+}
+
 func runHelperProbe(ctx context.Context, rb *config.RemoteBash, mode string, home HomeTarget, workspacePath string, lim config.RemoteBashLimits) helperResponse {
 	base := helperResponse{Version: helperProtocolVersion, Kind: "probe", Mode: mode, ModeValid: true}
 	name := ".mpm-remote-bash-probe-" + randomHex(16)
-	hostProbePath := filepath.Join(workspacePath, name)
-	defer func() { _ = os.Remove(hostProbePath) }()
-	probeHomePath := ""
 	var id config.RemoteBashIdentity
 	var script string
 	var argv []string
 	var err error
+	var probePath, probeKind string
 	bashPath := defaultBashPath
 	if mode == ModeHome {
 		if !home.Valid || home.Path == "" || home.UID <= 0 || home.GID <= 0 {
@@ -904,14 +931,25 @@ func runHelperProbe(ctx context.Context, rb *config.RemoteBash, mode string, hom
 			return base
 		}
 		id = config.RemoteBashIdentity{Name: home.Name, UID: home.UID, GID: home.GID}
-		probeHomePath = filepath.Join(home.Path, name)
-		defer func() { _ = os.Remove(probeHomePath) }()
-		script = fmt.Sprintf("umask 077; set -C; : > /workspace/%s; : > \"$HOME/%s\"; /usr/bin/id -u; /usr/bin/id -g", name, name)
+		probePath = filepath.Join(home.Path, name)
+		probeKind = "home"
+		script = helperProbeScript(ModeHome, name)
 		argv, err = buildHomeBwrapArgv(defaultBwrapPath, bashPath, id, workspacePath, home.Path, lim, []string{bashPath, "--noprofile", "--norc", "-c", script})
+		if err == nil {
+			argv = probeBwrapArgv(argv)
+		}
 	} else {
 		id = rb.Identity
-		script = fmt.Sprintf("umask 077; set -C; : > /workspace/%s; /usr/bin/id -u; /usr/bin/id -g", name)
+		probePath = filepath.Join(workspacePath, name)
+		probeKind = "workspace"
+		script = helperProbeScript(ModeSandbox, name)
 		argv, err = buildBwrapArgv(defaultBwrapPath, bashPath, id, workspacePath, lim, []string{bashPath, "--noprofile", "--norc", "-c", script})
+		if err == nil {
+			argv = probeBwrapArgv(argv)
+		}
+	}
+	if probePath != "" {
+		defer func() { _ = os.Remove(probePath) }()
 	}
 	if err != nil {
 		base.ErrorKind, base.Error = "isolation", boundedHelperError(err)
@@ -929,50 +967,79 @@ func runHelperProbe(ctx context.Context, rb *config.RemoteBash, mode string, hom
 		}
 		return base
 	}
-	if res.cancelled || res.timedOut || !res.exited || res.exitCode != 0 {
-		base.ErrorKind, base.Error = "isolation", "nested sandbox probe failed"
+	if res.cancelled || res.timedOut || !res.exited {
+		base.ErrorKind, base.Error = "isolation", "nested sandbox probe did not complete"
+		base.Reason = ReasonIsolation
+		return base
+	}
+	switch res.exitCode {
+	case 0:
+	case probeExitWorkspaceWrite:
+		base.ErrorKind, base.Error = "workspace", "workspace probe file could not be created by the restricted identity; verify approved workspace ownership/mode for the dedicated identity"
+		base.Reason = ReasonIsolation
+		return base
+	case probeExitHomeWrite:
+		base.ErrorKind, base.Error = "home", "home probe file could not be created by the operator home identity; verify operator home permissions"
+		base.Reason = ReasonHomeAccessUnavailable
+		return base
+	case probeExitIdentityQuery:
+		base.ErrorKind, base.Error = "identity", "nested sandbox identity query failed"
+		base.Reason = ReasonIdentity
+		return base
+	default:
+		base.ErrorKind, base.Error = "isolation", fmt.Sprintf("nested sandbox probe failed (exit %d)", res.exitCode)
 		base.Reason = ReasonIsolation
 		return base
 	}
 	fields := strings.Fields(res.output)
-	if len(fields) < 2 || fields[0] != strconv.Itoa(id.UID) || fields[1] != strconv.Itoa(id.GID) {
-		base.ErrorKind, base.Error = "identity", "nested sandbox identity mismatch"
+	if len(fields) != 2 {
+		base.ErrorKind, base.Error = "identity", "nested sandbox identity response malformed"
 		base.Reason = ReasonIdentity
 		return base
 	}
-	verifyProbeFile := func(path string) error {
-		info, err := os.Lstat(path)
-		if err != nil {
-			return fmt.Errorf("host probe ownership file unavailable")
-		}
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			return fmt.Errorf("host probe ownership file is not a regular file")
-		}
-		fileUID, fileGID, ok := fileOwnerGID(info)
-		if !ok || fileUID != id.UID || fileGID != id.GID {
-			return fmt.Errorf("host probe file owner %d:%d does not match target identity %d:%d", fileUID, fileGID, id.UID, id.GID)
-		}
-		return nil
-	}
-	if err := verifyProbeFile(hostProbePath); err != nil {
-		base.ErrorKind, base.Error = "identity", err.Error()
+	observedUID, uidErr := strconv.Atoi(fields[0])
+	observedGID, gidErr := strconv.Atoi(fields[1])
+	if uidErr != nil || gidErr != nil {
+		base.ErrorKind, base.Error = "identity", "nested sandbox identity response malformed"
 		base.Reason = ReasonIdentity
 		return base
 	}
-	if probeHomePath != "" {
-		if err := verifyProbeFile(probeHomePath); err != nil {
-			base.ErrorKind, base.Error = "home", "home "+err.Error()
-			base.Reason = ReasonHomeAccessUnavailable
-			return base
-		}
+	if observedUID != id.UID || observedGID != id.GID {
+		base.ErrorKind, base.Error = "identity", fmt.Sprintf("nested sandbox identity mismatch: observed %d:%d, want %d:%d", observedUID, observedGID, id.UID, id.GID)
+		base.Reason = ReasonIdentity
+		return base
 	}
-	info, err := os.Lstat(hostProbePath)
+	info, err := os.Lstat(probePath)
 	if err != nil {
-		base.ErrorKind, base.Error = "identity", "host probe ownership file unavailable"
-		base.Reason = ReasonIdentity
+		base.ErrorKind = probeKind
+		if probeKind == "home" {
+			base.Error, base.Reason = "home host probe ownership file unavailable after execution; verify operator home permissions", ReasonHomeAccessUnavailable
+		} else {
+			base.Error, base.Reason = "workspace host probe ownership file unavailable after execution; verify approved workspace permissions for the dedicated identity", ReasonIsolation
+		}
 		return base
 	}
-	fileUID, fileGID, _ := fileOwnerGID(info)
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		base.ErrorKind = probeKind
+		if probeKind == "home" {
+			base.Error, base.Reason = "home host probe ownership file is not a regular file; verify operator home permissions", ReasonHomeAccessUnavailable
+		} else {
+			base.Error, base.Reason = "workspace host probe ownership file is not a regular file; verify approved workspace permissions for the dedicated identity", ReasonIsolation
+		}
+		return base
+	}
+	fileUID, fileGID, ok := fileOwnerGID(info)
+	if !ok || fileUID != id.UID || fileGID != id.GID {
+		base.ErrorKind = probeKind
+		if probeKind == "home" {
+			base.Error = fmt.Sprintf("home probe file owner %d:%d does not match target identity %d:%d; verify operator home ownership/mode", fileUID, fileGID, id.UID, id.GID)
+			base.Reason = ReasonHomeAccessUnavailable
+		} else {
+			base.Error = fmt.Sprintf("workspace probe file owner %d:%d does not match target identity %d:%d; verify approved workspace ownership/mode for the dedicated identity", fileUID, fileGID, id.UID, id.GID)
+			base.Reason = ReasonIsolation
+		}
+		return base
+	}
 	base.OK = true
 	base.Enabled = true
 	base.ProbeVerified = true

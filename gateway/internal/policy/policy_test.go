@@ -24,7 +24,7 @@ func TestOpsExactlyApprovedReadSurface(t *testing.T) {
 		"omega_get_work", "omega_assignment_inbox", "omega_assignment_show",
 		"omega_handoff_list", "omega_handoff_read", "omega_resolve_pointer",
 		"omega_pigeonhole_address", "omega_pigeonhole_check", "omega_pigeonhole_read",
-		"omega_pigeonhole_send", "omega_pigeonhole_reply",
+		"omega_pigeonhole_ack", "omega_pigeonhole_send", "omega_pigeonhole_reply",
 		"omega_activation_request", "omega_activation_status",
 		"omega_working_context_read", "omega_working_context_replace",
 		"omega_bash_run",

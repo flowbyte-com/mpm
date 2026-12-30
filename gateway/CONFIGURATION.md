@@ -79,7 +79,7 @@ would reject them today). Implementation is required before use.
 | `mode` | Exactly `synthetic_pilot` or `authorised_live`; operator-approved, never implicit, never caller-selectable. |
 | `workspace_root` / `db_path` | Synthetic mode: disposable pilot root with the accepted `config.Validate` semantics. Live mode: exact root `/home/v/.mpm` and DB `/home/v/.mpm/src/db/mpm.db` (plus WAL/SHM sidecars and the locking directory); no secondary store or replica. |
 | `fixed_identity` | `agent_id=omega`, `project_id=cpj-f2fe1ca0fc4475d6`, `address=omega`; trusted launch configuration, not caller input. |
-| `permitted_operations` | Exact allowlist of gateway operations; unknown operations and backend tool names refused. `setup` writes all 31 reviewed operations (including `omega_activation_request`, `omega_activation_status`, `omega_working_context_read`, `omega_working_context_replace`, `omega_bash_run`, `omega_compaction_status`, `omega_compaction_dispose` and `omega_logs`). An existing explicit allowlist is not widened automatically by `setup --adopt-release`: after an approved release installation the operator adds the new operation names, runs `mpm gateway doctor` and restarts, then refreshes the connector/plugin tool schema from gateway `tools/list` to publish them. |
+| `permitted_operations` | Exact allowlist of gateway operations; unknown operations and backend tool names refused. `setup` writes all 31 reviewed baseline operations (including `omega_activation_request`, `omega_activation_status`, `omega_working_context_read`, `omega_working_context_replace`, `omega_bash_run`, `omega_compaction_status`, `omega_compaction_dispose` and `omega_logs`). An existing explicit allowlist is not widened automatically by `setup --adopt-release`: after an approved release installation the operator adds the new operation names, runs `mpm gateway doctor` and restarts, then refreshes the connector/plugin tool schema from gateway `tools/list` to publish them. `omega_pigeonhole_ack` is an explicit opt-in operation: it is not written by `setup`, is not enabled by an empty allowlist, and becomes available only after the operator deliberately adds it to `permitted_operations` and restarts. |
 | `audit_path` / `log_path` | Metadata-only append-only audit (0600, inside the authorised root) and bounded operational log; no credentials or contents. |
 
 Shared verb flags (target): `--config PATH` required for every operational
@@ -166,6 +166,12 @@ minimal-path checks. Structured/JSON envelope and exit codes 0/1/2. [IMPLEMENTED
 The gateway's two reviewed activation operations (`omega_activation_request`,
 `omega_activation_status`) require no new gateway config keys: Omega identity,
 project and the correspondence recipient allowlist remain the trusted source.
+`omega_pigeonhole_check` accepts optional `state` (`outstanding` default,
+`unread`, or exact read/ack combinations) and caps `limit` at
+`limits.max_limit`; large pages are trimmed below the MCP spill threshold with
+`next_cursor` continuation. `omega_pigeonhole_ack` is opt-in via explicit
+`permitted_operations` membership and is scoped to the fixed Omega project and
+recipient.
 The operator's activation launch config and local arming are separate MPM
 core state:
 
@@ -418,11 +424,16 @@ work and descendants cancelled on disable. `status` and `doctor` always run
 the read-only runtime identity/isolation/ownership probe, even while disabled,
 and never claim verified readiness or isolation if it was skipped or failed.
 It starts the sandbox under the real host-kernel dedicated UID/GID, verifies
-`/proc/<pid>/status` real/effective UID/GID plus host-observed probe-file
-ownership, and refuses root/nobody, login-shell or gateway-service identities.
-Missing or unverifiable identity, helper socket, trusted path/mode/owner,
-isolation or workspace fails closed in run, status and doctor with no fallback
-to the host/gateway user. See MPM SPEC §6.25.
+`/proc/<pid>/status` real/effective UID/GID plus mode-appropriate
+host-observed probe-file ownership (sandbox: approved workspace; home: operator
+home directory), and refuses root/nobody, login-shell or gateway-service
+identities. Diagnostics distinguish `identity`, `workspace`, `home` and
+`isolation` failures, failed probes remove their disposable files, and
+`effective` reports `sandbox|home` only when enabled and prerequisites plus the
+real probe are verified (otherwise `disabled`). Missing or unverifiable
+identity, helper socket, trusted path/mode/owner, isolation or workspace fails
+closed in run, status and doctor with no fallback to the host/gateway user.
+See MPM SPEC §6.25.
 
 Local operator-only control is separate from `mpm bash on|off` and requires
 root/sudo in helper-managed mode because state and durable history are
@@ -479,10 +490,14 @@ isolation, read-only system paths, approved workspace `/workspace`, limits and
 root redacted history, and adds the validated operator home bound read-write
 at the same path running under the validated operator UID/GID (no network, no
 `/run`/privileged IPC, no inherited credentials, `no_new_privs`, zero
-capabilities, no root/setuid elevation). Status/doctor show `enabled`, `mode`,
-`mode_valid`, `effective`, `mode_updated_at[_rfc3339]`, mode blockers and home
-target identity, and always run the mode-appropriate real probe even when
-disabled. History records and gateway audit carry a bounded `mode` where
+capabilities, no root/setuid elevation). The home-mode probe verifies identity
+and a disposable operator-home file/ownership; the approved workspace remains
+bound but may be inaccessible to the operator identity when it is owned
+exclusively by the dedicated sandbox identity (sandbox mode verifies its
+workspace probe instead). Status/doctor show `enabled`, `mode`, `mode_valid`,
+`effective`, `mode_updated_at[_rfc3339]`, mode blockers and home target
+identity, and always run the mode-appropriate real probe even when disabled;
+`effective` is `disabled` whenever prerequisites or the probe are not verified. History records and gateway audit carry a bounded `mode` where
 known.
 
 **EXPOSURE WARNING:** home mode intentionally grants Omega read/write access
