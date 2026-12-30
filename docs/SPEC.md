@@ -3598,7 +3598,9 @@ preserved by default. Batch acknowledgement never deletes rows, changes
 `reply_to`/thread edges, or touches another mailbox, and is CLI-only (the
 `mpm_pigeonhole` MCP tool and gateway keep single-id `ack`). A single-id CLI
 acknowledgement keeps its existing wire shape and optional `--project`
-scope.
+scope. `--dry-run` is accepted only by the `ack` verb; every other pigeonhole
+verb refuses it (`pigeonhole_invalid`) before any write or read-side
+attribution.
 
 `send` and `reply` are idempotent per `(project_id, sender,
 idempotency_key)`. An identical retry returns the existing durable

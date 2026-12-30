@@ -32,27 +32,27 @@ func handlePigeonhole(args []string) int {
 	rest := args[1:]
 	switch sub {
 	case "send":
-		return runPigeonholeVerb(rest, pigeonholeSendVerb)
+		return runPigeonholeVerb(sub, rest, pigeonholeSendVerb)
 	case "check":
-		return runPigeonholeVerb(rest, pigeonholeCheckVerb)
+		return runPigeonholeVerb(sub, rest, pigeonholeCheckVerb)
 	case "read":
-		return runPigeonholeVerb(rest, pigeonholeReadVerb)
+		return runPigeonholeVerb(sub, rest, pigeonholeReadVerb)
 	case "ack":
-		return runPigeonholeVerb(rest, pigeonholeAckVerb)
+		return runPigeonholeVerb(sub, rest, pigeonholeAckVerb)
 	case "reply":
-		return runPigeonholeVerb(rest, pigeonholeReplyVerb)
+		return runPigeonholeVerb(sub, rest, pigeonholeReplyVerb)
 	case "address":
-		return runPigeonholeVerb(rest, pigeonholeAddressVerb)
+		return runPigeonholeVerb(sub, rest, pigeonholeAddressVerb)
 	case "sent":
-		return runPigeonholeVerb(rest, pigeonholeSentVerb)
+		return runPigeonholeVerb(sub, rest, pigeonholeSentVerb)
 	case "history":
-		return runPigeonholeVerb(rest, pigeonholeHistoryVerb)
+		return runPigeonholeVerb(sub, rest, pigeonholeHistoryVerb)
 	case "show":
-		return runPigeonholeVerb(rest, pigeonholeShowVerb)
+		return runPigeonholeVerb(sub, rest, pigeonholeShowVerb)
 	case "conversation":
-		return runPigeonholeVerb(rest, pigeonholeConversationVerb)
+		return runPigeonholeVerb(sub, rest, pigeonholeConversationVerb)
 	case "peek":
-		return runPigeonholeVerb(rest, pigeonholePeekVerb)
+		return runPigeonholeVerb(sub, rest, pigeonholePeekVerb)
 	case "help", "-h", "--help":
 		printPigeonholeHelp()
 		return 0
@@ -92,7 +92,7 @@ type pigeonholeFlags struct {
 // pigeonholeVerbFn runs one verb against the shared service.
 type pigeonholeVerbFn func(store *pigeonhole.Store, f *pigeonholeFlags) (interface{}, error)
 
-func runPigeonholeVerb(args []string, fn pigeonholeVerbFn) int {
+func runPigeonholeVerb(verb string, args []string, fn pigeonholeVerbFn) int {
 	for _, a := range args {
 		if a == "-h" || a == "--help" || a == "help" {
 			return printPigeonholeHelp()
@@ -101,6 +101,22 @@ func runPigeonholeVerb(args []string, fn pigeonholeVerbFn) int {
 	f, err := parsePigeonholeFlags(args)
 	if err != nil {
 		usererror.Error("mpm pigeonhole: %v", err)
+		return 1
+	}
+	// --dry-run is a preview mode for `ack` only. On every other verb it
+	// would be silently ignored while the verb still writes or attributes a
+	// read, so refuse it before touching the database.
+	if f.dryRun && verb != "ack" {
+		err := fmt.Errorf("--dry-run is only supported by `mpm pigeonhole ack`, not %q", verb)
+		if f.json {
+			_ = writePigeonholeJSON(map[string]interface{}{
+				"success": false,
+				"error":   err.Error(),
+				"reason":  string(pigeonhole.CodeInvalid),
+			})
+		} else {
+			usererror.Error("mpm pigeonhole: %v", err)
+		}
 		return 1
 	}
 	dm := getDBConcrete()
@@ -734,7 +750,9 @@ a runtime or triggers execution.
            out-of-mailbox id refuses the whole batch and changes nothing.
            Duplicate ids collapse; already-acknowledged items are idempotent.
            Batch/preview acks never delete rows or alter reply threads and
-           are CLI-only operator operations.
+           are CLI-only operator operations. --dry-run is accepted only by
+           ack; every other pigeonhole verb refuses it before reading or
+           writing.
   reply    send a correlated reply from the original recipient to the sender
              --id <msg-id> --from <addr> [--subject <text>]
              [--body <text> | --body-file <path>] [--reference <ptr>]

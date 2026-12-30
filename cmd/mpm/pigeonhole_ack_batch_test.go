@@ -277,3 +277,88 @@ func TestPigeonholeAckBatchCLIPreviewApplyScopeAndRefusals(t *testing.T) {
 		t.Fatalf("single ack gained batch fields: %+v", single)
 	}
 }
+
+// TestPigeonholeDryRunRejectedOnNonAckVerbs pins the narrow safety guard:
+// --dry-run is a preview mode for ack only, so every other verb must refuse
+// it before writing or recording read attribution instead of silently
+// ignoring it and proceeding.
+func TestPigeonholeDryRunRejectedOnNonAckVerbs(t *testing.T) {
+	const project = "cpj-4141414141414141"
+	ws := pigeonWorkspace(t, project)
+	db, err := sql.Open("sqlite3", filepath.Join(ws, "src", "db", "mpm.db")+"?_busy_timeout=5000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	m1, m2 := slice1MsgID(1), slice1MsgID(2)
+	slice1SeedRow(t, db, m1, project, "omega", "alpha", "inbound", "body", nil, 100, nil, nil)
+	slice1SeedRow(t, db, m2, project, "alpha", "omega", "outbound", "body", nil, 200, nil, nil)
+
+	cases := []struct {
+		verb string
+		args []string
+	}{
+		{"send", []string{"send", "--project", project, "--from", "omega", "--to", "alpha",
+			"--subject", "s", "--body", "b", "--idempotency-key", "dry-send"}},
+		{"check", []string{"check", "--project", project, "--address", "alpha"}},
+		{"read", []string{"read", "--id", m1, "--address", "alpha"}},
+		{"reply", []string{"reply", "--id", m1, "--from", "alpha", "--body", "r",
+			"--idempotency-key", "dry-reply"}},
+		{"address", []string{"address", "--project", project, "--address", "alpha"}},
+		{"sent", []string{"sent", "--project", project, "--address", "alpha"}},
+		{"history", []string{"history", "--project", project, "--address", "alpha"}},
+		{"show", []string{"show", "--id", m2, "--address", "alpha"}},
+		{"conversation", []string{"conversation", "--id", m1, "--address", "alpha"}},
+		{"peek", []string{"peek", "--project", project, "--address", "alpha", "--id", m1}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.verb, func(t *testing.T) {
+			args := append([]string{"pigeonhole"}, tc.args...)
+			args = append(args, "--dry-run", "--json")
+			out, errOut, code := pigeonRun(t, ws, args...)
+			if code != 1 {
+				t.Fatalf("%s --dry-run: rc=%d, want 1\nstdout=%s\nstderr=%s", tc.verb, code, out, errOut)
+			}
+			doc := pigeonJSON(t, out)
+			if doc["success"] != false || doc["reason"] != "pigeonhole_invalid" {
+				t.Fatalf("%s --dry-run refusal = %+v", tc.verb, doc)
+			}
+			msg, _ := doc["error"].(string)
+			if !strings.Contains(msg, "--dry-run") || !strings.Contains(msg, tc.verb) {
+				t.Fatalf("%s --dry-run refusal error = %q", tc.verb, msg)
+			}
+		})
+	}
+
+	// The human (non-JSON) path refuses just as loudly.
+	out, errOut, code := pigeonRun(t, ws, "pigeonhole", "send",
+		"--project", project, "--from", "omega", "--to", "alpha",
+		"--subject", "s", "--body", "b", "--idempotency-key", "dry-send-human", "--dry-run")
+	if code == 0 || !strings.Contains(errOut, "--dry-run") || !strings.Contains(out+errOut, "send") {
+		t.Fatalf("human send --dry-run: rc=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+
+	// No verb wrote anything or attributed a read.
+	var rows int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM pigeonhole_messages`).Scan(&rows); err != nil || rows != 2 {
+		t.Fatalf("row count after refused verbs = %d, %v", rows, err)
+	}
+	for _, id := range []string{m1, m2} {
+		readAt, ackAt, _, _ := ackBatchRowState(t, db, id)
+		if readAt.Valid || ackAt.Valid {
+			t.Fatalf("refused verb mutated %s: read=%v ack=%v", id, readAt.Valid, ackAt.Valid)
+		}
+	}
+
+	// ack remains the one verb that accepts --dry-run as a non-mutating preview.
+	out, errOut, code = pigeonRun(t, ws, "pigeonhole", "ack",
+		"--project", project, "--address", "alpha", "--id", m1, "--dry-run", "--json")
+	if code != 0 {
+		t.Fatalf("ack --dry-run: rc=%d stdout=%s stderr=%s", code, out, errOut)
+	}
+	preview := pigeonJSON(t, out)
+	if preview["success"] != true || preview["dry_run"] != true {
+		t.Fatalf("ack --dry-run preview = %+v", preview)
+	}
+}
