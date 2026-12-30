@@ -23,7 +23,7 @@ func omegaCLIAllowErr(t *testing.T, workspace, omegaBin, configPath string, args
 	var cmd *exec.Cmd
 	if os.Geteuid() == 0 {
 		cmd = exec.Command(omegaBin, all...)
-		cmd.Env = isolatedChildEnv(workspace)
+		cmd.Env = append(isolatedChildEnv(workspace), "MPM_WORKSPACE="+workspace, "HOME="+workspace)
 	} else {
 		sudoArgs := append([]string{"-n", "env", "MPM_WORKSPACE=" + workspace, "HOME=" + workspace, omegaBin}, all...)
 		cmd = exec.Command("sudo", sudoArgs...)
@@ -176,7 +176,7 @@ func TestGatewayOmegaCLIOnOffStatusIdempotenceAndBindingAcceptance(t *testing.T)
 	} else {
 		nonRoot = exec.Command(omegaBin, "--config", omegaCfgPath, "on", "--json")
 	}
-	nonRoot.Env = isolatedChildEnv(f.workspace)
+	nonRoot.Env = append(isolatedChildEnv(f.workspace), "MPM_WORKSPACE="+f.workspace, "HOME="+f.workspace)
 	nonOut, nonErr := nonRoot.CombinedOutput()
 	if nonErr == nil {
 		t.Fatalf("non-root omega on succeeded: %s", nonOut)
@@ -236,25 +236,25 @@ func TestGatewayOmegaCLIEntrypointDispatchAndRootRefusal(t *testing.T) {
 	// mpm-omega argv0 dispatch, help, and invalid-argument exit code work
 	// without root.
 	help := exec.Command(omegaBin, "--help")
-	help.Env = isolatedChildEnv(dir)
+	help.Env = append(isolatedChildEnv(dir), "MPM_WORKSPACE="+dir, "HOME="+dir)
 	helpOut, err := help.CombinedOutput()
 	if err != nil || !strings.Contains(string(helpOut), "sudo mpm-omega <on|off|status>") {
 		t.Fatalf("mpm-omega --help = %v %s", err, helpOut)
 	}
 	alias := exec.Command(gatewayBin, "omega", "--help")
-	alias.Env = isolatedChildEnv(dir)
+	alias.Env = append(isolatedChildEnv(dir), "MPM_WORKSPACE="+dir, "HOME="+dir)
 	if out, err := alias.CombinedOutput(); err != nil || !strings.Contains(string(out), "sudo mpm-omega <on|off|status>") {
 		t.Fatalf("mpm-gateway omega --help = %v %s", err, out)
 	}
 	bad := exec.Command(omegaBin, "enable")
-	bad.Env = isolatedChildEnv(dir)
+	bad.Env = append(isolatedChildEnv(dir), "MPM_WORKSPACE="+dir, "HOME="+dir)
 	if err := bad.Run(); err == nil {
 		t.Fatal("invalid mpm-omega verb accepted")
 	}
 
 	// Non-root execution refuses local operator control before any config read.
 	nonRoot := exec.Command(omegaBin, "status")
-	nonRoot.Env = isolatedChildEnv(dir)
+	nonRoot.Env = append(isolatedChildEnv(dir), "MPM_WORKSPACE="+dir, "HOME="+dir)
 	if os.Geteuid() == 0 {
 		nonRoot.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 1, Gid: 1}}
 	}
