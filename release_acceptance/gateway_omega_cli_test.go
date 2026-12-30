@@ -153,7 +153,6 @@ func TestGatewayOmegaCLIOnOffStatusIdempotenceAndBindingAcceptance(t *testing.T)
 
 	// Invalid mode fails on closed without enabling; off still works safely.
 	stateDir := filepath.Join(f.helperDir, "state")
-	rootMkdir(t, stateDir, "0700")
 	modePath := filepath.Join(stateDir, "mode.json")
 	installRootBytes(t, modePath, []byte("{not-json"), "0600")
 	out, err := omegaCLIAllowErr(t, f.workspace, omegaBin, omegaCfgPath, "on", "--json")
