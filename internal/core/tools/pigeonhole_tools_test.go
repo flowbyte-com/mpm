@@ -633,3 +633,126 @@ func TestPigeonholeToolCheckLegacyCursorRejectedAndVersioned(t *testing.T) {
 		t.Fatalf("versioned walk pages=%d unique=%d, want 3 and 25", pages, len(seen))
 	}
 }
+
+// TestPigeonholeToolCheckResponseBoundedBelowSpillThreshold reproduces the
+// overnight #338 failure: a large requested page (limit=100) serialized over
+// the MCP spill threshold (20,480 bytes) and was replaced by a pointer. The
+// handler must trim the page below the threshold, keep cursor continuation
+// valid, and never rely on the transport spill path.
+func TestPigeonholeToolCheckResponseBoundedBelowSpillThreshold(t *testing.T) {
+	dm := newTestDMForTools(t)
+	const project = "cpj-2020202020202020"
+	pigeonToolsProject(t, dm, project)
+	sender := strings.Repeat("a", 60)
+	subject := strings.Repeat("s", 200)
+	for i := 0; i < 70; i++ {
+		pigeonToolCall(t, dm, "send", map[string]interface{}{
+			"project_id": project, "sender": sender, "recipient": "omega",
+			"subject": subject, "body": "body", "idempotency_key": fmt.Sprintf("bounded-%02d", i),
+		})
+	}
+	check := pigeonToolCall(t, dm, "check", map[string]interface{}{
+		"project_id": project, "address": "omega", "limit": float64(100),
+	})
+	raw, err := json.Marshal(check)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) >= DefaultOutputThresholdBytes() {
+		t.Fatalf("check response = %d bytes, want below spill threshold %d", len(raw), DefaultOutputThresholdBytes())
+	}
+	if check["count"].(float64) >= 70 {
+		t.Fatalf("check returned all %v messages without trimming: %d bytes", check["count"], len(raw))
+	}
+	if check["truncated"] != true || check["next_cursor"] == "" {
+		t.Fatalf("trimmed check lost cursor continuation: %+v", check)
+	}
+	next := pigeonToolCall(t, dm, "check", map[string]interface{}{
+		"project_id": project, "address": "omega", "limit": float64(100),
+		"cursor": check["next_cursor"],
+	})
+	if next["count"].(float64) == 0 {
+		t.Fatalf("cursor continuation returned no messages: %+v", next)
+	}
+	firstID := check["messages"].([]interface{})[0].(map[string]interface{})["id"]
+	for _, m := range next["messages"].([]interface{}) {
+		if m.(map[string]interface{})["id"] == firstID {
+			t.Fatalf("cursor page repeated first-page message %v", firstID)
+		}
+	}
+}
+
+// TestPigeonholeToolAckScopedToProjectAndRecipient verifies the MCP ack
+// action enforces project and recipient scope when project_id is supplied.
+func TestPigeonholeToolAckScopedToProjectAndRecipient(t *testing.T) {
+	dm := newTestDMForTools(t)
+	const projectA = "cpj-2121212121212121"
+	const projectB = "cpj-2222222222222222"
+	pigeonToolsProject(t, dm, projectA)
+	pigeonToolsProject(t, dm, projectB)
+
+	a := pigeonToolCall(t, dm, "send", map[string]interface{}{
+		"project_id": projectA, "sender": "alpha", "recipient": "omega",
+		"subject": "A", "body": "body", "idempotency_key": "ack-a",
+	})
+	aID := a["message_id"].(string)
+	b := pigeonToolCall(t, dm, "send", map[string]interface{}{
+		"project_id": projectB, "sender": "alpha", "recipient": "omega",
+		"subject": "B", "body": "body", "idempotency_key": "ack-b",
+	})
+	bID := b["message_id"].(string)
+
+	wrongProject := pigeonToolCall(t, dm, "ack", map[string]interface{}{
+		"project_id": projectA, "message_id": bID, "address": "omega",
+	})
+	if wrongProject["success"] != false || wrongProject["reason"] != "pigeonhole_not_found" {
+		t.Fatalf("cross-project ack = %+v", wrongProject)
+	}
+	wrongRecipient := pigeonToolCall(t, dm, "ack", map[string]interface{}{
+		"project_id": projectA, "message_id": aID, "address": "delta",
+	})
+	if wrongRecipient["success"] != false || wrongRecipient["reason"] != "pigeonhole_not_found" {
+		t.Fatalf("wrong-recipient ack = %+v", wrongRecipient)
+	}
+	first := pigeonToolCall(t, dm, "ack", map[string]interface{}{
+		"project_id": projectA, "message_id": aID, "address": "omega",
+	})
+	if first["success"] != true || first["already_acknowledged"] != false {
+		t.Fatalf("scoped ack = %+v", first)
+	}
+	repeat := pigeonToolCall(t, dm, "ack", map[string]interface{}{
+		"project_id": projectA, "message_id": aID, "address": "omega",
+	})
+	if repeat["success"] != true || repeat["already_acknowledged"] != true || repeat["acknowledged_at"] != first["acknowledged_at"] {
+		t.Fatalf("repeat scoped ack = %+v (first %+v)", repeat, first)
+	}
+}
+
+// TestPigeonholeToolAckRejectsMalformedScopeTyped pins the exact project-scope
+// boundary for MCP acknowledgement: any present project_id must be a valid cpj
+// id; explicit null, empty and malformed values are typed refusals and never
+// acknowledge the message unscoped.
+func TestPigeonholeToolAckRejectsMalformedScopeTyped(t *testing.T) {
+	dm := newTestDMForTools(t)
+	const project = "cpj-2323232323232323"
+	pigeonToolsProject(t, dm, project)
+	sent := pigeonToolCall(t, dm, "send", map[string]interface{}{
+		"project_id": project, "sender": "alpha", "recipient": "omega",
+		"subject": "scope", "body": "body", "idempotency_key": "ack-scope-bad",
+	})
+	id := sent["message_id"].(string)
+	for _, raw := range []interface{}{nil, "", "not-a-project", float64(42)} {
+		res := pigeonToolCall(t, dm, "ack", map[string]interface{}{
+			"project_id": raw, "message_id": id, "address": "omega",
+		})
+		if res["success"] != false || res["reason"] != "pigeonhole_invalid" {
+			t.Fatalf("ack with project_id=%#v = %+v, want typed pigeonhole_invalid", raw, res)
+		}
+	}
+	valid := pigeonToolCall(t, dm, "ack", map[string]interface{}{
+		"project_id": project, "message_id": id, "address": "omega",
+	})
+	if valid["success"] != true || valid["already_acknowledged"] != false {
+		t.Fatalf("malformed refusals changed acknowledgement state: %+v", valid)
+	}
+}

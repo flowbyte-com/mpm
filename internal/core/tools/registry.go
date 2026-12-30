@@ -110,14 +110,18 @@ func SetBlobStore(bs blobStoreInterface) { blobStoreForHandlers = bs }
 // ResolveOptions, Resolution, and Pointer are the pointer resolver types needed by Phase 1.
 type ResolveOptions struct {
 	MaxBytes int64
+	// Full requests the complete raw content, bypassing the resolver's
+	// default bounded projection and MaxBytes cap. Response-size bounding
+	// and offset pagination remain the caller/handler's responsibility.
+	Full bool
 }
 
 type Resolution struct {
 	// Pointer is the canonical mpm:// URI for the resolved artifact.
-	Pointer string
+	Pointer     string
 	ContentType string
-	Reader     io.ReadCloser
-	Metadata   map[string]interface{}
+	Reader      io.ReadCloser
+	Metadata    map[string]interface{}
 	// Bounded is true when Reader contains a truncated representation
 	// of the artifact (against max_bytes). The original remains fully
 	// addressable through Pointer. Never spilled — Phase 1 OutputPolicy

@@ -1439,7 +1439,7 @@ Because the rule lives in the transport rather than in any one handler, it appli
 Every `mpm call <tool>` entry has a matching MCP tool spec; both call the same `CoreDB` methods. The one tool that is not a Registry entry — the `mpm_help` discovery closure — is reachable through `mpm call mpm_help` as well, and both **discovery** transports serve the same catalogue, so discovery never reports a different schema depending on which discovery transport was used. (That parity is between the two ways of asking for discovery. It is not a claim that a tool's registered schema is the schema its native compact MCP wrapper publishes — see the `mpm_help` actions paragraph below.) The set of names `mpm call` can reach without a Registry entry is defined once (`tools.CallRoutedTools`) and is read both by the CLI dispatcher and by the agent-protocol documentation guard, so a name cannot be documented as reachable and then fail at call time. The full Registry has **26 entries** (the full MCP surface is 28 — those 26 plus the `mpm_help` discovery closure and the `mpm_route` router, both registered at server init by `cmd/mpm-mcp`; the default compact surface is 3). Of those 26:
 
 - **20 aggregator tools** (`{action, params}` shape): `mpm_memory`, `mpm_theories`, `mpm_decisions`, `mpm_lessons`, `mpm_topics`, `mpm_references`, `mpm_evidence`, `mpm_confidence`, `mpm_context`, `mpm_skills`, `mpm_wakes`, `mpm_handoff`, `mpm_scratchpad`, `mpm_system`, `mpm_work`, `mpm_assignment`, `mpm_pigeonhole`, `mpm_orientation`, `mpm_activation`, `mpm_continuity`. These cover the daily cognitive workflow: read/write memory and the memory feedback loop (`mpm_memory` actions `save`/`query`/`show`/`delete`/`restore`/`reinforce`/`weaken`/`snooze`/`set_weight`/`patch`/`promote`/`review`/`synthesize`/`challenge`/`commit_milestone`; permanent shredding is operator-only on the CLI and refused here), lessons, topics, references, theories, decisions, evidence, confidence, route + wake + directives, cross-session handoff (`mpm_handoff` actions `write`/`read`/`list`/`shred`), intra-session scratchpad (`mpm_scratchpad` actions `flush`/`read`/`discard`/`promote`), work tracking (`mpm_work` — same Fat-RPC pattern), assignment coordination (`mpm_assignment` — the agent-facing half of Continuity 001; creating a project, creating a root and recording an operator approval are **absent** from it, and reachable only through the operator's own CLI verbs), and system maintenance + health.
-- **6 standalone tools** (each with its own narrower schema): `mpm_retrieval_diagnose` (per-node BM25 diagnostic with 3-stage trace; CLI form `mpm call explain_retrieval`), `mpm_resolve` (resolves `mpm://memory/<id>` / `mpm://lesson/<id>` / `mpm://theory/<id>` / `mpm://work/<id>` URI pointers with a default 512-byte cap, caller-controllable via `opts.MaxBytes`), `mpm_blob_read` (raw blob fetch by id, 256 KiB server ceiling), `mpm_blob_search` (pointer search across the blobstore), `mpm_log_to_changelog` (self-report agent work tied to a git commit SHA), and `mpm_request_review` (concurrent multi-component review).
+- **6 standalone tools** (each with its own narrower schema): `mpm_retrieval_diagnose` (per-node BM25 diagnostic with 3-stage trace; CLI form `mpm call explain_retrieval`), `mpm_resolve` (resolves `mpm://blob/<id>` / `mpm://memory/<id>` / `mpm://lesson/<id>` / `mpm://theory/<id>` / `mpm://work/<id>` URI pointers with a default 512-byte cap for non-blob artifacts, a per-request `max_bytes` content ceiling, and `full=true` complete-content retrieval delivered in bounded `offset`/`next_offset`/`has_more` pages below the spill threshold), `mpm_blob_read` (raw blob fetch by id, 256 KiB server ceiling), `mpm_blob_search` (pointer search across the blobstore), `mpm_log_to_changelog` (self-report agent work tied to a git commit SHA), and `mpm_request_review` (concurrent multi-component review).
 
 **`mpm_help` actions.** `list` enumerates every Registry entry with a one-line summary (bounded to at most 200 UTF-8 bytes; the full description stays available from `show`) and its `mpm call` form — a summary, deliberately carrying no schemas. `show` returns one tool's full description **and** its registered JSON input schema under `input_schema`: the action vocabulary, the required fields and the nested `params` properties, returned as a JSON object rather than an escaped JSON string. The schema is the Registry's own schema — the same object the MCP surface publishes, not a second hand-written summary — and it is the tool's published contract, not runtime enforcement: there is no JSON-schema validation in `mpm call`, the runtime dispatcher or the MCP server, and the handler remains authoritative for acceptance and refusal at call time. A description says what a tool is for; the schema documents which actions and fields the contract accepts, which is why `show` returns both. Per-action `oneOf` branches may carry a `description`, an `x-mpm-effect` annotation distinguishing read-only from state-changing actions, and `examples`; `show` returns those fields verbatim.
 
@@ -1469,7 +1469,8 @@ MCP tool results pass through several size caps as they travel outward; the four
 |---|---|---|---|---|
 | MCP transport spill boundary | 20 480 B | `internal/core/tools/output_policy.go` (was 10240; raised 2026-09-05) | Marshalled tool result returned via `mcpAdapter`. If larger, the result is spilled to blobstore and a `mpm://blob/<id>` pointer envelope is returned. | env `MPM_MCP_MAX_RESULT_BYTES` |
 | `BoundInlineContent` field echo | 2 048 B | `internal/core/output_limits.go:23` | Truncates an inline echo (e.g. `mpm_memory save` echoing the just-saved fact) and flags `content_truncated: true` so the caller can detect the cap. | not user-overridable |
-| Pointer resolver default | 512 B | `cmd/mpm-mcp/tools.go` (`resolveMemory`, `resolveLesson`, `resolveTheory`, `resolveWork`) | Default `maxBytes` for `mpm://memory/<id>`, `mpm://lesson/<id>`, `mpm://theory/<id>`, `mpm://work/<id>` resolution via `mpm_resolve`. Caller can request more via `opts.MaxBytes`. | caller-controlled per call |
+| Pointer resolver default | 512 B | `cmd/mpm-mcp/tools.go` (`resolveMemory`, `resolveLesson`, `resolveTheory`, `resolveWork`) | Default `maxBytes` for `mpm://memory/<id>`, `mpm://lesson/<id>`, `mpm://theory/<id>`, `mpm://work/<id>` resolution via `mpm_resolve`. Caller can request more via `max_bytes`; `full=true` bypasses the projection/max_bytes cap. | caller-controlled per call |
+| Pointer resolver response pagination | `DefaultOutputThresholdBytes() - 1024` (~19 KiB) | `internal/core/tools/handlers.go` (`resolvePageResponse`, `fitResolveResponseBudget`) | Every `mpm_resolve` response (including `full=true` and large `max_bytes`) is returned as UTF-8-safe bounded pages with `offset`, `bytes_returned`, `next_offset`, `total_bytes`, `has_more` and `bounded`. While `has_more` is true `next_offset` strictly advances (at least one whole rune, even when `max_bytes` is smaller than that rune). Metadata that cannot fit alongside a progress page is omitted with `metadata_truncated:true` and `metadata_bytes`. Follow `next_offset` while `has_more` is true; the MCP adapter refuses recursive spill rather than creating another blob pointer. | follows the MCP threshold/env; not separately overridable |
 | `mpm_blob_read` server ceiling | 256 KiB | `internal/core/tools/handlers.go:handleMpmBlobRead` | Hard ceiling on explicit `max_bytes` requests; a caller asking beyond it has the request capped to serverMax. | not user-overridable |
 | CLI `memory search/list` text snippet | 500 chars | `cmd/mpm/handlers_memory.go:527, 677` | CLI text-mode snippet cap; only present on the CLI surface, not on the MCP response. | not user-overridable |
 | `mpm_lessons`/`mpm_memory` summary projection | 256 chars | `summarize.go:SummarizeBounded(content, 256)` | Hard rune-bounded `summary` field when `projection=summary` (the default). The `pointer` field returned alongside tells callers how to fetch full content. | `projection=full` opt-in |
@@ -1479,6 +1480,8 @@ MCP tool results pass through several size caps as they travel outward; the four
 | Memory query per-call `limit` ceiling | 200 | `internal/core/tools/handlers.go:6240` (`maxQueryLimit`) | Hard ceiling on the `limit` parameter for memory/lessons/theories/decisions searches via MCP. A caller asking beyond 200 has the request capped; this caps the response-count fan-out so a runaway `limit` can't trigger a massive FTS5 + vector scan. Documented default is 5 (no silent coercion; a `limit=0` request returns zero rows by design). | not user-overridable |
 
 These are not in conflict — they are layered. A tool response above 20 KiB becomes a pointer envelope; the pointer then resolves bounded to 512 B by default; an explicit `mpm_blob_read` returns up to 256 KiB in one go (still gated by the 20 KiB envelope boundary at the response layer for MCP transport).
+
+**`mpm_resolve` complete-content delivery.** `full=true` means the complete unabridged payload, not a single oversized response. `max_bytes` is a per-request content ceiling when `full=false` and is ignored when `full=true`; both modes remain page-addressable via `offset`. Content larger than the inline response budget is returned as a bounded page (`bounded:true`, `has_more:true`, `next_offset`) and the caller repeats the request with `offset=next_offset` until `has_more` is false. Every page must make progress while `has_more` is true: `next_offset > offset` and the page carries at least one whole UTF-8 rune, so a `max_bytes` smaller than the leading rune acts as a soft ceiling that admits that rune rather than stalling. `total_bytes` reports the complete resolved length. Response metadata shares the same envelope budget: when it cannot coexist with a progress-making page (or does not fit at the end offset), it is omitted with `metadata_truncated:true` and `metadata_bytes` (the original metadata JSON byte length) instead of being silently dropped or overflowing the bound. This response bound applies to every resolver route (blob/memory/lesson/theory/work, CLI fallback and MCP) and prevents recursive spill; if an oversize result still reaches the MCP output-policy backstop, it is refused with `offset`/`next_offset` (and `full=false` `max_bytes`) guidance rather than stored as a new blob pointer.
 
 ##### How the 20 KiB boundary was calibrated
 
@@ -3566,7 +3569,12 @@ bytes, and reports `body_bytes` (full stored body), `preview_bytes` and
 creates a wake; ordinary `read` and `ack` remain explicit and separate.
 `read` is not completion or acknowledgement; acknowledge according to the
 ICP-001 lifecycle after appropriate disposition, never infer completion from a
-read flag, and never clear a backlog for its own sake.
+read flag, and never clear a backlog for its own sake. An explicit `ack` may
+carry `project_id` to require the exact message belongs to that project as
+well as the recipient address; malformed or mismatched scope is refused as
+not_found/invalid and never silently acknowledged. The MCP check handler
+bounds its serialized response below the MCP output-policy spill threshold,
+trimming pages with `next_cursor` continuation rather than spilling.
 
 `send` and `reply` are idempotent per `(project_id, sender,
 idempotency_key)`. An identical retry returns the existing durable
@@ -3905,8 +3913,8 @@ recovery path if rollback is incomplete). The versioned bundle path, updater
 GoBuilder and tagged release workflow all use the same staging helper. The
 manifest is release provenance checked by packaging validators, not an
 independent approval authority; the gateway keeps its sealed launcher,
-sandbox boundary, fixed Omega identity, exact operation allowlist (31 operations; §6.22 adds the two
-reviewed activation operations, §6.25 adds the one restricted remote Bash
+sandbox boundary, fixed Omega identity, exact operation allowlist (31 baseline operations plus the explicit opt-in
+`omega_pigeonhole_ack`; §6.22 adds the two reviewed activation operations, §6.25 adds the one restricted remote Bash
 operation, §6.26 adds the two fixed-scope working-context operations and §6.27
 adds the two fixed-scope compaction-wake operations), credential
 reference isolation, metadata-only audit and compiled executable pins.
@@ -5084,11 +5092,13 @@ any backend call:
 **Truthful mutating transport outcome.** A transport/backend error or
 post-dispatch cancellation on a mutating call (`omega_working_context_replace`,
 `omega_compaction_dispose`, `omega_pigeonhole_send`, `omega_pigeonhole_reply`,
-`omega_activation_request`) may occur after the commit succeeded. The gateway
+`omega_pigeonhole_ack`, `omega_activation_request`) may occur after the commit
+succeeded. The gateway
 reports these distinctly as an **unknown outcome** (audit category
 `backend_outcome_unknown`) and instructs the caller to retry the exact same
-request with the same idempotency identity (idempotency key, or the same
-`wake_id` for the fixed compaction-wake path) and never mint a new one; it does
+request with the same idempotency identity (idempotency key, the same
+`message_id` for `omega_pigeonhole_ack`, or the same `wake_id` for the fixed
+compaction-wake path) and never mint a new one; it does
 not call them a confirmed refusal. Structured backend `success:false` envelopes
 remain confirmed refusals with no durable write, and read-only backend
 failures remain bounded `backend_unavailable` refusals.

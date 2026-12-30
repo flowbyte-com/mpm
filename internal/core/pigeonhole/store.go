@@ -834,6 +834,17 @@ func (s *Store) Read(messageID, address string) (*ReadResult, error) {
 // Ack records explicit receipt exactly once. Ack is allowed without read
 // and never implies an assignment transition.
 func (s *Store) Ack(messageID, address string) (*AckResult, error) {
+	return s.AckInProject("", messageID, address)
+}
+
+// AckInProject records explicit receipt exactly once, additionally enforcing
+// that the exact message belongs to projectID when it is non-empty. This
+// keeps a fixed-project gateway acknowledgement scoped to both its project
+// and recipient even if another project has mail addressed to the same label.
+func (s *Store) AckInProject(projectID, messageID, address string) (*AckResult, error) {
+	if projectID != "" && !ValidProjectID(projectID) {
+		return nil, invalidf("project_id must be a cpj- id")
+	}
 	if !ValidMessageID(messageID) {
 		return nil, invalidf("message_id must be a msg- id")
 	}
@@ -847,7 +858,8 @@ func (s *Store) Ack(messageID, address string) (*AckResult, error) {
 		if err != nil {
 			return err
 		}
-		if current == nil || current.Recipient != address {
+		if current == nil || current.Recipient != address ||
+			(projectID != "" && current.ProjectID != projectID) {
 			return notFound("no message is addressed to that recipient")
 		}
 		res, err := node.ExecTracked(`UPDATE pigeonhole_messages

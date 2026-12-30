@@ -71,7 +71,8 @@ Tool annotations are descriptive metadata, not authority.
 | `omega_list_work` / `omega_get_work` | `mpm_work list/show/history` | No `create/update/complete/note/archive` |
 | `omega_assignment_inbox` / `omega_assignment_show` | `mpm_assignment inbox/show/history/tree/lineage` | Read-only; no delivery/claim/complete/handoff |
 | `omega_handoff_list` / `omega_handoff_read` | `mpm_handoff list/read` | `mark_read` must be false; no `write/shred` |
-| `omega_pigeonhole_check` / `omega_pigeonhole_read` / `omega_pigeonhole_history` / `omega_pigeonhole_sent` / `omega_pigeonhole_conversation` | `mpm_pigeonhole` query verbs | Non-destructive check; `read` records first read only; bounded pagination |
+| `omega_pigeonhole_check` / `omega_pigeonhole_read` / `omega_pigeonhole_history` / `omega_pigeonhole_sent` / `omega_pigeonhole_conversation` | `mpm_pigeonhole` query verbs | Non-destructive check; `check` supports `state=unread` (and exact read/ack states) and is bounded below the MCP spill threshold with cursor continuation; `read` records first read only; bounded pagination |
+| `omega_pigeonhole_ack` | `mpm_pigeonhole` / `ack` | Explicit, idempotent exact-message acknowledgement addressed to fixed Omega in the fixed project; requires explicit operator opt-in in `permitted_operations`; no project/address/recipient overrides |
 | `omega_skills_list` / `omega_skills_read` / `omega_skills_verify` / `omega_skills_files` / `omega_skills_read_file` | `mpm_skills` read verbs | Bounded package reads; no execution |
 | `omega_resolve_pointer` | `mpm_resolve` / `show` | Whitelist `mpm://memory\|work\|lesson\|theory\|blob`; decision IDs via `mpm_decisions show`; no arbitrary URLs/paths |
 
@@ -87,12 +88,14 @@ insufficient. [IMPLEMENTED — RCN-003B1-O]
 
 ## Narrow write operations — deferred, not B1 `[DEFERRED / implemented]`
 
-`omega_pigeonhole_send`, `omega_pigeonhole_reply`, `omega_pigeonhole_ack`,
-`omega_skills_save` are specified for a later slice with fixed Omega sender
-or author, recipient/address checks, idempotency keys and audit categories
-`correspondence_sent` / `correspondence_acknowledged` / `skill_authored`.
-They are **not part of the RCN-003B1 implementation** and are not callable
-at head `fd611b3`. Do not treat them as available.
+`omega_pigeonhole_send`, `omega_pigeonhole_reply` and opt-in
+`omega_pigeonhole_ack` are implemented on the reviewed correspondence surface
+with fixed Omega sender/recipient scope, bounded inputs, idempotency and audit
+outcomes `correspondence_sent` / `correspondence_replied` /
+`correspondence_acknowledged`. `omega_pigeonhole_ack` is never enabled by an
+empty or baseline allowlist; the operator must explicitly add it to
+`permitted_operations`. `omega_skills_save` remains deferred. Do not treat
+undeclared operations as available.
 
 ## Bounded remote activation — issue #317 [IMPLEMENTED]
 
@@ -166,11 +169,11 @@ action. Gateway audit records only metadata outcomes `working_context_read` /
 
 **Unknown mutating outcome.** A backend/transport error or post-dispatch
 cancellation on a mutating call (`omega_working_context_replace`,
-`omega_pigeonhole_send`, `omega_pigeonhole_reply`,
+`omega_pigeonhole_send`, `omega_pigeonhole_reply`, `omega_pigeonhole_ack`,
 `omega_activation_request`) may have committed. The gateway reports this
 distinctly as an unknown outcome (`backend_outcome_unknown` audit category)
-and instructs exact-key retry of the same request; callers must never mint a
-new idempotency key after that failure. Structured `success:false` envelopes
+and instructs exact retry of the same request (same message_id for ack);
+callers must never mint a new idempotency key after that failure. Structured `success:false` envelopes
 remain confirmed refusals.
 
 **Deployment exposure gate:** existing explicit `permitted_operations` lists
