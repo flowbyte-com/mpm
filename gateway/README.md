@@ -503,6 +503,24 @@ Local operator-only control is separate from the local Bash switch:
 sudo /opt/mpm/release/<rev>/bin/mpm-gateway remote-bash on|off|mode sandbox|home|status|history [--config PATH] [--json] [--limit N]
 ```
 
+Routine toggling uses the stable root-owned entry point installed by verified
+helper provisioning (no release path or config argument needed):
+
+```sh
+sudo mpm-omega on|off|status [--json]
+```
+
+`mpm-omega` is installed at `/usr/local/bin/mpm-omega` (root-owned 0755 copy
+of the verified release gateway binary) by `remote-bash provision|refresh`,
+survives release upgrades/rollbacks, reuses the existing helper controls and
+canonical root policy `/etc/mpm-gateway/remote-bash-helper.json` plus the
+validated `managed.config_path` operator-config binding, requires root and a
+trusted entrypoint, fails `on` closed unless root policy/canonical config,
+helper lifecycle, mode and prerequisites are verified (rolling back to
+disabled if post-enable verification fails), and keeps `off`/`status` safe and
+truthful even when approved workspaces or the canonical config/prerequisites
+fail. Mode selection remains `remote-bash mode sandbox|home`.
+
 In helper-managed mode volatile operator state is root-owned under
 `<worker_helper>/state` and durable redacted history is root-owned under the
 separate `<history_dir>` (default `/var/lib/mpm-remote-bash-helper`, 0700/0600,
@@ -529,13 +547,15 @@ sudo /opt/mpm/release/<rev>/bin/mpm-gateway remote-bash refresh   --config "$HOM
 ```
 
 It verifies the trusted release tree and `trusted/gateway-release.json`,
-installs the root-owned helper binary, preserves any existing root policy
-copy, writes the root unit with the real installed paths, and
+installs the root-owned helper binary and stable `mpm-omega` entry point,
+preserves any existing root policy copy, writes the root unit with the real
+installed paths, and
 reloads/enables/restarts the root systemd service whose
 `RuntimeDirectory`/`StateDirectory` recreate the root-owned `/run` helper
 directory (`0755`) after reboot and preserve durable history (`0700`). It
-never escalates privileges itself. Missing/stale helper binary,
-missing/disabled unit and unit/path mismatch are actionable diagnostics in
+never escalates privileges itself. Missing/stale helper binary, missing/stale
+`mpm-omega` entry point, missing/disabled unit and unit/path mismatch are
+actionable diagnostics in
 `mpm gateway doctor`, `mpm gateway status`, the staged root-owned
 `mpm-gateway remote-bash status` command and `mpm status`; if the helper
 is not ready, gateway preflight fails closed

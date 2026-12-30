@@ -319,7 +319,9 @@ sudo /opt/mpm/release/<rev>/bin/mpm-gateway remote-bash provision --config "$HOM
 
 `provision` (also accepted as `refresh`) verifies the running release
 manifest, installs/refreshes the root-owned helper binary at
-`/usr/local/libexec/mpm/mpm-gateway` (mode `0755`), creates the root-owned
+`/usr/local/libexec/mpm/mpm-gateway` (mode `0755`) and the stable root-owned
+routine operator entry point at `/usr/local/bin/mpm-omega` (mode `0755`, from
+the same verified release bytes), creates the root-owned
 policy copy at `/etc/mpm-gateway/remote-bash-helper.json` (mode `0600`) only
 when absent, and **preserves an existing valid root policy untouched** (a
 drift notice is reported when it differs from the operator gateway config;
@@ -334,10 +336,12 @@ sudo /opt/mpm/release/<rev>/bin/mpm-gateway remote-bash provision --config <gate
 sudo /opt/mpm/release/<rev>/bin/mpm-gateway remote-bash refresh   --config <gateway.json>
 ```
 
-After an approved release installation/update, rerun `provision`/`refresh` to
-update the root-owned helper binary and unit together. Missing/stale helper
-binary, missing unit, disabled unit, and unit/path mismatch are detected with
-actionable diagnostics in `mpm gateway doctor`, `mpm gateway status`,
+After an approved release installation/update or rollback, rerun
+`provision`/`refresh` from the verified release to update the root-owned
+helper binary, the stable `mpm-omega` entry point and unit together. Missing/stale
+helper binary, missing/stale `mpm-omega` entry point, missing unit, disabled
+unit, and unit/path mismatch are detected with actionable diagnostics in
+`mpm gateway doctor`, `mpm gateway status`,
 the staged root-owned `mpm-gateway remote-bash status` command, and
 `mpm status`; `mpm gateway doctor` and
 preflight fail closed until the helper lifecycle is consistent. The helper
@@ -452,6 +456,59 @@ history or change policy, permissions, limits or identity. Privileged
 remote-bash commands (`on|off|mode|status|history|provision|refresh`) require
 a verified root-owned, non-writable staged executable/release under sudo; never
 invoke a user-writable release or PATH-resolved copy as root.
+
+#### Simple routine commands: `mpm-omega on|off|status` (issue #392)
+
+Explicit helper provisioning installs the stable, root-owned, release-independent
+entry point `/usr/local/bin/mpm-omega`. Routine toggling no longer needs a
+release directory or a long config argument:
+
+```sh
+sudo mpm-omega on      [--json]
+sudo mpm-omega off     [--json]
+sudo mpm-omega status  [--json]
+```
+
+- The entry point is a root-owned 0755 copy of the verified release gateway
+  binary (a multi-call name: invoked as `mpm-omega` it runs the restricted
+  on/off/status control; `mpm-gateway omega ...` is the same alias). Upgrade
+  and rollback update it through the existing verified
+  `remote-bash provision|refresh` workflow; it is never a user-writable
+  wrapper or a path-dependent on `PATH`/release hash.
+- Control is local root-operator only: non-root invocation is refused, the
+  root-owned non-writable entrypoint and parent chain are revalidated under
+  root, and setuid/real-vs-effective mismatches are refused (no
+  privilege escalation, no passwordless sudo, no remote control).
+- Without `--config` it reads the canonical root-owned helper policy
+  `/etc/mpm-gateway/remote-bash-helper.json` via root-owned O_NOFOLLOW
+  validation, resolves the canonical operator config through the existing
+  `managed.config_path` binding, and uses the root policy's
+  `remote_bash.worker_helper`/`history_dir` (the same state/history the
+  privileged helper enforces). `--config PATH` selects an explicit root-owned,
+  non-writable, non-symlink policy copy for staging/testing; a user-writable
+  config is refused. Drift between the root policy and canonical operator
+  config is reported without trusting the operator-writable copy for
+  privileged state paths.
+- `on` reuses the existing helper operator control and fails closed (exit
+  nonzero, state unchanged) unless the trusted root policy and canonical
+  operator config validate, canonical helper lifecycle readiness, mode
+  validity and the real runtime prerequisites/isolation probe are verified;
+  success reports the effective usable mode. It never falsely reports usable
+  access, and a post-enable verification failure rolls back to disabled and
+  reports the result (including any rollback failure). `off` always
+  writes/confirms disabled state safely using the trusted root policy's state
+  paths even when approved workspaces, the canonical operator config,
+  prerequisites, mode or helper lifecycle fail (or reports already-default-off
+  when the volatile helper directory is absent), and leaves mode, policy and
+  durable history untouched. `status` is read-only and reports blockers and
+  effective-disabled truthfully even when canonical config/workspace
+  prerequisites fail, plus enabled/mode/mode_valid/effective, `usable`,
+  `ready`, `readiness`, helper lifecycle diagnostics with actionable fixes
+  (including unsafe entrypoint owner/mode or digest failure), and canonical
+  policy/config paths; it exits nonzero when state/mode/helper-readiness/
+  prerequisites/policy binding are not healthy. Default behavior remains off
+  and sandbox; mode changes remain the independent `remote-bash mode
+  sandbox|home` control.
 
 ### Operator-only sandbox|home mode (issue #377)
 

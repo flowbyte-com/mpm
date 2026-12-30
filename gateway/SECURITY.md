@@ -98,7 +98,15 @@ auto-retried.
   local `mpm bash on|off`;
   operator-only means root/sudo in helper-managed mode, invoked from a verified
   root-owned non-writable staged executable/release (never a user-writable
-  release or PATH entry). Volatile authorization and mode state are root-owned
+  release or PATH entry). Routine toggling uses the stable root-owned
+  `/usr/local/bin/mpm-omega` entry point (`sudo mpm-omega on|off|status
+  [--json]`) installed from the verified release by `remote-bash
+  provision|refresh`; it reuses the same helper controls and canonical root
+  policy plus validated `managed.config_path` operator-config binding, fails
+  `on` closed unless root policy/canonical config, helper lifecycle, mode and
+  prerequisites are verified (rolling back to disabled if post-enable
+  verification fails), and keeps `off`/`status` safe and truthful even when
+  approved workspaces or the canonical config/prerequisites fail. Volatile authorization and mode state are root-owned
   under `worker_helper/state` (0700/0600; missing state = off, missing mode =
   sandbox); missing, corrupt or insecure state/mode is fail-closed, default
   off+sandbox including after restart and after host reboot or loss of the
@@ -138,7 +146,8 @@ auto-retried.
   same user; stage the verified release in a root-owned path and invoke its
   staged `mpm-gateway` entrypoint with `sudo ... remote-bash
   provision|refresh --config PATH`. Provisioning verifies the release manifest, preserves any existing
-  root policy, installs the root-owned binary/unit and enables/restarts the
+  root policy, installs the root-owned helper binary, stable `mpm-omega`
+  entry point and unit, and enables/restarts the
   existing systemd unit (no privilege escalation, no new supervisor); the rendered
   unit's `RuntimeDirectory`/`StateDirectory` recreate the root-owned volatile
   helper directory (`0755`, cleared from tmpfs `/run` on reboot) and durable

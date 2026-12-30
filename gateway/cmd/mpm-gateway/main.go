@@ -43,6 +43,9 @@ import (
 var defaultConfig = managed.DefaultConfigPath()
 
 func main() {
+	if filepath.Base(os.Args[0]) == managed.OmegaCommandName {
+		os.Exit(managed.OmegaCommand(os.Args[1:]))
+	}
 	if len(os.Args) < 2 {
 		usage()
 		os.Exit(2)
@@ -74,6 +77,8 @@ func main() {
 		cmdLogs(flagSet("logs"))
 	case "remote-bash":
 		os.Exit(cmdRemoteBash(os.Args[2:]))
+	case "omega":
+		os.Exit(managed.OmegaCommand(os.Args[2:]))
 	case "_remote-bash-helper":
 		os.Exit(cmdRemoteBashHelper(os.Args[2:]))
 	case "_remote-bash-worker":
@@ -119,9 +124,14 @@ Commands (all use the per-user default config unless --config PATH is given):
                             /var/lib/mpm-remote-bash-helper).
                             provision|refresh explicitly (as root/sudo, never
                             auto-elevated) installs/refreshes the verified
-                            release helper binary, preserves existing root
-                            policy, renders the root systemd unit and enables
-                            the helper service
+                            release helper binary and the stable root-owned
+                            mpm-omega on/off/status entry point, preserves
+                            existing root policy, renders the root systemd
+                            unit and enables the helper service
+  omega on|off|status       stable root-owned mpm-omega alias (installed as
+                            /usr/local/bin/mpm-omega); defaults to the
+                            canonical root helper policy and validated
+                            canonical operator config binding
   version                   build + backend identity
   serve --config PATH       sealed-token stdio worker (explicit config only)
 
@@ -891,55 +901,7 @@ func envPositiveID(name string) int {
 }
 
 func validatePrivilegedEntrypoint() error {
-	exe, err := os.Executable()
-	if err != nil {
-		return err
-	}
-	real, err := filepath.EvalSymlinks(exe)
-	if err != nil {
-		return fmt.Errorf("resolve entrypoint %s: %w", exe, err)
-	}
-	info, err := os.Lstat(real)
-	if err != nil {
-		return err
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return fmt.Errorf("entrypoint %s is not a regular non-symlink file", real)
-	}
-	ownerAt := func(fi os.FileInfo) (int, bool) {
-		st, ok := fi.Sys().(*syscall.Stat_t)
-		if !ok {
-			return 0, false
-		}
-		return int(st.Uid), true
-	}
-	uid, ok := ownerAt(info)
-	if !ok || uid != 0 {
-		return fmt.Errorf("entrypoint %s is owned by uid %d, not root", real, uid)
-	}
-	if perm := info.Mode().Perm(); perm&0o022 != 0 {
-		return fmt.Errorf("entrypoint %s has unsafe writable mode %04o", real, perm)
-	}
-	for p := filepath.Dir(real); ; p = filepath.Dir(p) {
-		di, err := os.Lstat(p)
-		if err != nil {
-			return fmt.Errorf("entrypoint parent %s unavailable: %w", p, err)
-		}
-		if di.Mode()&os.ModeSymlink != 0 || !di.IsDir() {
-			return fmt.Errorf("entrypoint parent %s must be a real non-symlink directory", p)
-		}
-		duid, ok := ownerAt(di)
-		if !ok || duid != 0 {
-			return fmt.Errorf("entrypoint parent %s is owned by uid %d, not root", p, duid)
-		}
-		if perm := di.Mode().Perm(); perm&0o022 != 0 && di.Mode()&os.ModeSticky == 0 {
-			return fmt.Errorf("entrypoint parent %s has unsafe writable mode %04o", p, perm)
-		}
-		if p == "/" || p == "." {
-			break
-		}
-	}
-	return nil
+	return managed.ValidatePrivilegedEntrypoint()
 }
 
 func cmdRemoteBash(args []string) int {
@@ -1122,6 +1084,7 @@ The gateway service identity defaults to SUDO_UID/SUDO_GID for --allowed-uid/
 		fmt.Println("MPM · Remote Bash · helper provisioned")
 		fmt.Printf("  release      commit %s version %s\n", res.ReleaseCommit, res.ReleaseVersion)
 		fmt.Printf("  binary       %s sha256=%s action=%s\n", res.HelperExecutable, res.ExecutableSHA256, res.BinaryAction)
+		fmt.Printf("  omega cli    %s sha256=%s action=%s\n", res.OmegaExecutable, res.ExecutableSHA256, res.OmegaAction)
 		fmt.Printf("  root policy  %s action=%s preserved=%v\n", res.PolicyPath, res.PolicyAction, res.PolicyPreserved)
 		fmt.Printf("  unit         %s action=%s enabled=%v service_restarted=%v socket_ready=%v\n",
 			res.UnitPath, res.UnitAction, res.UnitEnabled, res.ServiceRestarted, res.SocketReady)

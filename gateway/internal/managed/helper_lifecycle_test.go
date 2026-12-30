@@ -16,6 +16,11 @@ import (
 
 func releaseFixture(t *testing.T) (releaseDir, exe, digest string) {
 	t.Helper()
+	return releaseFixtureWithGateway(t, "verified gateway release fixture", "rev-373")
+}
+
+func releaseFixtureWithGateway(t *testing.T, gatewayBody, commit string) (releaseDir, exe, digest string) {
+	t.Helper()
 	base := t.TempDir()
 	release := filepath.Join(base, "releases", "rev-373")
 	bin := filepath.Join(release, "bin")
@@ -26,7 +31,7 @@ func releaseFixture(t *testing.T) (releaseDir, exe, digest string) {
 		}
 	}
 	files := map[string]string{
-		filepath.Join(bin, "mpm-gateway"):                "verified gateway release fixture",
+		filepath.Join(bin, "mpm-gateway"):                gatewayBody,
 		filepath.Join(bin, "mpm-mcp"):                    "verified backend fixture",
 		filepath.Join(trusted, "tunnel-client-official"): "verified tunnel client fixture",
 		filepath.Join(trusted, "launch-sandbox.py"):      "verified launcher fixture",
@@ -52,7 +57,7 @@ func releaseFixture(t *testing.T) (releaseDir, exe, digest string) {
 		"version": 1,
 		"gateway": map[string]string{
 			"path": "bin/mpm-gateway", "sha256": digests[filepath.Join(bin, "mpm-gateway")],
-			"version": "0.1.0-dev", "commit": "rev-373",
+			"version": "0.1.0-dev", "commit": commit,
 		},
 		"backend": map[string]string{
 			"path": "bin/mpm-mcp", "sha256": digests[filepath.Join(bin, "mpm-mcp")], "version": "0.1.0-dev",
@@ -293,6 +298,7 @@ func TestProvisionRemoteBashHelperInstallsVerifiedReleaseAndUnit(t *testing.T) {
 	cfgPath, _ := helperPolicyConfig(t, worker, history)
 	trustedUID, trustedGID := os.Getuid(), os.Getegid()
 	destExe := filepath.Join(base, "usr", "local", "libexec", "mpm", "mpm-gateway")
+	destOmega := filepath.Join(base, "usr", "local", "bin", "mpm-omega")
 	destCfg := filepath.Join(base, "etc", "mpm-gateway", "remote-bash-helper.json")
 	unitPath := filepath.Join(base, "etc", "systemd", "system", RemoteBashHelperUnitName)
 	wantsDir := filepath.Join(base, "etc", "systemd", "system", "multi-user.target.wants")
@@ -309,7 +315,7 @@ func TestProvisionRemoteBashHelperInstallsVerifiedReleaseAndUnit(t *testing.T) {
 	}
 	res, err := provisionRemoteBashHelper(HelperProvisionOptions{
 		ConfigPath: cfgPath, AllowedUID: 1000, AllowedGID: 1000,
-		HelperExecutablePath: destExe, HelperConfigPath: destCfg,
+		HelperExecutablePath: destExe, HelperConfigPath: destCfg, OmegaExecutablePath: destOmega,
 		UnitPath: unitPath, WantsDir: wantsDir, ExecutablePath: exe,
 		Systemctl:  fakeSystemctl,
 		trustedUID: trustedUID, trustedGID: trustedGID,
@@ -318,8 +324,17 @@ func TestProvisionRemoteBashHelperInstallsVerifiedReleaseAndUnit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("provision failed: %v", err)
 	}
-	if !res.Success || res.BinaryAction != "installed" || res.PolicyAction != "created" || res.UnitAction != "written" {
+	if !res.Success || res.BinaryAction != "installed" || res.OmegaAction != "installed" || res.PolicyAction != "created" || res.UnitAction != "written" {
 		t.Fatalf("unexpected provision result: %+v", res)
+	}
+	if res.OmegaExecutable != destOmega {
+		t.Fatalf("omega entrypoint = %q, want %q", res.OmegaExecutable, destOmega)
+	}
+	if got, err := fileDigest(destOmega); err != nil || got != sum {
+		t.Fatalf("installed omega entrypoint digest = %s, want %s (%v)", got, sum, err)
+	}
+	if info, err := os.Stat(destOmega); err != nil || info.Mode().Perm() != 0755 {
+		t.Fatalf("installed omega entrypoint mode = %v, want 0755 (%v)", info, err)
 	}
 	gotSum, err := fileDigest(destExe)
 	if err != nil || gotSum != sum {
@@ -362,7 +377,7 @@ func TestProvisionRemoteBashHelperInstallsVerifiedReleaseAndUnit(t *testing.T) {
 	policyBefore, _ := os.ReadFile(destCfg)
 	res2, err := provisionRemoteBashHelper(HelperProvisionOptions{
 		ConfigPath: cfgPath, AllowedUID: 1000, AllowedGID: 1000,
-		HelperExecutablePath: destExe, HelperConfigPath: destCfg,
+		HelperExecutablePath: destExe, HelperConfigPath: destCfg, OmegaExecutablePath: destOmega,
 		UnitPath: unitPath, WantsDir: wantsDir, ExecutablePath: exe,
 		Systemctl:  fakeSystemctl,
 		trustedUID: trustedUID, trustedGID: trustedGID,
@@ -371,7 +386,7 @@ func TestProvisionRemoteBashHelperInstallsVerifiedReleaseAndUnit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second provision failed: %v", err)
 	}
-	if res2.BinaryAction != "unchanged" || res2.PolicyAction != "preserved" || res2.UnitAction != "unchanged" {
+	if res2.BinaryAction != "unchanged" || res2.OmegaAction != "unchanged" || res2.PolicyAction != "preserved" || res2.UnitAction != "unchanged" {
 		t.Fatalf("second provision actions drifted: %+v", res2)
 	}
 	policyAfter, _ := os.ReadFile(destCfg)
@@ -389,7 +404,7 @@ func TestProvisionRemoteBashHelperInstallsVerifiedReleaseAndUnit(t *testing.T) {
 	}
 	res3, err := provisionRemoteBashHelper(HelperProvisionOptions{
 		ConfigPath: cfgPath, AllowedUID: 1000, AllowedGID: 1000,
-		HelperExecutablePath: destExe, HelperConfigPath: destCfg,
+		HelperExecutablePath: destExe, HelperConfigPath: destCfg, OmegaExecutablePath: destOmega,
 		UnitPath: unitPath, WantsDir: wantsDir, ExecutablePath: exe,
 		Systemctl:  fakeSystemctl,
 		trustedUID: trustedUID, trustedGID: trustedGID,
@@ -398,12 +413,32 @@ func TestProvisionRemoteBashHelperInstallsVerifiedReleaseAndUnit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("refresh failed: %v", err)
 	}
-	if res3.BinaryAction != "refreshed" || res3.UnitAction != "written" {
+	if res3.BinaryAction != "refreshed" || res3.OmegaAction != "unchanged" || res3.UnitAction != "written" {
 		t.Fatalf("refresh actions = %+v", res3)
 	}
 	gotSum, _ = fileDigest(destExe)
 	if gotSum != sum {
 		t.Fatalf("refreshed helper digest = %s, want %s", gotSum, sum)
+	}
+	if err := os.WriteFile(destOmega, []byte("stale omega entrypoint"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	res4, err := provisionRemoteBashHelper(HelperProvisionOptions{
+		ConfigPath: cfgPath, AllowedUID: 1000, AllowedGID: 1000,
+		HelperExecutablePath: destExe, HelperConfigPath: destCfg, OmegaExecutablePath: destOmega,
+		UnitPath: unitPath, WantsDir: wantsDir, ExecutablePath: exe,
+		Systemctl:  fakeSystemctl,
+		trustedUID: trustedUID, trustedGID: trustedGID,
+		skipReadiness: true,
+	}, 0)
+	if err != nil {
+		t.Fatalf("omega refresh failed: %v", err)
+	}
+	if res4.OmegaAction != "refreshed" || res4.BinaryAction != "unchanged" {
+		t.Fatalf("omega refresh actions = %+v", res4)
+	}
+	if got, _ := fileDigest(destOmega); got != sum {
+		t.Fatalf("refreshed omega entrypoint digest = %s, want %s", got, sum)
 	}
 }
 
@@ -544,4 +579,67 @@ func mustRead(t *testing.T, path string) []byte {
 		t.Fatal(err)
 	}
 	return raw
+}
+
+func TestProvisionRemoteBashHelperOmegaEntrypointUpgradeAndRollback(t *testing.T) {
+	base := t.TempDir()
+	_, exeA, sumA := releaseFixtureWithGateway(t, "verified omega release A", "rev-a")
+	_, exeB, sumB := releaseFixtureWithGateway(t, "verified omega release B", "rev-b")
+	if sumA == sumB {
+		t.Fatal("upgrade fixture releases unexpectedly digest-identical")
+	}
+	worker, err := os.MkdirTemp("", "mpmh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(worker) })
+	if err := os.MkdirAll(worker, 0755); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath, _ := helperPolicyConfig(t, worker, filepath.Join(base, "var", "lib", "mpm-remote-bash-helper"))
+	trustedUID, trustedGID := os.Getuid(), os.Getegid()
+	destExe := filepath.Join(base, "usr", "local", "libexec", "mpm", "mpm-gateway")
+	destOmega := filepath.Join(base, "usr", "local", "bin", "mpm-omega")
+	destCfg := filepath.Join(base, "etc", "mpm-gateway", "remote-bash-helper.json")
+	unitPath := filepath.Join(base, "etc", "systemd", "system", RemoteBashHelperUnitName)
+	wantsDir := filepath.Join(base, "etc", "systemd", "system", "multi-user.target.wants")
+	if err := os.MkdirAll(wantsDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	fakeSystemctl := func(args ...string) (string, error) {
+		if len(args) == 2 && args[0] == "enable" {
+			_ = os.Symlink(unitPath, filepath.Join(wantsDir, RemoteBashHelperUnitName))
+		}
+		return "", nil
+	}
+	provision := func(exe, wantSum string) *HelperProvisionResult {
+		t.Helper()
+		res, err := provisionRemoteBashHelper(HelperProvisionOptions{
+			ConfigPath: cfgPath, AllowedUID: 1000, AllowedGID: 1000,
+			HelperExecutablePath: destExe, HelperConfigPath: destCfg, OmegaExecutablePath: destOmega,
+			UnitPath: unitPath, WantsDir: wantsDir, ExecutablePath: exe,
+			Systemctl:  fakeSystemctl,
+			trustedUID: trustedUID, trustedGID: trustedGID,
+			skipReadiness: true,
+		}, 0)
+		if err != nil {
+			t.Fatalf("provision release %s failed: %v", exe, err)
+		}
+		for _, p := range []string{destExe, destOmega} {
+			if got, _ := fileDigest(p); got != wantSum {
+				t.Fatalf("%s digest = %s, want %s", p, got, wantSum)
+			}
+		}
+		return res
+	}
+	if res := provision(exeA, sumA); res.OmegaAction != "installed" || res.ReleaseCommit != "rev-a" {
+		t.Fatalf("release A provision = %+v", res)
+	}
+	if res := provision(exeB, sumB); res.OmegaAction != "refreshed" || res.ReleaseCommit != "rev-b" {
+		t.Fatalf("release B upgrade = %+v", res)
+	}
+	// Rollback to verified release A restores both stable installed paths.
+	if res := provision(exeA, sumA); res.OmegaAction != "refreshed" || res.ReleaseCommit != "rev-a" {
+		t.Fatalf("rollback to release A = %+v", res)
+	}
 }
