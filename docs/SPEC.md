@@ -4002,11 +4002,13 @@ group/other-writable (a user-writable release is refused even when its binary
 and `trusted/gateway-release.json` are rewritten together), and the running
 gateway is verified against that release `trusted/gateway-release.json`. It
 installs/refreshes the root-owned helper binary
-(`/usr/local/libexec/mpm/mpm-gateway`), creates the root policy copy
+(`/usr/local/libexec/mpm/mpm-gateway`) and stable root-owned `mpm-omega`
+entry point (`/usr/local/bin/mpm-omega`), creates the root policy copy
 (`/etc/mpm-gateway/remote-bash-helper.json`, 0600) only when absent while
 preserving an existing root policy, renders the root unit with the actual
 installed paths, and reloads/enables/restarts `mpm-remote-bash-helper.service`
-through systemd. Missing/stale helper binary, missing/disabled unit and
+through systemd. Missing/stale helper binary, missing/stale `mpm-omega` entry point,
+missing/disabled unit and
 unit/path mismatch are actionable diagnostics in `mpm gateway doctor`,
 `mpm gateway status`, the staged root-owned `mpm-gateway remote-bash status`
 command and `mpm status`, and preflight fails closed until corrected. This
@@ -4807,6 +4809,40 @@ user-installed `mpm` on `PATH` is refused under sudo, and the delegating
 `mpm` whose sibling gateway matches the approved launch manifest (an
 unadopted staged sibling is refused as ambiguous).
 
+**Stable routine commands (issue #392).** Explicit helper provisioning also
+installs a stable root-owned release-independent entry point
+`/usr/local/bin/mpm-omega` (a multi-call copy of the verified release gateway
+binary; `mpm-gateway omega ...` is the same alias) for routine local toggling
+without release paths or a long config argument:
+
+```sh
+sudo mpm-omega on|off|status [--json]
+```
+
+`mpm-omega` defaults to the canonical root-owned policy
+`/etc/mpm-gateway/remote-bash-helper.json` (O_NOFOLLOW/root-owned/private/
+parent trust validation), resolves the canonical operator config through the
+existing validated `managed.config_path` binding, and uses the root policy's
+`remote_bash.worker_helper`/`history_dir` (never the operator-writable copy
+for privileged state paths); explicit `--config PATH` selects only a
+root-owned non-writable policy copy for staging/testing (user-writable config
+refused). It requires root local-operator authority and a root-owned
+non-writable trusted entrypoint/parent chain (no setuid elevation, no
+passwordless sudo, no remote surface), and reuses the existing helper
+operator controls (no second state implementation). `on` fails closed with
+nonzero exit and unchanged state unless helper lifecycle readiness, mode
+validity and the real runtime prerequisites/isolation probe are verified, and
+reports the effective usable mode; `off` safely writes/confirms disabled
+state even when prerequisites, mode or helper lifecycle fail (or reports
+already-default-off when the volatile helper directory is absent), preserving
+mode, root policy and durable history; `status` is read-only and reports
+enabled/mode/mode_valid/effective, usable/ready/readiness, blockers and
+actionable helper-lifecycle remediation. Default off+sandbox behavior and the
+independent `remote-bash mode sandbox|home` control are preserved. Upgrade and
+rollback refresh both the helper binary and stable `mpm-omega` entry point
+through the existing verified `remote-bash provision|refresh` workflow;
+missing/stale helper or `mpm-omega` entrypoint is an actionable diagnostic.
+
 The operator owns a strict optional gateway config block
 (`remote_bash`) containing the dedicated restricted OS identity, the
 operator-approved workspace labels/paths and fixed limits. `mpm gateway
@@ -4852,7 +4888,8 @@ policy in a **root-owned** config file outside operator-writable directories
 chain; e.g. `/etc/mpm-gateway/remote-bash-helper.json`), and run the
 privileged helper as root. The supported explicit root lifecycle verifies the
 trusted release tree and manifest, installs/refreshes the canonical
-root-owned binary (`/usr/local/libexec/mpm/mpm-gateway`), creates a root
+root-owned helper binary (`/usr/local/libexec/mpm/mpm-gateway`) and stable
+`/usr/local/bin/mpm-omega` entry point, creates a root
 policy copy only when absent (preserving an existing valid root policy),
 renders the root systemd unit with actual paths, enables/restarts the unit
 and reports diagnostics; it never auto-elevates privileges:
@@ -4863,9 +4900,10 @@ sudo /opt/mpm/release/<rev>/bin/mpm-gateway remote-bash provision --config <gate
 sudo /opt/mpm/release/<rev>/bin/mpm-gateway remote-bash refresh --config <gateway.json>
 ```
 
-Missing/stale helper binary, missing/disabled root unit and unit/path mismatch
+Missing/stale helper binary, missing/stale `mpm-omega` entry point,
+missing/disabled root unit and unit/path mismatch
 are detected with actionable remediation in `mpm gateway doctor`, status and
-`mpm status`; after a release update, rerun `refresh`. The helper itself runs
+`mpm status`; after a release update or rollback, rerun `refresh`. The helper itself runs
 as root (manual fallback: `mpm-gateway _remote-bash-helper --config
 <root-owned-host-gateway.json> --allowed-uid <gateway-service-uid>
 --allowed-gid <gateway-service-gid>`).

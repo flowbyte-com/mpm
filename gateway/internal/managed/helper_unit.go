@@ -20,6 +20,11 @@ const (
 	DefaultRemoteBashHelperConfigPath = "/etc/mpm-gateway/remote-bash-helper.json"
 	// DefaultRemoteBashHelperUnitPath is the installed root systemd unit.
 	DefaultRemoteBashHelperUnitPath = "/etc/systemd/system/" + RemoteBashHelperUnitName
+	// DefaultOmegaControlExecutable is the stable root-owned local operator
+	// entry point for routine Omega remote-Bash on/off/status control. It is
+	// installed from the verified release beside the helper binary by explicit
+	// provision/refresh and is independent of versioned release paths.
+	DefaultOmegaControlExecutable = "/usr/local/bin/mpm-omega"
 	// DefaultRemoteBashHelperWantsDir is where systemd records enablement.
 	DefaultRemoteBashHelperWantsDir = "/etc/systemd/system/multi-user.target.wants"
 )

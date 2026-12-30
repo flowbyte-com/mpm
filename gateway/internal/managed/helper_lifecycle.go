@@ -36,6 +36,10 @@ type RemoteBashHelperStatus struct {
 	ExecutableSHA256         string   `json:"helper_executable_sha256,omitempty"`
 	ExpectedExecutableSHA256 string   `json:"expected_executable_sha256,omitempty"`
 	ExecutableStale          bool     `json:"helper_executable_stale"`
+	OmegaExecutable          string   `json:"omega_executable,omitempty"`
+	OmegaExecutablePresent   bool     `json:"omega_executable_present"`
+	OmegaExecutableSHA256    string   `json:"omega_executable_sha256,omitempty"`
+	OmegaExecutableStale     bool     `json:"omega_executable_stale"`
 	PolicyPath               string   `json:"policy_path,omitempty"`
 	PolicyPresent            bool     `json:"policy_present"`
 	SocketPath               string   `json:"socket_path,omitempty"`
@@ -51,6 +55,7 @@ type helperInspectPaths struct {
 	UnitPath         string
 	WantsDir         string
 	ExpectedExe      string
+	OmegaExecutable  string
 	ProvisionCommand string
 }
 
@@ -79,6 +84,7 @@ func defaultHelperInspectPaths(cfg *config.Config) helperInspectPaths {
 		UnitPath:         DefaultRemoteBashHelperUnitPath,
 		WantsDir:         DefaultRemoteBashHelperWantsDir,
 		ExpectedExe:      exe,
+		OmegaExecutable:  DefaultOmegaControlExecutable,
 		ProvisionCommand: cmd,
 	}
 }
@@ -96,6 +102,7 @@ func inspectRemoteBashHelperWithPaths(cfg *config.Config, p helperInspectPaths) 
 		UnitPath:         p.UnitPath,
 		ExecutablePath:   p.Executable,
 		PolicyPath:       p.PolicyPath,
+		OmegaExecutable:  p.OmegaExecutable,
 		ProvisionCommand: p.ProvisionCommand,
 		Issues:           []string{},
 		Actionable:       []string{},
@@ -180,6 +187,31 @@ func inspectRemoteBashHelperWithPaths(cfg *config.Config, p helperInspectPaths) 
 					st.ExecutableStale = true
 					st.Issues = append(st.Issues, fmt.Sprintf("helper binary is stale (sha256 %s, expected verified release binary %s)", st.ExecutableSHA256, expected))
 					addAction("refresh the helper binary from the verified release: " + p.ProvisionCommand)
+				}
+			}
+		}
+	}
+
+	// Stable root-owned mpm-omega operator entry point presence/staleness.
+	if p.OmegaExecutable != "" {
+		if info, err := os.Lstat(p.OmegaExecutable); err != nil {
+			if os.IsNotExist(err) {
+				st.Issues = append(st.Issues, fmt.Sprintf("mpm-omega entrypoint missing at %s", p.OmegaExecutable))
+			} else {
+				st.Issues = append(st.Issues, fmt.Sprintf("mpm-omega entrypoint unavailable at %s: %v", p.OmegaExecutable, err))
+			}
+			addAction("install the stable mpm-omega entrypoint: " + p.ProvisionCommand)
+		} else if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			st.Issues = append(st.Issues, fmt.Sprintf("mpm-omega entrypoint at %s is not a regular non-symlink file", p.OmegaExecutable))
+			addAction("replace the stable mpm-omega entrypoint from the verified release: " + p.ProvisionCommand)
+		} else {
+			st.OmegaExecutablePresent = true
+			if sum, err := install.Digest(p.OmegaExecutable); err == nil {
+				st.OmegaExecutableSHA256 = sum
+				if st.ExpectedExecutableSHA256 != "" && sum != st.ExpectedExecutableSHA256 {
+					st.OmegaExecutableStale = true
+					st.Issues = append(st.Issues, fmt.Sprintf("mpm-omega entrypoint is stale (sha256 %s, expected verified release binary %s)", sum, st.ExpectedExecutableSHA256))
+					addAction("refresh the stable mpm-omega entrypoint from the verified release: " + p.ProvisionCommand)
 				}
 			}
 		}
@@ -512,6 +544,7 @@ type HelperProvisionOptions struct {
 	AllowedGID           int
 	HelperExecutablePath string
 	HelperConfigPath     string
+	OmegaExecutablePath  string
 	UnitPath             string
 	WantsDir             string
 	ExecutablePath       string
@@ -535,6 +568,8 @@ type HelperProvisionResult struct {
 	HelperExecutable string   `json:"helper_executable"`
 	ExecutableSHA256 string   `json:"helper_executable_sha256"`
 	BinaryAction     string   `json:"binary_action"`
+	OmegaExecutable  string   `json:"omega_executable"`
+	OmegaAction      string   `json:"omega_binary_action"`
 	PolicyPath       string   `json:"policy_path"`
 	PolicyAction     string   `json:"policy_action"`
 	PolicyPreserved  bool     `json:"policy_preserved"`
@@ -574,6 +609,9 @@ func provisionRemoteBashHelper(o HelperProvisionOptions, euid int) (*HelperProvi
 	if o.HelperConfigPath == "" {
 		o.HelperConfigPath = DefaultRemoteBashHelperConfigPath
 	}
+	if o.OmegaExecutablePath == "" {
+		o.OmegaExecutablePath = DefaultOmegaControlExecutable
+	}
 	if o.UnitPath == "" {
 		o.UnitPath = DefaultRemoteBashHelperUnitPath
 	}
@@ -592,6 +630,9 @@ func provisionRemoteBashHelper(o HelperProvisionOptions, euid int) (*HelperProvi
 	}
 	if !filepath.IsAbs(o.HelperConfigPath) || filepath.Clean(o.HelperConfigPath) != o.HelperConfigPath || hasASCIIControl(o.HelperConfigPath) {
 		return nil, fmt.Errorf("helper config destination must be an absolute clean path without control characters")
+	}
+	if !filepath.IsAbs(o.OmegaExecutablePath) || filepath.Clean(o.OmegaExecutablePath) != o.OmegaExecutablePath || hasASCIIControl(o.OmegaExecutablePath) {
+		return nil, fmt.Errorf("mpm-omega entrypoint destination must be an absolute clean path without control characters")
 	}
 	if !filepath.IsAbs(o.UnitPath) || filepath.Clean(o.UnitPath) != o.UnitPath || hasASCIIControl(o.UnitPath) {
 		return nil, fmt.Errorf("helper unit destination must be an absolute clean path without control characters")
@@ -621,7 +662,8 @@ func provisionRemoteBashHelper(o HelperProvisionOptions, euid int) (*HelperProvi
 		Command: "provision", ConfigPath: o.ConfigPath,
 		ReleaseCommit: release.Commit, ReleaseVersion: release.Version,
 		HelperExecutable: o.HelperExecutablePath, ExecutableSHA256: release.SHA256,
-		PolicyPath: o.HelperConfigPath, UnitPath: o.UnitPath,
+		OmegaExecutable: o.OmegaExecutablePath,
+		PolicyPath:      o.HelperConfigPath, UnitPath: o.UnitPath,
 		Diagnostics: []string{},
 	}
 
@@ -673,6 +715,18 @@ func provisionRemoteBashHelper(o HelperProvisionOptions, euid int) (*HelperProvi
 		return nil, err
 	}
 	result.BinaryAction = binaryAction
+
+	// Install or refresh the stable root-owned mpm-omega entry point from the
+	// same verified release bytes. It survives release upgrades/rollbacks at a
+	// stable path and never runs user-writable code under sudo.
+	if err := ensureTrustedDir(filepath.Dir(o.OmegaExecutablePath), trustedUID, trustedGID, 0o755); err != nil {
+		return nil, fmt.Errorf("mpm-omega entrypoint directory: %w", err)
+	}
+	omegaAction, err := installHelperExecutable(o.ExecutablePath, o.OmegaExecutablePath, release.SHA256, trustedUID, trustedGID)
+	if err != nil {
+		return nil, fmt.Errorf("install stable mpm-omega entrypoint: %w", err)
+	}
+	result.OmegaAction = omegaAction
 
 	// Render and install the root systemd unit with the actual installed
 	// paths, using the root policy's worker/history paths.

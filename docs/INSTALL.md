@@ -501,11 +501,26 @@ sudo /opt/mpm/release/<rev>/bin/mpm-gateway remote-bash refresh   --config "$HOM
 ```
 
 `provision`/`refresh` installs the root-owned helper binary at
-`/usr/local/libexec/mpm/mpm-gateway`, creates the root-owned policy copy at
+`/usr/local/libexec/mpm/mpm-gateway` and the stable root-owned routine
+operator entry point at `/usr/local/bin/mpm-omega` (same verified release
+bytes; upgrade/rollback refresh updates both), creates the root-owned policy copy at
 `/etc/mpm-gateway/remote-bash-helper.json` only when absent (an existing root
 policy is preserved), renders the root unit with the actual installed paths,
-and runs `systemctl daemon-reload`/`enable`/`restart`. Missing/stale helper
-binary, missing/disabled unit and unit/path mismatch are reported with
+and runs `systemctl daemon-reload`/`enable`/`restart`. Routine operator
+control no longer needs a release path or config argument:
+
+```sh
+sudo mpm-omega on|off|status [--json]
+```
+
+`mpm-omega` defaults to the canonical root helper policy
+(`/etc/mpm-gateway/remote-bash-helper.json`), validates the canonical operator
+config through `managed.config_path`, reuses the existing helper operator
+controls, requires root and a trusted root-owned entrypoint, fails `on` closed
+unless helper lifecycle/mode/prerequisites are verified, and keeps `off` safe
+even when prerequisites fail. Mode remains `remote-bash mode sandbox|home`.
+Missing/stale helper binary, missing/stale `mpm-omega` entry point,
+missing/disabled unit and unit/path mismatch are reported with
 actionable diagnostics by `mpm gateway doctor`, `mpm gateway status`,
 `mpm status` and the staged root-owned
 `sudo /opt/mpm/release/<rev>/bin/mpm-gateway remote-bash status` command;
@@ -523,8 +538,9 @@ live steps only when authorised):
 3. For remote Bash, `mpm gateway doctor` reports
    `remote_bash.prerequisites`, `remote_bash.mode` and
    `remote_bash.helper_lifecycle` PASS and
-   `sudo /opt/mpm/release/<rev>/bin/mpm-gateway remote-bash status --config "$HOME/.config/mpm/gateway/gateway.json" --json`
-   reports `helper_lifecycle.ready` true, `mode` `sandbox` (or the explicitly
+   `sudo mpm-omega status --json` (or the staged
+   `sudo /opt/mpm/release/<rev>/bin/mpm-gateway remote-bash status --config "$HOME/.config/mpm/gateway/gateway.json" --json`)
+   reports `helper_ready`/`helper_lifecycle.ready` true, `mode` `sandbox` (or the explicitly
    selected mode), `mode_valid` true and `effective` `disabled`; remote Bash
    remains default-off + sandbox after reboot/missing state while durable
    `history_dir` history survives. Privileged remote-bash commands require a verified
