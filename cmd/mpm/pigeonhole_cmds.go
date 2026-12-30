@@ -77,6 +77,8 @@ type pigeonholeFlags struct {
 	idempotencyKey string
 	address        string
 	messageID      string
+	messageIDs     []string
+	dryRun         bool
 	limit          int
 	limitSet       bool
 	cursor         string
@@ -213,6 +215,9 @@ func parsePigeonholeFlags(args []string) (*pigeonholeFlags, error) {
 				return nil, err
 			}
 			f.messageID = v
+			f.messageIDs = append(f.messageIDs, v)
+		case "--dry-run":
+			f.dryRun = true
 		case "--limit":
 			v, err := take()
 			if err != nil {
@@ -386,16 +391,41 @@ func pigeonholeReadVerb(store *pigeonhole.Store, f *pigeonholeFlags) (interface{
 }
 
 func pigeonholeAckVerb(store *pigeonhole.Store, f *pigeonholeFlags) (interface{}, error) {
-	res, err := store.AckInProject(f.projectID, f.messageID, f.address)
-	if err != nil {
-		return nil, err
+	// Single acknowledgement keeps its original wire shape (and optional
+	// --project scope), so existing callers are unaffected.
+	if len(f.messageIDs) == 1 && !f.dryRun {
+		res, err := store.AckInProject(f.projectID, f.messageIDs[0], f.address)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]interface{}{
+			"success":              true,
+			"message_id":           res.MessageID,
+			"acknowledged_at":      res.AcknowledgedAt,
+			"already_acknowledged": res.AlreadyAcknowledged,
+		}, nil
 	}
-	return map[string]interface{}{
-		"success":              true,
-		"message_id":           res.MessageID,
-		"acknowledged_at":      res.AcknowledgedAt,
-		"already_acknowledged": res.AlreadyAcknowledged,
-	}, nil
+	// Batch acknowledgement and preview are the operator cleanup path:
+	// exact project scope is mandatory and never inferred from the
+	// current project or a filter.
+	if f.projectID == "" {
+		return nil, &pigeonhole.Error{
+			Code:   pigeonhole.CodeInvalid,
+			Detail: "batch acknowledgement and preview require an explicit --project <cpj-id>",
+		}
+	}
+	if len(f.messageIDs) == 0 {
+		return nil, &pigeonhole.Error{
+			Code:   pigeonhole.CodeInvalid,
+			Detail: "at least one --id <msg-id> is required",
+		}
+	}
+	return store.AckBatch(pigeonhole.AckBatchParams{
+		ProjectID:  f.projectID,
+		Address:    f.address,
+		MessageIDs: f.messageIDs,
+		DryRun:     f.dryRun,
+	})
 }
 
 func pigeonholeReplyVerb(store *pigeonhole.Store, f *pigeonholeFlags) (interface{}, error) {
@@ -554,6 +584,21 @@ func renderPigeonhole(out interface{}) int {
 				e.Subject, formatPigeonholeTime(e.CreatedAt))
 		}
 		return 0
+	case *pigeonhole.AckBatchResult:
+		mode := "acknowledged"
+		if v.DryRun {
+			mode = "preview (dry run; nothing changed)"
+		}
+		fmt.Printf("%s: project %s  address %s  live=%t\n", mode, v.ProjectID, v.Address, v.ProjectLive)
+		fmt.Printf("selected=%d  would_acknowledge=%d  newly_acknowledged=%d  already_acknowledged=%d  duplicates_removed=%d\n",
+			v.Selected, v.WouldAcknowledge, v.NewlyAcknowledged, v.AlreadyAcknowledged, v.DuplicatesRemoved)
+		for _, it := range v.Items {
+			fmt.Printf("  %-21s  %s  %-16s  %s  (%s)\n",
+				it.Status, it.MessageID, it.Sender, it.Subject, formatPigeonholeTime(it.CreatedAt))
+		}
+		fmt.Printf("outstanding: before=%d after=%d  unread: %d  total: %d\n",
+			v.CountsBefore.Outstanding, v.CountsAfter.Outstanding, v.CountsAfter.Unread, v.CountsAfter.Total)
+		return 0
 	case map[string]interface{}:
 		if preview, ok := v["body_preview"].(string); ok {
 			if msg, ok := v["message"].(pigeonhole.PeekMessage); ok {
@@ -671,12 +716,25 @@ a runtime or triggers execution.
            Check cursors are versioned positions; a legacy unversioned cursor
            is refused with pigeonhole_invalid: discard it and restart from a
            fresh check without --cursor.
+           Use --state read_unacknowledged with --limit/--cursor to inspect
+           completed candidates before an explicit batch acknowledgement.
   read     fetch one message and record first-read attribution
              --id <msg-id> --address <addr> [--json]
   ack      explicitly confirm receipt of one exact message (idempotent)
              --id <msg-id> --address <addr> [--project <cpj-id>] [--json]
            --project scopes acknowledgement to that project mailbox; omitting
-           it preserves legacy unscoped acknowledgement.
+           it preserves legacy unscoped acknowledgement for a single id.
+           Batch preview/acknowledge selected completed correspondence:
+             --project <cpj-id> --address <addr> --id <msg-id> [--id <msg-id>...]
+             [--dry-run] [--json]
+           One to 100 exact ids in one exact project/address mailbox; --project
+           is mandatory (never inferred). --dry-run previews the selection,
+           per-item status, and before/after projected counts without
+           mutating. Apply is atomic: any malformed, nonexistent or
+           out-of-mailbox id refuses the whole batch and changes nothing.
+           Duplicate ids collapse; already-acknowledged items are idempotent.
+           Batch/preview acks never delete rows or alter reply threads and
+           are CLI-only operator operations.
   reply    send a correlated reply from the original recipient to the sender
              --id <msg-id> --from <addr> [--subject <text>]
              [--body <text> | --body-file <path>] [--reference <ptr>]

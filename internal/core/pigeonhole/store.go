@@ -622,13 +622,18 @@ func checkStateClause(state string) (canonical, clause string, err error) {
 	}
 }
 
-// mailboxCountsQuery computes the whole exact-(project, address) mailbox
+// queryRower is the common QueryRow surface of *sql.DB and *sql.Tx.
+type queryRower interface {
+	QueryRow(query string, args ...interface{}) *sql.Row
+}
+
+// mailboxCountsFrom computes the whole exact-(project, address) mailbox
 // split by read and acknowledgement state. SQLite SUM over an empty set
 // returns NULL, so every aggregate is wrapped in COALESCE.
-func mailboxCountsQuery(db *sql.DB, projectID, address string) (MailboxCounts, error) {
+func mailboxCountsFrom(q queryRower, projectID, address string) (MailboxCounts, error) {
 	var c MailboxCounts
 	var uu, ru, ua, ra int
-	err := db.QueryRow(`SELECT COUNT(*),
+	err := q.QueryRow(`SELECT COUNT(*),
 			COALESCE(SUM(CASE WHEN read_at IS NULL AND acknowledged_at IS NULL THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN read_at IS NOT NULL AND acknowledged_at IS NULL THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN read_at IS NULL AND acknowledged_at IS NOT NULL THEN 1 ELSE 0 END), 0),
@@ -647,6 +652,10 @@ func mailboxCountsQuery(db *sql.DB, projectID, address string) (MailboxCounts, e
 	c.Outstanding = uu + ru
 	c.Unread = uu + ua
 	return c, nil
+}
+
+func mailboxCountsQuery(db *sql.DB, projectID, address string) (MailboxCounts, error) {
+	return mailboxCountsFrom(db, projectID, address)
 }
 
 // Check lists inbox envelopes newest first (created_at DESC, id DESC) with
@@ -884,6 +893,179 @@ func (s *Store) AckInProject(projectID, messageID, address string) (*AckResult, 
 			MessageID:           final.ID,
 			AcknowledgedAt:      *final.AcknowledgedAt,
 			AlreadyAcknowledged: affected == 0,
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// projectAcknowledgedCounts projects the whole-mailbox split counts after
+// acknowledging the not-yet-acknowledged messages in msgs. It is used only
+// by the non-mutating dry-run preview; apply recomputes counts from the
+// transaction after the writes.
+func projectAcknowledgedCounts(before MailboxCounts, msgs []*Message) MailboxCounts {
+	after := before
+	for _, m := range msgs {
+		if m.AcknowledgedAt != nil {
+			continue
+		}
+		after.Outstanding--
+		if m.ReadAt == nil {
+			after.NewMail--
+			after.UnreadUnacknowledged--
+			after.UnreadAcknowledged++
+		} else {
+			after.ReadUnacknowledged--
+			after.ReadAcknowledged++
+		}
+	}
+	return after
+}
+
+// AckBatch previews or applies one explicit, bounded acknowledgement
+// selection in an exact (project_id, address) mailbox. It is atomic: every
+// selected id must be valid and belong to that exact project mailbox before
+// any row is written, so an unsafe or out-of-scope selection changes
+// nothing. Duplicate ids collapse in first-seen order; already-acknowledged
+// messages are idempotent successes with their original attribution.
+// DryRun validates the same selection and reports a preview without writing.
+// Ack never deletes a row, never changes reply_to/thread edges and never
+// affects correspondence outside the exact mailbox.
+func (s *Store) AckBatch(p AckBatchParams) (*AckBatchResult, error) {
+	if !ValidProjectID(p.ProjectID) {
+		return nil, invalidf("project_id must be a cpj- id")
+	}
+	if !validAddress(p.Address) {
+		return nil, invalidf("address must be 1..%d bytes", MaxAddressBytes)
+	}
+	if len(p.MessageIDs) == 0 {
+		return nil, invalidf("at least one message_id is required")
+	}
+	if len(p.MessageIDs) > MaxBatchAckIDs {
+		return nil, invalidf("batch acknowledgement accepts at most %d message ids", MaxBatchAckIDs)
+	}
+	ids := make([]string, 0, len(p.MessageIDs))
+	seen := make(map[string]bool, len(p.MessageIDs))
+	duplicates := 0
+	for _, id := range p.MessageIDs {
+		if !ValidMessageID(id) {
+			return nil, invalidf("message_id must be a msg- id")
+		}
+		if seen[id] {
+			duplicates++
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+
+	var result *AckBatchResult
+	now := s.Now()
+	err := s.db.WithTx(func(node internal.DBNode) error {
+		exists, live, err := projectStateTx(node, p.ProjectID)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return notFound("the project does not exist")
+		}
+		// Existing correspondence remains ackable after a project is
+		// withdrawn, matching single-message AckInProject semantics; the
+		// result truthfully reports project_live.
+		tx := node.Tx()
+		before, err := mailboxCountsFrom(tx, p.ProjectID, p.Address)
+		if err != nil {
+			return err
+		}
+		selected := make([]*Message, 0, len(ids))
+		for _, id := range ids {
+			m, err := getMessageTx(node, id)
+			if err != nil {
+				return err
+			}
+			if m == nil || m.ProjectID != p.ProjectID || m.Recipient != p.Address {
+				return notFound("no message in that project mailbox matches the selected id")
+			}
+			selected = append(selected, m)
+		}
+		items := make([]AckBatchItem, 0, len(selected))
+		would, newly, already := 0, 0, 0
+		for _, m := range selected {
+			item := AckBatchItem{
+				MessageID:      m.ID,
+				Sender:         m.Sender,
+				Subject:        m.Subject,
+				CreatedAt:      m.CreatedAt,
+				ReplyTo:        m.ReplyTo,
+				ReadAt:         m.ReadAt,
+				ReadBy:         m.ReadBy,
+				AcknowledgedAt: m.AcknowledgedAt,
+				AcknowledgedBy: m.AcknowledgedBy,
+			}
+			if m.AcknowledgedAt != nil {
+				item.Status = AckItemAlreadyAcknowledged
+				already++
+				items = append(items, item)
+				continue
+			}
+			would++
+			if p.DryRun {
+				item.Status = AckItemWouldAcknowledge
+				items = append(items, item)
+				continue
+			}
+			res, err := node.ExecTracked(`UPDATE pigeonhole_messages
+				SET acknowledged_at = ?, acknowledged_by = ?
+				WHERE id = ? AND acknowledged_at IS NULL`,
+				5, now, p.Address, m.ID)
+			if err != nil {
+				return fmt.Errorf("pigeonhole: record batch acknowledgement: %w", err)
+			}
+			affected, err := res.RowsAffected()
+			if err != nil {
+				return fmt.Errorf("pigeonhole: batch ack rows affected: %w", err)
+			}
+			final, err := getMessageTx(node, m.ID)
+			if err != nil {
+				return err
+			}
+			if final == nil || final.AcknowledgedAt == nil {
+				return fmt.Errorf("pigeonhole: batch acknowledgement was not persisted")
+			}
+			if affected == 1 {
+				newly++
+			}
+			item.AcknowledgedAt = final.AcknowledgedAt
+			item.AcknowledgedBy = final.AcknowledgedBy
+			item.Status = AckItemAcknowledged
+			items = append(items, item)
+		}
+		after := before
+		if p.DryRun {
+			after = projectAcknowledgedCounts(before, selected)
+		} else {
+			after, err = mailboxCountsFrom(tx, p.ProjectID, p.Address)
+			if err != nil {
+				return err
+			}
+		}
+		result = &AckBatchResult{
+			Success:             true,
+			ProjectID:           p.ProjectID,
+			Address:             p.Address,
+			ProjectLive:         live,
+			DryRun:              p.DryRun,
+			Selected:            len(ids),
+			DuplicatesRemoved:   duplicates,
+			WouldAcknowledge:    would,
+			NewlyAcknowledged:   newly,
+			AlreadyAcknowledged: already,
+			Items:               items,
+			CountsBefore:        before,
+			CountsAfter:         after,
 		}
 		return nil
 	})

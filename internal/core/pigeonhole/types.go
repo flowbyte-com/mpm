@@ -51,6 +51,11 @@ const (
 	// traversal will enumerate, including the root. Exceeding it is a
 	// refusal, never a truncated "complete-looking" thread.
 	MaxConversationNodes = 10000
+
+	// MaxBatchAckIDs bounds one explicit operator acknowledgement selection.
+	// Batch acknowledgement is an operator cleanup path: it accepts only
+	// exact message ids in one exact (project_id, address) mailbox.
+	MaxBatchAckIDs = 100
 )
 
 // DB is the narrow substrate surface the Store needs. Both the
@@ -236,6 +241,65 @@ type AckResult struct {
 	MessageID           string `json:"message_id"`
 	AcknowledgedAt      int64  `json:"acknowledged_at"`
 	AlreadyAcknowledged bool   `json:"already_acknowledged"`
+}
+
+// AckBatchParams is one explicit, bounded acknowledgement selection. It is
+// exact (project_id, address) scoped: no filter, read state or implicit
+// current project ever selects mail. DryRun validates the same selection
+// and reports a preview without mutating any row.
+type AckBatchParams struct {
+	ProjectID  string
+	Address    string
+	MessageIDs []string
+	DryRun     bool
+}
+
+// Batch acknowledgement item statuses.
+const (
+	AckItemWouldAcknowledge    = "would_acknowledge"
+	AckItemAcknowledged        = "acknowledged"
+	AckItemAlreadyAcknowledged = "already_acknowledged"
+)
+
+// AckBatchItem is one selected message in a preview or applied batch.
+// Preview items carry the current attribution and status
+// would_acknowledge (or already_acknowledged); applied items carry the
+// durable post-write attribution and status acknowledged (or
+// already_acknowledged).
+type AckBatchItem struct {
+	MessageID      string  `json:"message_id"`
+	Sender         string  `json:"sender"`
+	Subject        string  `json:"subject"`
+	CreatedAt      int64   `json:"created_at"`
+	ReplyTo        *string `json:"reply_to"`
+	ReadAt         *int64  `json:"read_at"`
+	ReadBy         *string `json:"read_by"`
+	AcknowledgedAt *int64  `json:"acknowledged_at"`
+	AcknowledgedBy *string `json:"acknowledged_by"`
+	Status         string  `json:"status"`
+}
+
+// AckBatchResult is the preview or applied result of AckBatch. CountsBefore
+// and CountsAfter are whole-mailbox split counts at the exact scope; in a
+// preview CountsAfter is the projected state if the previewed selection
+// were acknowledged. Selected is the distinct id count after duplicate
+// removal; WouldAcknowledge counts selected messages not yet acknowledged;
+// NewlyAcknowledged counts rows actually updated (always zero in preview);
+// AlreadyAcknowledged counts idempotent repeats.
+type AckBatchResult struct {
+	Success             bool           `json:"success"`
+	ProjectID           string         `json:"project_id"`
+	Address             string         `json:"address"`
+	ProjectLive         bool           `json:"project_live"`
+	DryRun              bool           `json:"dry_run"`
+	Selected            int            `json:"selected"`
+	DuplicatesRemoved   int            `json:"duplicates_removed"`
+	WouldAcknowledge    int            `json:"would_acknowledge"`
+	NewlyAcknowledged   int            `json:"newly_acknowledged"`
+	AlreadyAcknowledged int            `json:"already_acknowledged"`
+	Items               []AckBatchItem `json:"items"`
+	CountsBefore        MailboxCounts  `json:"counts_before"`
+	CountsAfter         MailboxCounts  `json:"counts_after"`
 }
 
 // AddressStatus is the mailbox identity report. Outstanding is retained
