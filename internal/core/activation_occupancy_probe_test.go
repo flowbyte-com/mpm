@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,6 +32,73 @@ func occupancyProbeInspector(t *testing.T, bin string, timeout time.Duration) *o
 		t.Fatalf("NewInspector: %v", err)
 	}
 	return inspector
+}
+
+func writeOccupancyProbeLogScript(t *testing.T, path, label, body string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\n" +
+		"printf '%s\\n' \"" + label + " $*\" >> \"$OCCUPANCY_PROBE_CALL_LOG\"\n" +
+		body
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDefaultOccupancySessionProbeUsesVerifiedUserCLIAndNeverPATHDesktop(t *testing.T) {
+	home := t.TempDir()
+	logPath := filepath.Join(t.TempDir(), "probe-calls.log")
+	t.Setenv("HOME", home)
+	t.Setenv("MPM_OPENCODE_BIN", "")
+	t.Setenv("MPM_WORKSPACE", t.TempDir())
+	t.Setenv("OCCUPANCY_PROBE_CALL_LOG", logPath)
+
+	canonical := filepath.Join(home, ".opencode", "bin", "opencode")
+	writeOccupancyProbeLogScript(t, canonical, "canonical-cli",
+		"case \"$*\" in\n"+
+			"  *\"session.get\"*) printf '%s\\n' '{\"data\":{\"id\":\"ses_probe_1\",\"outcome\":\"succeeded\",\"time\":{\"created\":100,\"updated\":200,\"busy\":120,\"idle\":150}}}'; exit 0;;\n"+
+			"esac\n"+
+			"exit 2\n")
+	desktopDir := t.TempDir()
+	writeOccupancyProbeLogScript(t, filepath.Join(desktopDir, "opencode"), "desktop",
+		"exit 97\n")
+	t.Setenv("PATH", desktopDir+":/usr/bin:/bin")
+
+	state, err := DefaultOccupancySessionProbe()(orientProjA, "runtime", "ses_probe_1")
+	if err != nil || state != OccupancySessionEnded {
+		t.Fatalf("probe state=%q err=%v, want ended", state, err)
+	}
+	callsBytes, _ := os.ReadFile(logPath)
+	calls := string(callsBytes)
+	if strings.Contains(calls, "desktop") {
+		t.Fatalf("desktop launcher invoked by scheduler probe:\n%s", calls)
+	}
+	if !strings.Contains(calls, "canonical-cli") || !strings.Contains(calls, "session.get") {
+		t.Fatalf("canonical CLI did not receive exact session.get:\n%s", calls)
+	}
+}
+
+func TestDefaultOccupancySessionProbeMissingCLIWithPATHDesktopIsUnknown(t *testing.T) {
+	home := t.TempDir()
+	logPath := filepath.Join(t.TempDir(), "probe-calls.log")
+	t.Setenv("HOME", home)
+	t.Setenv("MPM_OPENCODE_BIN", "")
+	t.Setenv("MPM_WORKSPACE", t.TempDir())
+	t.Setenv("OCCUPANCY_PROBE_CALL_LOG", logPath)
+	desktopDir := t.TempDir()
+	writeOccupancyProbeLogScript(t, filepath.Join(desktopDir, "opencode"), "desktop",
+		"exit 97\n")
+	t.Setenv("PATH", desktopDir+":/usr/bin:/bin")
+
+	state, err := DefaultOccupancySessionProbe()(orientProjA, "runtime", "ses_probe_1")
+	if err == nil || state != OccupancySessionUnknown {
+		t.Fatalf("probe state=%q err=%v, want unknown with error", state, err)
+	}
+	if calls, _ := os.ReadFile(logPath); len(calls) != 0 {
+		t.Fatalf("missing CLI probe invoked a binary:\n%s", calls)
+	}
 }
 
 func occupancyReconcileWithProbe(t *testing.T, dm CoreDB, receipt string, probe OccupancySessionProbe) (map[string]interface{}, error) {

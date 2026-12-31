@@ -25,7 +25,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 
 	"github.com/flowbyte-com/mpm-core/config"
@@ -90,16 +89,20 @@ func OpenCodeOccupancySessionProbe(inspector OccupancySessionInspector) Occupanc
 	}
 }
 
-// DefaultOccupancySessionProbe builds the production probe from the same
-// operator-selected runtime binary the dispatcher uses and the MPM data
-// directory. Construction failure is not fatal here: reconciliation still
-// fails closed with occupancy_unknown and no release.
+// DefaultOccupancySessionProbe builds the production probe from the verified
+// read-only OpenCode CLI (explicit MPM_OPENCODE_BIN path or the canonical
+// per-user CLI install) and the MPM data directory. It never resolves a bare
+// PATH `opencode`, which may be the desktop GUI launcher. Construction
+// failure is not fatal here: reconciliation still fails closed with
+// occupancy_unknown and no release.
 func DefaultOccupancySessionProbe() OccupancySessionProbe {
-	bin := os.Getenv(oc.EnvOpenCodeBin)
-	if bin == "" {
-		bin = "opencode"
+	resolution, err := oc.ResolveCLI()
+	if err != nil {
+		return func(string, string, string) (OccupancySessionState, error) {
+			return OccupancySessionUnknown, err
+		}
 	}
-	inspector, err := oc.NewInspector(bin, config.GetMPMDir(), 0)
+	inspector, err := oc.NewInspector(resolution.Path, config.GetMPMDir(), 0)
 	if err != nil {
 		return func(string, string, string) (OccupancySessionState, error) {
 			return OccupancySessionUnknown, err

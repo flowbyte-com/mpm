@@ -4456,6 +4456,26 @@ timeout-evidence status.
   display. Output is never persisted. If the runtime is unavailable or the
   read fails, the view reports an honest unavailable status without exposing
   raw runtime output.
+- **Passive OpenCode CLI resolution (issue #395).** The activation monitor,
+  dashboard observer and the passive scheduler occupancy inspector resolve the
+  same verified CLI without consulting `PATH`: an explicit
+  `MPM_OPENCODE_BIN=<path>` wins when set (it must name an explicit regular
+  executable; a broken configured path fails closed without fallback),
+  otherwise the canonical per-user install
+  `$HOME/.opencode/bin/opencode` is used when it is a regular executable.
+  A bare `opencode` on `PATH` is never resolved or probed because the system
+  `opencode` may be the desktop GUI launcher (and a systemd service `PATH`
+  differs from the operator shell). Missing/invalid/ambiguous runtime never
+  launches a GUI or agent session: monitor output and timing telemetry report
+  `unavailable` with the bounded resolution reason (e.g. `cli_not_found`),
+  and occupancy reconciliation remains `occupancy_unknown` with no release.
+  Headless notification degradation and existing scheduler/activation
+  behavior are unchanged. Diagnostic: run
+  `mpm activation monitor --once --json` (with an active session, inspect
+  `active_sessions[].output` and `active_sessions[].watchdog.telemetry_status`
+  / `telemetry_note`); to force a non-standard CLI path set
+  `MPM_OPENCODE_BIN=/absolute/path/to/opencode` for the command (or the
+  monitor unit via a systemd user drop-in).
 - **Sanitization boundary (shared across human output, JSON, report
   metadata and desktop notifications).** The shared sanitizer removes complete
   terminal escape sequences (CSI, OSC including OSC 52, DCS/SOS/PM/APC, C1
