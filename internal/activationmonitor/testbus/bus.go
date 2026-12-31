@@ -14,18 +14,20 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // Bus is a fake Unix session bus. The notification service owner can be
 // toggled at runtime to simulate a desktop login or disconnect.
 type Bus struct {
-	Path  string
-	owned atomic.Bool
-	ln    *net.UnixListener
-	once  sync.Once
-	mu    sync.Mutex
-	conns map[net.Conn]struct{}
-	wg    sync.WaitGroup
+	Path   string
+	owned  atomic.Bool
+	ln     *net.UnixListener
+	once   sync.Once
+	mu     sync.Mutex
+	closed bool
+	conns  map[net.Conn]struct{}
+	wg     sync.WaitGroup
 }
 
 // Start starts a fake session bus in a temporary directory and closes it when
@@ -39,6 +41,9 @@ func Start(t testing.TB, owned bool) *Bus {
 	}
 	bus := &Bus{Path: path, ln: ln, conns: map[net.Conn]struct{}{}}
 	bus.owned.Store(owned)
+	// Register the accept goroutine before it starts so Close's WaitGroup
+	// Wait cannot race a late Add from accept.
+	bus.wg.Add(1)
 	go bus.accept()
 	t.Cleanup(bus.Close)
 	return bus
@@ -59,15 +64,20 @@ func (b *Bus) Close() {
 func (b *Bus) closeConns() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.closed = true
 	for conn := range b.conns {
 		_ = conn.Close()
 	}
 }
 
-func (b *Bus) addConn(conn net.Conn) {
+func (b *Bus) addConn(conn net.Conn) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.closed {
+		return false
+	}
 	b.conns[conn] = struct{}{}
+	return true
 }
 
 func (b *Bus) removeConn(conn net.Conn) {
@@ -77,12 +87,16 @@ func (b *Bus) removeConn(conn net.Conn) {
 }
 
 func (b *Bus) accept() {
+	defer b.wg.Done()
 	for {
 		conn, err := b.ln.AcceptUnix()
 		if err != nil {
 			return
 		}
-		b.addConn(conn)
+		if !b.addConn(conn) {
+			_ = conn.Close()
+			return
+		}
 		b.wg.Add(1)
 		go func() {
 			defer b.wg.Done()
@@ -96,6 +110,7 @@ func (b *Bus) accept() {
 }
 
 func (b *Bus) serve(conn net.Conn) {
+	_ = conn.SetDeadline(time.Now().Add(time.Minute))
 	reader := bufio.NewReader(conn)
 	if _, err := reader.ReadByte(); err != nil { // leading NUL credentials byte
 		return

@@ -49,6 +49,44 @@ func TestCheckSessionNotificationServiceTracksLaterOwnerWithoutEnvChange(t *test
 	}
 }
 
+func TestCheckSessionNotificationServiceHonorsExplicitEnvBus(t *testing.T) {
+	runtimeBus := testbus.Start(t, true)
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Dir(runtimeBus.Path))
+
+	// An explicit env bus without the notification owner must not be masked
+	// by a runtime-dir bus that has the owner: notify-send uses the env bus.
+	envBus := testbus.Start(t, false)
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+envBus.Path)
+	status := CheckSessionNotificationService(context.Background())
+	if status.Available || !strings.Contains(status.Reason, "not available on the user session bus") {
+		t.Fatalf("env bus without owner while runtime bus owned = %+v, want unavailable", status)
+	}
+
+	// An unreachable explicit env bus must not fall back to the runtime bus.
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+filepath.Join(t.TempDir(), "missing-bus"))
+	status = CheckSessionNotificationService(context.Background())
+	if status.Available || !strings.Contains(status.Reason, "not reachable") {
+		t.Fatalf("unreachable env bus while runtime bus owned = %+v, want unreachable", status)
+	}
+
+	// A non-Unix explicit env address has no supported candidates; the
+	// runtime bus must not be consulted.
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "tcp:host=127.0.0.1,port=1234")
+	status = CheckSessionNotificationService(context.Background())
+	if status.Available || !strings.Contains(status.Reason, "no user session bus is configured") {
+		t.Fatalf("non-unix env bus while runtime bus owned = %+v, want no bus", status)
+	}
+
+	// Only an unset or empty env address allows the runtime-dir fallback.
+	for _, empty := range []string{"", "   "} {
+		t.Setenv("DBUS_SESSION_BUS_ADDRESS", empty)
+		status = CheckSessionNotificationService(context.Background())
+		if !status.Available || status.Reason != "" {
+			t.Fatalf("runtime-dir fallback with env %q = %+v, want available", empty, status)
+		}
+	}
+}
+
 func TestParseUnixBusAddress(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", "/run/user/1000")
 	cases := map[string]string{

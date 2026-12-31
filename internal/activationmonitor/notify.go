@@ -57,16 +57,16 @@ type SessionAwareNotifier struct {
 	lastDiag      time.Time
 }
 
-// CheckNow probes notification-service availability and records the state
-// transition diagnostic without delivering an event. Startup uses it to
-// report an honest unavailable state immediately while still re-checking on
-// every later event.
+// CheckNow probes notification-service availability at startup and records a
+// startup availability diagnostic without delivering an event. Startup knows
+// no event exists yet, so it logs that notifications are unavailable rather
+// than claiming an event was skipped; every later event is still re-checked.
 func (n *SessionAwareNotifier) CheckNow(ctx context.Context) NotificationServiceStatus {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	status := n.probe(ctx)
-	n.record(status)
+	n.record(status, true)
 	return status
 }
 
@@ -91,7 +91,7 @@ func (n *SessionAwareNotifier) diagnosticInterval() time.Duration {
 	return DefaultNotificationDiagnosticInterval
 }
 
-func (n *SessionAwareNotifier) record(status NotificationServiceStatus) {
+func (n *SessionAwareNotifier) record(status NotificationServiceStatus, startup bool) {
 	now := n.now()
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -107,6 +107,17 @@ func (n *SessionAwareNotifier) record(status NotificationServiceStatus) {
 	reason := strings.TrimSpace(status.Reason)
 	if reason == "" {
 		reason = "desktop notification service is unavailable"
+	}
+	if startup {
+		if !n.seen || n.lastAvailable || reason != n.lastReason {
+			n.logLocked("activation monitor: desktop notifications unavailable at startup: %s; continuing read-only observer and re-checking on new events\n", reason)
+		}
+		// No event has been skipped yet, so leave lastDiag unset; the first
+		// unavailable event still gets its own bounded skip diagnostic.
+		n.seen = true
+		n.lastAvailable = false
+		n.lastReason = reason
+		return
 	}
 	if !n.seen || n.lastAvailable || reason != n.lastReason || n.lastDiag.IsZero() ||
 		now.Sub(n.lastDiag) >= n.diagnosticInterval() {
@@ -135,7 +146,8 @@ func (n *SessionAwareNotifier) Notify(ctx context.Context, ev Event) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	status := n.CheckNow(ctx)
+	status := n.probe(ctx)
+	n.record(status, false)
 	if !status.Available || n.Inner == nil {
 		return nil
 	}

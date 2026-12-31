@@ -105,11 +105,17 @@ func sessionBusCandidates() []string {
 		out = append(out, address)
 	}
 	if raw := strings.TrimSpace(os.Getenv("DBUS_SESSION_BUS_ADDRESS")); raw != "" {
+		// libnotify/GDBus uses DBUS_SESSION_BUS_ADDRESS exclusively when it is
+		// non-empty and only falls back to $XDG_RUNTIME_DIR/bus when unset.
+		// The probe must observe the bus notify-send will actually use, so do
+		// not append the runtime-dir bus here; an unsupported or unusable env
+		// address means notifications are unavailable.
 		for _, entry := range strings.Split(raw, ";") {
 			if address := parseUnixBusAddress(entry); address != "" {
 				add(address)
 			}
 		}
+		return out
 	}
 	if dir := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")); dir != "" {
 		add(filepath.Join(dir, "bus"))
@@ -236,17 +242,17 @@ func dbusAuthenticate(conn net.Conn, reader *bufio.Reader) error {
 }
 
 func readDBusLine(reader *bufio.Reader) (string, error) {
-	var line []byte
+	line := make([]byte, 0, 64)
 	for len(line) <= sessionBusMaxLine {
-		chunk, err := reader.ReadString('\n')
-		line = append(line, chunk...)
+		b, err := reader.ReadByte()
 		if err != nil {
 			return "", err
 		}
+		line = append(line, b)
 		if len(line) > sessionBusMaxLine {
 			return "", errors.New("session bus authentication line too long")
 		}
-		if strings.HasSuffix(string(line), "\r\n") {
+		if len(line) >= 2 && line[len(line)-2] == '\r' && b == '\n' {
 			return string(line), nil
 		}
 	}

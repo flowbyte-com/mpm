@@ -104,6 +104,39 @@ func TestSessionAwareNotifierSkipsHeadlessAndResumesOnLaterAvailability(t *testi
 	}
 }
 
+func TestSessionAwareNotifierStartupDiagnosticDoesNotClaimSkip(t *testing.T) {
+	var diag bytes.Buffer
+	n := &SessionAwareNotifier{
+		Probe: func(context.Context) NotificationServiceStatus {
+			return NotificationServiceStatus{Reason: "reason-startup"}
+		},
+		ErrOut: &diag,
+	}
+	status := n.CheckNow(context.Background())
+	if status.Available || status.Reason != "reason-startup" {
+		t.Fatalf("CheckNow status = %+v", status)
+	}
+	if strings.Contains(diag.String(), "skipped") {
+		t.Fatalf("startup diagnostic claimed an event was skipped: %q", diag.String())
+	}
+	if !strings.Contains(diag.String(), "unavailable at startup") ||
+		!strings.Contains(diag.String(), "reason-startup") {
+		t.Fatalf("missing clear startup diagnostic: %q", diag.String())
+	}
+
+	// The first unavailable event still produces its own bounded skip
+	// diagnostic after the startup notice.
+	if err := n.Notify(context.Background(), Event{Kind: "report", ReportID: "startup-event"}); err != nil {
+		t.Fatalf("Notify: %v", err)
+	}
+	if !strings.Contains(diag.String(), "desktop notification skipped: reason-startup") {
+		t.Fatalf("missing first-event skip diagnostic: %q", diag.String())
+	}
+	if strings.Contains(diag.String(), "startup-event") {
+		t.Fatalf("diagnostic leaked event metadata: %q", diag.String())
+	}
+}
+
 func TestSessionAwareNotifierUnavailableDiagnosticIsRateLimited(t *testing.T) {
 	now := time.Unix(1000, 0)
 	status := NotificationServiceStatus{Reason: "reason-a"}
