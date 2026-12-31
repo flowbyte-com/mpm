@@ -1,13 +1,16 @@
 package activationmonitor
 
 import (
+	"bytes"
 	"context"
-	"net"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/flowbyte-com/mpm/internal/activationmonitor/testbus"
 )
 
 func writeNotifyScript(t *testing.T, body string) string {
@@ -27,43 +30,123 @@ func TestNewNotifySendUnavailableIsClear(t *testing.T) {
 	}
 }
 
-func TestDesktopSessionAvailableRejectsHeadlessUserBus(t *testing.T) {
-	runDir := t.TempDir()
-	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(runDir, "bus"), Net: "unix"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
+func TestSessionAwareNotifierSkipsHeadlessAndResumesOnLaterAvailability(t *testing.T) {
+	bus := testbus.Start(t, false)
 	t.Setenv("DISPLAY", "")
 	t.Setenv("WAYLAND_DISPLAY", "")
-	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+filepath.Join(runDir, "bus"))
-	t.Setenv("XDG_RUNTIME_DIR", runDir)
-	if DesktopSessionAvailable() {
-		t.Fatal("headless user session with only a session bus was treated as a desktop session")
-	}
-
-	t.Setenv("DISPLAY", ":99")
-	if !DesktopSessionAvailable() {
-		t.Fatal("graphical session with session bus was not treated as available")
-	}
-	t.Setenv("DISPLAY", "")
-	t.Setenv("WAYLAND_DISPLAY", "wayland-0")
-	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+bus.Path)
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
-	if DesktopSessionAvailable() {
-		t.Fatal("WAYLAND_DISPLAY without a reachable session bus was treated as available")
+
+	var delivered []string
+	inner := notifierFunc(func(_ context.Context, ev Event) error {
+		delivered = append(delivered, ev.ReportID)
+		return nil
+	})
+	var diag bytes.Buffer
+	n := &SessionAwareNotifier{Inner: inner, ErrOut: &diag}
+
+	// Pre-login: the user bus exists but has no notification service owner.
+	if err := n.Notify(context.Background(), Event{Kind: "report", ReportID: "before-login"}); err != nil {
+		t.Fatalf("headless skip returned error: %v", err)
+	}
+	if len(delivered) != 0 {
+		t.Fatalf("headless notifier delivered %v", delivered)
+	}
+	if !strings.Contains(diag.String(), "desktop notification skipped") ||
+		!strings.Contains(diag.String(), "not available on the user session bus") {
+		t.Fatalf("missing honest unavailable diagnostic: %q", diag.String())
+	}
+	if strings.Contains(strings.ToLower(diag.String()), "display confirmed") ||
+		strings.Contains(strings.ToLower(diag.String()), "displayed") {
+		t.Fatalf("diagnostic overclaimed display confirmation: %q", diag.String())
 	}
 
-	var called int
-	n := SessionAwareNotifier{Inner: notifierFunc(func(context.Context, Event) error {
-		called++
-		return nil
-	})}
+	// Later desktop login: service owner appears on the same static bus;
+	// no process restart or environment change occurs.
+	bus.SetOwned(true)
+	if err := n.Notify(context.Background(), Event{Kind: "report", ReportID: "after-login"}); err != nil {
+		t.Fatalf("available delivery returned error: %v", err)
+	}
+	if len(delivered) != 1 || delivered[0] != "after-login" {
+		t.Fatalf("delivered = %v, want only after-login (no replay of skipped event)", delivered)
+	}
+	if !strings.Contains(diag.String(), "delivery will resume for new events") {
+		t.Fatalf("missing recovery diagnostic: %q", diag.String())
+	}
+	if strings.Contains(diag.String(), "before-login") {
+		t.Fatalf("diagnostic replayed skipped event metadata: %q", diag.String())
+	}
+
+	// Disconnect/failure after availability is distinct from intentional skip.
+	bus.SetOwned(false)
+	if err := n.Notify(context.Background(), Event{Kind: "report", ReportID: "disconnected"}); err != nil {
+		t.Fatalf("disconnect skip returned error: %v", err)
+	}
+	if len(delivered) != 1 {
+		t.Fatalf("disconnect delivered %v", delivered)
+	}
+	bus.SetOwned(true)
+	failure := errors.New("notify-send exited unsuccessfully (exit 7)")
+	n.Inner = notifierFunc(func(context.Context, Event) error { return failure })
+	if err := n.Notify(context.Background(), Event{Kind: "report", ReportID: "delivery-fails"}); err == nil ||
+		!strings.Contains(err.Error(), "delivery failed") || errors.Is(err, failure) == false {
+		t.Fatalf("delivery failure error = %v", err)
+	}
+	if strings.Contains(diag.String(), "delivery-fails") {
+		t.Fatalf("delivery failure leaked event metadata: %q", diag.String())
+	}
+	n.Inner = inner
+	if err := n.Notify(context.Background(), Event{Kind: "report", ReportID: "after-failure"}); err != nil {
+		t.Fatalf("post-failure delivery returned error: %v", err)
+	}
+	if len(delivered) != 2 || delivered[1] != "after-failure" {
+		t.Fatalf("delivered after failure = %v, want no duplicate/replay", delivered)
+	}
+}
+
+func TestSessionAwareNotifierUnavailableDiagnosticIsRateLimited(t *testing.T) {
+	now := time.Unix(1000, 0)
+	status := NotificationServiceStatus{Reason: "reason-a"}
+	var diag bytes.Buffer
+	n := &SessionAwareNotifier{
+		Inner: notifierFunc(func(context.Context, Event) error {
+			t.Fatal("inner notifier called while unavailable")
+			return nil
+		}),
+		Probe: func(context.Context) NotificationServiceStatus { return status },
+		Now:   func() time.Time { return now },
+		// Default interval (5m).
+		ErrOut: &diag,
+	}
+	count := func() int { return strings.Count(diag.String(), "desktop notification skipped") }
+	for i := 0; i < 5; i++ {
+		if err := n.Notify(context.Background(), Event{Kind: "report"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if count() != 1 {
+		t.Fatalf("repeated unavailable diagnostics = %d, want 1: %q", count(), diag.String())
+	}
+	now = now.Add(time.Minute)
 	if err := n.Notify(context.Background(), Event{Kind: "report"}); err != nil {
 		t.Fatal(err)
 	}
-	if called != 0 {
-		t.Fatalf("headless SessionAwareNotifier invoked inner notifier %d times", called)
+	if count() != 1 {
+		t.Fatalf("diagnostic repeated before interval: %q", diag.String())
+	}
+	now = now.Add(5 * time.Minute)
+	if err := n.Notify(context.Background(), Event{Kind: "report"}); err != nil {
+		t.Fatal(err)
+	}
+	if count() != 2 {
+		t.Fatalf("diagnostic not repeated after interval: %d %q", count(), diag.String())
+	}
+	status = NotificationServiceStatus{Reason: "reason-b"}
+	if err := n.Notify(context.Background(), Event{Kind: "report"}); err != nil {
+		t.Fatal(err)
+	}
+	if count() != 3 || !strings.Contains(diag.String(), "reason-b") {
+		t.Fatalf("reason change not diagnosed immediately: %q", diag.String())
 	}
 }
 

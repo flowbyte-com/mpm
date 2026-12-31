@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/flowbyte-com/mpm/internal/activationmonitor/testbus"
 	"github.com/flowbyte-com/mpm/internal/testenv"
 )
 
@@ -161,14 +162,15 @@ func TestActivationMonitorBackgroundNotifyDeliversWhenSessionAvailable(t *testin
 	if err := os.WriteFile(filepath.Join(fakePath, "notify-send"), []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	bus := testbus.Start(t, true)
 	cmd := exec.Command(mpmBin, "activation", "monitor", "--background", "--notify")
 	cmd.Env = testenv.WithExtra(t,
 		"MPM_WORKSPACE="+ws, "MPM_SCHEDULER_DISABLED=1", "MPM_LOG=error",
 		"PATH="+fakePath+":/usr/bin:/bin:/usr/local/go/bin",
 		"MPM_OPENCODE_BIN=/nonexistent-opencode-binary-for-tests",
 		"XDG_RUNTIME_DIR="+runDir, "TERM=xterm-256color", "NO_COLOR=1",
-		"DISPLAY=:99",
-		"DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/fake-session-bus",
+		"DISPLAY=", "WAYLAND_DISPLAY=",
+		"DBUS_SESSION_BUS_ADDRESS=unix:path="+bus.Path,
 		"MPM_TEST_NOTIFY_LOG="+notifyLog,
 	)
 	stdout, err := cmd.StdoutPipe()

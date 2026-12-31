@@ -4,10 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
+	"io"
 	"os/exec"
-	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -24,42 +24,128 @@ type NotifySend struct {
 	Timeout time.Duration
 }
 
-// DesktopSessionAvailable reports whether a user desktop notification session
-// appears available: a graphical display session (DISPLAY or WAYLAND_DISPLAY)
-// plus a reachable session bus. A headless systemd user session commonly has
-// a per-user bus but no display, so the bus alone is not sufficient; headless
-// services degrade gracefully by skipping notifications rather than invoking
-// notify-send on every event and logging failures.
-func DesktopSessionAvailable() bool {
-	display := strings.TrimSpace(os.Getenv("DISPLAY")) != "" ||
-		strings.TrimSpace(os.Getenv("WAYLAND_DISPLAY")) != ""
-	if !display {
-		return false
-	}
-	if strings.TrimSpace(os.Getenv("DBUS_SESSION_BUS_ADDRESS")) != "" {
-		return true
-	}
-	if dir := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")); dir != "" {
-		if st, err := os.Stat(filepath.Join(dir, "bus")); err == nil && st.Mode()&os.ModeSocket != 0 {
-			return true
-		}
-	}
-	return false
-}
+// DefaultNotificationDiagnosticInterval bounds repeated unavailable-skip
+// diagnostics from a long-running background observer.
+const DefaultNotificationDiagnosticInterval = 5 * time.Minute
 
-// SessionAwareNotifier wraps a Notifier for background services: it skips
-// notifications while no user desktop session is available and resumes
-// automatically if a session becomes available later. It never fails the
-// monitor loop for headless operation.
+// SessionAwareNotifier wraps a Notifier for background services. On every new
+// event it probes the existing user session bus for the desktop notification
+// service (see CheckSessionNotificationService), so a monitor started before
+// graphical login can deliver notifications once the service appears, without
+// a restart or process-environment change. Unavailable is an intentional skip:
+// it returns nil, logs a bounded/rate-limited diagnostic, and never fails the
+// read-only observer. A delivery failure after the service is detected is
+// returned as an error so it stays distinct from a skip. Skipped events are
+// not replayed after recovery; only subsequent new events are delivered.
 type SessionAwareNotifier struct {
 	Inner Notifier
+	// Probe overrides the session-bus probe in tests. Nil uses
+	// CheckSessionNotificationService.
+	Probe func(context.Context) NotificationServiceStatus
+	// ErrOut receives bounded diagnostics. Nil discards them.
+	ErrOut io.Writer
+	// DiagnosticInterval bounds repeated unavailable diagnostics. Zero uses
+	// DefaultNotificationDiagnosticInterval.
+	DiagnosticInterval time.Duration
+	// Now overrides the clock in tests. Nil uses time.Now.
+	Now func() time.Time
+
+	mu            sync.Mutex
+	seen          bool
+	lastAvailable bool
+	lastReason    string
+	lastDiag      time.Time
 }
 
-func (n SessionAwareNotifier) Notify(ctx context.Context, ev Event) error {
-	if !DesktopSessionAvailable() || n.Inner == nil {
+// CheckNow probes notification-service availability and records the state
+// transition diagnostic without delivering an event. Startup uses it to
+// report an honest unavailable state immediately while still re-checking on
+// every later event.
+func (n *SessionAwareNotifier) CheckNow(ctx context.Context) NotificationServiceStatus {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	status := n.probe(ctx)
+	n.record(status)
+	return status
+}
+
+func (n *SessionAwareNotifier) probe(ctx context.Context) NotificationServiceStatus {
+	if n.Probe != nil {
+		return n.Probe(ctx)
+	}
+	return CheckSessionNotificationService(ctx)
+}
+
+func (n *SessionAwareNotifier) now() time.Time {
+	if n.Now != nil {
+		return n.Now()
+	}
+	return time.Now()
+}
+
+func (n *SessionAwareNotifier) diagnosticInterval() time.Duration {
+	if n.DiagnosticInterval > 0 {
+		return n.DiagnosticInterval
+	}
+	return DefaultNotificationDiagnosticInterval
+}
+
+func (n *SessionAwareNotifier) record(status NotificationServiceStatus) {
+	now := n.now()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if status.Available {
+		if n.seen && !n.lastAvailable {
+			n.logLocked("activation monitor: desktop notification service is available on the user session bus; delivery will resume for new events\n")
+		}
+		n.seen = true
+		n.lastAvailable = true
+		n.lastReason = ""
+		return
+	}
+	reason := strings.TrimSpace(status.Reason)
+	if reason == "" {
+		reason = "desktop notification service is unavailable"
+	}
+	if !n.seen || n.lastAvailable || reason != n.lastReason || n.lastDiag.IsZero() ||
+		now.Sub(n.lastDiag) >= n.diagnosticInterval() {
+		n.logLocked("activation monitor: desktop notification skipped: %s; continuing read-only observer and re-checking on new events\n", reason)
+		n.lastDiag = now
+	}
+	n.seen = true
+	n.lastAvailable = false
+	n.lastReason = reason
+}
+
+func (n *SessionAwareNotifier) logLocked(format string, args ...any) {
+	if n.ErrOut == nil {
+		return
+	}
+	_, _ = fmt.Fprintf(n.ErrOut, format, args...)
+}
+
+func (n *SessionAwareNotifier) Notify(ctx context.Context, ev Event) error {
+	if n == nil {
 		return nil
 	}
-	return n.Inner.Notify(ctx, ev)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	status := n.CheckNow(ctx)
+	if !status.Available || n.Inner == nil {
+		return nil
+	}
+	if err := n.Inner.Notify(ctx, ev); err != nil {
+		// notify-send completion only proves the child command succeeded or
+		// failed; it is not confirmation that a display rendered the
+		// notification, so the error stays a delivery failure diagnostic.
+		return fmt.Errorf("desktop notification delivery failed: %w", err)
+	}
+	return nil
 }
 
 // NewNotifySend locates notify-send on PATH. A clear error is returned when

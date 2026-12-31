@@ -4012,8 +4012,10 @@ active-but-unready gateway, and never invokes sudo or escalates privilege.
 activation monitor user unit (`mpm-activation-monitor.service`, running
 `mpm activation monitor --background --notify` non-interactively with
 Wants/PartOf gateway lifecycle, no TTY dashboard, automatic desktop
-notifications only when a graphical display session and user bus are
-available with graceful headless fallback, and the monitor observer lock plus
+notifications when the desktop notification service is available on the
+existing user session bus (re-checked on new events so a monitor started
+before graphical login recovers automatically, with graceful bounded headless
+fallback), and the monitor observer lock plus
 systemd singleton refusing duplicate instances; existing
 read-only/redaction behavior is preserved). A healthy already-active monitor
 is not restarted; it is restarted only when its unit changed or it is not
@@ -4408,11 +4410,19 @@ enabled background user unit `mpm-activation-monitor.service` started with the
 gateway (`PartOf=`/`WantedBy=mpm-gateway.service`): it never enters the TTY
 dashboard, acquires the existing observer single-instance lock so duplicate
 background instances fail closed, and keeps the existing read-only/redaction
-behavior. `--background --notify` preserves automatic desktop notifications
-only when a graphical display session (DISPLAY/WAYLAND_DISPLAY) and a reachable
-user bus are available and degrades gracefully on headless hosts (a
-bus-only headless user session skips notifications without failing the
-observer). Monitor readiness is part of `mpm status`/`mpm gateway status` and
+behavior. `--background --notify` probes the existing user session bus
+(`DBUS_SESSION_BUS_ADDRESS`, otherwise `$XDG_RUNTIME_DIR/bus`) at startup and
+on every new event for the `org.freedesktop.Notifications` service owner; it
+does not trust possibly stale `DISPLAY`/`WAYLAND_DISPLAY` variables, so a
+monitor started before graphical login begins delivering new-event
+notifications once the desktop notification service appears without a restart
+or a second observer. The probe is bounded (one second), read-only, never
+starts or activates a service, and observes only the current bus owner. A
+headless bus without the service is a nonfatal intentional skip with an honest
+diagnostic (repeat skips with the same reason are rate-limited to at most once
+per five minutes); skipped events are not replayed after recovery. A delivery
+failure after the service is detected is reported distinctly. Monitor
+readiness is part of `mpm status`/`mpm gateway status` and
 gateway startup; a healthy active monitor is not restarted on an idempotent
 gateway start.
 
@@ -4584,6 +4594,17 @@ timeout-evidence status.
   generic text. The same shared sanitizer/bounds apply. If `notify-send` is
   unavailable, the command exits non-zero with a clear diagnostic; a runtime
   send failure is reported on stderr and does not terminate monitoring.
+  The background observer (`--background --notify`) probes the session bus's
+  `org.freedesktop.Notifications` owner before delivery rather than trusting
+  stale display environment variables. The one-second read-only probe observes
+  only the current `org.freedesktop.Notifications` owner and never starts or
+  activates a service. No service is an intentional skip with a rate-limited
+  `desktop notification skipped` diagnostic, while a failure after service
+  detection is logged as a `desktop notification delivery failed` error. A
+  successful `notify-send` exit confirms only that the command completed, not
+  that a display rendered the notification; skipped events are never replayed,
+  and delivery resumes for later new events after the service appears or
+  reconnects.
   Example structured notifications:
   - `MPM agent long run: alpha` — `agent=alpha · state=running · session=ses_... · elapsed=1h0m0s · threshold=1h0m0s · session_still_active=true`
   - `MPM agent inactivity: alpha` — `agent=alpha · state=running · session=ses_... · inactivity=15m0s · threshold=15m0s · telemetry=available · observed_inactivity=true · confirmed_hang=false`
