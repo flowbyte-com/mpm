@@ -312,12 +312,14 @@ type activationMonitorRuntimeReader struct {
 }
 
 // newActivationMonitorRuntimeReader returns the existing read-only OpenCode
-// inspector when a verified CLI executable is available. Resolution uses
-// MPM_OPENCODE_BIN (an explicit path) or the canonical per-user install at
-// $HOME/.opencode/bin/opencode; it never resolves a bare PATH `opencode`,
-// which may be the desktop GUI launcher. Missing or invalid runtime support
-// is not fatal: the monitor reports recent output and timing telemetry as
-// unavailable with the bounded resolution reason.
+// inspector when a CLI candidate is trusted by explicit override or canonical
+// install location. Resolution uses MPM_OPENCODE_BIN (an explicit operator
+// path) or the canonical per-user install at $HOME/.opencode/bin/opencode; it
+// never resolves a bare PATH `opencode`, which may be the desktop GUI
+// launcher. Resolution checks only filesystem shape (regular executable) and
+// never probes contents. Missing or invalid runtime support is not fatal: the
+// monitor reports recent output and timing telemetry as unavailable with the
+// bounded resolution reason.
 func newActivationMonitorRuntimeReader() *activationMonitorRuntimeReader {
 	resolution, err := oc.ResolveCLI()
 	if err != nil {

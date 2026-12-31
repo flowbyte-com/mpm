@@ -164,3 +164,68 @@ func TestResolveCLICanonicalSymlinkToExecutable(t *testing.T) {
 		t.Fatalf("resolution = %+v err=%v, want canonical symlink path", got, err)
 	}
 }
+
+// Resolution must never execute or probe a candidate to classify it: a
+// desktop launcher (or any binary) at an accepted path is trusted by location
+// or operator assertion, not by launching it.
+func TestResolveCLINeverExecutesCandidate(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "executed")
+	script := "#!/bin/sh\n: > \"" + marker + "\"\nexit 0\n"
+
+	home := t.TempDir()
+	canonical := filepath.Join(home, ".opencode", "bin", "opencode")
+	if err := os.MkdirAll(filepath.Dir(canonical), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(canonical, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveCLIWith(
+		func(string) string { return "" },
+		func() (string, error) { return home, nil },
+	); err != nil {
+		t.Fatalf("canonical ResolveCLIWith: %v", err)
+	}
+
+	override := filepath.Join(t.TempDir(), "operator-supplied")
+	if err := os.WriteFile(override, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveCLIWith(
+		func(key string) string {
+			if key == EnvOpenCodeBin {
+				return override
+			}
+			return ""
+		},
+		func() (string, error) { return home, nil },
+	); err != nil {
+		t.Fatalf("override ResolveCLIWith: %v", err)
+	}
+
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("resolution executed a candidate (marker stat err=%v)", err)
+	}
+}
+
+// An explicit override is operator-asserted trust: resolution validates only
+// that it is an explicit regular executable path, not that its name or
+// contents identify the OpenCode CLI.
+func TestResolveCLIExplicitOverrideTrustsOperatorPathShapeOnly(t *testing.T) {
+	override := writeFakeCLI(t, filepath.Join(t.TempDir(), "desktop-wrapper"), 0o750)
+	got, err := ResolveCLIWith(
+		func(key string) string {
+			if key == EnvOpenCodeBin {
+				return override
+			}
+			return ""
+		},
+		func() (string, error) { return t.TempDir(), nil },
+	)
+	if err != nil {
+		t.Fatalf("ResolveCLIWith: %v", err)
+	}
+	if got.Path != override || got.Source != CLISourceConfigured {
+		t.Fatalf("resolution = %+v, want explicit operator path %s", got, override)
+	}
+}

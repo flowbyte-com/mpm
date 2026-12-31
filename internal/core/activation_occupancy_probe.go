@@ -89,12 +89,12 @@ func OpenCodeOccupancySessionProbe(inspector OccupancySessionInspector) Occupanc
 	}
 }
 
-// DefaultOccupancySessionProbe builds the production probe from the verified
-// read-only OpenCode CLI (explicit MPM_OPENCODE_BIN path or the canonical
-// per-user CLI install) and the MPM data directory. It never resolves a bare
-// PATH `opencode`, which may be the desktop GUI launcher. Construction
-// failure is not fatal here: reconciliation still fails closed with
-// occupancy_unknown and no release.
+// DefaultOccupancySessionProbe builds the production probe from the trusted
+// read-only OpenCode CLI candidate (explicit operator MPM_OPENCODE_BIN path or
+// the canonical per-user CLI install location) and the MPM data directory. It
+// never resolves a bare PATH `opencode`, which may be the desktop GUI
+// launcher. Construction failure is not fatal here: reconciliation still
+// fails closed with occupancy_unknown and no release.
 func DefaultOccupancySessionProbe() OccupancySessionProbe {
 	resolution, err := oc.ResolveCLI()
 	if err != nil {

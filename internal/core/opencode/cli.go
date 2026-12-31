@@ -8,20 +8,28 @@ import (
 	"strings"
 )
 
-// CLIResolution describes the read-only OpenCode CLI selected for passive
-// observation (the activation monitor/dashboard and scheduler occupancy
-// inspector). Path is always an explicit filesystem path; a bare executable
-// name is never returned.
+// CLIResolution describes the read-only OpenCode CLI candidate selected for
+// passive observation (the activation monitor/dashboard and scheduler
+// occupancy inspector). Path is always an explicit filesystem path; a bare
+// executable name is never returned.
+//
+// Selection establishes path identity and filesystem shape only (a regular
+// executable). It does not read or execute the file to prove that it is the
+// OpenCode CLI, so callers must not describe the result as a content-verified
+// CLI.
 type CLIResolution struct {
 	Path   string
 	Source string
 }
 
 const (
-	// CLISourceConfigured is an explicit MPM_OPENCODE_BIN override.
+	// CLISourceConfigured is an explicit MPM_OPENCODE_BIN override. The
+	// operator asserts the path names the CLI; resolution checks only that it
+	// is an explicit regular executable path and never probes its contents.
 	CLISourceConfigured = "configured"
 	// CLISourceUserInstall is the canonical per-user CLI install path
-	// ($HOME/.opencode/bin/opencode).
+	// ($HOME/.opencode/bin/opencode), trusted by location convention rather
+	// than by content inspection.
 	CLISourceUserInstall = "user_install"
 )
 
@@ -70,22 +78,28 @@ func CLIUnavailableReason(err error) string {
 	return "cli_unavailable"
 }
 
-// ResolveCLI resolves the OpenCode CLI for passive read-only observation.
+// ResolveCLI resolves the OpenCode CLI candidate for passive read-only
+// observation.
 //
 // Precedence is deliberately narrow and PATH-independent:
 //
 //  1. MPM_OPENCODE_BIN, when set, must be an explicit path to a regular
 //     executable. A broken configured path is an error, never a reason to
-//     fall through to another binary.
+//     fall through to another binary. This is operator-asserted trust: the
+//     path is accepted by shape and is not proven to be a CLI.
 //  2. The canonical per-user CLI install at $HOME/.opencode/bin/opencode,
-//     when it is a regular executable.
+//     when it is a regular executable. This is location-trusted by
+//     convention and likewise not content-verified.
 //  3. Failure with a stable reason.
 //
 // PATH is never consulted. The desktop launcher is commonly installed as
 // `opencode` on the system PATH while the genuine CLI lives under the user's
 // home; resolving a bare `opencode` (especially under a systemd service PATH)
 // can select the desktop GUI. Passive observers must not launch, probe or
-// execute a candidate to classify it.
+// execute a candidate to classify it, so resolution cannot distinguish a CLI
+// from any other regular executable placed at an accepted path; that
+// distinction rests on the canonical location or the operator's explicit
+// override.
 func ResolveCLI() (CLIResolution, error) {
 	return ResolveCLIWith(os.Getenv, os.UserHomeDir)
 }
