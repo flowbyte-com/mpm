@@ -490,94 +490,7 @@ func activationRequest(dm mpminternal.CoreDB, params map[string]interface{}) (in
 }
 
 func activationQueuedBarriers(dm mpminternal.CoreDB, projectID, target, selectedModel, selectedVariant string, settings activationlaunch.PilotSettings, policy activationlaunch.ApprovedPolicy, policyValid bool) []string {
-	barriers := make([]string, 0, 4)
-	if !settings.Enabled {
-		barriers = append(barriers, "disabled")
-	}
-	if activationlaunch.IsActivationExpired(settings, time.Now().UTC().Unix()) {
-		barriers = append(barriers, "expired")
-	}
-	if !policyValid {
-		barriers = append(barriers, "policy_unavailable")
-	} else if _, ok := policy.Targets[target]; !ok {
-		barriers = append(barriers, "target_not_allowed")
-	} else if selectedModel == "" && selectedVariant == "" {
-		// Legacy pre-selection rows resolve the current target default at
-		// claim. Mirror that here; report unavailable only when no valid
-		// current default exists.
-		def, err := policy.ResolveSelection(target, "", "")
-		if err != nil || !activationlaunch.ValidModelRef(def.Model) || !activationlaunch.ValidVariant(def.Variant) {
-			barriers = append(barriers, "selection_unavailable")
-		}
-	} else if selectedModel == "" || selectedVariant == "" {
-		barriers = append(barriers, "selection_unavailable")
-	} else if _, err := policy.RevalidateSelection(target, selectedModel, selectedVariant); err != nil {
-		barriers = append(barriers, "selection_unavailable")
-	}
-	if settings.UnlimitedLaunches {
-		// Explicit time-bound policy: no cumulative count ceiling within
-		// the finite window. Admission/dispatch expiry remains the bound.
-	} else if settings.MaxTotalLaunches <= 0 {
-		barriers = append(barriers, "budget_unset")
-	} else if budget, err := activationlaunch.ReadPilotBudget(dm, settings); err == nil {
-		// Mirror the scheduler claim fence (claimActivationGroupTx): an
-		// already-admitted request is dispatch-blocked by the lifetime budget
-		// only once scheduler launches reach the cap, or admitted requests
-		// exceed the cap (failing closed on an admission bypass). Saturation
-		// at admitted == cap is reported by activationAdmissionBarriers and
-		// must not falsely block the last permitted queued launch.
-		if budget.LaunchesPerformed >= settings.MaxTotalLaunches || budget.RequestsAdmitted > settings.MaxTotalLaunches {
-			barriers = append(barriers, "budget_exhausted")
-		}
-	}
-	orientation, err := mpminternal.ResolveAgentOrientation(dm, mpminternal.OrientationResolveParams{
-		AgentID: target, AgentIDSet: true, ProjectID: projectID, ProjectIDSet: true,
-	})
-	if err != nil || orientation == nil || !orientation.Success || !orientation.ProjectLive || orientation.Address == "" || orientation.AgentID != target {
-		barriers = append(barriers, "not_registered")
-	} else {
-		var liveOcc int
-		if err := dm.QueryRowTracked(
-			`SELECT COUNT(*) FROM activation_occupancy WHERE project_id = ? AND address = ? AND state = 'occupied'`,
-			projectID, orientation.Address,
-		).Scan(&liveOcc); err == nil && liveOcc > 0 {
-			barriers = append(barriers, "occupancy_active")
-		}
-	}
-	var activeTarget int
-	if err := dm.QueryRowTracked(
-		`SELECT COUNT(*) FROM activation_requests
-		  WHERE project_id = ? AND target = ? AND state IN ('claimed','running')`,
-		projectID, target,
-	).Scan(&activeTarget); err == nil && activeTarget > 0 {
-		barriers = append(barriers, "target_inflight")
-	}
-	var activeSessions int
-	if err := dm.QueryRowTracked(
-		`SELECT COUNT(DISTINCT a.native_session_id)
-		   FROM activation_attempts a
-		   JOIN activation_requests r ON r.id = a.request_id
-		  WHERE r.state IN ('claimed','running') AND a.state IN ('claimed','running')`,
-	).Scan(&activeSessions); err == nil && activeSessions >= settings.MaxInflight {
-		barriers = append(barriers, "inflight_cap")
-	}
-	if settings.MinIntervalSeconds > 0 {
-		var last int64
-		if err := dm.QueryRowTracked(
-			`SELECT COALESCE(MAX(created_at), 0) FROM activation_attempts WHERE owner = ?`,
-			mpminternal.ActivationSchedulerOwner,
-		).Scan(&last); err == nil && last > 0 && time.Now().Unix()-last < int64(settings.MinIntervalSeconds) {
-			barriers = append(barriers, "min_interval")
-		}
-	}
-	var queued int
-	if err := dm.QueryRowTracked(
-		`SELECT COUNT(*) FROM activation_requests
-		  WHERE project_id = ? AND requester = ? AND target = ? AND state = 'queued'`,
-		projectID, activationRequester, target,
-	).Scan(&queued); err == nil && settings.MaxQueue > 0 && queued > settings.MaxQueue {
-		barriers = append(barriers, "queue_limit")
-	}
+	barriers, _ := activationlaunch.QueuedDispatchObstructions(dm, projectID, target, selectedModel, selectedVariant, settings, policy, policyValid, time.Now().UTC().Unix())
 	return barriers
 }
 
@@ -702,9 +615,9 @@ func activationStatus(dm mpminternal.CoreDB, params map[string]interface{}) (int
 	}
 
 	var projectID, target, messageID, state string
-	var epoch int64
+	var epoch, createdAt int64
 	var requestedModel, requestedVariant, selectedModel, selectedVariant, effectiveModel, effectiveVariant string
-	query := `SELECT project_id, target, message_id, state, epoch,
+	query := `SELECT project_id, target, message_id, state, epoch, created_at,
 	        requested_model, requested_variant, selected_model, selected_variant,
 	        effective_model, effective_variant
 	   FROM activation_requests r WHERE id = ?`
@@ -713,7 +626,7 @@ func activationStatus(dm mpminternal.CoreDB, params map[string]interface{}) (int
 		query += ` AND project_id = ?`
 		args = append(args, projectFilter)
 	}
-	err := dm.QueryRowTracked(query, args...).Scan(&projectID, &target, &messageID, &state, &epoch,
+	err := dm.QueryRowTracked(query, args...).Scan(&projectID, &target, &messageID, &state, &epoch, &createdAt,
 		&requestedModel, &requestedVariant, &selectedModel, &selectedVariant,
 		&effectiveModel, &effectiveVariant)
 	if err == sql.ErrNoRows {
@@ -776,17 +689,61 @@ func activationStatus(dm mpminternal.CoreDB, params map[string]interface{}) (int
 		"commissioned_work_verified": false,
 	}
 	if state == "queued" {
-		barriers := activationQueuedBarriers(dm, projectID, target, selectedModel, selectedVariant, settings, policy, policyValid)
+		barriers, orphans := activationlaunch.QueuedDispatchObstructions(dm, projectID, target, selectedModel, selectedVariant, settings, policy, policyValid, nowUnix)
 		admissionBarriers := activationAdmissionBarriers(dm, projectID, target, settings, policy, policyValid)
+		dispatchBarrier := activationFirstBarrier(barriers)
+		var ageSeconds int64
+		if createdAt > 0 && nowUnix > createdAt {
+			ageSeconds = nowUnix - createdAt
+		}
 		out["barriers"] = barriers
-		out["barrier"] = activationFirstBarrier(barriers)
+		out["barrier"] = dispatchBarrier
+		out["dispatch_barriers"] = barriers
+		out["dispatch_barrier"] = dispatchBarrier
+		out["dispatch_blocked_age_seconds"] = ageSeconds
+		out["dispatch_blocked_since"] = createdAt
+		if dispatchBarrier != "" {
+			out["dispatch_blocked"] = true
+		} else {
+			out["dispatch_blocked"] = false
+		}
 		out["admission_barriers"] = admissionBarriers
 		out["admission_barrier"] = activationFirstBarrier(admissionBarriers)
+		if hasActivationString(barriers, "occupancy_unknown") && len(orphans) > 0 {
+			primary := orphans[0]
+			out["dispatch_recovery"] = map[string]interface{}{
+				"action":                  "occupancy_reconcile",
+				"tool":                    "mpm_activation",
+				"occupancy_receipt":       primary.Receipt,
+				"project_id":              primary.ProjectID,
+				"occupancy_age_seconds":   activationObstructionAge(primary, nowUnix),
+				"required_evidence":       "authoritative_exact_session_ended_or_absent",
+				"forced_release":          false,
+				"automatic_reconcile":     true,
+				"persistent_unknown_note": "the scheduler retries exact-session evidence reconciliation every tick; if occupancy_unknown persists, verify the exact session liveness (no forced release exists)",
+			}
+		}
 	}
 	if policyErr != nil {
 		out["policy_error"] = activationSafePolicyError(policyErr)
 	}
 	return out, nil
+}
+
+func hasActivationString(items []string, want string) bool {
+	for _, item := range items {
+		if item == want {
+			return true
+		}
+	}
+	return false
+}
+
+func activationObstructionAge(o mpminternal.ActivationOccupancyObstruction, nowUnix int64) int64 {
+	if o.CreatedAt <= 0 || nowUnix <= o.CreatedAt {
+		return 0
+	}
+	return nowUnix - o.CreatedAt
 }
 
 func activationExpiresAtRFC3339(expiresAt int64) string {

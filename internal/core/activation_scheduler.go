@@ -188,6 +188,10 @@ type ActivationOutcome struct {
 	NativeSessionID string   `json:"native_session_id,omitempty"`
 	State           string   `json:"state"`
 	Reason          string   `json:"reason,omitempty"`
+	// AgeSeconds is the age of the oldest request in the group at the time
+	// of a dispatch deferral, so journals expose how long the actual blocker
+	// has held the request (not just the blocker name).
+	AgeSeconds int64 `json:"age_seconds,omitempty"`
 }
 
 // ActivationRunReport is the bounded result of one scheduler handler pass.
@@ -394,6 +398,9 @@ func RunActivationScheduler(ctx context.Context, dm CoreDB, opts ActivationSched
 	if err := reconcileActivationInFlight(ctx, dm, opts, &report); err != nil {
 		return report, err
 	}
+	if err := reconcileOrphanActivationOccupancy(dm, opts, &report); err != nil {
+		return report, err
+	}
 	if err := ctx.Err(); err != nil {
 		return report, nil
 	}
@@ -485,6 +492,19 @@ func RunActivationScheduler(ctx context.Context, dm CoreDB, opts ActivationSched
 		}
 	}
 	return report, nil
+}
+
+func activationQueuedGroupAgeSeconds(g activationQueuedGroup, now time.Time) int64 {
+	var oldest int64
+	for _, r := range g.Requests {
+		if r.CreatedAt > 0 && (oldest == 0 || r.CreatedAt < oldest) {
+			oldest = r.CreatedAt
+		}
+	}
+	if oldest <= 0 || now.Unix() <= oldest {
+		return 0
+	}
+	return now.Unix() - oldest
 }
 
 func activationRequestIDs(reqs []activationLedgerRequest) []string {
@@ -740,7 +760,7 @@ func processActivationGroup(ctx context.Context, dm CoreDB, opts ActivationSched
 		return true, nil
 	}
 	if reason := opts.Workers.barrier(opts, g, address); reason != "" {
-		report.add(ActivationOutcome{ProjectID: g.ProjectID, Target: g.Target, RequestIDs: activationRequestIDs(g.Requests), State: "deferred", Reason: reason})
+		report.add(ActivationOutcome{ProjectID: g.ProjectID, Target: g.Target, RequestIDs: activationRequestIDs(g.Requests), State: "deferred", Reason: reason, AgeSeconds: activationQueuedGroupAgeSeconds(g, opts.Now())})
 		return true, nil
 	}
 	// A live occupancy on the registered address must be authoritatively
@@ -763,6 +783,7 @@ func processActivationGroup(ctx context.Context, dm CoreDB, opts ActivationSched
 				report.add(ActivationOutcome{
 					ProjectID: g.ProjectID, Target: g.Target, RequestIDs: activationRequestIDs(g.Requests),
 					State: "deferred", Reason: ActivationReasonOccupancyActive,
+					AgeSeconds: activationQueuedGroupAgeSeconds(g, opts.Now()),
 				})
 				return true, nil
 			case "occupancy_unknown", "occupancy_unverifiable", "occupancy_fenced":
@@ -831,6 +852,7 @@ func processActivationGroup(ctx context.Context, dm CoreDB, opts ActivationSched
 		report.add(ActivationOutcome{
 			ProjectID: g.ProjectID, Target: g.Target, RequestIDs: activationRequestIDs(g.Requests),
 			State: "deferred", Reason: reason,
+			AgeSeconds: activationQueuedGroupAgeSeconds(g, opts.Now()),
 		})
 		return true, nil
 	}
@@ -1781,11 +1803,29 @@ func reconcileActivationGroupRows(dm CoreDB, opts ActivationSchedulerOptions, ro
 		return nil
 	case OccupancySessionAbsent:
 		// A running launch whose exact session is absent is an AMBIGUOUS
-		// attempt. It is a hard barrier: mark request/attempt stale and
-		// leave occupancy occupied so the target cannot be blind-relaunched.
+		// attempt: the request/attempt become terminal stale and are never
+		// retried. The exact-owner occupancy is then released through the
+		// authoritative-evidence contract (a second probe still fail-closes
+		// on active/unknown evidence), so an absent orphan can no longer
+		// latch the global untracked barrier forever.
 		group.Diagnostic = schedulerActivationDiagnostic("launch_ambiguous", ActivationReasonAmbiguousAttempt)
 		if err := activationFinalizeGroup(dm, group, ActivationStateStale, ActivationAttemptStateStale, false, ActivationReasonAmbiguousAttempt, opts.Now()); err != nil {
 			return err
+		}
+		if occ != nil {
+			if _, rerr := ReconcileActivationOccupancy(dm, map[string]interface{}{
+				"project_id": project,
+				"receipt":    occ.ID,
+				"reason":     "ambiguous absent session occupancy release",
+			}, opts.Probe); rerr != nil {
+				switch OccupancyErrorCode(rerr) {
+				case "occupancy_active", "occupancy_unknown", "occupancy_unverifiable", "occupancy_fenced", "not_found":
+					// Evidence changed or cannot be re-established: stay
+					// fail-closed and keep occupancy occupied.
+				default:
+					return rerr
+				}
+			}
 		}
 		base.State = ActivationStateStale
 		base.Reason = ActivationReasonAmbiguousAttempt

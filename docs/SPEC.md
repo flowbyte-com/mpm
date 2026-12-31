@@ -4261,8 +4261,21 @@ admission saturation at exactly `requests_admitted == max_total_launches`
 prevents new admission but does not mark the already-admitted last permitted
 launch dispatch-blocked, while queued `budget_exhausted` is reported once
 `launches_performed >= max_total_launches` or `requests_admitted >
-max_total_launches`. There is no automatic retry, release or
-reconcile path beyond the existing fenced scheduler semantics. The child
+max_total_launches`. There is no automatic retry or relaunch: attempts are
+never blindly retried. Before claims on each pass the scheduler reconciles
+in-flight attempts and then scheduler-owned *orphan* occupancies (occupied
+rows with no non-terminal owning attempt) using the same authoritative
+exact-session probe contract as `occupancy_reconcile`: only `ended` or
+`absent` exact-session evidence releases the row (`stale_released`, single
+count), while `active`, `unknown`, probe errors and missing probes stay
+fail-closed and keep the row occupied. A local live worker's row is never
+probed or released. This prevents a terminal stale attempt (for example an
+ambiguous `opencode_launcher:workspace_binding_mismatch` after an in-session
+OpenCode location switch) from latching the global untracked barrier for
+unrelated queued targets indefinitely; workspace overlap and global untracked
+barriers remain intact for active/unknown occupancy. Scheduler journals log
+each deferred request group's actual reason and age; status and dashboard
+separate those dispatch blockers from admission limits. The child
 launch environment receives only the exact verified target/project/address
 orientation identity (`MPM_AGENT_ID`, `MPM_AGENT_PROJECT`,
 `MPM_AGENT_ADDRESS`) for the single logical agent being launched; no
@@ -4348,13 +4361,23 @@ The gateway adds only two reviewed operations to its exact allowlist:
   `unlimited_launches`, gateway refusals and request/attempt states
   (queued/running/succeeded/failed/stale/unavailable) are exposed honestly.
   For a queued request,
-  `barriers`/`barrier` are the dispatch barriers of that already-queued
-  request (`disabled`, `expired`, `occupancy_active`, `target_inflight`,
+  `barriers`/`barrier` (also exposed as `dispatch_barriers`/`dispatch_barrier`)
+  are the actual dispatch barriers of that already-queued
+  request (`disabled`, `expired`, `occupancy_active`, `occupancy_unknown`
+  when a scheduler-owned orphan occupancy latches the concurrent untracked
+  barrier, `target_inflight`,
   `inflight_cap`, `min_interval`, `budget_unset`, `budget_exhausted`,
   `policy_unavailable`, `target_not_allowed`, `selection_unavailable`,
   `not_registered`, and `queue_limit` only when queued rows exceed the
   dispatch batch cap); they do not falsely block dispatch at exactly
-  `max_queue`. `admission_barriers`/`admission_barrier` separately report
+  `max_queue`. The response also carries `dispatch_blocked`,
+  `dispatch_blocked_since` and `dispatch_blocked_age_seconds` (age of the
+  oldest queued request behind the blocker). When an orphan scheduler-owned
+  occupancy produces `occupancy_unknown`, `dispatch_recovery` names the safe
+  `mpm_activation` `occupancy_reconcile` action, the exact occupancy receipt
+  and project, and states that only authoritative exact-session ended/absent
+  evidence can release it (no forced release exists; `forced_release: false`).
+  `admission_barriers`/`admission_barrier` separately report
   what would refuse a NEW request for that target now, including `expired`,
   `queue_limit` when queued count is at `>= max_queue`, plus policy/target and
   lifetime budget admission saturation (`requests_admitted >= max_total_launches`).
@@ -4761,8 +4784,10 @@ readiness (`gateway`); scheduler daemon health from the canonical heartbeat
 file (`scheduler`); activation monitor snapshot health and background-observer
 lock state (`activation_monitor`); active attempts with agent, model/variant,
 elapsed, session and assignment/commission identity (`running_agents`); live
-durable assignments (`current_assignments`); queued activation requests
-(`queued_activations`); armed pilot limits, expiry/time remaining, optional
+durable assignments (`current_assignments`); queued activation requests with
+their actual per-request dispatch blocker, dispatch age, dispatch status and
+safe recovery hint (`queued_activations`) separate from scheduler liveness and
+admission limits; armed pilot limits, expiry/time remaining, optional
 unlimited-count mode, lifetime budget, remaining launches and concurrency
 utilisation (`activation_budget`); recent terminal
 sessions with only available structured failure reasons such as

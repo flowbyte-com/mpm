@@ -204,6 +204,20 @@ func (h *ActivationTickHandler) workerTickHandler(workers *core.ActivationWorker
 			h.logger.Error("activation handler pass failed", "err", err)
 			return nil
 		}
+		for _, o := range report.Outcomes {
+			if o.State != "deferred" {
+				continue
+			}
+			// Actual per-request dispatch deferral with its age, separate
+			// from admission limits. Scheduler liveness does not imply
+			// dispatch health.
+			h.logger.Warn("activation dispatch deferred",
+				"target", o.Target,
+				"project_id", o.ProjectID,
+				"request_ids", o.RequestIDs,
+				"reason", o.Reason,
+				"age_seconds", o.AgeSeconds)
+		}
 		if report.Claimed > 0 || report.Reconciled > 0 || report.Deferred > 0 ||
 			report.Unavailable > 0 || report.Stale > 0 || report.Failed > 0 ||
 			report.Succeeded > 0 || report.Running > 0 {

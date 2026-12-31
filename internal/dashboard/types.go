@@ -149,18 +149,32 @@ type QueuedActivationsView struct {
 	Truncated bool                   `json:"truncated"`
 	Items     []QueuedActivationView `json:"items"`
 	Detail    string                 `json:"detail,omitempty"`
+	// Dispatch health is separate from read status and from donor scheduler
+	// liveness: a live scheduler may be deferring every queued request.
+	DispatchStatus       State    `json:"dispatch_status,omitempty"`
+	DispatchBlocker      string   `json:"dispatch_blocker,omitempty"`
+	DispatchBarriers     []string `json:"dispatch_barriers,omitempty"`
+	DispatchAgeSeconds   int64    `json:"dispatch_age_seconds,omitempty"`
+	DispatchAge          string   `json:"dispatch_age,omitempty"`
+	DispatchRecovery     string   `json:"dispatch_recovery,omitempty"`
+	DispatchRecoveryNote string   `json:"dispatch_recovery_note,omitempty"`
 }
 
 // QueuedActivationView is one queued activation request (metadata only).
 type QueuedActivationView struct {
-	ID           string `json:"id"`
-	ProjectID    string `json:"project_id"`
-	Target       string `json:"target"`
-	MessageID    string `json:"message_id"`
-	Model        string `json:"model,omitempty"`
-	ModelVariant string `json:"model_variant,omitempty"`
-	CreatedAt    int64  `json:"created_at"`
-	Age          string `json:"age"`
+	ID                 string   `json:"id"`
+	ProjectID          string   `json:"project_id"`
+	Target             string   `json:"target"`
+	MessageID          string   `json:"message_id"`
+	Model              string   `json:"model,omitempty"`
+	ModelVariant       string   `json:"model_variant,omitempty"`
+	CreatedAt          int64    `json:"created_at"`
+	Age                string   `json:"age"`
+	DispatchBlockers   []string `json:"dispatch_blockers,omitempty"`
+	DispatchBarrier    string   `json:"dispatch_barrier,omitempty"`
+	DispatchAgeSeconds int64    `json:"dispatch_age_seconds,omitempty"`
+	DispatchAge        string   `json:"dispatch_age,omitempty"`
+	DispatchRecovery   string   `json:"dispatch_recovery,omitempty"`
 }
 
 // ActivationBudgetView reports the armed pilot limits, lifetime launch budget

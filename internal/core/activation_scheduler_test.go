@@ -567,7 +567,7 @@ func TestActivationSchedulerFailureAndHardBarriers(t *testing.T) {
 		}
 	})
 
-	t.Run("launcher_error_is_ambiguous_hard_barrier_and_keeps_occupancy", func(t *testing.T) {
+	t.Run("launcher_error_is_ambiguous_stale_no_retry_and_orphan_occupancy_released", func(t *testing.T) {
 		f := newOrientFixture(t)
 		seedActivationTestProject(t, f.dm, orientProjA, map[string]string{"charlie": "charlie"})
 		now := time.Unix(2_000_000_000, 0)
@@ -597,7 +597,11 @@ func TestActivationSchedulerFailureAndHardBarriers(t *testing.T) {
 		if err := f.dm.SQLDB().QueryRow(`SELECT state FROM activation_occupancy WHERE target = 'charlie' ORDER BY created_at DESC LIMIT 1`).Scan(&occState); err != nil {
 			t.Fatal(err)
 		}
-		if reqState != ActivationStateStale || attState != ActivationAttemptStateStale || occState != "occupied" {
+		// The attempt is a terminal stale hard barrier and is never retried.
+		// The orphaned occupancy now releases on the next pass's authoritative
+		// absent-session evidence (issue #398) instead of latching the global
+		// untracked barrier forever.
+		if reqState != ActivationStateStale || attState != ActivationAttemptStateStale || occState != "stale_released" {
 			t.Fatalf("hard barrier states req=%s att=%s occ=%s", reqState, attState, occState)
 		}
 	})
@@ -734,11 +738,11 @@ func TestActivationSchedulerRestartReconciliation(t *testing.T) {
 		}
 	})
 
-	t.Run("absent_is_ambiguous_hard_barrier_and_keeps_occupancy", func(t *testing.T) {
+	t.Run("absent_is_ambiguous_stale_and_releases_orphan_occupancy", func(t *testing.T) {
 		path, _, _ := newRestartFixture(t)
 		report, _ := runRecovery(t, path, OccupancySessionAbsent, nil)
 		rs, as, os := stateOf(t, path)
-		if rs != ActivationStateStale || as != ActivationAttemptStateStale || os != "occupied" {
+		if rs != ActivationStateStale || as != ActivationAttemptStateStale || os != "stale_released" {
 			t.Fatalf("absent recovery states req=%s att=%s occ=%s", rs, as, os)
 		}
 		if report.Stale != 1 || report.Reconciled != 1 {
