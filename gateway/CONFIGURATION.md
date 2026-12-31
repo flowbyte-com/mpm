@@ -602,9 +602,21 @@ control, log or support export may contain one.
   gateway binary is a `managedtest` build; the release build cannot be
   redirected by a leaked environment variable.
 - `status` reports `unit_active`, `mcp_ready` (bounded retrieval smoke bound to
-  current config and service identity) and `tunnel_connected` (fresh health
-  observation) as distinct values. Unknown values remain null; health URLs are
-  never printed.
+  current config and service identity) and `tunnel_connected` as distinct
+  values. Tunnel health is the shared bounded evidence model:
+  `health_state` is `observed_connected`, `observed_disconnected`, `stale`,
+  `unknown` or `unavailable`; `tunnel_connected` is true/false only for a
+  fresh explicit `observed_connected`/`observed_disconnected` observation and
+  null otherwise (stale or missing evidence is never a definite disconnect or
+  healthy). Freshness comes from the tunnel-client `/health` snapshot's
+  `snapshot_at` (30s window), not the once-written `health-url` pointer file's
+  mtime. `health_observation_age_seconds`, `health_observation_reason`,
+  `health_observation_source`, `health_observed_at` and `health_remediation`
+  expose age/reason/remediation; a successful authorised gateway request is
+  fallback connectivity evidence only within a bounded 60s window and never
+  overrides a fresh explicit observation. Health URLs are never printed; the
+  dashboard consumes this existing status provider read-only and does not
+  launch probes or infer connectivity from the active unit alone.
 - `serve` requires kernel-observed confinement and launcher ancestry; a
   caller-created proof file, token or namespace claim cannot activate worker
   mode. Remaining trust assumption: the local operator and trusted launcher

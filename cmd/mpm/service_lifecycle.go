@@ -68,9 +68,16 @@ type serviceState struct {
 
 type gatewayServiceState struct {
 	serviceState
-	MCPReady        *bool `json:"mcp_ready,omitempty"`
-	TunnelConnected *bool `json:"tunnel_connected,omitempty"`
-	ProcessPID      *int  `json:"process_pid,omitempty"`
+	MCPReady                    *bool  `json:"mcp_ready,omitempty"`
+	TunnelConnected             *bool  `json:"tunnel_connected,omitempty"`
+	ProcessPID                  *int   `json:"process_pid,omitempty"`
+	HealthState                 string `json:"health_state,omitempty"`
+	HealthObservation           string `json:"health_observation,omitempty"`
+	HealthObservationAgeSeconds *int64 `json:"health_observation_age_seconds,omitempty"`
+	HealthObservationReason     string `json:"health_observation_reason,omitempty"`
+	HealthObservationSource     string `json:"health_observation_source,omitempty"`
+	HealthObservedAt            string `json:"health_observed_at,omitempty"`
+	HealthRemediation           string `json:"health_remediation,omitempty"`
 }
 
 type remoteBashHelperService struct {
@@ -202,12 +209,18 @@ func commandErrText(err error, out string) string {
 }
 
 type gatewayStatusEnvelope struct {
-	UnitActive        interface{}              `json:"unit_active"`
-	ProcessPID        *int                     `json:"process_pid"`
-	MCPReady          *bool                    `json:"mcp_ready"`
-	TunnelConnected   *bool                    `json:"tunnel_connected"`
-	HealthObservation string                   `json:"health_observation"`
-	Helper            *remoteBashHelperService `json:"helper"`
+	UnitActive                  interface{}              `json:"unit_active"`
+	ProcessPID                  *int                     `json:"process_pid"`
+	MCPReady                    *bool                    `json:"mcp_ready"`
+	TunnelConnected             *bool                    `json:"tunnel_connected"`
+	HealthState                 string                   `json:"health_state"`
+	HealthObservation           string                   `json:"health_observation"`
+	HealthObservationAgeSeconds *int64                   `json:"health_observation_age_seconds"`
+	HealthObservationReason     string                   `json:"health_observation_reason"`
+	HealthObservationSource     string                   `json:"health_observation_source"`
+	HealthObservedAt            string                   `json:"health_observed_at"`
+	HealthRemediation           string                   `json:"health_remediation"`
+	Helper                      *remoteBashHelperService `json:"helper"`
 }
 
 func (ctx serviceContext) gatewayBinary() (string, error) {
@@ -258,6 +271,16 @@ func inspectGatewayService(ctx serviceContext) (gatewayServiceState, *remoteBash
 	st.MCPReady = doc.MCPReady
 	st.TunnelConnected = doc.TunnelConnected
 	st.ProcessPID = doc.ProcessPID
+	st.HealthState = doc.HealthState
+	st.HealthObservation = doc.HealthObservation
+	st.HealthObservationAgeSeconds = doc.HealthObservationAgeSeconds
+	st.HealthObservationReason = doc.HealthObservationReason
+	st.HealthObservationSource = doc.HealthObservationSource
+	st.HealthObservedAt = doc.HealthObservedAt
+	st.HealthRemediation = doc.HealthRemediation
+	if st.HealthState == "" {
+		st.HealthState = "unknown"
+	}
 	activeState := ""
 	if s, ok := doc.UnitActive.(string); ok {
 		activeState = strings.TrimSpace(s)
@@ -279,20 +302,27 @@ func inspectGatewayService(ctx serviceContext) (gatewayServiceState, *remoteBash
 	if doc.ProcessPID != nil {
 		pid = fmt.Sprintf("%d", *doc.ProcessPID)
 	}
+	age := "unknown"
+	if doc.HealthObservationAgeSeconds != nil {
+		age = fmt.Sprintf("%ds", *doc.HealthObservationAgeSeconds)
+	}
 	switch {
 	case st.Ready:
 		st.Status = "ready"
-		st.Detail = fmt.Sprintf("unit_active=%s mcp_ready=%s tunnel_connected=%s pid=%s", activeState, mcp, tunnel, pid)
+		st.Detail = fmt.Sprintf("unit_active=%s mcp_ready=%s tunnel_connected=%s health_state=%s observation_age=%s pid=%s",
+			activeState, mcp, tunnel, st.HealthState, age, pid)
 	case st.Active:
 		st.Status = "active_not_ready"
-		st.Detail = fmt.Sprintf("unit_active=%s mcp_ready=%s tunnel_connected=%s pid=%s", activeState, mcp, tunnel, pid)
+		st.Detail = fmt.Sprintf("unit_active=%s mcp_ready=%s tunnel_connected=%s health_state=%s observation_age=%s pid=%s",
+			activeState, mcp, tunnel, st.HealthState, age, pid)
 		st.Hint = "readiness record is missing or stale; run `mpm gateway restart` or `mpm start`"
 	default:
 		st.Status = activeState
 		if st.Status == "" {
 			st.Status = "inactive"
 		}
-		st.Detail = fmt.Sprintf("unit_active=%s mcp_ready=%s tunnel_connected=%s health=%s", activeState, mcp, tunnel, doc.HealthObservation)
+		st.Detail = fmt.Sprintf("unit_active=%s mcp_ready=%s tunnel_connected=%s health_state=%s health=%s",
+			activeState, mcp, tunnel, st.HealthState, doc.HealthObservation)
 		st.Hint = "run `mpm start` or `mpm gateway start`"
 	}
 	var helper *remoteBashHelperService
@@ -433,6 +463,29 @@ func serviceStateLabel(st serviceState) string {
 	}
 }
 
+// gatewayServiceLabel renders the gateway service state together with the
+// distinct tunnel health observation, age and reason so human `mpm status` /
+// `mpm start` output never collapses stale or missing evidence into a
+// definite disconnect.
+func gatewayServiceLabel(g gatewayServiceState) string {
+	label := serviceStateLabel(g.serviceState)
+	if !g.Configured || g.HealthState == "" {
+		return label
+	}
+	parts := []string{"tunnel=" + g.HealthState}
+	if g.HealthObservationAgeSeconds != nil {
+		parts = append(parts, fmt.Sprintf("observation_age=%ds", *g.HealthObservationAgeSeconds))
+	}
+	if g.HealthObservationReason != "" {
+		parts = append(parts, "reason="+g.HealthObservationReason)
+	}
+	label += " (" + strings.Join(parts, ", ") + ")"
+	if g.HealthRemediation != "" && g.HealthState != "observed_connected" {
+		label += "; " + g.HealthRemediation
+	}
+	return label
+}
+
 func remoteBashHelperLabel(h *remoteBashHelperService) string {
 	if h == nil || !h.Configured {
 		return "not configured"
@@ -446,7 +499,7 @@ func remoteBashHelperLabel(h *remoteBashHelperService) string {
 func writeServicesText(out *os.File, report servicesReport, actions, errs []string) {
 	fmt.Fprintln(out, "Services")
 	fmt.Fprintf(out, "  scheduler    %s%s\n", serviceStateLabel(report.Scheduler), serviceHintSuffix(report.Scheduler.Hint))
-	fmt.Fprintf(out, "  gateway      %s%s\n", serviceStateLabel(report.Gateway.serviceState), serviceHintSuffix(report.Gateway.Hint))
+	fmt.Fprintf(out, "  gateway      %s%s\n", gatewayServiceLabel(report.Gateway), serviceHintSuffix(report.Gateway.Hint))
 	fmt.Fprintf(out, "  telemetry    %s%s\n", serviceStateLabel(report.Telemetry), serviceHintSuffix(report.Telemetry.Hint))
 	fmt.Fprintf(out, "  monitor      %s%s\n", serviceStateLabel(report.ActivationMonitor), serviceHintSuffix(report.ActivationMonitor.Hint))
 	if report.RemoteBashHelper != nil && report.RemoteBashHelper.Configured {

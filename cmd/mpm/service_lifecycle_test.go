@@ -62,11 +62,31 @@ func (h *fakeServiceHost) gatewayStatusJSON() string {
 		issues = append(issues, "helper binary is stale (sha256 stale, expected verified release binary current)")
 		actionable = append(actionable, "refresh the helper binary from the verified release: sudo mpm gateway remote-bash provision")
 	}
+	healthState := "unavailable"
+	healthObservation := "unavailable: gateway service is not active"
+	healthAge := "null"
+	healthReason := "gateway service is not active"
+	healthSource := ""
+	healthObservedAt := ""
+	healthRemediation := "start the gateway service if remote connectivity is wanted; unit state alone does not report tunnel connectivity"
+	if h.gatewayOK {
+		healthState = "observed_connected"
+		healthObservation = "observed connected: fresh health endpoint snapshot"
+		healthAge = "2"
+		healthReason = "fresh health endpoint snapshot"
+		healthSource = "tunnel_health"
+		healthObservedAt = "2026-12-31T17:40:36Z"
+		healthRemediation = ""
+	}
 	return `{"unit_active":"` + map[bool]string{true: "active", false: "inactive"}[h.gatewayOK] +
 		`","process_pid":` + map[bool]string{true: "123", false: "null"}[h.gatewayOK] +
 		`,"mcp_ready":` + map[bool]string{true: "true", false: "false"}[h.gatewayOK] +
 		`,"tunnel_connected":` + map[bool]string{true: "true", false: "false"}[h.gatewayOK] +
-		`,"health_observation":"observed","helper":{"configured":true,"ready":` +
+		`,"health_state":"` + healthState + `","health_observation":"` + healthObservation +
+		`","health_observation_age_seconds":` + healthAge +
+		`,"health_observation_reason":"` + healthReason + `","health_observation_source":"` + healthSource +
+		`","health_observed_at":"` + healthObservedAt + `","health_remediation":"` + healthRemediation +
+		`","helper":{"configured":true,"ready":` +
 		map[bool]string{true: "true", false: "false"}[h.helperReady] +
 		`,"unit_path":"/etc/systemd/system/mpm-remote-bash-helper.service","unit_present":true,"unit_enabled":true,` +
 		`"helper_executable":"/usr/local/libexec/mpm/mpm-gateway","helper_executable_present":true,"helper_executable_stale":` +
@@ -148,6 +168,16 @@ func TestCollectServicesReadsDisposableUnitsAndGatewayReadiness(t *testing.T) {
 	if !report.Gateway.Configured || !report.Gateway.Ready || report.Gateway.Status != "ready" {
 		t.Fatalf("gateway = %+v", report.Gateway)
 	}
+	if report.Gateway.HealthState != "observed_connected" || report.Gateway.HealthObservationAgeSeconds == nil ||
+		*report.Gateway.HealthObservationAgeSeconds != 2 || report.Gateway.HealthObservationSource != "tunnel_health" {
+		t.Fatalf("gateway health projection = %+v", report.Gateway)
+	}
+	if report.Gateway.TunnelConnected == nil || !*report.Gateway.TunnelConnected {
+		t.Fatalf("gateway tunnel_connected = %v, want true", report.Gateway.TunnelConnected)
+	}
+	if label := gatewayServiceLabel(report.Gateway); !strings.Contains(label, "tunnel=observed_connected") || !strings.Contains(label, "observation_age=2s") {
+		t.Fatalf("gateway label = %q", label)
+	}
 	if !report.ActivationMonitor.Installed || !report.ActivationMonitor.Ready {
 		t.Fatalf("activation monitor = %+v", report.ActivationMonitor)
 	}
@@ -155,6 +185,89 @@ func TestCollectServicesReadsDisposableUnitsAndGatewayReadiness(t *testing.T) {
 		t.Fatalf("helper = %+v", report.RemoteBashHelper)
 	}
 }
+
+func TestInspectGatewayServiceReportsDistinctHealthStates(t *testing.T) {
+	cases := []struct {
+		name       string
+		healthJSON string
+		wantState  string
+		wantConn   *bool
+		wantAge    *int64
+		wantHint   string
+	}{
+		{
+			name:       "stale is not disconnect",
+			healthJSON: `"tunnel_connected":null,"health_state":"stale","health_observation":"stale: health observation is 1223s old (limit 30s)","health_observation_age_seconds":1223,"health_observation_reason":"health observation is 1223s old (limit 30s)","health_observation_source":"tunnel_health","health_observed_at":"2026-12-31T17:23:44Z","health_remediation":"do not treat a stale observation as disconnected or restart solely on it"`,
+			wantState:  "stale",
+			wantConn:   nil,
+			wantAge:    int64PtrTest(1223),
+			wantHint:   "restart solely",
+		},
+		{
+			name:       "observed disconnected",
+			healthJSON: `"tunnel_connected":false,"health_state":"observed_disconnected","health_observation":"observed disconnected: health reports tunnel not ready","health_observation_age_seconds":2,"health_observation_reason":"health reports tunnel not ready","health_observation_source":"tunnel_health","health_observed_at":"2026-12-31T17:40:36Z","health_remediation":"inspect tunnel-client logs and mpm gateway doctor"`,
+			wantState:  "observed_disconnected",
+			wantConn:   boolPtrTest(false),
+			wantAge:    int64PtrTest(2),
+			wantHint:   "tunnel-client",
+		},
+		{
+			name:       "unknown missing evidence",
+			healthJSON: `"tunnel_connected":null,"health_state":"unknown","health_observation":"unknown: health endpoint unreachable","health_observation_age_seconds":null,"health_observation_reason":"health endpoint unreachable","health_observation_source":"","health_observed_at":"","health_remediation":"do not infer disconnect from missing evidence"`,
+			wantState:  "unknown",
+			wantConn:   nil,
+			wantAge:    nil,
+			wantHint:   "do not infer disconnect",
+		},
+		{
+			name:       "unavailable absent observation",
+			healthJSON: `"tunnel_connected":null,"health_state":"unavailable","health_observation":"unavailable: no health observation","health_observation_age_seconds":null,"health_observation_reason":"no health observation","health_observation_source":"","health_observed_at":"","health_remediation":"do not infer disconnect from absent evidence"`,
+			wantState:  "unavailable",
+			wantConn:   nil,
+			wantAge:    nil,
+			wantHint:   "absent evidence",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newFakeServiceHost(t)
+			gatewayJSON := `{"unit_active":"active","process_pid":123,"mcp_ready":true,` + tc.healthJSON + `,"helper":{"configured":true,"ready":true}}`
+			ctx := h.context()
+			baseRun := ctx.runCommand
+			ctx.runCommand = func(name string, args ...string) (string, int, error) {
+				if name == h.gatewayExe && len(args) > 0 && args[0] == "status" {
+					return gatewayJSON, 0, nil
+				}
+				return baseRun(name, args...)
+			}
+			st, _ := inspectGatewayService(ctx)
+			if !st.Active || !st.Ready || st.Status != "ready" {
+				t.Fatalf("service state = %+v", st)
+			}
+			if st.HealthState != tc.wantState {
+				t.Fatalf("health_state = %q, want %q", st.HealthState, tc.wantState)
+			}
+			if (st.TunnelConnected == nil) != (tc.wantConn == nil) ||
+				(st.TunnelConnected != nil && *st.TunnelConnected != *tc.wantConn) {
+				t.Fatalf("tunnel_connected = %v, want %v", st.TunnelConnected, tc.wantConn)
+			}
+			if (st.HealthObservationAgeSeconds == nil) != (tc.wantAge == nil) ||
+				(st.HealthObservationAgeSeconds != nil && *st.HealthObservationAgeSeconds != *tc.wantAge) {
+				t.Fatalf("health age = %v, want %v", st.HealthObservationAgeSeconds, tc.wantAge)
+			}
+			if !strings.Contains(st.Detail, "health_state="+tc.wantState) {
+				t.Fatalf("detail = %q", st.Detail)
+			}
+			label := gatewayServiceLabel(st)
+			if !strings.Contains(label, "tunnel="+tc.wantState) || !strings.Contains(label, tc.wantHint) {
+				t.Fatalf("label = %q, want state %q and %q", label, tc.wantState, tc.wantHint)
+			}
+		})
+	}
+}
+
+func boolPtrTest(v bool) *bool    { return &v }
+func int64PtrTest(v int64) *int64 { return &v }
 
 func TestStartConfiguredServicesEnablesStartsAndNeverEscalates(t *testing.T) {
 	h := newFakeServiceHost(t)

@@ -269,10 +269,16 @@ func mapGatewayStatusOutput(raw []byte) dashboard.GatewayView {
 		}
 	}
 	var doc struct {
-		UnitActive        *string `json:"unit_active"`
-		MCPReady          *bool   `json:"mcp_ready"`
-		TunnelConnected   *bool   `json:"tunnel_connected"`
-		HealthObservation *string `json:"health_observation"`
+		UnitActive                  *string `json:"unit_active"`
+		MCPReady                    *bool   `json:"mcp_ready"`
+		TunnelConnected             *bool   `json:"tunnel_connected"`
+		HealthState                 *string `json:"health_state"`
+		HealthObservation           *string `json:"health_observation"`
+		HealthObservationAgeSeconds *int64  `json:"health_observation_age_seconds"`
+		HealthObservationReason     *string `json:"health_observation_reason"`
+		HealthObservationSource     *string `json:"health_observation_source"`
+		HealthObservedAt            *string `json:"health_observed_at"`
+		HealthRemediation           *string `json:"health_remediation"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return unknown("gateway status output is not valid JSON")
@@ -300,15 +306,58 @@ func mapGatewayStatusOutput(raw []byte) dashboard.GatewayView {
 			view.Readiness = dashboard.GatewayReadinessNotReady
 		}
 	}
-	if doc.TunnelConnected != nil {
-		if *doc.TunnelConnected {
+	healthState := ""
+	if doc.HealthState != nil {
+		healthState = strings.ToLower(strings.TrimSpace(*doc.HealthState))
+		view.HealthState = sanitizeDashboardText(healthState, 32)
+	}
+	switch healthState {
+	case "observed_connected":
+		view.Connectivity = dashboard.GatewayConnectivityConnected
+	case "observed_disconnected":
+		view.Connectivity = dashboard.GatewayConnectivityDisconnected
+	case "stale":
+		view.Connectivity = dashboard.GatewayConnectivityStale
+	case "unknown":
+		view.Connectivity = dashboard.GatewayConnectivityUnknown
+	case "unavailable":
+		view.Connectivity = dashboard.GatewayConnectivityUnavailable
+	case "":
+		// Legacy provider fallback: true is positive evidence, but a false
+		// boolean without an explicit observed_disconnected health_state is
+		// not enough to claim a current disconnect.
+		if doc.TunnelConnected != nil && *doc.TunnelConnected {
 			view.Connectivity = dashboard.GatewayConnectivityConnected
 		} else {
-			view.Connectivity = dashboard.GatewayConnectivityDisconnected
+			view.Connectivity = dashboard.GatewayConnectivityUnknown
 		}
+	default:
+		view.Connectivity = dashboard.GatewayConnectivityUnknown
 	}
 	if doc.HealthObservation != nil {
 		view.HealthObservation = sanitizeDashboardText(*doc.HealthObservation, 160)
+	}
+	if doc.HealthObservationAgeSeconds != nil {
+		v := *doc.HealthObservationAgeSeconds
+		view.HealthObservationAgeSeconds = &v
+	}
+	if doc.HealthObservationReason != nil {
+		view.HealthObservationReason = sanitizeDashboardText(*doc.HealthObservationReason, 160)
+	}
+	if doc.HealthObservationSource != nil {
+		view.HealthObservationSource = sanitizeDashboardText(*doc.HealthObservationSource, 64)
+	}
+	if doc.HealthObservedAt != nil {
+		view.HealthObservedAt = sanitizeDashboardText(*doc.HealthObservedAt, 64)
+	}
+	if doc.HealthRemediation != nil {
+		view.HealthRemediation = sanitizeDashboardText(*doc.HealthRemediation, 200)
+	}
+	detail := func(base, remediation string) string {
+		if remediation != "" {
+			base += "; " + remediation
+		}
+		return sanitizeDashboardText(base, 240)
 	}
 	switch view.Service {
 	case dashboard.GatewayServiceInactive:
@@ -324,9 +373,18 @@ func mapGatewayStatusOutput(raw []byte) dashboard.GatewayView {
 			view.Detail = "gateway service is active but MCP readiness is not ready"
 		case view.Connectivity == dashboard.GatewayConnectivityDisconnected:
 			view.Status = dashboard.StateUnhealthy
-			view.Detail = "gateway service is active but tunnel connectivity is disconnected"
+			view.Detail = detail("gateway service is active but tunnel connectivity is observed disconnected", view.HealthRemediation)
 		case view.Readiness == dashboard.GatewayReadinessReady && view.Connectivity == dashboard.GatewayConnectivityConnected:
 			view.Status = dashboard.StateHealthy
+		case view.Connectivity == dashboard.GatewayConnectivityStale:
+			view.Status = dashboard.StateDegraded
+			view.Detail = detail("gateway service is active but tunnel connectivity observation is stale (not observed disconnected)", view.HealthRemediation)
+		case view.Connectivity == dashboard.GatewayConnectivityUnavailable:
+			view.Status = dashboard.StateDegraded
+			view.Detail = detail("gateway service is active but tunnel connectivity observation is unavailable (not observed disconnected)", view.HealthRemediation)
+		case view.Connectivity == dashboard.GatewayConnectivityUnknown:
+			view.Status = dashboard.StateDegraded
+			view.Detail = detail("gateway service is active but tunnel connectivity is unknown (not observed disconnected)", view.HealthRemediation)
 		default:
 			view.Status = dashboard.StateDegraded
 			view.Detail = "gateway service is active but readiness or connectivity is unknown"

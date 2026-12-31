@@ -49,6 +49,7 @@ const (
 
 	GatewayConnectivityConnected    = "connected"
 	GatewayConnectivityDisconnected = "disconnected"
+	GatewayConnectivityStale        = "stale"
 	GatewayConnectivityUnknown      = "unknown"
 	GatewayConnectivityUnavailable  = "unavailable"
 )
@@ -56,12 +57,18 @@ const (
 // GatewayView is the sanitized gateway service, readiness and connectivity
 // projection.
 type GatewayView struct {
-	Status            State  `json:"status"`
-	Service           string `json:"service"`
-	Connectivity      string `json:"connectivity"`
-	Readiness         string `json:"readiness"`
-	HealthObservation string `json:"health_observation,omitempty"`
-	Detail            string `json:"detail,omitempty"`
+	Status                      State  `json:"status"`
+	Service                     string `json:"service"`
+	Connectivity                string `json:"connectivity"`
+	Readiness                   string `json:"readiness"`
+	HealthState                 string `json:"health_state,omitempty"`
+	HealthObservation           string `json:"health_observation,omitempty"`
+	HealthObservationAgeSeconds *int64 `json:"health_observation_age_seconds,omitempty"`
+	HealthObservationReason     string `json:"health_observation_reason,omitempty"`
+	HealthObservationSource     string `json:"health_observation_source,omitempty"`
+	HealthObservedAt            string `json:"health_observed_at,omitempty"`
+	HealthRemediation           string `json:"health_remediation,omitempty"`
+	Detail                      string `json:"detail,omitempty"`
 }
 
 // SchedulerView is the scheduler daemon health projection read from the

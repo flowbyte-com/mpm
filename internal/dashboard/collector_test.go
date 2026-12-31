@@ -199,7 +199,12 @@ func TestCollectorBuildsFullReadOnlySnapshotAndRedacts(t *testing.T) {
 		SchedulerStatePath: statePath,
 		GatewayStatus: func(context.Context) GatewayView {
 			v := healthyGateway()
+			v.HealthState = "observed_connected"
 			v.HealthObservation = "observed Bearer " + secret
+			v.HealthObservationReason = "fresh Bearer " + secret
+			v.HealthObservationSource = "tunnel_health"
+			v.HealthObservedAt = "2026-12-31T17:40:36Z"
+			v.HealthRemediation = "password=" + secret
 			return v
 		},
 		ObserverLockState: func(string) (bool, error) { return true, nil },
@@ -212,6 +217,14 @@ func TestCollectorBuildsFullReadOnlySnapshotAndRedacts(t *testing.T) {
 	}
 	if strings.Contains(snap.Gateway.HealthObservation, secret) || !strings.Contains(snap.Gateway.HealthObservation, "REDACTED") {
 		t.Fatalf("gateway observation not redacted: %q", snap.Gateway.HealthObservation)
+	}
+	for _, got := range []string{snap.Gateway.HealthObservationReason, snap.Gateway.HealthRemediation} {
+		if strings.Contains(got, secret) || !strings.Contains(got, "REDACTED") {
+			t.Fatalf("gateway observation detail not redacted: %q", got)
+		}
+	}
+	if snap.Gateway.HealthState != "observed_connected" || snap.Gateway.HealthObservationSource != "tunnel_health" {
+		t.Fatalf("gateway health metadata = %+v", snap.Gateway)
 	}
 	if snap.Scheduler.Status != StateHealthy || snap.Scheduler.LastTickAgeSeconds != 5 {
 		t.Fatalf("scheduler = %+v", snap.Scheduler)
@@ -422,6 +435,44 @@ func TestCollectorDistinguishesComponentStates(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRenderGatewayDistinguishesStaleAndExposesAgeReason(t *testing.T) {
+	age := int64(1223)
+	lines := renderGateway(GatewayView{
+		Status:                      StateDegraded,
+		Service:                     GatewayServiceActive,
+		Readiness:                   GatewayReadinessReady,
+		Connectivity:                GatewayConnectivityStale,
+		HealthState:                 "stale",
+		HealthObservation:           "stale: health observation is 1223s old (limit 30s)",
+		HealthObservationAgeSeconds: &age,
+		HealthObservationReason:     "health observation is 1223s old (limit 30s)",
+		HealthObservationSource:     "tunnel_health",
+		HealthObservedAt:            "2026-12-31T17:23:44Z",
+		HealthRemediation:           "do not treat a stale observation as disconnected or restart solely on it",
+		Detail:                      "gateway service is active but tunnel connectivity observation is stale (not observed disconnected)",
+	})
+	got := strings.Join(lines, "\n")
+	for _, want := range []string{
+		"Gateway: degraded",
+		"readiness=ready connectivity=stale",
+		"observation: stale: health observation is 1223s old (limit 30s)",
+		"health_state=stale",
+		"observation_age=1223s",
+		"reason=health observation is 1223s old (limit 30s)",
+		"source=tunnel_health",
+		"observed_at=2026-12-31T17:23:44Z",
+		"remediation: do not treat a stale observation as disconnected",
+		"not observed disconnected",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("gateway render missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "connectivity=disconnected") || strings.Contains(got, "Gateway: unhealthy") {
+		t.Fatalf("stale observation rendered as disconnected/unhealthy:\n%s", got)
 	}
 }
 
