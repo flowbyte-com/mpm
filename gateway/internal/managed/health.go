@@ -1,8 +1,8 @@
 package managed
 
 import (
-	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,7 +18,9 @@ import (
 // tunnel client is the producer: it publishes a loopback health endpoint via
 // a pointer file and serves a snapshot with `live`, `ready` and `snapshot_at`.
 // The pointer file is written once at process start, so its mtime is NOT the
-// observation time. Freshness is the producer snapshot timestamp.
+// observation time. Freshness is the producer snapshot timestamp, and the
+// producer /health snapshot is the sole connectivity evidence: local gateway
+// audit success cannot distinguish a loopback smoke from a remote round-trip.
 const (
 	HealthStateObservedConnected    = "observed_connected"
 	HealthStateObservedDisconnected = "observed_disconnected"
@@ -27,22 +29,36 @@ const (
 	HealthStateUnavailable          = "unavailable"
 
 	healthSourceTunnel = "tunnel_health"
-	healthSourceAudit  = "gateway_audit"
 
 	// HealthSnapshotFreshness bounds how old a tunnel-client health snapshot
 	// may be before it is stale rather than a current observation.
 	HealthSnapshotFreshness = 30 * time.Second
-	// RoundTripEvidenceFreshness bounds how long a successful authorised
-	// gateway request is meaningful evidence of remote connectivity. It is
-	// fallback evidence only when the health producer is not decisive, and it
-	// never overrides a fresh explicit observation.
-	RoundTripEvidenceFreshness = 60 * time.Second
 
 	healthResponseLimit  = 8192
-	healthAuditLineLimit = 64 * 1024
 	healthClockSkew      = 5 * time.Second
 	healthRequestTimeout = 3 * time.Second
 )
+
+var errHealthRedirectRefused = errors.New("health endpoint redirect refused")
+
+// newHealthHTTPClient builds the bounded client used for loopback health
+// reads. It refuses redirects and disables ambient HTTP proxying so the
+// validated loopback endpoint cannot be redirected or proxied elsewhere.
+func newHealthHTTPClient() *http.Client {
+	var rt http.RoundTripper
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr := base.Clone()
+		tr.Proxy = nil
+		rt = tr
+	}
+	return &http.Client{
+		Timeout:   healthRequestTimeout,
+		Transport: rt,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return errHealthRedirectRefused
+		},
+	}
+}
 
 // HealthObservation is the shared bounded tunnel connectivity model consumed
 // by `mpm gateway status`, `mpm status` and the read-only dashboard. State is
@@ -104,77 +120,9 @@ func (h HealthObservation) Summary() string {
 	}
 }
 
-type auditEvidence struct {
-	LastCategory interface{}
-	LastSuccess  time.Time
-	HasSuccess   bool
-}
-
-// readAuditEvidence scans the bounded metadata audit log once for the last
-// category and the newest successful request timestamp. Only allowlisted
-// metadata is read; bodies and credentials never appear in the audit log.
-func readAuditEvidence(path string) auditEvidence {
-	var ev auditEvidence
-	if strings.TrimSpace(path) == "" {
-		return ev
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return ev
-	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 4096), healthAuditLineLimit)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			continue
-		}
-		var e struct {
-			TS    string `json:"ts"`
-			OK    bool   `json:"ok"`
-			Error string `json:"error"`
-		}
-		if json.Unmarshal([]byte(line), &e) != nil {
-			continue
-		}
-		ev.LastCategory = nil
-		if e.Error != "" {
-			ev.LastCategory = e.Error
-		}
-		if !e.OK || e.Error != "" {
-			continue
-		}
-		t, err := time.Parse(time.RFC3339Nano, e.TS)
-		if err != nil {
-			continue
-		}
-		if !ev.HasSuccess || t.After(ev.LastSuccess) {
-			ev.LastSuccess = t
-			ev.HasSuccess = true
-		}
-	}
-	return ev
-}
-
-// observeHealth evaluates the producer health snapshot and falls back to a
-// bounded recent successful gateway round-trip only when the producer is not
-// decisive. It performs no writes and never prints a health URL.
-func observeHealth(cfg *config.Config, ev auditEvidence) HealthObservation {
-	return observeHealthWith(cfg, time.Now(), &http.Client{Timeout: healthRequestTimeout}, ev)
-}
-
-func observeHealthWith(cfg *config.Config, now time.Time, client *http.Client, ev auditEvidence) HealthObservation {
-	obs := observeTunnelHealth(cfg, now, client)
-	if obs.State == HealthStateObservedConnected || obs.State == HealthStateObservedDisconnected {
-		return obs
-	}
-	if auditObs, ok := recentRoundTripEvidence(now, ev); ok {
-		return auditObs
-	}
-	return obs
-}
-
+// observeTunnelHealth evaluates the producer health snapshot. It performs no
+// writes, never prints a health URL and never uses local gateway audit
+// entries as connectivity evidence.
 func observeTunnelHealth(cfg *config.Config, now time.Time, client *http.Client) HealthObservation {
 	if cfg == nil || strings.TrimSpace(cfg.Tunnel.HealthURLFile) == "" {
 		return healthUnavailable("no health endpoint configured")
@@ -194,7 +142,7 @@ func observeTunnelHealth(cfg *config.Config, now time.Time, client *http.Client)
 	u.Path = "/health"
 	u.Fragment = ""
 	if client == nil {
-		client = &http.Client{Timeout: healthRequestTimeout}
+		client = newHealthHTTPClient()
 	}
 	req, err := http.NewRequest(http.MethodGet, u.String(), nil)
 	if err != nil {
@@ -202,6 +150,9 @@ func observeTunnelHealth(cfg *config.Config, now time.Time, client *http.Client)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		if errors.Is(err, errHealthRedirectRefused) {
+			return healthUnknown("health endpoint redirect refused")
+		}
 		return healthUnknown("health endpoint unreachable")
 	}
 	defer resp.Body.Close()
@@ -273,27 +224,6 @@ func observeTunnelHealth(cfg *config.Config, now time.Time, client *http.Client)
 	base.State = HealthStateObservedConnected
 	base.Reason = "fresh health endpoint snapshot"
 	return base
-}
-
-func recentRoundTripEvidence(now time.Time, ev auditEvidence) (HealthObservation, bool) {
-	if !ev.HasSuccess {
-		return HealthObservation{}, false
-	}
-	age := now.Sub(ev.LastSuccess)
-	if age > RoundTripEvidenceFreshness || age < -healthClockSkew {
-		return HealthObservation{}, false
-	}
-	if age < 0 {
-		age = 0
-	}
-	ageSeconds := int64(age / time.Second)
-	return HealthObservation{
-		State:      HealthStateObservedConnected,
-		Reason:     "recent successful gateway request within freshness window",
-		Source:     healthSourceAudit,
-		ObservedAt: ev.LastSuccess.UTC().Format(time.RFC3339),
-		AgeSeconds: &ageSeconds,
-	}, true
 }
 
 func healthUnavailable(reason string) HealthObservation {

@@ -612,11 +612,13 @@ control, log or support export may contain one.
   `snapshot_at` (30s window), not the once-written `health-url` pointer file's
   mtime. `health_observation_age_seconds`, `health_observation_reason`,
   `health_observation_source`, `health_observed_at` and `health_remediation`
-  expose age/reason/remediation; a successful authorised gateway request is
-  fallback connectivity evidence only within a bounded 60s window and never
-  overrides a fresh explicit observation. Health URLs are never printed; the
-  dashboard consumes this existing status provider read-only and does not
-  launch probes or infer connectivity from the active unit alone.
+  expose age/reason/remediation. The fresh producer `/health` snapshot is the
+  sole connectivity evidence; local gateway audit success (including the
+  loopback smoke) is never treated as tunnel health. Health requests are
+  loopback-only, refuse HTTP redirects and never use an ambient HTTP proxy.
+  Health URLs are never printed; the dashboard consumes this existing status
+  provider read-only and does not launch probes or infer connectivity from the
+  active unit alone.
 - `serve` requires kernel-observed confinement and launcher ancestry; a
   caller-created proof file, token or namespace claim cannot activate worker
   mode. Remaining trust assumption: the local operator and trusted launcher

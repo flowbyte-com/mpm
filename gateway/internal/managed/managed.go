@@ -983,6 +983,63 @@ func isLoopback(host string) bool {
 	return host == "localhost" || host == "127.0.0.1" || host == "::1"
 }
 
+const auditCategoryTailBytes = 64 * 1024
+
+// readLastAuditCategory reads only a bounded tail of the metadata audit log to
+// report the newest error category. Audit success is never tunnel health
+// evidence, so this scan does not parse timestamps or success flags.
+func readLastAuditCategory(path string) interface{} {
+	if strings.TrimSpace(path) == "" {
+		return nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	truncated := false
+	if st, err := f.Stat(); err == nil && st.Mode().IsRegular() && st.Size() > auditCategoryTailBytes {
+		if _, err := f.Seek(st.Size()-auditCategoryTailBytes, io.SeekStart); err != nil {
+			return nil
+		}
+		truncated = true
+	}
+	buf, err := io.ReadAll(io.LimitReader(f, auditCategoryTailBytes+1))
+	if err != nil || len(buf) == 0 {
+		return nil
+	}
+	if len(buf) > auditCategoryTailBytes {
+		buf = buf[len(buf)-auditCategoryTailBytes:]
+		truncated = true
+	}
+	if truncated {
+		i := strings.IndexByte(string(buf), '\n')
+		if i < 0 {
+			return nil
+		}
+		buf = buf[i+1:]
+	}
+	var last interface{}
+	for _, line := range strings.Split(string(buf), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var row struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal([]byte(line), &row) != nil {
+			continue
+		}
+		if row.Error != "" {
+			last = row.Error
+		} else {
+			last = nil
+		}
+	}
+	return last
+}
+
 type statusDeps struct {
 	now     func() time.Time
 	client  *http.Client
@@ -993,7 +1050,7 @@ type statusDeps struct {
 func defaultStatusDeps() statusDeps {
 	return statusDeps{
 		now:     time.Now,
-		client:  &http.Client{Timeout: healthRequestTimeout},
+		client:  newHealthHTTPClient(),
 		service: serviceCommand,
 		pid:     serviceMainPID,
 	}
@@ -1019,11 +1076,11 @@ func statusWithDeps(cfg *config.Config, deps statusDeps) (map[string]interface{}
 		deps.pid = serviceMainPID
 	}
 	if deps.client == nil {
-		deps.client = &http.Client{Timeout: healthRequestTimeout}
+		deps.client = newHealthHTTPClient()
 	}
 	active, err := deps.service(cfg, "is-active")
 	activeState := strings.TrimSpace(active)
-	audit := readAuditEvidence(cfg.Audit.Path)
+	lastCategory := readLastAuditCategory(cfg.Audit.Path)
 	health := HealthObservation{
 		State:       HealthStateUnavailable,
 		Reason:      "service state unavailable",
@@ -1034,7 +1091,7 @@ func statusWithDeps(cfg *config.Config, deps statusDeps) (map[string]interface{}
 		"unit_active": nil, "process_pid": nil, "mcp_ready": nil,
 		"tunnel_connected": nil, "health_observation": "unverified",
 		"health_state":        HealthStateUnavailable,
-		"last_audit_category": audit.LastCategory,
+		"last_audit_category": lastCategory,
 		"helper":              InspectRemoteBashHelper(cfg),
 		"activation_monitor":  InspectActivationMonitor(cfg),
 	}
@@ -1048,7 +1105,7 @@ func statusWithDeps(cfg *config.Config, deps statusDeps) (map[string]interface{}
 	}
 	if err == nil && activeState == "active" {
 		res["mcp_ready"] = readinessValid(cfg)
-		health = observeHealthWith(cfg, deps.now(), deps.client, audit)
+		health = observeTunnelHealth(cfg, deps.now(), deps.client)
 	} else if activeState != "" {
 		health = HealthObservation{
 			State:       HealthStateUnavailable,

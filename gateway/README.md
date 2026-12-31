@@ -738,10 +738,11 @@ Focused corrections to the independently reviewed head `29542b3`:
   file's mtime), reports `observed_connected`/`observed_disconnected`/`stale`
   /`unknown`/`unavailable` with observation age, reason, source and bounded
   remediation, and keeps `tunnel_connected` null for stale or missing
-  evidence. A successful gateway request is bounded fallback evidence only
-  within its freshness window. It never prints health URLs or
-  credential-bearing values, and the read-only dashboard only consumes this
-  status provider (no active probes).
+  evidence. The fresh producer `/health` snapshot is the sole connectivity
+  evidence; local gateway audit success is never used as a fallback. Health
+  requests are loopback-only, refuse HTTP redirects and bypass ambient HTTP
+  proxies. It never prints health URLs or credential-bearing values, and the
+  read-only dashboard only consumes this status provider (no active probes).
 - `serve` refuses caller-supplied proof: confinement is established from kernel
   namespaces, launcher ancestry, no-new-privileges and a read-only launcher
   mount, not from environment-declared namespace IDs. The documented trusted

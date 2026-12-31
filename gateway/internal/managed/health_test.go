@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -267,91 +268,183 @@ func TestObserveTunnelHealthIdleReconnectAndReboot(t *testing.T) {
 	}
 }
 
-func TestObserveHealthRoundTripEvidenceIsBoundedFallback(t *testing.T) {
+func localSmokeAuditLine(ts time.Time) string {
+	return `{"ts":"` + ts.Format(time.RFC3339Nano) + `","req":"smoke-1","transport":"stdio","operation":"tools/call","backend_tool":"mpm_search_memories","ok":true,"ms":4,"in_bytes":32,"out_bytes":128}` + "\n"
+}
+
+func TestLocalSmokeAuditNeverMakesUnknownHealthy(t *testing.T) {
 	now := time.Date(2026, 12, 31, 17, 40, 38, 0, time.UTC)
 	dir := t.TempDir()
-	missing := healthTestConfig(t, filepath.Join(dir, "missing-health-url"))
-	noHTTP := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+	audit := filepath.Join(dir, "audit.jsonl")
+	if err := os.WriteFile(audit, []byte(localSmokeAuditLine(now.Add(-2*time.Second))), 0600); err != nil {
+		t.Fatal(err)
+	}
+	active := func(*config.Config, ...string) (string, error) { return "active", nil }
+	pid := func(*config.Config) int { return 123 }
+	noCall := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 		t.Fatal("missing pointer must not issue an HTTP request")
 		return nil, errors.New("unexpected")
 	})}
-
-	// Recent successful round-trip is bounded evidence when the health
-	// producer is unavailable.
-	obs := observeHealthWith(missing, now, noHTTP, auditEvidence{HasSuccess: true, LastSuccess: now.Add(-10 * time.Second)})
-	if obs.State != HealthStateObservedConnected || obs.Source != healthSourceAudit ||
-		obs.AgeSeconds == nil || *obs.AgeSeconds != 10 {
-		t.Fatalf("recent audit fallback = %+v", obs)
-	}
-	if !strings.Contains(obs.Reason, "recent successful gateway request") {
-		t.Fatalf("audit fallback reason = %q", obs.Reason)
-	}
-	// The same success is not evidence indefinitely.
-	obs = observeHealthWith(missing, now, noHTTP, auditEvidence{HasSuccess: true, LastSuccess: now.Add(-61 * time.Second)})
-	if obs.State != HealthStateUnavailable {
-		t.Fatalf("old audit evidence must not claim connected: %+v", obs)
-	}
-	// Future audit timestamps outside skew are rejected.
-	obs = observeHealthWith(missing, now, noHTTP, auditEvidence{HasSuccess: true, LastSuccess: now.Add(30 * time.Second)})
-	if obs.State != HealthStateUnavailable {
-		t.Fatalf("future audit evidence accepted: %+v", obs)
+	run := func(t *testing.T, cfg *config.Config, client *http.Client) map[string]interface{} {
+		t.Helper()
+		cfg.Audit.Path = audit
+		st, err := statusWithDeps(cfg, statusDeps{now: func() time.Time { return now }, client: client, service: active, pid: pid})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st
 	}
 
-	// Stale health producer plus recent success: report bounded audit evidence
-	// with the audit age, not the stale snapshot age.
-	stalePointer := writeHealthPointer(t, dir, "http://127.0.0.1:4001\n", now.Add(-time.Hour))
-	cfg := healthTestConfig(t, stalePointer)
-	staleClient := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-		body := `{"live":true,"ready":true,"snapshot_at":"` + now.Add(-45*time.Second).Format(time.RFC3339Nano) + `"}`
-		return fakeHealthResponse(200, body), nil
-	})}
-	obs = observeHealthWith(cfg, now, staleClient, auditEvidence{HasSuccess: true, LastSuccess: now.Add(-5 * time.Second)})
-	if obs.State != HealthStateObservedConnected || obs.Source != healthSourceAudit ||
-		obs.AgeSeconds == nil || *obs.AgeSeconds != 5 {
-		t.Fatalf("stale health + recent audit = %+v", obs)
+	t.Run("missing producer stays unavailable", func(t *testing.T) {
+		cfg := healthTestConfig(t, filepath.Join(dir, "missing-health-url"))
+		st := run(t, cfg, noCall)
+		if st["health_state"] != HealthStateUnavailable || st["tunnel_connected"] != nil {
+			t.Fatalf("local smoke audit made missing health decisive: %+v", st)
+		}
+	})
+
+	t.Run("stale producer stays stale", func(t *testing.T) {
+		pointer := writeHealthPointer(t, dir, "http://127.0.0.1:4101\n", now.Add(-time.Hour))
+		cfg := healthTestConfig(t, pointer)
+		staleClient := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			body := `{"live":true,"ready":true,"snapshot_at":"` + now.Add(-45*time.Second).Format(time.RFC3339Nano) + `"}`
+			return fakeHealthResponse(200, body), nil
+		})}
+		st := run(t, cfg, staleClient)
+		if st["health_state"] != HealthStateStale || st["tunnel_connected"] != nil {
+			t.Fatalf("local smoke audit made stale health decisive: %+v", st)
+		}
+		if st["health_observation_source"] != healthSourceTunnel {
+			t.Fatalf("stale health source = %v, want %s", st["health_observation_source"], healthSourceTunnel)
+		}
+	})
+
+	t.Run("unreachable producer stays unknown", func(t *testing.T) {
+		pointer := writeHealthPointer(t, dir, "http://127.0.0.1:4102\n", now.Add(-time.Hour))
+		cfg := healthTestConfig(t, pointer)
+		downClient := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, errors.New("dial tcp refused")
+		})}
+		st := run(t, cfg, downClient)
+		if st["health_state"] != HealthStateUnknown || st["tunnel_connected"] != nil {
+			t.Fatalf("local smoke audit made unreachable health decisive: %+v", st)
+		}
+	})
+
+	t.Run("fresh observed disconnect remains distinct", func(t *testing.T) {
+		pointer := writeHealthPointer(t, dir, "http://127.0.0.1:4103\n", now.Add(-time.Hour))
+		cfg := healthTestConfig(t, pointer)
+		disconnectedClient := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			body := `{"live":true,"ready":false,"snapshot_at":"` + now.Add(-2*time.Second).Format(time.RFC3339Nano) + `"}`
+			return fakeHealthResponse(200, body), nil
+		})}
+		st := run(t, cfg, disconnectedClient)
+		if st["health_state"] != HealthStateObservedDisconnected {
+			t.Fatalf("health_state = %v, want observed_disconnected", st["health_state"])
+		}
+		if v, ok := st["tunnel_connected"].(bool); !ok || v {
+			t.Fatalf("local smoke audit hid explicit disconnect: %+v", st)
+		}
+	})
+}
+
+func TestHealthClientRefusesRedirectsAndProxy(t *testing.T) {
+	now := time.Date(2026, 12, 31, 17, 40, 38, 0, time.UTC)
+	dir := t.TempDir()
+
+	client := newHealthHTTPClient()
+	if client.CheckRedirect == nil {
+		t.Fatal("health client must refuse redirects")
 	}
-	// A fresh explicit negative producer observation wins over older audit
-	// success; it must not be hidden by round-trip evidence.
-	disconnectedClient := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-		body := `{"live":true,"ready":false,"snapshot_at":"` + now.Add(-2*time.Second).Format(time.RFC3339Nano) + `"}`
-		return fakeHealthResponse(200, body), nil
-	})}
-	obs = observeHealthWith(cfg, now, disconnectedClient, auditEvidence{HasSuccess: true, LastSuccess: now.Add(-1 * time.Second)})
-	if obs.State != HealthStateObservedDisconnected || obs.Connected() == nil || *obs.Connected() {
-		t.Fatalf("fresh observed disconnect overridden: %+v", obs)
+	tr, ok := client.Transport.(*http.Transport)
+	if !ok || tr.Proxy != nil {
+		t.Fatalf("health client transport must disable ambient proxy: %#v", client.Transport)
+	}
+
+	var targetHits int
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetHits++
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"live":true,"ready":true,"snapshot_at":"`+now.Format(time.RFC3339Nano)+`"}`)
+	}))
+	defer target.Close()
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/health", http.StatusFound)
+	}))
+	defer redirect.Close()
+	pointer := writeHealthPointer(t, dir, redirect.URL+"\n", now.Add(-time.Hour))
+	cfg := healthTestConfig(t, pointer)
+	obs := observeTunnelHealth(cfg, now, nil)
+	if targetHits != 0 {
+		t.Fatalf("health client followed redirect to target (%d hits)", targetHits)
+	}
+	if obs.State != HealthStateUnknown || !strings.Contains(obs.Reason, "redirect refused") {
+		t.Fatalf("redirect observation = %+v, want unknown redirect refused", obs)
+	}
+
+	// A loopback health endpoint redirecting to a nonloopback destination is
+	// refused by the production status client as well.
+	nonLoopbackRedirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://198.51.100.10:8080/health", http.StatusFound)
+	}))
+	defer nonLoopbackRedirect.Close()
+	nonLoopbackPointer := writeHealthPointer(t, dir, nonLoopbackRedirect.URL+"\n", now.Add(-time.Hour))
+	nonLoopbackCfg := healthTestConfig(t, nonLoopbackPointer)
+	active := func(*config.Config, ...string) (string, error) { return "active", nil }
+	st, err := statusWithDeps(nonLoopbackCfg, statusDeps{
+		now:     func() time.Time { return now },
+		service: active,
+		pid:     func(*config.Config) int { return 1 },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st["health_state"] != HealthStateUnknown || st["tunnel_connected"] != nil {
+		t.Fatalf("redirect to nonloopback status = %+v", st)
+	}
+	if reason, _ := st["health_observation_reason"].(string); !strings.Contains(reason, "redirect refused") {
+		t.Fatalf("redirect reason = %q", reason)
+	}
+	if targetHits != 0 {
+		t.Fatalf("health client followed redirect (%d hits)", targetHits)
 	}
 }
 
-func TestReadAuditEvidenceLastCategoryAndNewestSuccess(t *testing.T) {
+func TestReadLastAuditCategoryUsesBoundedTail(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "audit.jsonl")
-	now := time.Date(2026, 12, 31, 17, 40, 38, 0, time.UTC)
-	lines := []string{
-		`not-json`,
-		`{"ts":"` + now.Add(-2*time.Minute).Format(time.RFC3339Nano) + `","ok":true}`,
-		`{"ts":"` + now.Add(-20*time.Second).Format(time.RFC3339Nano) + `","ok":true}`,
-		`{"ts":"` + now.Add(-10*time.Second).Format(time.RFC3339Nano) + `","ok":false,"error":"refused"}`,
-	}
-	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(`{"error":"validation_failed"}`+"\n"+`{"ok":true}`+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	ev := readAuditEvidence(path)
-	if ev.LastCategory != "refused" {
-		t.Fatalf("last category = %v, want refused", ev.LastCategory)
+	if got := readLastAuditCategory(path); got != nil {
+		t.Fatalf("last category after success = %v, want nil", got)
 	}
-	if !ev.HasSuccess || !ev.LastSuccess.Equal(now.Add(-20*time.Second)) {
-		t.Fatalf("last success = %v (%v), want %v", ev.LastSuccess, ev.HasSuccess, now.Add(-20*time.Second))
-	}
-	// A successful final line clears the last category (existing Status behavior).
-	if err := os.WriteFile(path, []byte(`{"ts":"`+now.Format(time.RFC3339Nano)+`","ok":true}`+"\n"), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(`{"ok":true}`+"\n"+`{"error":"refused"}`+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	ev = readAuditEvidence(path)
-	if ev.LastCategory != nil || !ev.HasSuccess {
-		t.Fatalf("successful last audit evidence = %+v", ev)
+	if got := readLastAuditCategory(path); got != "refused" {
+		t.Fatalf("last category = %v, want refused", got)
 	}
-	if ev := readAuditEvidence(filepath.Join(dir, "missing")); ev.LastCategory != nil || ev.HasSuccess {
-		t.Fatalf("missing audit file evidence = %+v", ev)
+	if got := readLastAuditCategory(filepath.Join(dir, "missing")); got != nil {
+		t.Fatalf("missing audit category = %v, want nil", got)
+	}
+
+	// An old error beyond the bounded tail is not scanned; a huge partial tail
+	// line yields no category instead of reading the whole file.
+	big := `{"error":"ancient"}` + "\n" + strings.Repeat("x", auditCategoryTailBytes+1024)
+	if err := os.WriteFile(path, []byte(big), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := readLastAuditCategory(path); got != nil {
+		t.Fatalf("unbounded tail scan returned %v, want nil", got)
+	}
+	// A complete recent line inside the tail is still read.
+	tailFile := `{"error":"ancient"}` + "\n" + strings.Repeat(`{"pad":1}`+"\n", 6000) + `{"error":"refused"}` + "\n"
+	if err := os.WriteFile(path, []byte(tailFile), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := readLastAuditCategory(path); got != "refused" {
+		t.Fatalf("tail last category = %v, want refused", got)
 	}
 }
 
@@ -361,8 +454,7 @@ func TestStatusWithDepsReportsDistinctHealthAndNeverMutates(t *testing.T) {
 	pointer := writeHealthPointer(t, dir, "http://127.0.0.1:4010\n", now.Add(-2*time.Hour))
 	cfg := healthTestConfig(t, pointer)
 	audit := filepath.Join(dir, "audit.jsonl")
-	auditBody := `{"ts":"` + now.Add(-10*time.Second).Format(time.RFC3339Nano) + `","ok":true,"error":""}` + "\n"
-	if err := os.WriteFile(audit, []byte(auditBody), 0600); err != nil {
+	if err := os.WriteFile(audit, []byte(localSmokeAuditLine(now.Add(-10*time.Second))), 0600); err != nil {
 		t.Fatal(err)
 	}
 	cfg.Audit.Path = audit
@@ -404,29 +496,12 @@ func TestStatusWithDepsReportsDistinctHealthAndNeverMutates(t *testing.T) {
 		t.Fatal("health_observation_age_seconds key missing")
 	}
 
-	// Stale producer observation is NOT a definite disconnect.
+	// Stale producer observation is NOT a definite disconnect, even with a
+	// recent local smoke audit success entry.
 	staleBody := `{"live":true,"ready":true,"snapshot_at":"` + now.Add(-45*time.Second).Format(time.RFC3339Nano) + `"}`
 	staleClient := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return fakeHealthResponse(200, staleBody), nil
 	})}
-	st, err = statusWithDeps(cfg, statusDeps{now: func() time.Time { return now }, client: staleClient, service: active, pid: pid})
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Recent audit success is bounded evidence while health is stale.
-	if st["health_state"] != HealthStateObservedConnected || st["health_observation_source"] != healthSourceAudit ||
-		st["health_observation_age_seconds"] != int64(10) {
-		t.Fatalf("stale status with recent audit = %+v", st)
-	}
-
-	// Status only reads the audit log; it never appends or rewrites it.
-	if cur, _ := os.ReadFile(audit); string(cur) != string(beforeAudit) {
-		t.Fatal("status mutated the audit log")
-	}
-	// Expire audit evidence: stale remains stale and tunnel_connected is null.
-	if err := os.WriteFile(audit, []byte(`{"ts":"`+now.Add(-61*time.Second).Format(time.RFC3339Nano)+`","ok":true}`+"\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
 	st, err = statusWithDeps(cfg, statusDeps{now: func() time.Time { return now }, client: staleClient, service: active, pid: pid})
 	if err != nil {
 		t.Fatal(err)
@@ -437,6 +512,9 @@ func TestStatusWithDepsReportsDistinctHealthAndNeverMutates(t *testing.T) {
 	if st["tunnel_connected"] != nil {
 		t.Fatalf("stale tunnel_connected = %v, want nil", st["tunnel_connected"])
 	}
+	if st["health_observation_source"] != healthSourceTunnel {
+		t.Fatalf("stale source = %v, want %s", st["health_observation_source"], healthSourceTunnel)
+	}
 	if st["health_observation_age_seconds"] != int64(45) {
 		t.Fatalf("stale age = %v, want 45", st["health_observation_age_seconds"])
 	}
@@ -445,6 +523,11 @@ func TestStatusWithDepsReportsDistinctHealthAndNeverMutates(t *testing.T) {
 	}
 	if st["health_remediation"] == "" {
 		t.Fatal("stale status missing remediation")
+	}
+
+	// Status only reads the audit log; it never appends or rewrites it.
+	if cur, _ := os.ReadFile(audit); string(cur) != string(beforeAudit) {
+		t.Fatal("status mutated the audit log")
 	}
 
 	// Fresh observed disconnect is false, distinct from stale/missing.

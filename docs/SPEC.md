@@ -4063,10 +4063,11 @@ active unit or the once-written health-url pointer file's mtime. The producer
 `tunnel_connected` is true/false only for a fresh explicit
 connected/disconnected observation and null otherwise; stale or missing
 evidence is never converted into a definite disconnect or false healthy.
-A successful authorised gateway request is meaningful fallback evidence only
-within a bounded 60s freshness window and never overrides a fresh explicit
-producer observation. Read-only surfaces expose the model without mutating
-state or launching active connectivity probes.
+The fresh producer `/health` snapshot is the sole connectivity evidence;
+local gateway audit success (including the loopback smoke) is never used as
+tunnel health evidence. Health requests are loopback-only, refuse HTTP
+redirects and never use an ambient HTTP proxy. Read-only surfaces expose the
+model without mutating state or launching active connectivity probes.
 
 ### 6.22 Bounded Omega remote activation (issue #317)
 
@@ -4729,10 +4730,10 @@ from `mpm gateway status` (`gateway`): `observed_connected`,
 with observation age, reason, source and remediation. Freshness comes from the
 tunnel-client `/health` producer snapshot, not the health-url pointer file
 mtime; stale or missing evidence renders degraded/unknown (never a definite
-disconnect or healthy), and a successful authorised gateway request is
-fallback evidence only within its bounded freshness window. The dashboard only
-consumes the existing read-only status provider; it never launches probes or
-infers connectivity from the active unit alone.
+disconnect or healthy); only the fresh producer `/health` snapshot is
+connectivity evidence and local gateway audit success is never used as a
+fallback. The dashboard only consumes the existing read-only status provider;
+it never launches probes or infers connectivity from the active unit alone.
 
 The snapshot covers: gateway service state, tunnel connectivity and MCP
 readiness (`gateway`); scheduler daemon health from the canonical heartbeat
