@@ -546,7 +546,7 @@ func (c *Collector) queuedActivations(ctx context.Context, db core.CoreDB, now t
 			Age:          formatAge(now, created),
 		}
 		if !dispatchInfoErr {
-			barriers, orphans := activationlaunch.QueuedDispatchObstructions(db, project, target, model, variant, settings, policy, policyValid, now.UTC().Unix())
+			barriers, orphans := activationlaunch.QueuedDispatchObstructions(ctx, db, item.ID, project, target, model, variant, settings, policy, policyValid, now.UTC().Unix())
 			if len(barriers) > 0 {
 				item.DispatchBlockers = barriers
 				item.DispatchBarrier = barriers[0]

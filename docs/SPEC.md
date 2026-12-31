@@ -4273,9 +4273,19 @@ probed or released. This prevents a terminal stale attempt (for example an
 ambiguous `opencode_launcher:workspace_binding_mismatch` after an in-session
 OpenCode location switch) from latching the global untracked barrier for
 unrelated queued targets indefinitely; workspace overlap and global untracked
-barriers remain intact for active/unknown occupancy. Scheduler journals log
-each deferred request group's actual reason and age; status and dashboard
-separate those dispatch blockers from admission limits. The child
+barriers remain intact for active/unknown occupancy. A recovered non-terminal
+attempt/occupancy that is not in the current daemon's live worker map still
+latches the scheduler's global untracked barrier until exact-session
+reconciliation resolves it. Because that barrier and `workspace_busy` depend
+on the daemon's in-process worker set, the scheduler persists the actual
+deferral reason and blocking session for those cases on the queued request
+(additive `activation_dispatch_observation_v1` columns) and refreshes them on
+every completed pass; status/dashboard consume the observation only while the
+recorded blocking session is still present as an occupied occupancy or
+claimed/running attempt, never inferring worker ownership from ledger rows.
+Scheduler journals log each deferred request group's actual reason and age;
+status and dashboard separate those dispatch blockers from admission limits.
+The child
 launch environment receives only the exact verified target/project/address
 orientation identity (`MPM_AGENT_ID`, `MPM_AGENT_PROJECT`,
 `MPM_AGENT_ADDRESS`) for the single logical agent being launched; no
@@ -4364,19 +4374,24 @@ The gateway adds only two reviewed operations to its exact allowlist:
   `barriers`/`barrier` (also exposed as `dispatch_barriers`/`dispatch_barrier`)
   are the actual dispatch barriers of that already-queued
   request (`disabled`, `expired`, `occupancy_active`, `occupancy_unknown`
-  when a scheduler-owned orphan occupancy latches the concurrent untracked
-  barrier, `target_inflight`,
+  when a scheduler-owned orphan occupancy or a scheduler-observed recovered
+  non-terminal attempt/occupancy latches the concurrent untracked barrier,
+  `workspace_busy` when a live local worker overlaps the target workspace,
+  `target_inflight`,
   `inflight_cap`, `min_interval`, `budget_unset`, `budget_exhausted`,
   `policy_unavailable`, `target_not_allowed`, `selection_unavailable`,
   `not_registered`, and `queue_limit` only when queued rows exceed the
   dispatch batch cap); they do not falsely block dispatch at exactly
   `max_queue`. The response also carries `dispatch_blocked`,
   `dispatch_blocked_since` and `dispatch_blocked_age_seconds` (age of the
-  oldest queued request behind the blocker). When an orphan scheduler-owned
-  occupancy produces `occupancy_unknown`, `dispatch_recovery` names the safe
-  `mpm_activation` `occupancy_reconcile` action, the exact occupancy receipt
-  and project, and states that only authoritative exact-session ended/absent
-  evidence can release it (no forced release exists; `forced_release: false`).
+  oldest queued request behind the blocker). When an orphan or recovered
+  non-terminal scheduler-owned occupancy produces `occupancy_unknown`,
+  `dispatch_recovery` names the safe `mpm_activation` `occupancy_reconcile`
+  action, the exact occupancy receipt and project, and states that only
+  authoritative exact-session ended/absent evidence can release it (no forced
+  release exists; `forced_release: false`); active and unknown evidence never
+  releases the row and normal local live workers are not falsely reported as
+  the untracked barrier.
   `admission_barriers`/`admission_barrier` separately report
   what would refuse a NEW request for that target now, including `expired`,
   `queue_limit` when queued count is at `>= max_queue`, plus policy/target and

@@ -12,6 +12,7 @@
 package tools
 
 import (
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
@@ -490,7 +491,7 @@ func activationRequest(dm mpminternal.CoreDB, params map[string]interface{}) (in
 }
 
 func activationQueuedBarriers(dm mpminternal.CoreDB, projectID, target, selectedModel, selectedVariant string, settings activationlaunch.PilotSettings, policy activationlaunch.ApprovedPolicy, policyValid bool) []string {
-	barriers, _ := activationlaunch.QueuedDispatchObstructions(dm, projectID, target, selectedModel, selectedVariant, settings, policy, policyValid, time.Now().UTC().Unix())
+	barriers, _ := activationlaunch.QueuedDispatchObstructions(context.Background(), dm, "", projectID, target, selectedModel, selectedVariant, settings, policy, policyValid, time.Now().UTC().Unix())
 	return barriers
 }
 
@@ -689,7 +690,7 @@ func activationStatus(dm mpminternal.CoreDB, params map[string]interface{}) (int
 		"commissioned_work_verified": false,
 	}
 	if state == "queued" {
-		barriers, orphans := activationlaunch.QueuedDispatchObstructions(dm, projectID, target, selectedModel, selectedVariant, settings, policy, policyValid, nowUnix)
+		barriers, orphans := activationlaunch.QueuedDispatchObstructions(context.Background(), dm, receipt, projectID, target, selectedModel, selectedVariant, settings, policy, policyValid, nowUnix)
 		admissionBarriers := activationAdmissionBarriers(dm, projectID, target, settings, policy, policyValid)
 		dispatchBarrier := activationFirstBarrier(barriers)
 		var ageSeconds int64

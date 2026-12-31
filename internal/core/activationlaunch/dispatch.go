@@ -3,25 +3,36 @@
 // One computation feeds mpm_activation status and the read-only dashboard so
 // both report the actual dispatch deferral reasons/age separately from
 // admission limits. The scheduler remains the authority that acts on them;
-// this is a read-only projection over the same durable ledger state.
+// this is a read-only projection over the same durable ledger state plus the
+// scheduler's persisted observation of blockers that depend on its live
+// worker map (recovered untracked occupancy/attempt and workspace_busy).
 package activationlaunch
 
 import (
+	"context"
+	"database/sql"
+
 	core "github.com/flowbyte-com/mpm-core"
 )
 
 // QueuedDispatchObstructions returns the dispatch barriers for an already
-// queued request and any scheduler-owned orphan occupancy rows that latch the
-// global untracked barrier. It mirrors the scheduler claim fence: admission
-// saturation (queue_limit at >= max_queue) is NOT a dispatch blocker here.
+// queued request and any scheduler-owned occupancy obstructions that latch or
+// evidence the global untracked barrier. It mirrors the scheduler claim
+// fence: admission saturation (queue_limit at >= max_queue) is NOT a dispatch
+// blocker here.
 func QueuedDispatchObstructions(
+	ctx context.Context,
 	dm core.CoreDB,
+	requestID string,
 	projectID, target, selectedModel, selectedVariant string,
 	settings PilotSettings,
 	policy ApprovedPolicy,
 	policyValid bool,
 	nowUnix int64,
 ) ([]string, []core.ActivationOccupancyObstruction) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	barriers := make([]string, 0, 8)
 	if !settings.Enabled {
 		barriers = append(barriers, "disabled")
@@ -83,11 +94,38 @@ func QueuedDispatchObstructions(
 	).Scan(&activeSessions); err == nil && activeSessions >= settings.MaxInflight {
 		barriers = append(barriers, "inflight_cap")
 	}
-	orphans, oerr := core.ActivationOrphanOccupancies(dm, core.ActivationSchedulerOwner)
+	orphans, oerr := core.ActivationOrphanOccupanciesContext(ctx, dm, core.ActivationSchedulerOwner)
 	if oerr == nil && len(orphans) > 0 && settings.MaxInflight > 1 {
 		// The scheduler's global untracked barrier is latched only for the
 		// concurrent worker pool (MaxInflight > 1); mirror that exactly.
 		barriers = append(barriers, "occupancy_unknown")
+	}
+	sqlDB := dm.SQLDB()
+	if requestID != "" && sqlDB != nil {
+		var observedReason, observedSession, observedReceipt string
+		err := sqlDB.QueryRowContext(ctx,
+			`SELECT dispatch_reason, dispatch_blocker_session, dispatch_blocker_receipt
+			   FROM activation_requests WHERE id = ?`, requestID,
+		).Scan(&observedReason, &observedSession, &observedReceipt)
+		if err == nil {
+			switch observedReason {
+			case core.ActivationReasonOccupancyUnknown:
+				if settings.MaxInflight > 1 {
+					if obstacle, ok := activationObservedObstacle(ctx, sqlDB, observedSession, observedReceipt); ok {
+						if !hasDispatchBarrier(barriers, "occupancy_unknown") {
+							barriers = append(barriers, "occupancy_unknown")
+						}
+						orphans = appendUniqueObstruction(orphans, obstacle)
+					}
+				}
+			case "workspace_busy":
+				if activationObservedSessionCurrent(ctx, sqlDB, observedSession) {
+					if !hasDispatchBarrier(barriers, "workspace_busy") {
+						barriers = append(barriers, "workspace_busy")
+					}
+				}
+			}
+		}
 	}
 	if settings.MinIntervalSeconds > 0 {
 		var last int64
@@ -107,4 +145,88 @@ func QueuedDispatchObstructions(
 		barriers = append(barriers, "queue_limit")
 	}
 	return barriers, orphans
+}
+
+func hasDispatchBarrier(items []string, want string) bool {
+	for _, item := range items {
+		if item == want {
+			return true
+		}
+	}
+	return false
+}
+
+func appendUniqueObstruction(items []core.ActivationOccupancyObstruction, o core.ActivationOccupancyObstruction) []core.ActivationOccupancyObstruction {
+	for _, existing := range items {
+		if existing.NativeSessionID == o.NativeSessionID && existing.Receipt == o.Receipt {
+			return items
+		}
+	}
+	return append(items, o)
+}
+
+// activationObservedObstacle validates a scheduler-recorded untracked
+// barrier against current durable rows. A released occupancy or terminal
+// attempt drops the stale observation rather than reporting a barrier the
+// scheduler no longer sees.
+func activationObservedObstacle(ctx context.Context, sqlDB *sql.DB, session, receipt string) (core.ActivationOccupancyObstruction, bool) {
+	if session == "" {
+		return core.ActivationOccupancyObstruction{}, false
+	}
+	var o core.ActivationOccupancyObstruction
+	err := sqlDB.QueryRowContext(ctx,
+		`SELECT o.id, o.project_id, o.target, o.address, o.owner,
+		        o.native_session_id, o.state, o.epoch, o.created_at
+		   FROM activation_occupancy o
+		  WHERE o.owner = ? AND o.native_session_id = ? AND o.state = 'occupied'
+		    AND (? = '' OR o.id = ?)
+		  ORDER BY o.created_at ASC, o.id ASC LIMIT 1`,
+		core.ActivationSchedulerOwner, session, receipt, receipt,
+	).Scan(&o.Receipt, &o.ProjectID, &o.Target, &o.Address, &o.Owner,
+		&o.NativeSessionID, &o.State, &o.Epoch, &o.CreatedAt)
+	if err == nil {
+		return o, true
+	}
+	if err != sql.ErrNoRows {
+		return core.ActivationOccupancyObstruction{}, false
+	}
+	var createdAt int64
+	var pid, tgt string
+	err = sqlDB.QueryRowContext(ctx,
+		`SELECT r.project_id, r.target, a.created_at
+		   FROM activation_attempts a
+		   JOIN activation_requests r ON r.id = a.request_id
+		  WHERE a.owner = ? AND a.native_session_id = ? AND a.state IN ('claimed','running')
+		  ORDER BY a.created_at ASC, a.id ASC LIMIT 1`,
+		core.ActivationSchedulerOwner, session,
+	).Scan(&pid, &tgt, &createdAt)
+	if err != nil {
+		return core.ActivationOccupancyObstruction{}, false
+	}
+	return core.ActivationOccupancyObstruction{
+		ProjectID: pid, Target: tgt, Owner: core.ActivationSchedulerOwner,
+		NativeSessionID: session, State: "claimed_or_running", CreatedAt: createdAt,
+	}, true
+}
+
+func activationObservedSessionCurrent(ctx context.Context, sqlDB *sql.DB, session string) bool {
+	if session == "" {
+		return false
+	}
+	var count int
+	if err := sqlDB.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM activation_occupancy
+		  WHERE owner = ? AND native_session_id = ? AND state = 'occupied'`,
+		core.ActivationSchedulerOwner, session,
+	).Scan(&count); err == nil && count > 0 {
+		return true
+	}
+	if err := sqlDB.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM activation_attempts
+		  WHERE owner = ? AND native_session_id = ? AND state IN ('claimed','running')`,
+		core.ActivationSchedulerOwner, session,
+	).Scan(&count); err == nil && count > 0 {
+		return true
+	}
+	return false
 }

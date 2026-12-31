@@ -41,7 +41,7 @@ func TestLoadedThresholdsMatchInventory(t *testing.T) {
 	wantBaseline := map[string]map[string]int{
 		"ctx": {
 			audit.CtxPlainMissing: 862,
-			audit.CtxVoid:         166,
+			audit.CtxVoid:         164,
 		},
 		"fd": {
 			audit.FDUnknown:       0,

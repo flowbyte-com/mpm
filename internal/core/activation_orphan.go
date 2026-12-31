@@ -12,6 +12,7 @@
 package internal
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 )
@@ -37,10 +38,23 @@ type ActivationOccupancyObstruction struct {
 // terminal attempt. Rows for live local workers or non-terminal attempts are
 // excluded and remain owned by the ordinary in-flight reconciliation path.
 func ActivationOrphanOccupancies(dm CoreDB, owner string) ([]ActivationOccupancyObstruction, error) {
+	return ActivationOrphanOccupanciesContext(context.Background(), dm, owner)
+}
+
+// ActivationOrphanOccupanciesContext is the cancellation-aware form used by
+// the scheduler pass and read-only dispatch projection.
+func ActivationOrphanOccupanciesContext(ctx context.Context, dm CoreDB, owner string) ([]ActivationOccupancyObstruction, error) {
 	if dm == nil {
 		return nil, fmt.Errorf("activation orphan occupancy: database is required")
 	}
-	rows, err := dm.QueryTracked(
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sqlDB := dm.SQLDB()
+	if sqlDB == nil {
+		return nil, fmt.Errorf("activation orphan occupancy: database handle unavailable")
+	}
+	rows, err := sqlDB.QueryContext(ctx,
 		`SELECT o.id, o.project_id, o.target, o.address, o.owner,
 		        o.native_session_id, o.state, o.epoch, o.created_at
 		   FROM activation_occupancy o
@@ -71,9 +85,16 @@ func ActivationOrphanOccupancies(dm CoreDB, owner string) ([]ActivationOccupancy
 	return out, rows.Err()
 }
 
-func occupancyOrphanByReceipt(dm CoreDB, owner, receipt string) (*ActivationOccupancyObstruction, error) {
+func occupancyOrphanByReceipt(ctx context.Context, dm CoreDB, owner, receipt string) (*ActivationOccupancyObstruction, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sqlDB := dm.SQLDB()
+	if sqlDB == nil {
+		return nil, fmt.Errorf("activation orphan occupancy: database handle unavailable")
+	}
 	var o ActivationOccupancyObstruction
-	err := dm.QueryRowTracked(
+	err := sqlDB.QueryRowContext(ctx,
 		`SELECT o.id, o.project_id, o.target, o.address, o.owner,
 		        o.native_session_id, o.state, o.epoch, o.created_at
 		   FROM activation_occupancy o
@@ -100,11 +121,11 @@ func occupancyOrphanByReceipt(dm CoreDB, owner, receipt string) (*ActivationOccu
 // considered. Local live workers are never touched. A nil probe fails closed
 // (no release), and active/unknown evidence leaves the row occupied so the
 // existing fail-closed barriers remain in force.
-func reconcileOrphanActivationOccupancy(dm CoreDB, opts ActivationSchedulerOptions, report *ActivationRunReport) error {
+func reconcileOrphanActivationOccupancy(ctx context.Context, dm CoreDB, opts ActivationSchedulerOptions, report *ActivationRunReport) error {
 	if opts.Probe == nil {
 		return nil
 	}
-	orphans, err := ActivationOrphanOccupancies(dm, opts.Owner)
+	orphans, err := ActivationOrphanOccupanciesContext(ctx, dm, opts.Owner)
 	if err != nil {
 		return err
 	}
@@ -114,7 +135,7 @@ func reconcileOrphanActivationOccupancy(dm CoreDB, opts ActivationSchedulerOptio
 		}
 		// Re-read under the current state before probing so a concurrent
 		// reconciliation cannot make us probe twice for one row.
-		current, err := occupancyOrphanByReceipt(dm, opts.Owner, o.Receipt)
+		current, err := occupancyOrphanByReceipt(ctx, dm, opts.Owner, o.Receipt)
 		if err != nil {
 			return err
 		}

@@ -64,22 +64,22 @@ func independentWorkspaces(a, b string) bool {
 	return !strings.HasPrefix(a, b) && !strings.HasPrefix(b, a)
 }
 
-func (w *ActivationWorkers) barrier(opts ActivationSchedulerOptions, g activationQueuedGroup, address string) string {
+func (w *ActivationWorkers) barrier(opts ActivationSchedulerOptions, g activationQueuedGroup, address string) (string, string) {
 	if w == nil {
-		return ""
+		return "", ""
 	}
-	for _, job := range w.live {
+	for id, job := range w.live {
 		if job.project == g.ProjectID && (job.target == g.Target || job.address == address) {
-			return ActivationReasonTargetInflight
+			return ActivationReasonTargetInflight, id
 		}
 		if !independentWorkspaces(job.workspace, opts.Workspaces[g.Target]) {
-			return "workspace_busy"
+			return "workspace_busy", id
 		}
 	}
 	if len(w.live) >= opts.MaxInflight {
-		return ActivationReasonInflightCap
+		return ActivationReasonInflightCap, ""
 	}
-	return ""
+	return "", ""
 }
 
 func (w *ActivationWorkers) start(ctx context.Context, dm CoreDB, opts ActivationSchedulerOptions, claimed *activationClaimedGroup, req ActivationLaunchRequest, now time.Time) {
@@ -101,25 +101,65 @@ func (w *ActivationWorkers) start(ctx context.Context, dm CoreDB, opts Activatio
 	}()
 }
 
+// activationUntrackedObstacle is the scheduler-owned occupied occupancy or
+// non-terminal attempt that latches the global untracked barrier because its
+// session is not in this daemon's live worker map. It is evidence only; no
+// workspace, command or path is inferred for a pre-restart worker.
+type activationUntrackedObstacle struct {
+	NativeSessionID  string
+	OccupancyReceipt string
+	ProjectID        string
+	Target           string
+	Address          string
+	Epoch            int64
+	CreatedAt        int64
+}
+
 // The workspace of a pre-restart worker cannot be reconstructed from the
 // current config. Include ambiguous attempts that still hold occupancy.
-func (w *ActivationWorkers) untracked(node DBNode, owner string) (bool, error) {
-	rows, err := node.QueryTracked(`SELECT native_session_id FROM activation_occupancy
- WHERE owner=? AND state='occupied'
- UNION SELECT native_session_id FROM activation_attempts
- WHERE owner=? AND state IN ('claimed','running')`, owner, owner)
+func (w *ActivationWorkers) untracked(node DBNode, owner string) (*activationUntrackedObstacle, error) {
+	rows, err := node.QueryTracked(`SELECT receipt, project_id, target, address, native_session_id, epoch, created_at FROM (
+ SELECT o.id AS receipt, o.project_id AS project_id, o.target AS target, o.address AS address,
+        o.native_session_id AS native_session_id, o.epoch AS epoch, o.created_at AS created_at
+   FROM activation_occupancy o
+  WHERE o.owner=? AND o.state='occupied'
+ UNION ALL
+ SELECT '' AS receipt, r.project_id AS project_id, r.target AS target, '' AS address,
+        a.native_session_id AS native_session_id, 0 AS epoch, a.created_at AS created_at
+   FROM activation_attempts a
+   JOIN activation_requests r ON r.id = a.request_id
+  WHERE a.owner=? AND a.state IN ('claimed','running')
+) ORDER BY created_at ASC, receipt DESC, native_session_id ASC`, owner, owner)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	defer rows.Close()
+	var best *activationUntrackedObstacle
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return false, err
+		var o activationUntrackedObstacle
+		if err := rows.Scan(
+			&o.OccupancyReceipt, &o.ProjectID, &o.Target, &o.Address,
+			&o.NativeSessionID, &o.Epoch, &o.CreatedAt,
+		); err != nil {
+			return nil, err
 		}
-		if !w.local(id) {
-			return true, nil
+		if w.local(o.NativeSessionID) {
+			continue
+		}
+		if best == nil {
+			copy := o
+			best = &copy
+			continue
+		}
+		// Prefer the occupied occupancy evidence for the same blocking
+		// session over an attempt-only row; both latch the same barrier.
+		if best.NativeSessionID == o.NativeSessionID && best.OccupancyReceipt == "" && o.OccupancyReceipt != "" {
+			copy := o
+			best = &copy
 		}
 	}
-	return false, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return best, nil
 }

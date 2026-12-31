@@ -3421,6 +3421,15 @@ func (dm *DatabaseManager) initUnifiedSchema() error {
 		return fmt.Errorf("activation diagnostics migration failed: %w", err)
 	}
 
+	// Issue #398 review fix: scheduler-observed dispatch deferrals that are
+	// not derivable read-only (recovered untracked attempt/occupancy and live
+	// workspace overlap). Additive on activation_requests; pinned DDL stays
+	// unchanged.
+	if err := MigrateActivationDispatch(tx); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("activation dispatch migration failed: %w", err)
+	}
+
 	// Continuity 001 recovery: the immutable supersession lineage.
 	//
 	// Same reasoning again: local-only, created here rather than in
