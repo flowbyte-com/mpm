@@ -310,6 +310,28 @@ func NewTestDM(t *testing.T) *DatabaseManager {
 	return dm
 }
 
+// NewTestFreshDM returns a hermetic in-memory DatabaseManager with no
+// schema initialised yet. It exists for the small set of tests that
+// exercise InitSchema itself (first-boot logging, migration probes):
+// NewTestDM clones an already-migrated template and therefore cannot
+// observe InitSchema's own side effects. Callers must call InitSchema
+// explicitly; ordinary fixtures should use NewTestDM.
+func NewTestFreshDM(t *testing.T) *DatabaseManager {
+	t.Helper()
+
+	PinIsolatedWorkspace(t)
+
+	n := atomic.AddInt64(&testDBCounter, 1)
+	dsn := fmt.Sprintf("file:mpm-memtest-%d?mode=memory&cache=shared", n)
+	db, err := sql.Open("sqlite3", dsn)
+	if err != nil {
+		t.Fatalf("NewTestFreshDM: sql.Open(%q): %v", dsn, err)
+	}
+	dm := NewDatabaseManagerForDB(db)
+	t.Cleanup(func() { dm.Close() })
+	return dm
+}
+
 // testDMTemplate holds the lazily-initialised, fully-migrated in-memory
 // database that NewTestDM clones for each test. Keeping the template
 // connection open and serialising clones avoids repeating InitSchema's
