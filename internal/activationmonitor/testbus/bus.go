@@ -51,13 +51,29 @@ func (b *Bus) SetOwned(owned bool) { b.owned.Store(owned) }
 func (b *Bus) Close() {
 	b.once.Do(func() {
 		_ = b.ln.Close()
-		b.mu.Lock()
-		for conn := range b.conns {
-			_ = conn.Close()
-		}
-		b.mu.Unlock()
+		b.closeConns()
 		b.wg.Wait()
 	})
+}
+
+func (b *Bus) closeConns() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for conn := range b.conns {
+		_ = conn.Close()
+	}
+}
+
+func (b *Bus) addConn(conn net.Conn) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.conns[conn] = struct{}{}
+}
+
+func (b *Bus) removeConn(conn net.Conn) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.conns, conn)
 }
 
 func (b *Bus) accept() {
@@ -66,16 +82,12 @@ func (b *Bus) accept() {
 		if err != nil {
 			return
 		}
-		b.mu.Lock()
-		b.conns[conn] = struct{}{}
-		b.mu.Unlock()
+		b.addConn(conn)
 		b.wg.Add(1)
 		go func() {
 			defer b.wg.Done()
 			defer func() {
-				b.mu.Lock()
-				delete(b.conns, conn)
-				b.mu.Unlock()
+				b.removeConn(conn)
 				_ = conn.Close()
 			}()
 			b.serve(conn)
