@@ -4054,6 +4054,21 @@ candidate binaries through the sealed launcher and verifies the compiled backend
 pin/provenance plus versioned `check:v2` acceptance and legacy cursor refusal
 through the real gateway/backend path.
 
+Gateway tunnel health (`mpm gateway status`, `mpm status --json`/text and the
+unified dashboard) is a shared evidence model, not a boolean derived from the
+active unit or the once-written health-url pointer file's mtime. The producer
+`/health` snapshot timestamp bounds freshness (30s); `health_state` is
+`observed_connected`, `observed_disconnected`, `stale`, `unknown` or
+`unavailable`, with observation age/reason/source and bounded remediation.
+`tunnel_connected` is true/false only for a fresh explicit
+connected/disconnected observation and null otherwise; stale or missing
+evidence is never converted into a definite disconnect or false healthy.
+The fresh producer `/health` snapshot is the sole connectivity evidence;
+local gateway audit success (including the loopback smoke) is never used as
+tunnel health evidence. Health requests are loopback-only, refuse HTTP
+redirects and never use an ambient HTTP proxy. Read-only surfaces expose the
+model without mutating state or launching active connectivity probes.
+
 ### 6.22 Bounded Omega remote activation (issue #317)
 
 Issue #317 completes the narrow remote activation surface over the existing
@@ -4708,6 +4723,17 @@ mpm dashboard --once     # one bounded human-readable snapshot and exit
 mpm dashboard --json     # one JSON snapshot per update (live stream)
 mpm dashboard --once --json
 ```
+
+Gateway tunnel connectivity in the snapshot is the shared bounded health model
+from `mpm gateway status` (`gateway`): `observed_connected`,
+`observed_disconnected`, `stale`, `unknown` and `unavailable` are distinct,
+with observation age, reason, source and remediation. Freshness comes from the
+tunnel-client `/health` producer snapshot, not the health-url pointer file
+mtime; stale or missing evidence renders degraded/unknown (never a definite
+disconnect or healthy); only the fresh producer `/health` snapshot is
+connectivity evidence and local gateway audit success is never used as a
+fallback. The dashboard only consumes the existing read-only status provider;
+it never launches probes or infers connectivity from the active unit alone.
 
 The snapshot covers: gateway service state, tunnel connectivity and MCP
 readiness (`gateway`); scheduler daemon health from the canonical heartbeat

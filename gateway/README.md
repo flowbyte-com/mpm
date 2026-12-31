@@ -733,8 +733,16 @@ Focused corrections to the independently reviewed head `29542b3`:
 - Management verbs use an instance lock and systemd `MainPID` for service
   identity; concurrent starts cannot initiate duplicate transitions.
 - `status` distinguishes process liveness, MCP retrieval readiness bound to the
-  current config/service state, and observed remote tunnel health. It never
-  prints health URLs or credential-bearing values.
+  current config/service state, and observed remote tunnel health. Tunnel
+  health uses the producer `/health` snapshot timestamp (not the pointer
+  file's mtime), reports `observed_connected`/`observed_disconnected`/`stale`
+  /`unknown`/`unavailable` with observation age, reason, source and bounded
+  remediation, and keeps `tunnel_connected` null for stale or missing
+  evidence. The fresh producer `/health` snapshot is the sole connectivity
+  evidence; local gateway audit success is never used as a fallback. Health
+  requests are loopback-only, refuse HTTP redirects and bypass ambient HTTP
+  proxies. It never prints health URLs or credential-bearing values, and the
+  read-only dashboard only consumes this status provider (no active probes).
 - `serve` refuses caller-supplied proof: confinement is established from kernel
   namespaces, launcher ancestry, no-new-privileges and a read-only launcher
   mount, not from environment-declared namespace IDs. The documented trusted

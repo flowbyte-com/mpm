@@ -207,7 +207,12 @@ func (c *Collector) gateway(ctx context.Context) GatewayView {
 	view := c.opts.GatewayStatus(ctx)
 	// Defense in depth: the adapter already sanitizes, but the collector
 	// guarantees no unsanitized dynamic string can reach a renderer.
+	view.HealthState = safeText(view.HealthState, 32)
 	view.HealthObservation = safeText(view.HealthObservation, 160)
+	view.HealthObservationReason = safeText(view.HealthObservationReason, 160)
+	view.HealthObservationSource = safeText(view.HealthObservationSource, 64)
+	view.HealthObservedAt = safeText(view.HealthObservedAt, 64)
+	view.HealthRemediation = safeText(view.HealthRemediation, 200)
 	view.Detail = safeText(view.Detail, 240)
 	if view.Service == "" {
 		view.Service = GatewayServiceUnknown

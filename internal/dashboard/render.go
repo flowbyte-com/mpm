@@ -139,6 +139,28 @@ func renderGateway(g GatewayView) []string {
 	if g.HealthObservation != "" {
 		lines = append(lines, "  observation: "+g.HealthObservation)
 	}
+	var healthParts []string
+	if g.HealthState != "" {
+		healthParts = append(healthParts, "health_state="+g.HealthState)
+	}
+	if g.HealthObservationAgeSeconds != nil {
+		healthParts = append(healthParts, fmt.Sprintf("observation_age=%ds", *g.HealthObservationAgeSeconds))
+	}
+	if g.HealthObservationReason != "" {
+		healthParts = append(healthParts, "reason="+g.HealthObservationReason)
+	}
+	if g.HealthObservationSource != "" {
+		healthParts = append(healthParts, "source="+g.HealthObservationSource)
+	}
+	if g.HealthObservedAt != "" {
+		healthParts = append(healthParts, "observed_at="+g.HealthObservedAt)
+	}
+	if len(healthParts) > 0 {
+		lines = append(lines, "  "+strings.Join(healthParts, " "))
+	}
+	if g.HealthRemediation != "" {
+		lines = append(lines, "  remediation: "+g.HealthRemediation)
+	}
 	if g.Detail != "" {
 		lines = append(lines, "  detail: "+g.Detail)
 	}

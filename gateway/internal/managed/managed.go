@@ -14,7 +14,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -980,94 +979,159 @@ func readinessValid(cfg *config.Config) bool {
 	return err == nil && time.Since(t) < 24*time.Hour
 }
 
-func tunnelObserved(cfg *config.Config) (bool, string) {
-	raw, err := os.ReadFile(cfg.Tunnel.HealthURLFile)
-	if err != nil {
-		return false, "no health observation"
-	}
-	st, err := os.Stat(cfg.Tunnel.HealthURLFile)
-	if err != nil || time.Since(st.ModTime()) > 60*time.Second {
-		return false, "stale health observation"
-	}
-	u, err := url.Parse(strings.TrimSpace(string(raw)))
-	if err != nil || u.Scheme != "http" || !isLoopback(u.Hostname()) {
-		return false, "invalid health endpoint"
-	}
-	u.RawQuery = ""
-	u.Path = "/health"
-	client := &http.Client{Timeout: 3 * time.Second}
-	resp, err := client.Get(u.String())
-	if err != nil {
-		return false, "health endpoint unreachable"
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return false, "health endpoint refused"
-	}
-	var body map[string]interface{}
-	if json.NewDecoder(resp.Body).Decode(&body) != nil {
-		return false, "health response unreadable"
-	}
-	if ready, ok := body["ready"].(bool); ok && !ready {
-		return false, "health reports not ready"
-	}
-	return true, "observed"
-}
-
 func isLoopback(host string) bool {
 	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
+const auditCategoryTailBytes = 64 * 1024
+
+// readLastAuditCategory reads only a bounded tail of the metadata audit log to
+// report the newest error category. Audit success is never tunnel health
+// evidence, so this scan does not parse timestamps or success flags.
+func readLastAuditCategory(path string) interface{} {
+	if strings.TrimSpace(path) == "" {
+		return nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	truncated := false
+	if st, err := f.Stat(); err == nil && st.Mode().IsRegular() && st.Size() > auditCategoryTailBytes {
+		if _, err := f.Seek(st.Size()-auditCategoryTailBytes, io.SeekStart); err != nil {
+			return nil
+		}
+		truncated = true
+	}
+	buf, err := io.ReadAll(io.LimitReader(f, auditCategoryTailBytes+1))
+	if err != nil || len(buf) == 0 {
+		return nil
+	}
+	if len(buf) > auditCategoryTailBytes {
+		buf = buf[len(buf)-auditCategoryTailBytes:]
+		truncated = true
+	}
+	if truncated {
+		i := strings.IndexByte(string(buf), '\n')
+		if i < 0 {
+			return nil
+		}
+		buf = buf[i+1:]
+	}
+	var last interface{}
+	for _, line := range strings.Split(string(buf), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var row struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal([]byte(line), &row) != nil {
+			continue
+		}
+		if row.Error != "" {
+			last = row.Error
+		} else {
+			last = nil
+		}
+	}
+	return last
+}
+
+type statusDeps struct {
+	now     func() time.Time
+	client  *http.Client
+	service func(cfg *config.Config, args ...string) (string, error)
+	pid     func(cfg *config.Config) int
+}
+
+func defaultStatusDeps() statusDeps {
+	return statusDeps{
+		now:     time.Now,
+		client:  newHealthHTTPClient(),
+		service: serviceCommand,
+		pid:     serviceMainPID,
+	}
 }
 
 // Status aggregates three distinct states: process running, MCP retrieval
 // readiness and observed remote tunnel connectivity. Unknown values are null.
 func Status(cfg *config.Config) (map[string]interface{}, error) {
+	return statusWithDeps(cfg, defaultStatusDeps())
+}
+
+func statusWithDeps(cfg *config.Config, deps statusDeps) (map[string]interface{}, error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("status: config unavailable")
 	}
-	active, err := serviceCommand(cfg, "is-active")
+	if deps.now == nil {
+		deps.now = time.Now
+	}
+	if deps.service == nil {
+		deps.service = serviceCommand
+	}
+	if deps.pid == nil {
+		deps.pid = serviceMainPID
+	}
+	if deps.client == nil {
+		deps.client = newHealthHTTPClient()
+	}
+	active, err := deps.service(cfg, "is-active")
+	activeState := strings.TrimSpace(active)
+	lastCategory := readLastAuditCategory(cfg.Audit.Path)
+	health := HealthObservation{
+		State:       HealthStateUnavailable,
+		Reason:      "service state unavailable",
+		Remediation: "verify gateway service state; do not infer disconnect from absent evidence",
+	}
 	res := map[string]interface{}{
 		"unit": cfg.Managed.UnitName, "mode": cfg.Mode, "identity": cfg.Identity,
 		"unit_active": nil, "process_pid": nil, "mcp_ready": nil,
 		"tunnel_connected": nil, "health_observation": "unverified",
-		"last_audit_category": nil,
+		"health_state":        HealthStateUnavailable,
+		"last_audit_category": lastCategory,
 		"helper":              InspectRemoteBashHelper(cfg),
 		"activation_monitor":  InspectActivationMonitor(cfg),
 	}
-	if strings.TrimSpace(active) != "" {
+	if activeState != "" {
 		// systemctl is-active exits 3 for "inactive" and 4 for "unknown";
 		// the printed state is authoritative even with a nonzero status.
-		res["unit_active"] = strings.TrimSpace(active)
-	} else {
-		res["health_observation"] = "service state unavailable"
+		res["unit_active"] = activeState
 	}
-	if pid := serviceMainPID(cfg); pid > 0 {
+	if pid := deps.pid(cfg); pid > 0 {
 		res["process_pid"] = pid
 	}
-	if err == nil && strings.TrimSpace(active) == "active" {
+	if err == nil && activeState == "active" {
 		res["mcp_ready"] = readinessValid(cfg)
-		connected, observation := tunnelObserved(cfg)
-		res["tunnel_connected"] = connected
-		res["health_observation"] = observation
-	}
-	if f, err := os.Open(cfg.Audit.Path); err == nil {
-		defer f.Close()
-		dec := json.NewDecoder(f)
-		var last map[string]interface{}
-		for {
-			var row map[string]interface{}
-			if err := dec.Decode(&row); err == io.EOF {
-				break
-			} else if err != nil {
-				break
-			} else {
-				last = row
-			}
-		}
-		if last != nil {
-			res["last_audit_category"] = last["error"]
+		health = observeTunnelHealth(cfg, deps.now(), deps.client)
+	} else if activeState != "" {
+		health = HealthObservation{
+			State:       HealthStateUnavailable,
+			Reason:      "gateway service is not active",
+			Remediation: "start the gateway service if remote connectivity is wanted; unit state alone does not report tunnel connectivity",
 		}
 	}
+	applyHealthToStatus(res, health)
 	return res, nil
+}
+
+func applyHealthToStatus(res map[string]interface{}, h HealthObservation) {
+	res["health_state"] = h.State
+	res["health_observation"] = h.Summary()
+	res["health_observation_age_seconds"] = nil
+	if h.AgeSeconds != nil {
+		res["health_observation_age_seconds"] = *h.AgeSeconds
+	}
+	res["health_observation_reason"] = h.Reason
+	res["health_observation_source"] = h.Source
+	res["health_observed_at"] = h.ObservedAt
+	res["health_remediation"] = h.Remediation
+	res["tunnel_connected"] = nil
+	if connected := h.Connected(); connected != nil {
+		res["tunnel_connected"] = *connected
+	}
 }
 
 var (

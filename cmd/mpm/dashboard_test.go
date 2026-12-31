@@ -316,12 +316,16 @@ func TestMapGatewayStatusOutputStates(t *testing.T) {
 		wantConn   string
 		wantReady  string
 	}{
-		{"healthy", `{"unit_active":"active","mcp_ready":true,"tunnel_connected":true,"health_observation":"observed"}`, dashboard.StateHealthy, "active", "connected", "ready"},
-		{"active not ready", `{"unit_active":"active","mcp_ready":false,"tunnel_connected":true,"health_observation":"observed"}`, dashboard.StateUnhealthy, "active", "connected", "not_ready"},
-		{"active disconnected", `{"unit_active":"active","mcp_ready":true,"tunnel_connected":false,"health_observation":"health endpoint unreachable"}`, dashboard.StateUnhealthy, "active", "disconnected", "ready"},
+		{"healthy", `{"unit_active":"active","mcp_ready":true,"tunnel_connected":true,"health_state":"observed_connected","health_observation":"observed connected: fresh health endpoint snapshot"}`, dashboard.StateHealthy, "active", "connected", "ready"},
+		{"active not ready", `{"unit_active":"active","mcp_ready":false,"tunnel_connected":true,"health_state":"observed_connected","health_observation":"observed connected"}`, dashboard.StateUnhealthy, "active", "connected", "not_ready"},
+		{"active observed disconnected", `{"unit_active":"active","mcp_ready":true,"tunnel_connected":false,"health_state":"observed_disconnected","health_observation":"observed disconnected: health reports tunnel not ready","health_observation_reason":"health reports tunnel not ready"}`, dashboard.StateUnhealthy, "active", "disconnected", "ready"},
+		{"active stale is degraded not disconnect", `{"unit_active":"active","mcp_ready":true,"tunnel_connected":null,"health_state":"stale","health_observation":"stale: health observation is 1223s old (limit 30s)","health_observation_age_seconds":1223,"health_observation_reason":"health observation is 1223s old (limit 30s)","health_observation_source":"tunnel_health","health_observed_at":"2026-12-31T17:23:44Z","health_remediation":"do not treat a stale observation as disconnected or restart solely on it"}`, dashboard.StateDegraded, "active", "stale", "ready"},
+		{"active connectivity unavailable", `{"unit_active":"active","mcp_ready":true,"tunnel_connected":null,"health_state":"unavailable","health_observation":"unavailable: no health observation"}`, dashboard.StateDegraded, "active", "unavailable", "ready"},
+		{"active connectivity unknown", `{"unit_active":"active","mcp_ready":true,"tunnel_connected":null,"health_state":"unknown","health_observation":"unknown: health endpoint unreachable"}`, dashboard.StateDegraded, "active", "unknown", "ready"},
+		{"legacy false is not definite disconnect", `{"unit_active":"active","mcp_ready":true,"tunnel_connected":false,"health_observation":"stale health observation"}`, dashboard.StateDegraded, "active", "unknown", "ready"},
 		{"active unknown connectivity", `{"unit_active":"active","mcp_ready":true,"tunnel_connected":null,"health_observation":"unverified"}`, dashboard.StateDegraded, "active", "unknown", "ready"},
-		{"inactive", `{"unit_active":"inactive","mcp_ready":null,"tunnel_connected":null,"health_observation":"unverified"}`, dashboard.StateInactive, "inactive", "unknown", "unknown"},
-		{"failed", `{"unit_active":"failed","mcp_ready":null,"tunnel_connected":null,"health_observation":"unverified"}`, dashboard.StateUnhealthy, "failed", "unknown", "unknown"},
+		{"inactive", `{"unit_active":"inactive","mcp_ready":null,"tunnel_connected":null,"health_state":"unavailable","health_observation":"unverified"}`, dashboard.StateInactive, "inactive", "unavailable", "unknown"},
+		{"failed", `{"unit_active":"failed","mcp_ready":null,"tunnel_connected":null,"health_state":"unavailable","health_observation":"unverified"}`, dashboard.StateUnhealthy, "failed", "unavailable", "unknown"},
 		{"missing fields", `{}`, dashboard.StateUnknown, "unknown", "unknown", "unknown"},
 		{"malformed", `not json`, dashboard.StateUnknown, "unknown", "unknown", "unknown"},
 	}
@@ -333,9 +337,22 @@ func TestMapGatewayStatusOutputStates(t *testing.T) {
 			}
 		})
 	}
-	redacted := mapGatewayStatusOutput([]byte(`{"unit_active":"active","mcp_ready":true,"tunnel_connected":true,"health_observation":"Bearer sk-gateway-secret-1234567890"}`))
-	if strings.Contains(redacted.HealthObservation, "sk-gateway-secret") || !strings.Contains(redacted.HealthObservation, "REDACTED") {
-		t.Fatalf("gateway observation not redacted: %q", redacted.HealthObservation)
+	stale := mapGatewayStatusOutput([]byte(`{"unit_active":"active","mcp_ready":true,"tunnel_connected":null,"health_state":"stale","health_observation":"stale: health observation is 1223s old (limit 30s)","health_observation_age_seconds":1223,"health_observation_reason":"health observation is 1223s old (limit 30s)","health_observation_source":"tunnel_health","health_observed_at":"2026-12-31T17:23:44Z","health_remediation":"do not restart solely on stale observation"}`))
+	if stale.HealthState != "stale" || stale.HealthObservationAgeSeconds == nil || *stale.HealthObservationAgeSeconds != 1223 {
+		t.Fatalf("stale observation metadata = %+v", stale)
+	}
+	if !strings.Contains(stale.HealthObservationReason, "1223s old") || stale.HealthObservationSource != "tunnel_health" ||
+		stale.HealthObservedAt != "2026-12-31T17:23:44Z" || !strings.Contains(stale.HealthRemediation, "restart solely") {
+		t.Fatalf("stale observation details = %+v", stale)
+	}
+	if !strings.Contains(stale.Detail, "stale") || !strings.Contains(stale.Detail, "not observed disconnected") {
+		t.Fatalf("stale detail = %q", stale.Detail)
+	}
+	redacted := mapGatewayStatusOutput([]byte(`{"unit_active":"active","mcp_ready":true,"tunnel_connected":true,"health_state":"observed_connected","health_observation":"Bearer sk-gateway-secret-1234567890","health_observation_reason":"token=sk-gateway-secret-1234567890","health_remediation":"Bearer sk-gateway-secret-1234567890"}`))
+	for _, got := range []string{redacted.HealthObservation, redacted.HealthObservationReason, redacted.HealthRemediation} {
+		if strings.Contains(got, "sk-gateway-secret") || !strings.Contains(got, "REDACTED") {
+			t.Fatalf("gateway observation field not redacted: %q", got)
+		}
 	}
 }
 
