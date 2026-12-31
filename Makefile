@@ -728,8 +728,17 @@ test-tools-precommit:
 # Full test sweep of the nested tools module. Wired into `make test` and
 # `make test-race` so a green repository-wide result can no longer be
 # achieved while this module is red or untested.
+#
+# Explicit wall-clock budget: without -timeout, Go's 10-minute default
+# decided CI run 52815716386 (attempts 1 and 2) by killing the package
+# mid-suite on a slow runner even though no test was failing. The package
+# runs ~700 top-level tests (~1,500 test/subtest entries); the fixture
+# cost is now bounded (one template InitSchema per binary plus per-test
+# schema clones, and one fixture per boundary subtest instead of one per
+# forbidden action), so 20m is a hang detector with wide headroom rather
+# than a schedule. Same budget as the cmd/... suites; overridable.
 test-tools:
-	cd internal/core/tools && CGO_CFLAGS=$(CGO_CFLAGS) CGO_LDFLAGS=$(CGO_LDFLAGS) $(GO) test -count=1 -tags fts5 -v ./...
+	cd internal/core/tools && CGO_CFLAGS=$(CGO_CFLAGS) CGO_LDFLAGS=$(CGO_LDFLAGS) $(GO) test -count=1 -tags fts5 -timeout $(CMD_TEST_TIMEOUT) -v ./...
 
 # Race-enabled sweep of the nested tools module. Included because it is
 # practical and matches the policy applied to every other module: the
@@ -737,7 +746,7 @@ test-tools:
 # and is exactly where a concurrency defect in the tool layer would live.
 # Measured cost: ~57s.
 test-tools-race:
-	cd internal/core/tools && CGO_CFLAGS=$(CGO_CFLAGS) CGO_LDFLAGS=$(CGO_LDFLAGS) $(GO) test -race -count=1 -tags fts5 -timeout 20m -v ./...
+	cd internal/core/tools && CGO_CFLAGS=$(CGO_CFLAGS) CGO_LDFLAGS=$(CGO_LDFLAGS) $(GO) test -race -count=1 -tags fts5 -timeout $(CMD_TEST_TIMEOUT) -v ./...
 
 # The subprocess-isolation guard. This package is a repository SAFETY
 # mechanism, not a feature, which makes its inclusion in the gate a
