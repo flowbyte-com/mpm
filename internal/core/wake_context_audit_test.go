@@ -216,9 +216,10 @@ func TestAuditSummary_SnoozedClusterNotSurfacedWhenStillSnoozed(t *testing.T) {
 
 	seedCluster(t, dm, futureSnoozeKey, "relay", "abc123def456abc123def456abc12345",
 		"snoozed", 5, int64(1782396000), int64(1782396000)) // 2026-06-25 14:00:00 UTC
-	// Set snooze_until far in the future.
+	// Set snooze_until far in the future (2100-01-01 UTC) so this fixture
+	// cannot expire as wall-clock time advances.
 	_, err := dm.db.Exec(`UPDATE audit_cluster_proposals SET snooze_until = ? WHERE cluster_key = ?`,
-		int64(1798675200), futureSnoozeKey) // 2026-12-31 00:00:00 UTC
+		int64(4102444800), futureSnoozeKey)
 	require.NoError(t, err)
 
 	out := dm.AuditSummary()

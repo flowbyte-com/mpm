@@ -41,10 +41,16 @@ func TestMigrateLessonsToView_FreshInstall_NoProbeWarn(t *testing.T) {
 	})))
 	defer slog.SetDefault(orig)
 
-	// A fresh DM should boot without the legacy probe WARN.
-	dm := NewTestDM(t)
+	// A fresh DM should boot without the legacy probe WARN. This test
+	// exercises InitSchema's first-boot behavior itself, so it must start
+	// from an uninitialized fixture rather than NewTestDM's cloned
+	// migrated template.
+	dm := NewTestFreshDM(t)
 	if dm == nil {
-		t.Fatal("NewTestDM returned nil")
+		t.Fatal("NewTestFreshDM returned nil")
+	}
+	if err := dm.InitSchema(); err != nil {
+		t.Fatalf("InitSchema: %v", err)
 	}
 
 	output := buf.String()
