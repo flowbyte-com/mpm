@@ -136,10 +136,16 @@ func TestAssignment_NoRegistryActionCreatesARoot(t *testing.T) {
 	for _, tool := range Registry {
 		tool := tool
 		t.Run(tool.Name, func(t *testing.T) {
+			// One hermetic database per (tool) subtest, not per action:
+			// the handler must refuse every unknown action BEFORE
+			// touching the database, so reuse cannot mask a write. Giving
+			// each action its own fixture made this test create 15
+			// databases per tool and dominated the package's wall time.
+			dm := newTestDMForTools(t)
 			for _, action := range operatorOnlyAssignmentActions {
 				// The action must not even be dispatchable: the
 				// handler refuses an unknown action.
-				_, err := tool.Handler(newTestDMForTools(t), mpminternal.ActiveContext{},
+				_, err := tool.Handler(dm, mpminternal.ActiveContext{},
 					map[string]interface{}{
 						"action": action,
 						"params": map[string]interface{}{
@@ -174,8 +180,11 @@ func TestAssignment_NoRegistryActionRecordsAnApproval(t *testing.T) {
 	for _, tool := range Registry {
 		tool := tool
 		t.Run(tool.Name, func(t *testing.T) {
+			// One hermetic database per (tool) subtest — see the sibling
+			// CreatesARoot test for why per-action fixtures are unnecessary.
+			dm := newTestDMForTools(t)
 			for _, action := range operatorOnlyAssignmentActions {
-				_, err := tool.Handler(newTestDMForTools(t), mpminternal.ActiveContext{},
+				_, err := tool.Handler(dm, mpminternal.ActiveContext{},
 					map[string]interface{}{
 						"action": action,
 						"params": map[string]interface{}{

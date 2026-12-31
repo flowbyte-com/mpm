@@ -73,8 +73,13 @@ func TestAssignment_NoRegistryActionDispatches(t *testing.T) {
 	for _, tool := range Registry {
 		tool := tool
 		t.Run(tool.Name, func(t *testing.T) {
+			// One hermetic database per (tool) subtest, not per action:
+			// the handler refuses every unknown action before touching
+			// state, so reusing the fixture cannot mask a write and avoids
+			// creating a fresh database for every forbidden name.
+			dm := newTestDMForTools(t)
 			for _, action := range dispatchOnlyActions {
-				_, err := tool.Handler(newTestDMForTools(t), mpminternal.ActiveContext{},
+				_, err := tool.Handler(dm, mpminternal.ActiveContext{},
 					map[string]interface{}{
 						"action": action,
 						"params": map[string]interface{}{
@@ -105,6 +110,9 @@ func TestAssignment_NoPayloadFieldUnlocksADispatch(t *testing.T) {
 	for _, tc := range dispatchOnlyPayloads {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			// One hermetic database per payload-shape subtest: each action
+			// must be refused before any write, so a single fixture suffices.
+			dm := newTestDMForTools(t)
 			for _, action := range dispatchOnlyActions {
 				params := map[string]interface{}{
 					"id":    "at-whatever",
@@ -114,7 +122,7 @@ func TestAssignment_NoPayloadFieldUnlocksADispatch(t *testing.T) {
 				for k, v := range tc.extra {
 					params[k] = v
 				}
-				_, err := handleMpmAssignment(newTestDMForTools(t), mpminternal.ActiveContext{},
+				_, err := handleMpmAssignment(dm, mpminternal.ActiveContext{},
 					map[string]interface{}{
 						"action": action,
 						"params": params,

@@ -8,6 +8,7 @@
 package internal
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -15,10 +16,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
-	_ "github.com/mattn/go-sqlite3"
+	sqlite3 "github.com/mattn/go-sqlite3"
 )
 
 // testDBCounter is incremented per call to NewTestDM, giving every test
@@ -267,12 +269,20 @@ func NewTestDM(t *testing.T) *DatabaseManager {
 
 	PinIsolatedWorkspace(t)
 
-	// Unique name per test prevents the shared cache from being shared
-	// across tests in the same process — each test gets its own in-memory
-	// namespace, then it's garbage-collected when the last connection closes.
-	// The mattn/go-sqlite3 DSN semantics: every sql.Open call against the
-	// same `file:NAME?mode=memory&cache=shared` joins the same in-memory
-	// cache; closing the last reference releases the memory.
+	// Every NewTestDM call gets its own unique in-memory namespace. The
+	// mattn/go-sqlite3 DSN semantics: every sql.Open call against the same
+	// `file:NAME?mode=memory&cache=shared` joins the same in-memory cache;
+	// closing the last reference releases the memory.
+	//
+	// Schema initialisation is the dominant per-test cost: initUnifiedSchema
+	// issues hundreds of SQLite statements (DDL, migrations, FTS setup), so a
+	// fresh InitSchema per test adds up to minutes across the full suite. We
+	// therefore build one migrated template database per test binary and
+	// clone it into each fresh in-memory database with SQLite's online backup
+	// API. The clone is a byte-for-byte copy of the exact schema (including
+	// schema_migrations sentinels and FTS shadow tables) produced by the
+	// production InitSchema path, and each test still gets its own isolated
+	// database and connection pool.
 	n := atomic.AddInt64(&testDBCounter, 1)
 	dsn := fmt.Sprintf("file:mpm-memtest-%d?mode=memory&cache=shared", n)
 
@@ -281,13 +291,16 @@ func NewTestDM(t *testing.T) *DatabaseManager {
 		t.Fatalf("NewTestDM: sql.Open(%q): %v", dsn, err)
 	}
 
-	dm := NewDatabaseManagerForDB(db)
-	if err := dm.InitSchema(); err != nil {
-		// Close the half-initialised db before failing so we don't leak it.
+	if err := cloneTestDMTemplate(db); err != nil {
 		db.Close()
-		t.Fatalf("NewTestDM: InitSchema: %v", err)
+		t.Fatalf("NewTestDM: clone schema template: %v", err)
 	}
 
+	dm := NewDatabaseManagerForDB(db)
+	// initUnifiedSchema's connection pragmas are a no-op for this in-memory
+	// database: journal_mode=WAL does not apply to :memory:; busy_timeout
+	// already defaults to the driver's 5000; and synchronous has no disk
+	// to sync. No extra SQL call site is needed here.
 	t.Cleanup(func() {
 		// Closing the *sql.DB releases the last reference to the shared
 		// cache, letting SQLite reclaim the memory immediately rather than
@@ -295,6 +308,108 @@ func NewTestDM(t *testing.T) *DatabaseManager {
 		dm.Close()
 	})
 	return dm
+}
+
+// testDMTemplate holds the lazily-initialised, fully-migrated in-memory
+// database that NewTestDM clones for each test. Keeping the template
+// connection open and serialising clones avoids repeating InitSchema's
+// several hundred DDL/migration statements per test while preserving full
+// per-test isolation (each test receives its own copy).
+var (
+	testDMTemplateOnce sync.Once
+	testDMTemplateMu   sync.Mutex
+
+	testDMTemplateDB   *sql.DB
+	testDMTemplateConn *sql.Conn
+	testDMTemplateSQL  *sqlite3.SQLiteConn
+	testDMTemplateErr  error
+)
+
+func initTestDMTemplate() {
+	testDMTemplateOnce.Do(func() {
+		dsn := "file:mpm-memtest-template?mode=memory&cache=shared"
+		db, err := sql.Open("sqlite3", dsn)
+		if err != nil {
+			testDMTemplateErr = fmt.Errorf("sql.Open(%q): %w", dsn, err)
+			return
+		}
+		dm := NewDatabaseManagerForDB(db)
+		if err := dm.InitSchema(); err != nil {
+			db.Close()
+			testDMTemplateErr = fmt.Errorf("InitSchema: %w", err)
+			return
+		}
+		conn, err := db.Conn(context.Background())
+		if err != nil {
+			db.Close()
+			testDMTemplateErr = fmt.Errorf("pin template connection: %w", err)
+			return
+		}
+		var sc *sqlite3.SQLiteConn
+		if err := conn.Raw(func(dc any) error {
+			s, ok := dc.(*sqlite3.SQLiteConn)
+			if !ok {
+				return fmt.Errorf("unexpected driver connection type %T", dc)
+			}
+			sc = s
+			return nil
+		}); err != nil {
+			conn.Close()
+			db.Close()
+			testDMTemplateErr = fmt.Errorf("resolve template driver connection: %w", err)
+			return
+		}
+		testDMTemplateDB = db
+		testDMTemplateConn = conn
+		testDMTemplateSQL = sc
+	})
+}
+
+// cloneTestDMTemplate copies the migrated template schema into dst using
+// SQLite's online backup API. dst must be a newly opened, empty database.
+func cloneTestDMTemplate(dst *sql.DB) error {
+	testDMTemplateMu.Lock()
+	defer testDMTemplateMu.Unlock()
+
+	initTestDMTemplate()
+	if testDMTemplateErr != nil {
+		return testDMTemplateErr
+	}
+
+	ctx := context.Background()
+	dstConn, err := dst.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire destination connection: %w", err)
+	}
+	defer dstConn.Close()
+
+	if err := dstConn.Raw(func(dc any) error {
+		dstSQL, ok := dc.(*sqlite3.SQLiteConn)
+		if !ok {
+			return fmt.Errorf("unexpected destination driver connection type %T", dc)
+		}
+		backup, err := dstSQL.Backup("main", testDMTemplateSQL, "main")
+		if err != nil {
+			return fmt.Errorf("backup init: %w", err)
+		}
+		for {
+			done, err := backup.Step(-1)
+			if err != nil {
+				_ = backup.Finish()
+				return fmt.Errorf("backup step: %w", err)
+			}
+			if done {
+				break
+			}
+		}
+		if err := backup.Finish(); err != nil {
+			return fmt.Errorf("backup finish: %w", err)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	return nil
 }
 
 // NewTestStoreOnDM returns a MemoryStore bound to an existing hermetic
