@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"os/signal"
 	"strings"
 	"syscall"
@@ -308,25 +307,27 @@ func runActivationDashboard(parent context.Context, mon *activationmonitor.Monit
 // inspector to the monitor's output and timing-telemetry interfaces. It never
 // launches or mutates a session and exposes no session text through telemetry.
 type activationMonitorRuntimeReader struct {
-	insp *oc.Inspector
+	insp              *oc.Inspector
+	unavailableReason string
 }
 
 // newActivationMonitorRuntimeReader returns the existing read-only OpenCode
-// inspector when the runtime executable is available. Missing runtime support
-// is not fatal: the monitor reports recent output and timing telemetry as
-// unavailable.
+// inspector when a CLI candidate is trusted by explicit override or canonical
+// install location. Resolution uses MPM_OPENCODE_BIN (an explicit operator
+// path) or the canonical per-user install at $HOME/.opencode/bin/opencode; it
+// never resolves a bare PATH `opencode`, which may be the desktop GUI
+// launcher. Resolution checks only filesystem shape (regular executable) and
+// never probes contents. Missing or invalid runtime support is not fatal: the
+// monitor reports recent output and timing telemetry as unavailable with the
+// bounded resolution reason.
 func newActivationMonitorRuntimeReader() *activationMonitorRuntimeReader {
-	bin := os.Getenv(oc.EnvOpenCodeBin)
-	if strings.TrimSpace(bin) == "" {
-		bin = "opencode"
-	}
-	resolved, err := exec.LookPath(bin)
+	resolution, err := oc.ResolveCLI()
 	if err != nil {
-		return nil
+		return &activationMonitorRuntimeReader{unavailableReason: oc.CLIUnavailableReason(err)}
 	}
-	insp, err := oc.NewInspector(resolved, config.GetMPMDir(), 5*time.Second)
+	insp, err := oc.NewInspector(resolution.Path, config.GetMPMDir(), 5*time.Second)
 	if err != nil {
-		return nil
+		return &activationMonitorRuntimeReader{unavailableReason: "inspector_unavailable"}
 	}
 	return &activationMonitorRuntimeReader{insp: insp}
 }
@@ -344,6 +345,9 @@ func (r *activationMonitorRuntimeReader) SessionTelemetry(ctx context.Context, s
 	}
 	if r == nil || r.insp == nil {
 		base.Reason = "inspector_unavailable"
+		if r != nil && r.unavailableReason != "" {
+			base.Reason = r.unavailableReason
+		}
 		return base, nil
 	}
 	state, err := r.insp.GetSession(ctx, sessionID)

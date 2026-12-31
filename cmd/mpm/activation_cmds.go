@@ -578,6 +578,17 @@ re-arming or disarming locally.
              are scoped separately).
              A terminal native session outcome is explicitly distinguished
              from verified commissioned-work completion (never asserted).
+             Passive output/telemetry resolves the OpenCode CLI without PATH:
+             MPM_OPENCODE_BIN=<explicit-path> wins when set (must be a regular
+             executable; operator-asserted trust), otherwise
+             $HOME/.opencode/bin/opencode is used when it is a regular
+             executable (location-trusted). Resolution never executes or
+             probes contents, so it does not prove the file is the CLI. A bare
+             PATH "opencode" is never resolved (it may be the desktop
+             launcher). Missing/invalid runtime reports output/telemetry
+             unavailable (inspect --once --json); the scheduler occupancy
+             inspector uses the same resolution and fails closed as
+             occupancy_unknown.
 
 The armed policy snapshot contains only target names and approved
 model/variant pairs/defaults in system_config; workspace paths, prompts and
