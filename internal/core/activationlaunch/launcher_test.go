@@ -565,6 +565,48 @@ func TestLauncherPreSpawnFailuresAreNotStarted(t *testing.T) {
 	}
 }
 
+// Issue #398 regression fixture: a session can start in the exact configured
+// workspace and later perform a supported in-session location switch (the
+// runtime records a location-switched event with previous location equal to
+// the launch workspace). Its final location.directory is therefore mutable
+// current location, not the launch binding. With outcome=succeeded the
+// launcher still fails closed as an ambiguous workspace_binding_mismatch and
+// leaves occupancy occupied; scheduler orphan reconciliation (authoritative
+// ended session evidence) is the safe recovery path.
+func TestLauncherLocationSwitchAfterLaunchReportsWorkspaceBindingMismatch(t *testing.T) {
+	f := newLaunchFixture(t)
+	switched := t.TempDir()
+	f.write("override_dir", switched)
+	f.write("outcome", "succeeded")
+
+	res, err := f.launcher().LaunchActivation(context.Background(), f.req)
+	if err == nil || errors.Is(err, core.ErrActivationLaunchNotStarted) {
+		t.Fatalf("result=(%+v,%v), want ambiguous non-not-started error", res, err)
+	}
+	if res.Diagnostic.FailureClass != "launch_ambiguous" ||
+		res.Diagnostic.FailureCode != "workspace_binding_mismatch" ||
+		res.Diagnostic.FailureSource != "opencode_launcher" {
+		t.Fatalf("diagnostic = %+v, want launch_ambiguous/workspace_binding_mismatch", res.Diagnostic)
+	}
+	if got := strings.TrimSpace(f.read("run_pwd")); got != f.workspace {
+		t.Fatalf("runtime launch cwd = %q, want exact workspace %q", got, f.workspace)
+	}
+	// The session was observed succeeded by the runtime, but correspondence
+	// or the runtime outcome alone is not launch-binding success.
+	if res.State != "" {
+		t.Fatalf("result.State = %q, want empty ambiguous state", res.State)
+	}
+	var occState string
+	if err := f.dm.SQLDB().QueryRow(
+		`SELECT state FROM activation_occupancy WHERE id = ?`, f.req.OccupancyID,
+	).Scan(&occState); err != nil {
+		t.Fatal(err)
+	}
+	if occState != "occupied" {
+		t.Fatalf("occupancy state = %q, want occupied fail-closed barrier", occState)
+	}
+}
+
 func TestLauncherAmbiguousAndFailureOutcomes(t *testing.T) {
 	t.Run("state_failed_is_terminal_failure", func(t *testing.T) {
 		f := newLaunchFixture(t)

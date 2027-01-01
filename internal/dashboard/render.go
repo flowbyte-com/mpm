@@ -278,6 +278,22 @@ func renderQueued(v QueuedActivationsView) []string {
 	if v.Status != StateHealthy {
 		return lines
 	}
+	if v.DispatchStatus != "" {
+		line := fmt.Sprintf("  dispatch: %s", v.DispatchStatus)
+		if v.DispatchBlocker != "" {
+			line += " blocker=" + v.DispatchBlocker
+		}
+		if v.DispatchAge != "" {
+			line += " age=" + v.DispatchAge
+		}
+		if v.DispatchRecovery != "" {
+			line += " recovery=" + v.DispatchRecovery
+		}
+		lines = append(lines, line)
+		if v.DispatchRecoveryNote != "" {
+			lines = append(lines, "  recovery_note: "+v.DispatchRecoveryNote)
+		}
+	}
 	if len(v.Items) == 0 {
 		return append(lines, "  (none)")
 	}
@@ -286,9 +302,13 @@ func renderQueued(v QueuedActivationsView) []string {
 		if model == "" {
 			model = "(model not recorded)"
 		}
-		lines = append(lines, fmt.Sprintf("  id=%s target=%s model=%s age=%s project=%s message=%s",
+		line := fmt.Sprintf("  id=%s target=%s model=%s age=%s project=%s message=%s",
 			orUnknown(q.ID), orUnknown(q.Target), model, orUnknown(q.Age),
-			orUnknown(q.ProjectID), orUnknown(q.MessageID)))
+			orUnknown(q.ProjectID), orUnknown(q.MessageID))
+		if q.DispatchBarrier != "" {
+			line += fmt.Sprintf(" dispatch_blocker=%s dispatch_age=%s", q.DispatchBarrier, orUnknown(q.DispatchAge))
+		}
+		lines = append(lines, line)
 	}
 	if v.Truncated {
 		lines = append(lines, fmt.Sprintf("  … showing %d of %d queued activations", len(v.Items), v.Count))

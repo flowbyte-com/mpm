@@ -250,7 +250,7 @@ base `2a2f03a9`, 2026-12-22):
 
 | Rule | Class | Fixed budget |
 |---|---|---:|
-| ctx | `ctx-plain-missing` | 863 |
+| ctx | `ctx-plain-missing` | 862 |
 | ctx | `ctx-void` | 164 |
 | mutex | `mu-explicit-unlock` | 36 |
 | sql | `sql-unknown` | 114 |

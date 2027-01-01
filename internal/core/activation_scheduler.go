@@ -188,6 +188,15 @@ type ActivationOutcome struct {
 	NativeSessionID string   `json:"native_session_id,omitempty"`
 	State           string   `json:"state"`
 	Reason          string   `json:"reason,omitempty"`
+	// AgeSeconds is the age of the oldest request in the group at the time
+	// of a dispatch deferral, so journals expose how long the actual blocker
+	// has held the request (not just the blocker name).
+	AgeSeconds int64 `json:"age_seconds,omitempty"`
+	// blockerSessionID/blockerReceipt are internal metadata for persisting the
+	// actual scheduler-observed blocker; they are not exposed in the outcome
+	// JSON/journal surface.
+	blockerSessionID string
+	blockerReceipt   string
 }
 
 // ActivationRunReport is the bounded result of one scheduler handler pass.
@@ -394,6 +403,9 @@ func RunActivationScheduler(ctx context.Context, dm CoreDB, opts ActivationSched
 	if err := reconcileActivationInFlight(ctx, dm, opts, &report); err != nil {
 		return report, err
 	}
+	if err := reconcileOrphanActivationOccupancy(ctx, dm, opts, &report); err != nil {
+		return report, err
+	}
 	if err := ctx.Err(); err != nil {
 		return report, nil
 	}
@@ -484,7 +496,23 @@ func RunActivationScheduler(ctx context.Context, dm CoreDB, opts ActivationSched
 			continue
 		}
 	}
+	if err := persistActivationDispatchObservations(ctx, dm, report.Outcomes, opts.Now().UTC().Unix()); err != nil {
+		return report, err
+	}
 	return report, nil
+}
+
+func activationQueuedGroupAgeSeconds(g activationQueuedGroup, now time.Time) int64 {
+	var oldest int64
+	for _, r := range g.Requests {
+		if r.CreatedAt > 0 && (oldest == 0 || r.CreatedAt < oldest) {
+			oldest = r.CreatedAt
+		}
+	}
+	if oldest <= 0 || now.Unix() <= oldest {
+		return 0
+	}
+	return now.Unix() - oldest
 }
 
 func activationRequestIDs(reqs []activationLedgerRequest) []string {
@@ -739,8 +767,12 @@ func processActivationGroup(ctx context.Context, dm CoreDB, opts ActivationSched
 		})
 		return true, nil
 	}
-	if reason := opts.Workers.barrier(opts, g, address); reason != "" {
-		report.add(ActivationOutcome{ProjectID: g.ProjectID, Target: g.Target, RequestIDs: activationRequestIDs(g.Requests), State: "deferred", Reason: reason})
+	if reason, blocker := opts.Workers.barrier(opts, g, address); reason != "" {
+		report.add(ActivationOutcome{
+			ProjectID: g.ProjectID, Target: g.Target, RequestIDs: activationRequestIDs(g.Requests),
+			State: "deferred", Reason: reason, AgeSeconds: activationQueuedGroupAgeSeconds(g, opts.Now()),
+			blockerSessionID: blocker,
+		})
 		return true, nil
 	}
 	// A live occupancy on the registered address must be authoritatively
@@ -763,6 +795,7 @@ func processActivationGroup(ctx context.Context, dm CoreDB, opts ActivationSched
 				report.add(ActivationOutcome{
 					ProjectID: g.ProjectID, Target: g.Target, RequestIDs: activationRequestIDs(g.Requests),
 					State: "deferred", Reason: ActivationReasonOccupancyActive,
+					AgeSeconds: activationQueuedGroupAgeSeconds(g, opts.Now()),
 				})
 				return true, nil
 			case "occupancy_unknown", "occupancy_unverifiable", "occupancy_fenced":
@@ -807,7 +840,7 @@ func processActivationGroup(ctx context.Context, dm CoreDB, opts ActivationSched
 	nowUnix := now.Unix()
 	// Reconcile probe state may release stale occupancy; the claim
 	// transaction re-checks occupancy under the write lock.
-	claimed, handled, reason, err := claimActivationGroupTx(ctx, dm, opts, g, address, nowUnix)
+	claimed, handled, reason, blocker, err := claimActivationGroupTx(ctx, dm, opts, g, address, nowUnix)
 	if errors.Is(err, errActivationWindowExpired) {
 		if merr := markQueuedRequestsUnavailable(dm, g.Requests, ActivationReasonExpired); merr != nil {
 			if errors.Is(merr, errActivationClaimConflict) {
@@ -828,10 +861,16 @@ func processActivationGroup(ctx context.Context, dm CoreDB, opts ActivationSched
 		return false, nil
 	}
 	if claimed == nil {
-		report.add(ActivationOutcome{
+		out := ActivationOutcome{
 			ProjectID: g.ProjectID, Target: g.Target, RequestIDs: activationRequestIDs(g.Requests),
 			State: "deferred", Reason: reason,
-		})
+			AgeSeconds: activationQueuedGroupAgeSeconds(g, opts.Now()),
+		}
+		if blocker != nil {
+			out.blockerSessionID = blocker.NativeSessionID
+			out.blockerReceipt = blocker.OccupancyReceipt
+		}
+		report.add(out)
 		return true, nil
 	}
 	report.Claimed++
@@ -1042,12 +1081,14 @@ func safeLaunchActivation(ctx context.Context, launcher ActivationLauncher, req 
 	return launcher.LaunchActivation(ctx, req)
 }
 
-func claimActivationGroupTx(ctx context.Context, dm CoreDB, opts ActivationSchedulerOptions, g activationQueuedGroup, address string, nowUnix int64) (*activationClaimedGroup, bool, string, error) {
+func claimActivationGroupTx(ctx context.Context, dm CoreDB, opts ActivationSchedulerOptions, g activationQueuedGroup, address string, nowUnix int64) (*activationClaimedGroup, bool, string, *activationUntrackedObstacle, error) {
 	var claimed *activationClaimedGroup
 	var deferredReason string
+	var deferredBlocker *activationUntrackedObstacle
 	err := dm.WithTx(func(node DBNode) error {
 		claimed = nil
 		deferredReason = ""
+		deferredBlocker = nil
 		// Re-check expiry inside the claim transaction using the current
 		// clock so a race at the boundary cannot admit a new dispatch.
 		if opts.ExpiresAt > 0 && opts.Now().UTC().Unix() >= opts.ExpiresAt {
@@ -1152,12 +1193,13 @@ func claimActivationGroupTx(ctx context.Context, dm CoreDB, opts ActivationSched
 		// Recovered sessions may belong to a different workspace snapshot.
 		// Do not overlap them until ordinary reconciliation resolves ownership.
 		if opts.Workers != nil && opts.MaxInflight > 1 {
-			blocked, err := opts.Workers.untracked(node, opts.Owner)
+			obstacle, err := opts.Workers.untracked(node, opts.Owner)
 			if err != nil {
 				return err
 			}
-			if blocked {
+			if obstacle != nil {
 				deferredReason = ActivationReasonOccupancyUnknown
+				deferredBlocker = obstacle
 				return errActivationClaimConflict
 			}
 		}
@@ -1283,13 +1325,13 @@ func claimActivationGroupTx(ctx context.Context, dm CoreDB, opts ActivationSched
 	if err != nil {
 		if errors.Is(err, errActivationClaimConflict) {
 			if deferredReason != "" {
-				return nil, true, deferredReason, nil
+				return nil, true, deferredReason, deferredBlocker, nil
 			}
-			return nil, false, "", nil
+			return nil, false, "", nil, nil
 		}
-		return nil, false, "", err
+		return nil, false, "", nil, err
 	}
-	return claimed, true, "", nil
+	return claimed, true, "", nil, nil
 }
 
 func activationMarkRunning(dm CoreDB, g *activationClaimedGroup, now time.Time) error {
@@ -1781,11 +1823,29 @@ func reconcileActivationGroupRows(dm CoreDB, opts ActivationSchedulerOptions, ro
 		return nil
 	case OccupancySessionAbsent:
 		// A running launch whose exact session is absent is an AMBIGUOUS
-		// attempt. It is a hard barrier: mark request/attempt stale and
-		// leave occupancy occupied so the target cannot be blind-relaunched.
+		// attempt: the request/attempt become terminal stale and are never
+		// retried. The exact-owner occupancy is then released through the
+		// authoritative-evidence contract (a second probe still fail-closes
+		// on active/unknown evidence), so an absent orphan can no longer
+		// latch the global untracked barrier forever.
 		group.Diagnostic = schedulerActivationDiagnostic("launch_ambiguous", ActivationReasonAmbiguousAttempt)
 		if err := activationFinalizeGroup(dm, group, ActivationStateStale, ActivationAttemptStateStale, false, ActivationReasonAmbiguousAttempt, opts.Now()); err != nil {
 			return err
+		}
+		if occ != nil {
+			if _, rerr := ReconcileActivationOccupancy(dm, map[string]interface{}{
+				"project_id": project,
+				"receipt":    occ.ID,
+				"reason":     "ambiguous absent session occupancy release",
+			}, opts.Probe); rerr != nil {
+				switch OccupancyErrorCode(rerr) {
+				case "occupancy_active", "occupancy_unknown", "occupancy_unverifiable", "occupancy_fenced", "not_found":
+					// Evidence changed or cannot be re-established: stay
+					// fail-closed and keep occupancy occupied.
+				default:
+					return rerr
+				}
+			}
 		}
 		base.State = ActivationStateStale
 		base.Reason = ActivationReasonAmbiguousAttempt

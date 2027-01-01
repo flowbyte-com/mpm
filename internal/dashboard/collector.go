@@ -494,7 +494,7 @@ func (c *Collector) assignments(db core.CoreDB, now time.Time) CurrentAssignment
 }
 
 func (c *Collector) queuedActivations(ctx context.Context, db core.CoreDB, now time.Time) QueuedActivationsView {
-	out := QueuedActivationsView{Status: StateHealthy, Items: []QueuedActivationView{}}
+	out := QueuedActivationsView{Status: StateHealthy, DispatchStatus: StateHealthy, Items: []QueuedActivationView{}}
 	limit := c.opts.MaxList
 	sqlDB := db.SQLDB()
 	if sqlDB == nil {
@@ -502,6 +502,11 @@ func (c *Collector) queuedActivations(ctx context.Context, db core.CoreDB, now t
 		out.Detail = "read-only database handle is unavailable"
 		return out
 	}
+	settings, settingsErr := activationlaunch.LoadPilotSettingsChecked(db)
+	policy, _, policyErr := activationlaunch.ResolvePolicyForRemote(db, c.opts.ActivationConfigPath)
+	policyValid := settingsErr == nil && policyErr == nil && policy.Validate() == nil
+	dispatchSeen := map[string]bool{}
+	dispatchInfoErr := settingsErr != nil || policyErr != nil
 	rows, err := sqlDB.QueryContext(ctx,
 		`SELECT id, project_id, target, message_id, created_at,
 		        COALESCE(NULLIF(selected_model, ''), requested_model),
@@ -530,7 +535,7 @@ func (c *Collector) queuedActivations(ctx context.Context, db core.CoreDB, now t
 			out.Detail = safeDetail(fmt.Errorf("scan queued activation: %w", err))
 			return out
 		}
-		out.Items = append(out.Items, QueuedActivationView{
+		item := QueuedActivationView{
 			ID:           safeText(id, 64),
 			ProjectID:    safeText(project, 64),
 			Target:       safeText(target, 64),
@@ -539,7 +544,40 @@ func (c *Collector) queuedActivations(ctx context.Context, db core.CoreDB, now t
 			ModelVariant: safeText(variant, 64),
 			CreatedAt:    created,
 			Age:          formatAge(now, created),
-		})
+		}
+		if !dispatchInfoErr {
+			barriers, orphans := activationlaunch.QueuedDispatchObstructions(ctx, db, item.ID, project, target, model, variant, settings, policy, policyValid, now.UTC().Unix())
+			if len(barriers) > 0 {
+				item.DispatchBlockers = barriers
+				item.DispatchBarrier = barriers[0]
+				if created > 0 && now.UTC().Unix() > created {
+					item.DispatchAgeSeconds = now.UTC().Unix() - created
+				}
+				item.DispatchAge = formatAge(now, created)
+				if len(out.DispatchBarriers) == 0 {
+					out.DispatchBlocker = barriers[0]
+				}
+				for _, b := range barriers {
+					if !dispatchSeen[b] {
+						dispatchSeen[b] = true
+						out.DispatchBarriers = append(out.DispatchBarriers, b)
+					}
+				}
+				if item.DispatchAgeSeconds > out.DispatchAgeSeconds {
+					out.DispatchAgeSeconds = item.DispatchAgeSeconds
+					out.DispatchAge = item.DispatchAge
+				}
+				if hasDashboardString(barriers, "occupancy_unknown") {
+					item.DispatchRecovery = "occupancy_reconcile"
+					if out.DispatchRecovery == "" && len(orphans) > 0 {
+						out.DispatchRecovery = "occupancy_reconcile receipt=" + safeText(orphans[0].Receipt, 32)
+						out.DispatchRecoveryNote = "scheduler retries exact-session evidence reconciliation each tick; persistent occupancy_unknown requires exact-session verification (no forced release)"
+					}
+				}
+				out.DispatchStatus = StateDegraded
+			}
+		}
+		out.Items = append(out.Items, item)
 	}
 	if err := rows.Err(); err != nil {
 		out.Status = StateUnavailable
@@ -548,7 +586,22 @@ func (c *Collector) queuedActivations(ctx context.Context, db core.CoreDB, now t
 	}
 	out.Count = total
 	out.Truncated = total > len(out.Items)
+	if dispatchInfoErr && total > 0 {
+		out.DispatchStatus = StateUnknown
+		if out.DispatchRecoveryNote == "" {
+			out.DispatchRecoveryNote = "activation settings or policy unavailable; dispatch blockers cannot be projected"
+		}
+	}
 	return out
+}
+
+func hasDashboardString(items []string, want string) bool {
+	for _, item := range items {
+		if item == want {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Collector) budgetWithoutDB(input MonitorInput, detail string) ActivationBudgetView {
