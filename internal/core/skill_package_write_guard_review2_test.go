@@ -426,7 +426,7 @@ func TestEveryProductionStatementStillWritesForAnUnpackagedRow(t *testing.T) {
 		{
 			name: "the manager's UPDATE with an embedding",
 			stmt: guardedUpdateMemoryWithEmbeddingSQL,
-			args: []interface{}{"the updated content", `[]`, `{}`, `[0.1]`, "deadbeef", "%s", "%s"},
+			args: []interface{}{"the updated content", `[]`, `{}`, `[0.1]`, "deadbeef", "provider", 3, "test-model", "%s", "%s"},
 		},
 		{
 			name: "the manager's UPDATE without an embedding",

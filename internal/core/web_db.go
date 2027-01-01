@@ -560,16 +560,20 @@ func (dm *DatabaseManager) GetTopicTopMemories(topicID string, limit int) ([]Mem
 // updated (Defense Triad rule 3: verify persistence).
 //
 // Embedding contract on update:
-//   - When EmbedText succeeds, the new embedding is stored.
-//   - When EmbedText fails (provider error), the new embedding is
-//     NOT stored (preserves any prior valid embedding rather than
-//     overwriting with NULL) and the failure is surfaced as an
-//     AuditWarn. This mirrors the AddMemory "embedding failure must
-//     not become a silent semantic degradation" rule.
+//   - When EmbedText succeeds, the new embedding is stored together
+//     with its provenance columns (`embedding_source='provider'`,
+//     `embedding_dimension=len(embedding)`, `embedding_model` from the
+//     active fingerprint), matching MemoryStore.UpdateMemory.
+//   - When EmbedText fails (provider error, including a zero-length
+//     vector), the new embedding is NOT stored (preserves any prior
+//     valid embedding and its provenance rather than overwriting with
+//     NULL) and the failure is surfaced as an AuditWarn. This mirrors
+//     the AddMemory "embedding failure must not become a silent
+//     semantic degradation" rule.
 //   - When EmbedText returns (nil, nil) because the embedding
 //     provider is absent/disabled (NullProvider), the embedding column
-//     is preserved as-is (NOT overwritten with the literal string
-//     "null") so a previously-stored embedding survives.
+//     and its provenance are preserved as-is (NOT overwritten with the
+//     literal string "null") so a previously-stored embedding survives.
 func (dm *DatabaseManager) UpdateMemory(id, content string, tags map[string]interface{}, metadata map[string]interface{}) error {
 	// ── The package guard (R1, on this path) ─────────────────────────────
 	//
@@ -622,8 +626,14 @@ func (dm *DatabaseManager) UpdateMemory(id, content string, tags map[string]inte
 	var err error
 	if embedding != nil {
 		embeddingJSON, _ := json.Marshal(embedding)
+		// Stamp the new vector's provenance in the same statement. A stale
+		// dimension/model would describe a vector the row no longer holds
+		// and would hide it from active-model semantic retrieval. This
+		// mirrors MemoryStore.UpdateMemory, which already does so.
+		fp := CurrentEmbeddingFingerprint()
 		res, err = dm.ExecTracked(guardedUpdateMemoryWithEmbeddingSQL, 5,
-			content, string(tagsJSON), string(metadataJSON), string(embeddingJSON), contentHash, id, id)
+			content, string(tagsJSON), string(metadataJSON), string(embeddingJSON), contentHash,
+			"provider", len(embedding), fp.Model, id, id)
 	} else {
 		res, err = dm.ExecTracked(guardedUpdateMemoryWithoutEmbeddingSQL, 5,
 			content, string(tagsJSON), string(metadataJSON), contentHash, id, id)

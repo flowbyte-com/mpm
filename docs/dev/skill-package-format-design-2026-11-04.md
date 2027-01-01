@@ -2756,7 +2756,7 @@ without the fix.
 | **R6** | The ownership-change test was not a race. | **CLOSED.** It is a race now: writers update the skill continuously while the package is published underneath them. |
 | **R7** | The protected-key list was an exported, mutable slice. | **CLOSED.** It is unexported. |
 | **R8** | The change's own description understated a negative-control count. | **CLOSED.** The counts are measured and stated. |
-| **R9** | `DatabaseManager.UpdateMemory` does not write the embedding's provenance columns, while `MemoryStore.UpdateMemory` does. | **NOT FIXED — disclosed.** It is a **pre-existing** asymmetry between two independent implementations, not something this work introduced, and it is outside the scope of the immutability contract. It is recorded here so that it is not mistaken for part of this change. |
+| **R9** | `DatabaseManager.UpdateMemory` does not write the embedding's provenance columns, while `MemoryStore.UpdateMemory` does. | **CLOSED — issue #256.** Both `UpdateMemory` paths now write the embedding provenance (`embedding_source`, `embedding_dimension`, `embedding_model`) alongside a replacement vector and preserve both vector and provenance when no replacement is available; pinned on both paths by `embedding_provenance_update_parity_test.go`, and the contract is stated in `docs/SPEC.md`. |
 | **R10** | This document's §15 R1 row still stated the false premise. | **CLOSED.** Corrected in place, with a pointer here. |
 | **R11** | This document's §5.8.1 correction pointed at §17.4 rather than §17.5. | **CLOSED.** The cross-reference is corrected. |
 
