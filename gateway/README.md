@@ -239,9 +239,10 @@ mpm status [--json]        # substrate + service readiness (scheduler/gateway/te
 `ExecStartPre` step when remote Bash is configured and the background
 read-only activation monitor unit `mpm-activation-monitor.service` running
 `mpm activation monitor --background --notify` with Wants/PartOf lifecycle, no
-terminal dashboard, automatic desktop notifications when a user session is
-available with graceful headless fallback, and the observer lock refusing
-duplicate instances) and **enables**
+terminal dashboard, automatic desktop notifications when the session-bus
+notification service is available (re-checked on new events so late graphical
+login recovers without restart, graceful bounded headless fallback), and the
+observer lock refusing duplicate instances) and **enables**
 them so configured services recover after reboot/login without manual
 commands; the existing systemd units remain the only supervisor (no new
 daemon). The top-level `mpm start` starts/enables installed scheduler/optional

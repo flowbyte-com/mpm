@@ -472,9 +472,11 @@ background read-only activation monitor user unit
 --notify`, auto-started with the gateway via Wants/PartOf, no terminal
 dashboard, no duplicate instances because systemd singleton plus the monitor
 observer lock refuse duplicates; existing read-only/redaction behavior is
-preserved, automatic desktop notifications are delivered only when a graphical
-display session and user bus are available and degrade gracefully on headless
-hosts, and monitor readiness is reported in `mpm status`/`mpm gateway status`;
+preserved, automatic desktop notifications probe the existing user session bus
+for the desktop notification service on startup and on each new event so a
+monitor started before graphical login recovers without a restart (graceful
+bounded headless fallback), and monitor readiness is reported in
+`mpm status`/`mpm gateway status`;
 a healthy active monitor is not restarted). It enables both units for
 boot/login recovery; `mpm start` preserves that behavior, treats the
 non-optional scheduler as required for overall readiness, and restarts a

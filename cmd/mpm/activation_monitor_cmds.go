@@ -219,10 +219,9 @@ func handleActivationMonitor(args []string) int {
 				return 1
 			}
 		} else if f.background {
-			if !activationmonitor.DesktopSessionAvailable() {
-				usererror.Warn("activation monitor: no active user desktop session; continuing read-only background observer and skipping notifications until a session is available")
-			}
-			notifier = activationmonitor.SessionAwareNotifier{Inner: n}
+			aware := &activationmonitor.SessionAwareNotifier{Inner: n, ErrOut: os.Stderr}
+			aware.CheckNow(context.Background())
+			notifier = aware
 		} else {
 			notifier = n
 		}

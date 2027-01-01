@@ -546,8 +546,9 @@ re-arming or disarming locally.
                             observer for the systemd user unit started with the
                             gateway (never enters the TTY dashboard; refuses
                             duplicate instances; combines with --notify for
-                            automatic desktop notifications when a user session
-                            is available, degrading gracefully headless)
+                            automatic desktop notifications when the session
+                            bus notification service is available (re-checked
+                            on new events; graceful bounded headless fallback))
                [--notify]   single-instance read-only background observer:
                             desktop notifications via notify-send on launch,
                             completion, failure and incoming agent reports

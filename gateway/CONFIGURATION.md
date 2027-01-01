@@ -381,10 +381,12 @@ unit (`mpm-activation-monitor.service`, running `mpm activation monitor
 --background --notify` non-interactively with the gateway, `Wants`/`PartOf`
 lifecycle, systemd singleton plus the monitor observer lock refusing duplicate
 instances; existing redaction/read-only behavior is unchanged; automatic
-desktop notifications are preserved only when a graphical display session and
-user bus are available and degrade gracefully on headless hosts, and a
-healthy active monitor is restarted only when its unit changed or it is not
-active). Use `mpm start`
+desktop notifications probe the existing user session bus for the desktop
+notification service on startup and on each new event, so a monitor started
+before graphical login recovers automatically without a restart and degrades
+gracefully with bounded diagnostics on headless hosts, and a healthy active
+monitor is restarted only when its unit changed or it is not active). Use
+`mpm start`
 and `mpm status [--json]` for a simple recovery/readiness view; optional
 telemetry is started only when its unit is installed, and monitor readiness is
 reported in `mpm status` and `mpm gateway status`. If the helper directory
