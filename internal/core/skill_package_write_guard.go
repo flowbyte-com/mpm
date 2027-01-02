@@ -71,10 +71,18 @@ import (
 // breaks the test — which is the point of a predicate test.
 const (
 	// guardedUpdateMemoryWithEmbeddingSQL is the DatabaseManager's
-	// single-document UPDATE, with a fresh embedding.
+	// single-document UPDATE, with a fresh embedding and its provenance.
+	//
+	// The provenance columns are stamped alongside the vector because a
+	// vector without its current fingerprint is not safely retrievable:
+	// semantic search filters on the active embedding_model, so leaving a
+	// stale model behind hides the updated row (or attributes an old
+	// space's label to a new vector). This mirrors the MemoryStore
+	// statement below; both public UpdateMemory paths share the contract.
 	guardedUpdateMemoryWithEmbeddingSQL = `
 		UPDATE memories
 		SET content = ?, tags = ?, metadata = ?, embedding = ?, content_hash = ?,
+		    embedding_source = ?, embedding_dimension = ?, embedding_model = ?,
 		    updated_at = CAST(strftime('%s','now') AS INTEGER)
 		WHERE id = ?
 		  AND NOT EXISTS (SELECT 1 FROM skill_packages WHERE skill_id = ?)

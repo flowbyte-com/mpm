@@ -456,14 +456,14 @@ func TestProductionGuardedStatementsCarryTheGuard(t *testing.T) {
 	before := p3ReadRowState(t, dm.SQLDB(), fixture.skillID)
 
 	statements := []struct {
-		name  string
-		stmt  string
-		args  []interface{}
+		name string
+		stmt string
+		args []interface{}
 	}{
 		{
 			name: "the manager's UPDATE with an embedding",
 			stmt: guardedUpdateMemoryWithEmbeddingSQL,
-			args: []interface{}{"an OVERWRITTEN body", `["skill"]`, `{}`, `[0.1]`, "deadbeef", fixture.skillID, fixture.skillID},
+			args: []interface{}{"an OVERWRITTEN body", `["skill"]`, `{}`, `[0.1]`, "deadbeef", "provider", 3, "test-model", fixture.skillID, fixture.skillID},
 		},
 		{
 			name: "the manager's UPDATE without an embedding",
