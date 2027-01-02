@@ -4333,10 +4333,13 @@ Launcher failures map the structured launcher error: an ambiguous launch is
 `launch_ambiguous` with the launcher failure/inspection code, and only the
 launcher's explicit `command_deadline_exceeded` code records
 `timeout_status=confirmed` with `timeout_evidence=opencode_launcher:command_deadline_exceeded`.
-A runtime terminal `failed`/`interrupted` session records
-`failure_class=runtime_reported_failure` with its observed outcome and
-`timeout_status=not_confirmed`. Inactivity, elapsed runtime or state alone is
-never classified as a confirmed timeout. Legacy rows with empty diagnostic
+An MPM deadline/cancellation termination is preserved even when the native
+session state is observable: an observed `succeeded`, `failed`, `interrupted`
+or empty outcome never discards the command termination cause or becomes
+success. A runtime terminal `failed`/`interrupted` session that was not
+terminated by MPM records `failure_class=runtime_reported_failure` with its
+observed outcome and `timeout_status=not_confirmed`. Inactivity, elapsed
+runtime or state alone is never classified as a confirmed timeout. Legacy rows with empty diagnostic
 columns continue to project `timeout_status=unavailable` and
 `timeout_evidence=producer_does_not_record_timeout_evidence`.
 OpenCode prelaunch agent verification distinguishes a genuinely missing

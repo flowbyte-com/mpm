@@ -177,6 +177,12 @@ case "$*" in
     exit 0;;
   *"run"*)
     printf 'run\n' >> "$state_dir/run_calls"
+    if [ -f "$state_dir/run_heartbeat" ]; then
+      while :; do
+        printf 'heartbeat\n' >> "$state_dir/run_heartbeats"
+        sleep 0.05
+      done
+    fi
     if [ -f "$state_dir/run_delay" ]; then
       sleep "$(cat "$state_dir/run_delay")"
     fi

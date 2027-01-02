@@ -197,8 +197,9 @@ const (
 	InspectUnavailable InspectFailureClass = "inspection_failed"
 )
 
-// LaunchError preserves the SAFE, structured diagnostics of a launch whose
-// native session state could not be read.
+// LaunchError preserves the SAFE, structured diagnostics of an unsuccessful
+// launch: one whose native session state could not be read, or whose command
+// was terminated by MPM's deadline or caller cancellation.
 //
 // IT DELIBERATELY CARRIES NO RAW OUTPUT. stdout and stderr may contain the
 // prompt, model output or a credential a misconfigured runtime printed. The
@@ -618,10 +619,20 @@ func (r *Runtime) Launch(ctx context.Context, req LaunchRequest) (*LaunchResult,
 	res.State = state
 	res.InferredOK = state.Outcome == "succeeded"
 
-	// A COMMAND FAILURE WITH A RECORDED TERMINAL STATE IS NOT A LAUNCH
-	// FAILURE: the runtime's own report is authoritative, and the adapter
-	// records what it said. It is also not a success unless the state says
-	// so.
+	// AN MPM TERMINATION IS NEVER DISCARDED WHEN A STATE IS OBSERVABLE.
+	// The process group was terminated because the run's own deadline or
+	// the caller's cancellation fired; a session report read back after
+	// the kill (even "succeeded") is not launch success. Preserve the
+	// termination cause alongside the observed state.
+	if cr.terminated {
+		res.InferredOK = false
+		return res, newLaunchError(cr, nil, res)
+	}
+
+	// A non-termination COMMAND FAILURE WITH A RECORDED TERMINAL STATE IS
+	// NOT A LAUNCH FAILURE: the runtime's own report is authoritative, and
+	// the adapter records what it said. It is also not a success unless the
+	// state says so.
 	return res, nil
 }
 
