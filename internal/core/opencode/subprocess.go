@@ -287,10 +287,28 @@ func (c *childResult) exitStatus() string {
 }
 
 // readCommandError is the SAFE error for a failed read command. It wraps
-// the child classification; it carries no captured text.
+// the child classification and preserves the safe metadata (failure class,
+// exit status and bounded-output digest) without retaining captured text.
 type readCommandError struct {
-	bin  string
-	wait error
+	bin          string
+	wait         error
+	class        LaunchFailureClass
+	exitCode     int
+	outputBytes  int
+	outputDigest string
+}
+
+// newReadCommandError builds the safe read error from a failed child result.
+func newReadCommandError(cr *childResult, bin string) *readCommandError {
+	class, _ := classifyChild(cr)
+	return &readCommandError{
+		bin:          readBinShort(bin),
+		wait:         cr.waitErr,
+		class:        class,
+		exitCode:     cr.exitCode,
+		outputBytes:  cr.combinedBytes,
+		outputDigest: cr.combinedDigest,
+	}
 }
 
 func (e *readCommandError) Error() string {

@@ -4339,6 +4339,21 @@ A runtime terminal `failed`/`interrupted` session records
 never classified as a confirmed timeout. Legacy rows with empty diagnostic
 columns continue to project `timeout_status=unavailable` and
 `timeout_evidence=producer_does_not_record_timeout_evidence`.
+OpenCode prelaunch agent verification distinguishes a genuinely missing
+definition (`failure_code=runtime_agent_unavailable`, never retried) from a
+failed read-only verification command
+(`runtime_agent_check_start_failed`,
+`runtime_agent_check_exit_failure`,
+`runtime_agent_check_parse_failed`,
+`runtime_agent_check_timeout`,
+`runtime_agent_check_cancelled`, the fallback
+`runtime_agent_check_failed`, or the allow-list
+`runtime_agent_not_allowed`), preserving only bounded metadata (exit status,
+output byte count and output digest prefix) in `timeout_evidence` and never
+raw runtime output. Only transient verification command/parse/timeout
+failures receive one bounded retry with a short backoff; no native session is
+created by verification and the policy/occupancy fences are rechecked after
+it and before any spawn.
 
 #### Remote gateway contract and readback
 
@@ -4510,6 +4525,10 @@ timeout-evidence status.
   session output is never queried, fetched, appended or replayed by default
   (`status: "not_collected"` with an on-demand note); idle refreshes therefore
   cannot backfill historical transcripts or churn the snapshot signature.
+  Each output read boots a standalone CLI/server child, so active-session
+  excerpt refreshes are throttled to a bounded slow cadence (default 10s);
+  activity and terminal truth come from timing telemetry and the durable
+  ledger, not from output polling.
   Historical excerpts are explicit/on-demand via `--history` (compatible
   additive `history` object in `--json`, bounded human section) or the
   dashboard `h` control; at most 3 latest recent sessions (caller-bounded to

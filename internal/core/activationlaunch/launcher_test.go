@@ -116,9 +116,23 @@ state_dir='` + f.stateDir + `'
 workspace='` + f.workspace + `'
 case "$*" in
   *"debug agents"*)
+    printf 'debug\n' >> "$state_dir/agents_calls"
+    if [ -f "$state_dir/agents_fail_once" ]; then
+      rm -f "$state_dir/agents_fail_once"
+      echo "SECRET-AGENTS-MARKER" >&2
+      exit 1
+    fi
     if [ -f "$state_dir/agents_fail" ]; then
       echo "SECRET-AGENTS-MARKER" >&2
       exit 1
+    fi
+    if [ -f "$state_dir/agents_missing" ]; then
+      echo '[{"id":"other","mode":"primary","permissions":[]}]'
+      exit 0
+    fi
+    if [ -f "$state_dir/agents_parse" ]; then
+      echo 'SECRET-AGENTS-MARKER-not-json'
+      exit 0
     fi
     echo '[{"id":"build","mode":"primary","permissions":[]}]'
     exit 0;;
@@ -162,6 +176,7 @@ case "$*" in
     printf '{"data":[{"id":"%s","agent":"%s","model":{"id":"%s","providerID":"%s","variant":"%s"},"outcome":"%s","location":{"directory":"%s"},"permissions":[]}]}\n' "$resp_id" "$resp_agent" "$resp_mid" "$resp_prov" "$resp_variant" "$outcome" "$resp_dir"
     exit 0;;
   *"run"*)
+    printf 'run\n' >> "$state_dir/run_calls"
     if [ -f "$state_dir/run_delay" ]; then
       sleep "$(cat "$state_dir/run_delay")"
     fi
@@ -214,6 +229,18 @@ func (f *launchFixture) write(name, content string) {
 	if err := os.WriteFile(filepath.Join(f.stateDir, name), []byte(content), 0o600); err != nil {
 		f.t.Fatal(err)
 	}
+}
+
+func (f *launchFixture) countCalls(name string) int {
+	f.t.Helper()
+	b, err := os.ReadFile(filepath.Join(f.stateDir, name))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0
+		}
+		f.t.Fatal(err)
+	}
+	return strings.Count(string(b), "\n")
 }
 
 func (f *launchFixture) read(name string) string {

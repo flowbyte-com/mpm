@@ -189,6 +189,99 @@ func notStartedResult(code, detail string) (core.ActivationLaunchResult, error) 
 	return core.ActivationLaunchResult{Diagnostic: prelaunchDiagnostic(code)}, notStarted(detail)
 }
 
+// verifyAgentRetryBackoff bounds the single retry of a transient read-only
+// agent verification. It is deliberately short: verification is a bounded
+// read, not a launch.
+const verifyAgentRetryBackoff = 200 * time.Millisecond
+
+// verifyAgentForLaunch performs the pre-launch agent existence check and
+// allows exactly ONE bounded retry for a transient read-only verification
+// failure (spawn/exit/timeout/parse). A genuine missing definition, an
+// allow-list refusal or caller cancellation is never retried. No native
+// session is created by this check; the caller rechecks policy and occupancy
+// fences after it returns and before any spawn.
+func verifyAgentForLaunch(ctx context.Context, rt *oc.Runtime, agent string) error {
+	err := rt.VerifyAgent(ctx, agent)
+	if err == nil {
+		return nil
+	}
+	ave, ok := launchErrorAsVerify(err)
+	if !ok || !ave.Transient() || ctx.Err() != nil {
+		return err
+	}
+	timer := time.NewTimer(verifyAgentRetryBackoff)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return err
+	case <-timer.C:
+	}
+	return rt.VerifyAgent(ctx, agent)
+}
+
+func launchErrorAsVerify(err error) (*oc.AgentVerifyError, bool) {
+	var ave *oc.AgentVerifyError
+	if errors.As(err, &ave) {
+		return ave, true
+	}
+	return nil, false
+}
+
+// verifyEvidence renders bounded, credential-free metadata for the persisted
+// diagnostic. It never includes captured runtime output.
+func verifyEvidence(ave *oc.AgentVerifyError) string {
+	parts := []string{"opencode_verify:" + string(ave.Class)}
+	if ave.Class == oc.VerifyCheckExitFailure || ave.ExitCode != 0 {
+		parts = append(parts, fmt.Sprintf("exit=%d", ave.ExitCode))
+	}
+	if ave.OutputBytes > 0 {
+		digest := ave.OutputSHA256
+		if len(digest) > 16 {
+			digest = digest[:16]
+		}
+		parts = append(parts, fmt.Sprintf("bytes=%d", ave.OutputBytes), "sha256="+digest)
+	}
+	return strings.Join(parts, ":")
+}
+
+// verifyFailureResult maps a classified VerifyAgent failure to a stable
+// prelaunch refusal code. A genuine missing definition keeps the historical
+// runtime_agent_unavailable code; transient command/parse/timeout failures
+// are distinct so they are never misreported as a missing agent.
+func verifyFailureResult(err error) (core.ActivationLaunchResult, error) {
+	ave, ok := launchErrorAsVerify(err)
+	if !ok {
+		return notStartedResult("runtime_agent_unavailable", "configured runtime agent is not available")
+	}
+	code := "runtime_agent_check_failed"
+	detail := "configured runtime agent verification failed"
+	switch ave.Class {
+	case oc.VerifyAgentMissing:
+		code = "runtime_agent_unavailable"
+		detail = "configured runtime agent is not available"
+	case oc.VerifyAgentNotAllowed:
+		code = "runtime_agent_not_allowed"
+		detail = "configured runtime agent is not on the allow-list"
+	case oc.VerifyCheckStartFailed:
+		code = "runtime_agent_check_start_failed"
+	case oc.VerifyCheckExitFailure:
+		code = "runtime_agent_check_exit_failure"
+	case oc.VerifyCheckTimeout:
+		code = "runtime_agent_check_timeout"
+	case oc.VerifyCheckCancelled:
+		code = "runtime_agent_check_cancelled"
+	case oc.VerifyCheckParseFailed:
+		code = "runtime_agent_check_parse_failed"
+	}
+	return core.ActivationLaunchResult{Diagnostic: core.ActivationLaunchDiagnostic{
+		FailureClass:    "prelaunch_refused",
+		FailureCode:     code,
+		FailureSource:   "opencode_launcher",
+		TimeoutStatus:   core.ActivationTimeoutNotConfirmed,
+		TimeoutEvidence: verifyEvidence(ave),
+	}}, notStarted(detail)
+}
+
 func ambiguousResult(code, detail string) (core.ActivationLaunchResult, error) {
 	if code == "" {
 		code = "invalid_runtime_readback"
@@ -308,8 +401,8 @@ func (l *Launcher) LaunchActivation(ctx context.Context, req core.ActivationLaun
 	if err != nil {
 		return notStartedResult("runtime_init_failed", "runtime state initialization failed")
 	}
-	if err := rt.VerifyAgent(ctx, tcfg.Agent); err != nil {
-		return notStartedResult("runtime_agent_unavailable", "configured runtime agent is not available")
+	if err := verifyAgentForLaunch(ctx, rt, tcfg.Agent); err != nil {
+		return verifyFailureResult(err)
 	}
 	if ctx.Err() != nil {
 		return notStartedResult("cancelled_before_launch", "context cancelled before runtime spawn")
@@ -366,6 +459,9 @@ func (l *Launcher) LaunchActivation(ctx context.Context, req core.ActivationLaun
 		}
 		// Launch returns a non-LaunchError only for pre-run verification
 		// failures (the run itself failed before spawning did not happen).
+		if _, isVerify := launchErrorAsVerify(launchErr); isVerify {
+			return verifyFailureResult(launchErr)
+		}
 		return notStartedResult("runtime_preflight_refused", "runtime pre-launch verification failed")
 	}
 	if res == nil || res.State == nil {

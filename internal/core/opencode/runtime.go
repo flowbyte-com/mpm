@@ -350,20 +350,174 @@ func (r *Runtime) AgentAllowed(name string) bool {
 //
 // Existence is still checked, because a missing definition would otherwise
 // fail AFTER the attempt was recorded, and an operator cannot act on that.
+//
+// Every failure is an *AgentVerifyError so callers can distinguish a genuine
+// missing definition from a failed verification command without inspecting
+// raw runtime output.
 func (r *Runtime) VerifyAgent(ctx context.Context, name string) error {
 	if !r.AgentAllowed(name) {
-		return fmt.Errorf("opencode: agent %q is not on the allow-list", name)
+		return &AgentVerifyError{Class: VerifyAgentNotAllowed, Agent: name}
 	}
 	agents, err := r.listAgents(ctx)
 	if err != nil {
-		return err
+		return classifyVerifyError(name, err)
 	}
 	for i := range agents {
 		if agents[i].ID == name {
 			return nil
 		}
 	}
-	return fmt.Errorf("opencode: the runtime does not know an agent named %q", name)
+	return &AgentVerifyError{Class: VerifyAgentMissing, Agent: name}
+}
+
+// AgentVerifyFailureClass is the bounded classification of a VerifyAgent
+// refusal. It never carries captured runtime output.
+type AgentVerifyFailureClass string
+
+const (
+	// VerifyAgentNotAllowed says the requested name is not on the runtime's
+	// explicit allow-list.
+	VerifyAgentNotAllowed AgentVerifyFailureClass = "agent_not_allowed"
+	// VerifyAgentMissing says the runtime listed its definitions successfully
+	// and the requested name was genuinely absent.
+	VerifyAgentMissing AgentVerifyFailureClass = "agent_missing"
+	// VerifyCheckStartFailed says the read-only verification command could
+	// not be started at all.
+	VerifyCheckStartFailed AgentVerifyFailureClass = "check_start_failed"
+	// VerifyCheckExitFailure says the verification command started and
+	// exited unsuccessfully.
+	VerifyCheckExitFailure AgentVerifyFailureClass = "check_exit_failure"
+	// VerifyCheckTimeout says the verification command exceeded its bounded
+	// read deadline and its process group was terminated.
+	VerifyCheckTimeout AgentVerifyFailureClass = "check_timeout"
+	// VerifyCheckCancelled says the caller cancelled the verification.
+	VerifyCheckCancelled AgentVerifyFailureClass = "check_cancelled"
+	// VerifyCheckParseFailed says the verification command exited normally
+	// but its agent list could not be parsed.
+	VerifyCheckParseFailed AgentVerifyFailureClass = "check_parse_failed"
+	// VerifyCheckFailed is the bounded fallback for an unclassified
+	// verification failure.
+	VerifyCheckFailed AgentVerifyFailureClass = "check_failed"
+)
+
+// AgentVerifyError is the SAFE classification of a VerifyAgent failure.
+// It carries only bounded metadata (class, exit status and output digest) —
+// never the captured text.
+type AgentVerifyError struct {
+	Class        AgentVerifyFailureClass
+	Agent        string
+	ExitCode     int
+	OutputBytes  int
+	OutputSHA256 string
+	// Err is the underlying safe error chain, when one exists.
+	Err error
+}
+
+// Transient reports whether one bounded retry of the read-only verification
+// is safe and may recover. A genuine missing agent, an allow-list refusal and
+// caller cancellation are never transient.
+func (e *AgentVerifyError) Transient() bool {
+	if e == nil {
+		return false
+	}
+	switch e.Class {
+	case VerifyCheckStartFailed, VerifyCheckExitFailure, VerifyCheckTimeout, VerifyCheckParseFailed, VerifyCheckFailed:
+		return true
+	default:
+		return false
+	}
+}
+
+func (e *AgentVerifyError) Error() string {
+	if e == nil {
+		return "opencode: agent verification failed"
+	}
+	var b strings.Builder
+	b.WriteString("opencode: verify agent ")
+	if e.Agent != "" {
+		b.WriteString(fmt.Sprintf("%q", e.Agent))
+		b.WriteString(" ")
+	}
+	switch e.Class {
+	case VerifyAgentNotAllowed:
+		b.WriteString("refused: agent is not on the allow-list")
+	case VerifyAgentMissing:
+		b.WriteString("refused: the runtime does not know that agent definition")
+	case VerifyCheckStartFailed:
+		b.WriteString("check failed: the verification command could not start")
+	case VerifyCheckExitFailure:
+		b.WriteString("check failed: the verification command exited unsuccessfully")
+	case VerifyCheckTimeout:
+		b.WriteString("check failed: the verification command exceeded its read deadline")
+	case VerifyCheckCancelled:
+		b.WriteString("check failed: the verification command was cancelled")
+	case VerifyCheckParseFailed:
+		b.WriteString("check failed: the verification command returned an unparseable agent list")
+	default:
+		b.WriteString("check failed: the verification command failed")
+	}
+	if e.Class == VerifyCheckExitFailure || e.ExitCode != 0 {
+		b.WriteString(fmt.Sprintf(" (exit %d)", e.ExitCode))
+	}
+	if e.OutputBytes > 0 {
+		b.WriteString(fmt.Sprintf(" (%d bytes sha256:%s)", e.OutputBytes, e.OutputSHA256))
+	}
+	return b.String()
+}
+
+// Unwrap preserves any underlying safe classification error.
+func (e *AgentVerifyError) Unwrap() error { return e.Err }
+
+// agentListParseError marks a bounded parse failure of the agent list so it
+// is distinguishable from a failed read command. It never retains the raw
+// response text.
+type agentListParseError struct {
+	err    error
+	bytes  int
+	digest string
+}
+
+func (e *agentListParseError) Error() string {
+	msg := "opencode: parse the agent definitions"
+	if e.bytes > 0 {
+		msg += fmt.Sprintf(" (%d bytes sha256:%s)", e.bytes, e.digest)
+	}
+	if e.err != nil {
+		msg += ": " + e.err.Error()
+	}
+	return msg
+}
+
+func (e *agentListParseError) Unwrap() error { return e.err }
+
+func classifyVerifyError(agent string, err error) *AgentVerifyError {
+	ave := &AgentVerifyError{Agent: agent, Class: VerifyCheckFailed, Err: err}
+	var parseErr *agentListParseError
+	if errors.As(err, &parseErr) {
+		ave.Class = VerifyCheckParseFailed
+		ave.OutputBytes = parseErr.bytes
+		ave.OutputSHA256 = parseErr.digest
+		return ave
+	}
+	var rce *readCommandError
+	if errors.As(err, &rce) {
+		switch rce.class {
+		case LaunchStartFailed:
+			ave.Class = VerifyCheckStartFailed
+		case LaunchExitFailure:
+			ave.Class = VerifyCheckExitFailure
+			ave.ExitCode = rce.exitCode
+		case LaunchDeadlineExceeded:
+			ave.Class = VerifyCheckTimeout
+		case LaunchCancelled:
+			ave.Class = VerifyCheckCancelled
+		default:
+			ave.Class = VerifyCheckFailed
+		}
+		ave.OutputBytes = rce.outputBytes
+		ave.OutputSHA256 = rce.outputDigest
+	}
+	return ave
 }
 
 type agentInfo struct {
@@ -379,7 +533,7 @@ func (r *Runtime) listAgents(ctx context.Context) ([]agentInfo, error) {
 	}
 	var agents []agentInfo
 	if err := json.Unmarshal([]byte(out), &agents); err != nil {
-		return nil, fmt.Errorf("opencode: parse the agent definitions: %w", err)
+		return nil, &agentListParseError{err: err, bytes: len(out), digest: digestOf(out)}
 	}
 	return agents, nil
 }
@@ -538,7 +692,7 @@ func (i *Inspector) GetSession(ctx context.Context, sessionID string) (*SessionS
 		if cr.started && !cr.terminated && parseSessionNotFound(cr.stdout, sessionID) {
 			return nil, fmt.Errorf("%w: %q", ErrSessionNotFound, sessionID)
 		}
-		return nil, &readCommandError{bin: readBinShort(i.bin), wait: cr.waitErr}
+		return nil, newReadCommandError(cr, i.bin)
 	}
 	return parseSessionGet(cr.stdout, sessionID)
 }
@@ -655,7 +809,7 @@ func runReadChild(ctx context.Context, bin, dir string, timeout time.Duration, a
 		return "", cerr
 	}
 	if cr.waitErr != nil {
-		return "", &readCommandError{bin: readBinShort(bin), wait: cr.waitErr}
+		return "", newReadCommandError(cr, bin)
 	}
 	return cr.stdout, nil
 }
