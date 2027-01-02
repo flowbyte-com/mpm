@@ -27,8 +27,11 @@ const (
 	// fetched in one snapshot (active sessions take priority).
 	DefaultMaxOutputSessions = 3
 	// DefaultOutputRefreshInterval throttles repeated read-only output
-	// queries for one active session. Idle monitor state performs no queries.
-	DefaultOutputRefreshInterval = 2 * time.Second
+	// queries for one active session. Idle monitor state performs no
+	// queries. Each OpenCode API read boots a standalone CLI/server child,
+	// so the display-only excerpt is refreshed at a bounded slow cadence;
+	// activity/terminal truth comes from timing telemetry and the ledger.
+	DefaultOutputRefreshInterval = 10 * time.Second
 	// DefaultOutputFailureBackoff avoids repeatedly spawning a failing
 	// read-only runtime query on every database event.
 	DefaultOutputFailureBackoff = 30 * time.Second
