@@ -221,9 +221,9 @@ func runChild(ctx context.Context, cfg childConfig) (*childResult, error) {
 	}
 	if cr.terminated {
 		// Which fired first: the run's own deadline, or the caller's
-		// cancellation. Both terminate the group; the class names the
-		// reason.
-		if errors.Is(runCtx.Err(), context.Canceled) {
+		// cancellation (including the caller context's own deadline).
+		// Both terminate the group; the class names the reason.
+		if ctx.Err() != nil {
 			cr.cancelKind = "caller"
 		} else {
 			cr.cancelKind = "deadline"
@@ -255,18 +255,17 @@ func classifyChildWait(cr *childResult, waitErr error, timeout time.Duration) er
 	if waitErr == nil {
 		return nil
 	}
-	var class LaunchFailureClass
+	class, _ := classifyChild(cr)
 	var detail string
-	switch {
-	case cr.terminated:
-		class = LaunchDeadlineExceeded
+	switch class {
+	case LaunchCancelled:
+		detail = "the caller cancelled the command and its process group was terminated"
+	case LaunchDeadlineExceeded:
 		detail = fmt.Sprintf(
 			"the command did not finish within its %s deadline and its process group was terminated", timeout)
-	case !cr.started:
-		class = LaunchStartFailed
+	case LaunchStartFailed:
 		detail = "the command could not be started"
 	default:
-		class = LaunchExitFailure
 		detail = fmt.Sprintf("the command exited unsuccessfully (exit %d)", cr.exitCode)
 	}
 	msg := fmt.Sprintf("%s: %s", class, detail)
